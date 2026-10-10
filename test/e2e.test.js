@@ -13,6 +13,8 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
+const { derivePsk, serverHandshake, clientHandshake, encodeTarget } = require('../tunnel.js');
+
 const ROOT = path.join(__dirname, '..');
 const PASSWORD = 'e2e-password-1';
 
@@ -151,6 +153,33 @@ async function httpThroughTunnel({ socksPort, targetHost, targetPort, method = '
   const headText = raw.subarray(0, split).toString('latin1');
   const status = Number(headText.split(' ')[1]);
   return { status, head: headText, body: raw.subarray(split + 4) };
+}
+
+/** 经本地 HTTP 代理发绝对地址请求（代理形式），直接拿到状态码与正文。 */
+function httpProxyGet({ proxyPort, target, agent }) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port: proxyPort, path: target, method: 'GET', agent }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString() }));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+/** 经本地 HTTP 代理发 CONNECT，把已建立的隧道 socket 交给调用方。 */
+function httpProxyConnect({ proxyPort, authority }) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port: proxyPort, method: 'CONNECT', path: authority });
+    request.on('connect', (response, socket) => resolve({ status: response.statusCode, socket }));
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 test.before(async () => {
@@ -327,4 +356,131 @@ test('端到端：服务器端口不再接受 SOCKS5 请求', async () => {
   raw.write(Buffer.from([0x05, 0x01, 0x00]));
   await closed;
   assert.deepEqual(Buffer.concat(replies), Buffer.alloc(0), '服务器不应给出代理应答');
+});
+
+test('端到端：HTTP 代理绝对地址请求可用，且支持同连接 keep-alive', async () => {
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  try {
+    const first = await httpProxyGet({ proxyPort: clientPort, target: `http://127.0.0.1:${originPort}/abs-one`, agent });
+    assert.equal(first.status, 200);
+    assert.equal(first.body, `origin ok:http://127.0.0.1:${originPort}/abs-one`);
+
+    const second = await httpProxyGet({ proxyPort: clientPort, target: `http://127.0.0.1:${originPort}/abs-two`, agent });
+    assert.equal(second.status, 200);
+    assert.equal(second.body, `origin ok:http://127.0.0.1:${originPort}/abs-two`);
+  } finally {
+    agent.destroy();
+  }
+});
+
+test('端到端：HTTP 代理 CONNECT 可用（HTTPS 类客户端走的就是这条路径）', async () => {
+  const { status, socket } = await httpProxyConnect({ proxyPort: clientPort, authority: `127.0.0.1:${originPort}` });
+  assert.equal(status, 200);
+
+  const response = new Promise((resolve, reject) => {
+    const chunks = [];
+    socket.on('data', (chunk) => chunks.push(chunk));
+    socket.on('end', () => resolve(Buffer.concat(chunks)));
+    socket.on('error', reject);
+  });
+  socket.write(`GET /via-connect HTTP/1.1\r\nhost: 127.0.0.1:${originPort}\r\nconnection: close\r\n\r\n`);
+
+  const raw = await response;
+  const split = raw.indexOf('\r\n\r\n');
+  assert.notEqual(split, -1, 'CONNECT 之后的响应缺少头部结束标记');
+  assert.equal(raw.subarray(0, split).toString('latin1').split(' ')[1], '200');
+  assert.equal(raw.subarray(split + 4).toString(), 'origin ok:/via-connect');
+});
+
+test('端到端：HTTP 代理把隧道失败映射为 502，并拒绝非代理形式请求', async () => {
+  const deadPort = await freePort();
+  const failed = await httpProxyGet({ proxyPort: clientPort, target: `http://127.0.0.1:${deadPort}/nope` });
+  assert.equal(failed.status, 502, '目标连不上时应答 502（而不是把连接挂住）');
+
+  // 相对地址不是代理请求（例如把代理端口当成网站直接访问）。
+  const relative = await new Promise((resolve, reject) => {
+    const request = http.request({ host: '127.0.0.1', port: clientPort, path: '/relative', method: 'GET' }, (response) => {
+      response.resume();
+      response.on('end', () => resolve(response.statusCode));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  assert.equal(relative, 400);
+});
+
+test('端到端：隧道握手后对端 RST 不会杀掉进程（客户端与服务器都存活）', { timeout: 20_000 }, async (t) => {
+  // 回归：TunnelSocket 必须在创建时常驻 error 监听。此前从握手完成到 relay() 之间
+  // 没有任何监听，握手后对端 RST 会变成未捕获的 'error' 事件，进程以非 0 退出。
+  const psk = derivePsk(PASSWORD);
+
+  // --- 客户端侧：握手成功后 100ms 立刻 RST 的“坏服务器” ---
+  const rogue = net.createServer({ allowHalfOpen: true }, (raw) => {
+    raw.on('error', () => {});
+    serverHandshake(raw, psk)
+      .then((tunnel) => {
+        tunnel.on('data', () => {});
+        setTimeout(() => raw.resetAndDestroy(), 100);
+      })
+      .catch(() => raw.destroy());
+  });
+  await new Promise((resolve) => rogue.listen(0, '127.0.0.1', resolve));
+  t.after(() => rogue.close());
+
+  const victimPort = await freePort();
+  const victimClient = startProcess([
+    'client.js',
+    '--server',
+    `127.0.0.1:${rogue.address().port}`,
+    '--port',
+    String(victimPort),
+    '--password',
+    PASSWORD,
+  ]);
+  await waitListening(victimPort, victimClient);
+
+  const probe = await socksConnect({ socksPort: victimPort, targetHost: 'example.com', targetPort: 80 });
+  assert.equal(probe.rep, 1, '握手后 RST 应答“常规失败”，而不是把本地连接直接关掉');
+  probe.socket.destroy();
+  await delay(300);
+  assert.equal(victimClient.exitCode, null, `客户端不应因 RST 退出: ${victimClient.log}`);
+
+  // --- 服务器侧：握手后只发半个请求头就 RST 的“坏客户端” ---
+  const victimServerPort = await freePort();
+  const victimServer = startProcess([
+    'server.js',
+    '--host',
+    '127.0.0.1',
+    '--port',
+    String(victimServerPort),
+    '--password',
+    PASSWORD,
+  ]);
+  await waitListening(victimServerPort, victimServer);
+
+  const raw = await new Promise((resolve) => {
+    const socket = net.connect({ port: victimServerPort, host: '127.0.0.1' }, () => resolve(socket));
+    socket.on('error', () => {});
+  });
+  const rogueTunnel = await clientHandshake(raw, psk);
+  rogueTunnel.write(encodeTarget('example.com', 80).subarray(0, 2)); // 半个请求头
+  await delay(150);
+  raw.resetAndDestroy();
+  await delay(300);
+  assert.equal(victimServer.exitCode, null, `服务器不应因 RST 退出: ${victimServer.log}`);
+
+  // RST 之后服务器必须还能继续服务：另开一条隧道，经回显端口取回 4 字节。
+  const live = await new Promise((resolve) => {
+    const socket = net.connect({ port: victimServerPort, host: '127.0.0.1' }, () => resolve(socket));
+    socket.on('error', () => {});
+  });
+  const liveTunnel = await clientHandshake(live, psk);
+  liveTunnel.write(encodeTarget('127.0.0.1', echoPort));
+  const [status] = await liveTunnel.readExactly(1);
+  assert.equal(status, 0, 'RST 之后服务器仍应能建立新隧道');
+  liveTunnel.write(Buffer.from('ping'));
+  const echoed = await liveTunnel.readExactly(4);
+  assert.equal(echoed.toString(), 'ping');
+  liveTunnel.destroy();
+  live.destroy();
 });

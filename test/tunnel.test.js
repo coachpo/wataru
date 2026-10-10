@@ -57,7 +57,8 @@ async function startServer(psk, handler) {
     client.on('close', () => sockets.delete(client));
     serverHandshake(client, psk)
       .then(async (tunnel) => {
-        tunnel.on('error', () => {});
+        // 这里故意不再补 error 监听：TunnelSocket 自己常驻一个，
+        // 测试助手如果替它兜底就会掩盖“握手后错误无人接管”这类回归。
         const target = await tunnel.readTarget();
         await handler(tunnel, target);
       })
@@ -77,7 +78,6 @@ async function startServer(psk, handler) {
 async function openTunnel(port, psk, target) {
   const raw = await dial({ host: '127.0.0.1', port, timeoutMs: 5_000 });
   const tunnel = await clientHandshake(raw, psk);
-  tunnel.on('error', () => {});
   tunnel.write(encodeTarget(target.host, target.port));
   return tunnel;
 }
@@ -252,7 +252,7 @@ test('线上是密文：记录不含任何明文片段', async (t) => {
   assert.ok(wire.length > marker.length, '中间人应当看到字节');
   assert.equal(wire.includes(marker), false, '线上不应出现明文负载');
   assert.equal(wire.includes(Buffer.from('secret.example')), false, '线上不应出现目标域名');
-  assert.equal(wire[0], 0x01, '第一个字节是协议版本');
+  assert.equal(wire[0], 0x02, '第一个字节是协议版本');
   tunnel.destroy();
 });
 
@@ -280,10 +280,10 @@ test('密文被篡改：接收端拒绝该帧而不是把坏数据交付上层',
   });
   t.after(() => server.close());
 
-  // 客户端 → 服务器：1(版本)+32(公钥)+32(确认值) 之后是记录流；篡改第二条记录（载荷）的密文。
+  // 客户端 → 服务器：1(版本)+32(公钥) 之后是记录流；篡改第二条记录（载荷）的密文。
   const header = encodeTarget('192.0.2.11', 8080);
   const firstRecordLength = 3 + header.length + 16;
-  const tamperAt = 1 + 32 + 32 + firstRecordLength + 5;
+  const tamperAt = 1 + 32 + firstRecordLength + 5;
   const tap = await startTamperTap(server.port, tamperAt);
   t.after(() => tap.close());
 
@@ -315,6 +315,27 @@ test('密文被篡改：接收端拒绝该帧而不是把坏数据交付上层',
     false,
     '服务器同样不应把被篡改的帧交付给上游',
   );
+});
+
+test('目标请求头被篡改：服务器在连接上游之前拒绝（客户端认证靠第一条记录）', async (t) => {
+  let handlerCalled = false;
+  const server = await startServer(PSK, async (tunnel) => {
+    handlerCalled = true;
+    tunnel.destroy();
+  });
+  t.after(() => server.close());
+
+  // 客户端 → 服务器：1(版本)+32(公钥) 之后就是目标请求头所在记录的密文（记录头 3 字节）。
+  const tap = await startTamperTap(server.port, 1 + 32 + 4);
+  t.after(() => tap.close());
+
+  const tunnel = await openTunnel(tap.port, PSK, { host: 'tamper.example', port: 8080 });
+  t.after(() => tunnel.destroy());
+
+  // 服务器解不开第一条记录就不应该知道目标是什么，更不应该去连它。
+  await assert.rejects(() => tunnel.readExactly(1));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(handlerCalled, false, '未通过校验的请求不应交给上游');
 });
 
 test('目标请求头被拆成多个 TCP 分段也能正确解析', async (t) => {

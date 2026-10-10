@@ -13,23 +13,23 @@
  * 不同连接之间不复用密钥，因此单条连接的泄露不影响其它连接。
  */
 
-const net = require('node:net');
 const {
-  KEEPALIVE_INITIAL_DELAY_MS,
   HANDSHAKE_TIMEOUT_MS,
   log,
   fail,
   installProcessGuards,
-  loadSecret,
   writeTo,
   endSoon,
   relay,
-  attachDropLog,
   SocketReader,
   ipv6ToString,
   formatTarget,
   dial,
   parseAuthority,
+  parseArgv,
+  loadCommonConfig,
+  isLoopbackHost,
+  startService,
 } = require('./util.js');
 const {
   STATUS,
@@ -60,8 +60,21 @@ const HTTP_CONNECT_PORT = 443;
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 57724;
 const DEFAULT_SERVER_PORT = 57723;
-const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
-const DEFAULT_MAX_CONNECTIONS = 1024;
+
+// 选项 → 结果字段（解析和取值在 util.js 的 parseArgv）。
+const FLAGS = {
+  '-s': 'server',
+  '--server': 'server',
+  '--password': 'password',
+  '--password-file': 'passwordFile',
+  '-p': 'port',
+  '--port': 'port',
+  '-h': 'host',
+  '--host': 'host',
+  '--connect-timeout': 'connectTimeoutMs',
+  '--max-connections': 'maxConnections',
+  '--help': 'help',
+};
 
 const HELP = [
   '用法: node client.js --server <主机[:端口]> --password <口令> [选项]',
@@ -91,68 +104,8 @@ class SocksError extends Error {
   }
 }
 
-function parseArgv(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    const [flag, inlineValue] = arg.includes('=')
-      ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)]
-      : [arg, null];
-    const takeValue = () => {
-      if (inlineValue !== null) return inlineValue;
-      i += 1;
-      if (i >= argv.length) throw new Error(`参数 ${flag} 缺少取值`);
-      return argv[i];
-    };
-    switch (flag) {
-      case '-s':
-      case '--server':
-        out.server = takeValue();
-        break;
-      case '--password':
-        out.password = takeValue();
-        break;
-      case '--password-file':
-        out.passwordFile = takeValue();
-        break;
-      case '-p':
-      case '--port':
-        out.port = takeValue();
-        break;
-      case '-h':
-      case '--host':
-        out.host = takeValue();
-        break;
-      case '--connect-timeout':
-        out.connectTimeoutMs = takeValue();
-        break;
-      case '--max-connections':
-        out.maxConnections = takeValue();
-        break;
-      case '--help':
-        out.help = true;
-        break;
-      default:
-        throw new Error(`未知参数 ${arg}`);
-    }
-  }
-  return out;
-}
-
-function parsePort(value, name) {
-  const port = Number.parseInt(value, 10);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`${name}不合法: ${value}`);
-  return port;
-}
-
-function parseNonNegativeInt(value, name) {
-  const number = Number.parseInt(value, 10);
-  if (!Number.isInteger(number) || number < 0) throw new Error(`${name}不合法: ${value}`);
-  return number;
-}
-
 function loadConfig(argv) {
-  const args = parseArgv(argv);
+  const args = parseArgv(argv, FLAGS);
 
   if (args.help) {
     process.stdout.write(HELP);
@@ -166,47 +119,17 @@ function loadConfig(argv) {
   const server = parseAuthority(serverText, DEFAULT_SERVER_PORT);
   if (server === null) throw new Error(`服务器地址不合法: ${serverText}`);
 
-  const host = args.host ?? process.env.TUNNEL_HOST ?? DEFAULT_HOST;
-  const port = parsePort(args.port ?? process.env.TUNNEL_PORT ?? DEFAULT_PORT, '本地代理端口');
-
-  const connectTimeoutMs = Number.parseInt(
-    args.connectTimeoutMs ?? process.env.TUNNEL_CONNECT_TIMEOUT_MS ?? DEFAULT_CONNECT_TIMEOUT_MS,
-    10,
-  );
-  if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs <= 0) {
-    throw new Error(`连接超时不是合法毫秒数: ${connectTimeoutMs}`);
-  }
-
-  const maxConnections = parseNonNegativeInt(
-    args.maxConnections ?? process.env.TUNNEL_MAX_CONNECTIONS ?? DEFAULT_MAX_CONNECTIONS,
-    '连接上限',
-  );
-
-  const password = loadSecret({
-    value: args.password,
-    file: args.passwordFile,
-    envValue: process.env.TUNNEL_PASSWORD,
-    name: '口令',
-  });
-  if (password === '') throw new Error('口令不能为空');
-
-  return { host, port, password, server, connectTimeoutMs, maxConnections };
+  const common = loadCommonConfig(args, { defaultHost: DEFAULT_HOST, defaultPort: DEFAULT_PORT, portName: '本地代理端口' });
+  return { ...common, server };
 }
 
 // ---------------------------------------------------------------------------
 // SOCKS5（本地客户端侧）
 // ---------------------------------------------------------------------------
 
-/** 组装 SOCKS5 应答报文；localAddress/localPort 缺省时回填 0.0.0.0:0。 */
-function encodeReply(rep, localAddress, localPort) {
-  const header = Buffer.from([SOCKS_VERSION, rep, 0x00]);
-  const port = Buffer.alloc(2);
-  port.writeUInt16BE(localPort && localPort > 0 ? localPort & 0xffff : 0);
-
-  if (net.isIPv4(localAddress)) {
-    return Buffer.concat([header, Buffer.from([ATYP_IPV4]), Buffer.from(localAddress.split('.').map(Number)), port]);
-  }
-  return Buffer.concat([header, Buffer.from([ATYP_IPV4, 0, 0, 0, 0]), port]);
+/** 组装 SOCKS5 应答报文；本代理不做绑定，BND.ADDR/BND.PORT 一律回 0.0.0.0:0。 */
+function encodeReply(rep) {
+  return Buffer.from([SOCKS_VERSION, rep, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0]);
 }
 
 /**
@@ -476,58 +399,23 @@ function main() {
   config.psk = derivePsk(config.password);
   const fingerprint = pskFingerprint(config.psk);
 
-  const connections = new Set();
-  const server = net.createServer(
-    { keepAlive: true, keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS, allowHalfOpen: true },
-    (client) => {
-      // 常驻 error 监听：客户端可在任何时刻断开（取消请求、RST），socket 错误不能没人接管。
-      client.on('error', () => {});
-      connections.add(client);
-      client.on('close', () => connections.delete(client));
-      serve(client, config).catch((err) => {
-        log(`会话异常 ${client.remoteAddress}: ${err.message}`);
-        client.destroy();
-      });
+  startService({
+    host: config.host,
+    port: config.port,
+    maxConnections: config.maxConnections,
+    serve: (client) => serve(client, config),
+    onListening: () => {
+      log(
+        `本地代理（SOCKS5/HTTP）已监听 ${config.host}:${config.port} → 加密隧道 ${config.server.text}（连接上限 ${
+          config.maxConnections || '不限'
+        }）`,
+      );
+      log(`口令指纹 ${fingerprint}（应与服务器一致）`);
+      if (!isLoopbackHost(config.host)) {
+        log('注意: 本地 SOCKS5 正在监听非回环地址，且未启用认证，请确认可信网络。');
+      }
     },
-  );
-
-  if (config.maxConnections > 0) server.maxConnections = config.maxConnections;
-  attachDropLog(server);
-
-  let listening = false;
-
-  server.on('listening', () => {
-    listening = true;
-    log(
-      `本地代理（SOCKS5/HTTP）已监听 ${config.host}:${config.port} → 加密隧道 ${config.server.text}（连接上限 ${
-        config.maxConnections || '不限'
-      }）`,
-    );
-    log(`口令指纹 ${fingerprint}（应与服务器一致）`);
-    if (config.host !== '127.0.0.1' && config.host !== '::1' && config.host !== 'localhost') {
-      log('注意: 本地 SOCKS5 正在监听非回环地址，且未启用认证，请确认可信网络。');
-    }
   });
-
-  server.on('error', (err) => {
-    if (!listening) {
-      if (err.code === 'EADDRINUSE') fail(`端口 ${config.port} 已被占用`);
-      else fail(err.message);
-      return;
-    }
-    log(`监听错误 ${err.code || err.message}（已忽略，继续服务）`);
-  });
-
-  server.listen(config.port, config.host);
-
-  const shutdown = (signal) => {
-    log(`收到 ${signal}，正在关闭…`);
-    server.close();
-    for (const client of connections) client.destroy();
-    process.exit(0);
-  };
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 if (require.main === module) main();

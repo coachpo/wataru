@@ -11,31 +11,44 @@
  * 解析目标域名，因此客户端本机不会泄漏 DNS 查询。
  */
 
-const net = require('node:net');
 const {
-  KEEPALIVE_INITIAL_DELAY_MS,
   HANDSHAKE_TIMEOUT_MS,
   DROP_LOG_INTERVAL_MS,
   log,
   fail,
   installProcessGuards,
-  loadSecret,
   writeTo,
   endSoon,
   relay,
   rejectSocket,
-  attachDropLog,
   formatTarget,
   dial,
   createDnsLookup,
+  parseArgv,
+  parseNonNegativeInt,
+  loadCommonConfig,
+  isLoopbackHost,
+  startService,
 } = require('./util.js');
 const { derivePsk, pskFingerprint, mapConnectError, serverHandshake, STATUS, STATUS_LABEL } = require('./tunnel.js');
 
 const DEFAULT_PORT = 57723;
 const DEFAULT_HOST = '0.0.0.0';
-const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
-const DEFAULT_MAX_CONNECTIONS = 1024;
 const DEFAULT_DNS_TTL_SECONDS = 60;
+
+// 选项 → 结果字段（解析和取值在 util.js 的 parseArgv）。
+const FLAGS = {
+  '-p': 'port',
+  '--port': 'port',
+  '-h': 'host',
+  '--host': 'host',
+  '--password': 'password',
+  '--password-file': 'passwordFile',
+  '--connect-timeout': 'connectTimeoutMs',
+  '--max-connections': 'maxConnections',
+  '--dns-ttl': 'dnsTtl',
+  '--help': 'help',
+};
 
 const HELP = [
   '用法: node server.js [选项]',
@@ -56,106 +69,21 @@ const HELP = [
   '',
 ].join('\n');
 
-function parseArgv(argv) {
-  const out = {};
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    const [flag, inlineValue] = arg.includes('=')
-      ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)]
-      : [arg, null];
-    const takeValue = () => {
-      if (inlineValue !== null) return inlineValue;
-      i += 1;
-      if (i >= argv.length) throw new Error(`参数 ${flag} 缺少取值`);
-      return argv[i];
-    };
-    switch (flag) {
-      case '-p':
-      case '--port':
-        out.port = takeValue();
-        break;
-      case '-h':
-      case '--host':
-        out.host = takeValue();
-        break;
-      case '--password':
-        out.password = takeValue();
-        break;
-      case '--password-file':
-        out.passwordFile = takeValue();
-        break;
-      case '--connect-timeout':
-        out.connectTimeoutMs = takeValue();
-        break;
-      case '--max-connections':
-        out.maxConnections = takeValue();
-        break;
-      case '--dns-ttl':
-        out.dnsTtl = takeValue();
-        break;
-      case '--help':
-        out.help = true;
-        break;
-      default:
-        throw new Error(`未知参数 ${arg}`);
-    }
-  }
-  return out;
-}
-
-function parsePort(value, name) {
-  const port = Number.parseInt(value, 10);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`${name}不合法: ${value}`);
-  return port;
-}
-
-function parseNonNegativeInt(value, name) {
-  const number = Number.parseInt(value, 10);
-  if (!Number.isInteger(number) || number < 0) throw new Error(`${name}不合法: ${value}`);
-  return number;
-}
-
 function loadConfig(argv) {
-  const args = parseArgv(argv);
+  const args = parseArgv(argv, FLAGS);
 
   if (args.help) {
     process.stdout.write(HELP);
     process.exit(0);
   }
 
-  const port = parsePort(args.port ?? process.env.TUNNEL_PORT ?? DEFAULT_PORT, '端口');
-  const host = args.host ?? process.env.TUNNEL_HOST ?? DEFAULT_HOST;
-
-  const connectTimeoutMs = Number.parseInt(
-    args.connectTimeoutMs ?? process.env.TUNNEL_CONNECT_TIMEOUT_MS ?? DEFAULT_CONNECT_TIMEOUT_MS,
-    10,
-  );
-  if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs <= 0) {
-    throw new Error(`连接超时不是合法毫秒数: ${connectTimeoutMs}`);
-  }
-
-  const maxConnections = parseNonNegativeInt(
-    args.maxConnections ?? process.env.TUNNEL_MAX_CONNECTIONS ?? DEFAULT_MAX_CONNECTIONS,
-    '连接上限',
-  );
+  const common = loadCommonConfig(args, { defaultHost: DEFAULT_HOST, defaultPort: DEFAULT_PORT, portName: '端口' });
   const dnsTtlSeconds = parseNonNegativeInt(
     args.dnsTtl ?? process.env.TUNNEL_DNS_TTL ?? DEFAULT_DNS_TTL_SECONDS,
     'DNS 缓存有效期',
   );
 
-  const password = loadSecret({
-    value: args.password,
-    file: args.passwordFile,
-    envValue: process.env.TUNNEL_PASSWORD,
-    name: '口令',
-  });
-  if (password === '') throw new Error('口令不能为空');
-
-  return { host, port, password, connectTimeoutMs, maxConnections, dnsTtlMs: dnsTtlSeconds * 1000 };
-}
-
-function isLoopbackHost(host) {
-  return host === '127.0.0.1' || host === '::1' || host === 'localhost';
+  return { ...common, dnsTtlMs: dnsTtlSeconds * 1000 };
 }
 
 /**
@@ -252,59 +180,19 @@ function main() {
 
   config.dnsLookup = createDnsLookup(config.dnsTtlMs);
 
-  const connections = new Set();
-  const server = net.createServer(
-    { keepAlive: true, keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS, allowHalfOpen: true },
-    (client) => {
-      // 常驻 error 监听：客户端可在任何时刻断开（取消、RST），socket 错误不能没人接管。
-      client.on('error', () => {});
-      connections.add(client);
-      client.on('close', () => connections.delete(client));
-      serve(client, config).catch((err) => {
-        log(`会话异常 ${client.remoteAddress}: ${err.message}`);
-        client.destroy();
-      });
+  startService({
+    host: config.host,
+    port: config.port,
+    maxConnections: config.maxConnections,
+    serve: (client) => serve(client, config),
+    onListening: () => {
+      log(`隧道服务器已监听 ${config.host}:${config.port}（连接上限 ${config.maxConnections || '不限'}）`);
+      log(`口令指纹 ${fingerprint}（客户端应打印同样的指纹）`);
+      if (!isLoopbackHost(config.host)) {
+        log('提示: 口令即访问控制，请确认它足够强；本进程不做任何本地代理服务。');
+      }
     },
-  );
-
-  // 注意：net.js 的判定是 `maxConnections != null && _connections >= maxConnections`，
-  // 所以赋 0 不是“不限制”而是“全部拒绝”。0 留作不限制，保持默认的 undefined。
-  if (config.maxConnections > 0) server.maxConnections = config.maxConnections;
-  attachDropLog(server);
-
-  let listening = false; // 已成功监听；用于区分启动期与运行期错误
-
-  server.on('listening', () => {
-    listening = true;
-    log(`隧道服务器已监听 ${config.host}:${config.port}（连接上限 ${config.maxConnections || '不限'}）`);
-    log(`口令指纹 ${fingerprint}（客户端应打印同样的指纹）`);
-    if (!isLoopbackHost(config.host)) {
-      log('提示: 口令即访问控制，请确认它足够强；本进程不做任何本地代理服务。');
-    }
   });
-
-  // 只有启动阶段失败才致命（端口被占、参数非法等没有自愈可能）；运行期的监听错误记一行继续服务，
-  // 不能因为一次 accept 失败就退整进程。
-  // 注：fd 用尽（EMFILE/ENFILE）不会走到这里——libuv 自己会暂停 accept 并在 fd 释放后恢复。
-  server.on('error', (err) => {
-    if (!listening) {
-      if (err.code === 'EADDRINUSE') fail(`端口 ${config.port} 已被占用`);
-      else fail(err.message);
-      return;
-    }
-    log(`监听错误 ${err.code || err.message}（已忽略，继续服务）`);
-  });
-
-  server.listen(config.port, config.host);
-
-  const shutdown = (signal) => {
-    log(`收到 ${signal}，正在关闭…`);
-    server.close();
-    for (const client of connections) client.destroy();
-    process.exit(0);
-  };
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 if (require.main === module) main();

@@ -1,7 +1,8 @@
 'use strict';
 
 /**
- * 通用工具：日志、socket 读写与转发、按需读取、TCP 拨号、DNS 缓存。
+ * 通用工具：日志、socket 读写与转发、按需读取、TCP 拨号、DNS 缓存、
+ * 以及 server.js 与 client.js 共用的命令行解析与进程启动样板。
  *
  * server.js 与 client.js 共用这里；本文件只放与协议、密码学无关的部分。
  */
@@ -24,6 +25,13 @@ const DROP_LOG_INTERVAL_MS = 10_000;
 // DNS 缓存：正向 TTL 可配，负向短 TTL 用于挡住反复解析失败。
 const DNS_NEGATIVE_TTL_MS = 5_000;
 const DNS_CACHE_MAX_ENTRIES = 1024;
+
+// 两端共用的默认值（命令行帮助里的文字与此保持一致）。
+const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_CONNECTIONS = 1024;
+
+// 只置 true、不取值的选项。
+const BOOLEAN_FLAGS = new Set(['help']);
 
 // ---------------------------------------------------------------------------
 // 日志
@@ -78,12 +86,11 @@ function isWritable(socket) {
 
 /**
  * 尽力写入：对端可能已经断开，此时 Node 会 destroy 并异步 emit 'error'（见 net.js writeAfterFIN）
- * 或直接抛错。这里统一改成“不写、不报错”，返回是否真的写了。
+ * 或直接抛错。这里统一改成“不写、不报错”——调用方从不关心到底写了没写。
  */
 function writeTo(socket, payload) {
-  if (!isWritable(socket)) return false;
+  if (!isWritable(socket)) return;
   socket.write(payload);
-  return true;
 }
 
 /** 发送最后一段数据后尽快关闭，避免半开连接占着文件描述符。 */
@@ -426,6 +433,143 @@ function createDnsLookup(ttlMs) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 命令行与进程启动样板（server.js / client.js 共用）
+// ---------------------------------------------------------------------------
+
+/**
+ * 通用参数解析。flags 是「选项 → 结果字段」的映射，例如 { '-p': 'port', '--port': 'port' }；
+ * BOOLEAN_FLAGS 里的字段只置 true、不取值。支持 `--flag value` 与 `--flag=value` 两种写法。
+ */
+function parseArgv(argv, flags) {
+  const out = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const eq = arg.indexOf('=');
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    const key = flags[flag];
+    if (key === undefined) throw new Error(`未知参数 ${arg}`);
+    if (BOOLEAN_FLAGS.has(key)) {
+      out[key] = true;
+      continue;
+    }
+    if (eq !== -1) {
+      out[key] = arg.slice(eq + 1);
+      continue;
+    }
+    i += 1;
+    if (i >= argv.length) throw new Error(`参数 ${flag} 缺少取值`);
+    out[key] = argv[i];
+  }
+  return out;
+}
+
+function parsePort(value, name) {
+  const port = Number.parseInt(value, 10);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`${name}不合法: ${value}`);
+  return port;
+}
+
+function parsePositiveInt(value, name) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isInteger(number) || number <= 0) throw new Error(`${name}不合法: ${value}`);
+  return number;
+}
+
+function parseNonNegativeInt(value, name) {
+  const number = Number.parseInt(value, 10);
+  if (!Number.isInteger(number) || number < 0) throw new Error(`${name}不合法: ${value}`);
+  return number;
+}
+
+/** 两端共用的配置项（监听地址/端口、超时、上限、口令）；各自特有的项由调用方补。 */
+function loadCommonConfig(args, { defaultHost, defaultPort, portName }) {
+  const host = args.host ?? process.env.TUNNEL_HOST ?? defaultHost;
+  const port = parsePort(args.port ?? process.env.TUNNEL_PORT ?? defaultPort, portName);
+  const connectTimeoutMs = parsePositiveInt(
+    args.connectTimeoutMs ?? process.env.TUNNEL_CONNECT_TIMEOUT_MS ?? DEFAULT_CONNECT_TIMEOUT_MS,
+    '连接超时(毫秒)',
+  );
+  const maxConnections = parseNonNegativeInt(
+    args.maxConnections ?? process.env.TUNNEL_MAX_CONNECTIONS ?? DEFAULT_MAX_CONNECTIONS,
+    '连接上限',
+  );
+
+  const password = loadSecret({
+    value: args.password,
+    file: args.passwordFile,
+    envValue: process.env.TUNNEL_PASSWORD,
+    name: '口令',
+  });
+  if (password === '') throw new Error('口令不能为空');
+
+  return { host, port, connectTimeoutMs, maxConnections, password };
+}
+
+function isLoopbackHost(host) {
+  return host === '127.0.0.1' || host === '::1' || host === 'localhost';
+}
+
+/**
+ * 两端共用的监听与生命周期管理：连接上限、被拒日志聚合、启动期/运行期错误分级、信号退出。
+ * 每个连接的常驻 error 监听和 ``serve`` 的异常兜底也在这里，两端行为保持一致。
+ */
+function startService({ host, port, maxConnections, serve, onListening }) {
+  const connections = new Set();
+  const server = net.createServer(
+    { keepAlive: true, keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS, allowHalfOpen: true },
+    (client) => {
+      // 常驻 error 监听：客户端可在任何时刻断开（取消、RST），socket 错误不能没人接管。
+      client.on('error', () => {});
+      connections.add(client);
+      client.on('close', () => connections.delete(client));
+      Promise.resolve()
+        .then(() => serve(client))
+        .catch((err) => {
+          log(`会话异常 ${client.remoteAddress}: ${err.message}`);
+          client.destroy();
+        });
+    },
+  );
+
+  // 注意：net.js 的判定是 `maxConnections != null && _connections >= maxConnections`，
+  // 所以赋 0 不是“不限制”而是“全部拒绝”。0 留作不限制，保持默认的 undefined。
+  if (maxConnections > 0) server.maxConnections = maxConnections;
+  attachDropLog(server);
+
+  let listening = false; // 已成功监听；用于区分启动期与运行期错误
+
+  server.on('listening', () => {
+    listening = true;
+    onListening();
+  });
+
+  // 只有启动阶段失败才致命（端口被占、参数非法等没有自愈可能）；运行期的监听错误记一行继续服务，
+  // 不能因为一次 accept 失败就退整进程。
+  // 注：fd 用尽（EMFILE/ENFILE）不会走到这里——libuv 自己会暂停 accept 并在 fd 释放后恢复。
+  server.on('error', (err) => {
+    if (!listening) {
+      if (err.code === 'EADDRINUSE') fail(`端口 ${port} 已被占用`);
+      else fail(err.message);
+      return;
+    }
+    log(`监听错误 ${err.code || err.message}（已忽略，继续服务）`);
+  });
+
+  server.listen(port, host);
+
+  const shutdown = (signal) => {
+    log(`收到 ${signal}，正在关闭…`);
+    server.close();
+    for (const client of connections) client.destroy();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  return server;
+}
+
 module.exports = {
   KEEPALIVE_INITIAL_DELAY_MS,
   HANDSHAKE_TIMEOUT_MS,
@@ -445,4 +589,11 @@ module.exports = {
   dial,
   parseAuthority,
   createDnsLookup,
+  parseArgv,
+  parsePositiveInt,
+  parseNonNegativeInt,
+  parsePort,
+  loadCommonConfig,
+  isLoopbackHost,
+  startService,
 };

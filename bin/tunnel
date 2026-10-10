@@ -1,0 +1,305 @@
+#!/usr/bin/env bash
+#
+# simple-tunnel 快捷启停脚本。
+#
+# 用法:
+#   bin/tunnel up              启动两端（同机自测/同机部署；server 57723、client 57724）
+#   bin/tunnel down            停止两端
+#   bin/tunnel status          查看两端状态
+#   bin/tunnel logs [角色]     跟踪日志（默认两端）
+#   bin/tunnel start <角色>    启动 server 或 client
+#   bin/tunnel stop <角色>     停止
+#   bin/tunnel restart <角色>  重启
+#   bin/tunnel fg <角色>       前台运行（调试用，Ctrl+C 结束）
+#
+# 配置来自环境变量，或 tunnel.env / ~/.simple-tunnel/env（见 tunnel.env.example）：
+#   TUNNEL_PASSWORD            口令（或 TUNNEL_PASSWORD_FILE）
+#   TUNNEL_PASSWORD_FILE       口令文件（推荐，胜过把口令放进环境变量）
+#   TUNNEL_SERVER              客户端要连的服务器，默认 127.0.0.1:<server 端口>
+#   TUNNEL_SERVER_PORT         服务器监听端口，默认 57723
+#   TUNNEL_SERVER_HOST         服务器监听地址，默认 0.0.0.0
+#   TUNNEL_LOCAL_PORT          本地代理端口，默认 57724
+#   TUNNEL_LOCAL_HOST          本地代理监听地址，默认 127.0.0.1
+#   TUNNEL_DNS_TTL             服务器 DNS 缓存秒数（可选）
+#   TUNNEL_CONNECT_TIMEOUT_MS  连接超时毫秒（可选）
+#   TUNNEL_MAX_CONNECTIONS     连接上限（可选）
+#
+# 后台进程由 daemon.js 监管：异常退出自动拉起，SIGTERM 停止后不再拉起。
+
+set -u
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+STATE_DIR="${TUNNEL_STATE_DIR:-$HOME/.simple-tunnel}"
+ENV_FILE="${TUNNEL_ENV:-$ROOT/tunnel.env}"
+
+# 配置优先级：环境变量 > 仓库里的 tunnel.env > ~/.simple-tunnel/env
+for candidate in "$STATE_DIR/env" "$ENV_FILE"; do
+  if [ -f "$candidate" ]; then
+    # shellcheck disable=SC1090
+    set -a
+    . "$candidate"
+    set +a
+  fi
+done
+
+SERVER_PORT="${TUNNEL_SERVER_PORT:-${TUNNEL_PORT:-57723}}"
+SERVER_HOST="${TUNNEL_SERVER_HOST:-0.0.0.0}"
+LOCAL_PORT="${TUNNEL_LOCAL_PORT:-57724}"
+LOCAL_HOST="${TUNNEL_LOCAL_HOST:-127.0.0.1}"
+
+info() { printf '%s\n' "$*"; }
+warn() { printf '%s\n' "$*" >&2; }
+
+usage() {
+  sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  exit 0
+}
+
+role_file() { printf '%s/%s.%s' "$STATE_DIR" "$1" "$2"; }
+
+# 返回存活的 pid；没有则返回 1。
+pid_of() {
+  local pid_file pid
+  pid_file="$(role_file "$1" pid)"
+  [ -f "$pid_file" ] || return 1
+  pid="$(cat "$pid_file" 2>/dev/null)"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s' "$pid"
+}
+
+# 探测端口是否有监听（0.0.0.0 / :: 归一化到 127.0.0.1）。
+port_open() {
+  local host="$1" port="$2"
+  case "$host" in 0.0.0.0|::|'') host=127.0.0.1 ;; esac
+  node -e '
+    const socket = require("node:net").connect({ host: process.argv[1], port: Number(process.argv[2]) });
+    socket.setTimeout(500);
+    socket.on("connect", () => { socket.destroy(); process.exit(0); });
+    socket.on("timeout", () => { socket.destroy(); process.exit(1); });
+    socket.on("error", () => process.exit(1));
+  ' "$host" "$port"
+}
+
+# 角色对应的监听地址与端口。
+role_port() {
+  if [ "$1" = server ]; then
+    printf '%s %s' "$SERVER_HOST" "$SERVER_PORT"
+  else
+    printf '%s %s' "$LOCAL_HOST" "$LOCAL_PORT"
+  fi
+}
+
+role_port_open() {
+  local host_port
+  host_port="$(role_port "$1")"
+  # shellcheck disable=SC2086
+  port_open $host_port
+}
+
+# 供日志/状态显示的 host:port 写法
+role_addr() {
+  local host_port
+  host_port="$(role_port "$1")"
+  printf '%s' "${host_port% *}:${host_port##* }"
+}
+
+check_password() {
+  if [ -n "${TUNNEL_PASSWORD:-}" ] || [ -n "${TUNNEL_PASSWORD_FILE:-}" ]; then
+    return 0
+  fi
+  warn "错误: 未设置口令。"
+  warn "  推荐: 把口令写进权限 600 的文件，然后 export TUNNEL_PASSWORD_FILE=/path/to/password"
+  warn "  或者: 在 $ENV_FILE 里配置（参考 tunnel.env.example）"
+  return 1
+}
+
+# 组装传递给 server.js / client.js 的参数。
+build_args() {
+  ARGS=()
+  if [ -n "${TUNNEL_PASSWORD_FILE:-}" ]; then
+    ARGS+=(--password-file "$TUNNEL_PASSWORD_FILE")
+  fi
+  if [ "$1" = server ]; then
+    ARGS+=(--host "$SERVER_HOST" --port "$SERVER_PORT")
+    [ -n "${TUNNEL_DNS_TTL:-}" ] && ARGS+=(--dns-ttl "$TUNNEL_DNS_TTL")
+  else
+    ARGS+=(--host "$LOCAL_HOST" --port "$LOCAL_PORT" --server "${TUNNEL_SERVER:-127.0.0.1:$SERVER_PORT}")
+  fi
+  [ -n "${TUNNEL_CONNECT_TIMEOUT_MS:-}" ] && ARGS+=(--connect-timeout "$TUNNEL_CONNECT_TIMEOUT_MS")
+  [ -n "${TUNNEL_MAX_CONNECTIONS:-}" ] && ARGS+=(--max-connections "$TUNNEL_MAX_CONNECTIONS")
+  return 0
+}
+
+status_role() {
+  local role="$1" pid state
+  if ! pid="$(pid_of "$role")"; then
+    printf '%-7s 未运行\n' "$role"
+    return 1
+  fi
+  if role_port_open "$role"; then state="运行中"; else state="已退出（端口未监听）"; fi
+  if [ "$role" = server ]; then
+    printf '%-7s %s pid=%s 监听 %s\n' "$role" "$state" "$pid" "$(role_addr "$role")"
+  else
+    printf '%-7s %s pid=%s 本地代理 %s → %s\n' "$role" "$state" "$pid" "$(role_addr "$role")" "${TUNNEL_SERVER:-127.0.0.1:$SERVER_PORT}"
+  fi
+  pid_of "$role" >/dev/null
+}
+
+start_role() {
+  local role="$1" pid_file log_file
+  pid_file="$(role_file "$role" pid)"
+  log_file="$(role_file "$role" log)"
+
+  if pid_of "$role" >/dev/null; then
+    info "$role 已在运行（pid=$(pid_of "$role")）"
+    return 0
+  fi
+  check_password || return 1
+
+  # 端口预检：端口已被别的程序占用时 daemon 会一直重试，不如直接说清楚。
+  if role_port_open "$role"; then
+    warn "错误: ${role} 要监听的 $(role_addr "$role") 已有程序在监听。"
+    warn "  若是上次没退干净的实例，先: bin/tunnel stop ${role}"
+    warn "  否则换端口: TUNNEL_SERVER_PORT / TUNNEL_LOCAL_PORT（或写进 tunnel.env）"
+    return 1
+  fi
+
+  mkdir -p "$STATE_DIR"
+  build_args "$role"
+  info "启动 $role: node $role.js ${ARGS[*]}"
+  info "  日志: $log_file"
+
+  if ! node "$ROOT/daemon.js" --entry "$ROOT/$role.js" --detach --log "$log_file" --pid-file "$pid_file" -- "${ARGS[@]}"; then
+    warn "启动 $role 失败"
+    return 1
+  fi
+
+  # 等守护进程写下 pid 文件，再等端口真正监听——只看 pid 会把“子进程起不来、
+  # 守护进程还在按退避重试”误报成成功。
+  local i
+  for i in $(seq 1 40); do
+    [ -f "$pid_file" ] && break
+    sleep 0.1
+  done
+  for i in $(seq 1 30); do
+    role_port_open "$role" && break
+    sleep 0.1
+  done
+  if ! role_port_open "$role"; then
+    warn "$role 启动后 3 秒内端口没有监听，最近日志:"
+    tail -n 8 "$log_file" >&2 2>/dev/null
+    stop_role "$role"
+    return 1
+  fi
+  status_role "$role"
+}
+
+stop_role() {
+  local role="$1" pid
+  if ! pid="$(pid_of "$role")"; then
+    rm -f "$(role_file "$role" pid)"
+    info "$role 未在运行"
+    return 0
+  fi
+
+  info "停止 ${role}（pid=${pid}）…"
+  kill "$pid" 2>/dev/null
+  local i
+  for i in $(seq 1 60); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    warn "$role 未在 6 秒内退出，强制结束"
+    kill -9 "$pid" 2>/dev/null
+  fi
+  rm -f "$(role_file "$role" pid)"
+  info "$role 已停止"
+}
+
+logs() {
+  # 用字符串而不是数组：bash 3.2 在 set -u 下展开空数组会报未绑定变量。
+  local files="" role
+  for role in "$@"; do
+    [ -f "$(role_file "$role" log)" ] && files="$files $(role_file "$role" log)"
+  done
+  if [ -z "$files" ]; then
+    warn "还没有日志文件（先 start/up）"
+    return 1
+  fi
+  # shellcheck disable=SC2086
+  tail -n 40 -f $files
+}
+
+hint() {
+  info ""
+  if [ -n "${TUNNEL_PASSWORD_FILE:-}" ]; then
+    info "已用口令文件 ${TUNNEL_PASSWORD_FILE} 启动；两端日志里的“口令指纹”应一致。"
+  fi
+  info "本机代理用法:"
+  info "  curl --socks5-hostname ${LOCAL_HOST/0.0.0.0/127.0.0.1}:$LOCAL_PORT https://example.com"
+  info "  curl -x http://${LOCAL_HOST/0.0.0.0/127.0.0.1}:$LOCAL_PORT https://example.com"
+  info "  export https_proxy=socks5h://127.0.0.1:$LOCAL_PORT http_proxy=http://127.0.0.1:$LOCAL_PORT"
+  info ""
+  info "常用: bin/tunnel status | logs | down"
+}
+
+require_role() {
+  case "${1:-}" in
+    server|client) return 0 ;;
+    *) warn "用法: bin/tunnel $COMMAND <server|client>"; exit 2 ;;
+  esac
+}
+
+COMMAND="${1:-status}"
+case "$COMMAND" in
+  help|-h|--help)
+    usage
+    ;;
+  up)
+    start_role server && start_role client && hint
+    ;;
+  down)
+    stop_role client
+    stop_role server
+    ;;
+  status)
+    if [ "${2:-}" = "" ]; then
+      status_role server
+      status_role client
+    else
+      status_role "$2"
+    fi
+    ;;
+  logs)
+    if [ "${2:-}" = "" ]; then
+      logs server client
+    else
+      logs "$2"
+    fi
+    ;;
+  start)
+    require_role "${2:-}"
+    start_role "$2"
+    [ "$2" = client ] && hint
+    ;;
+  stop)
+    require_role "${2:-}"
+    stop_role "$2"
+    ;;
+  restart)
+    require_role "${2:-}"
+    stop_role "$2" && start_role "$2"
+    ;;
+  fg)
+    require_role "${2:-}"
+    check_password || exit 1
+    build_args "$2"
+    exec node "$ROOT/$2.js" "${ARGS[@]}"
+    ;;
+  *)
+    warn "未知命令: $COMMAND"
+    usage
+    ;;
+esac

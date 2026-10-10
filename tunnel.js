@@ -14,8 +14,9 @@
  *   k_c2s/k_s2c = okm[0:32]/okm[32:64]，nonce 前缀 = okm[64:68]/okm[68:72]
  *
  * 把 psk 作为 HKDF 的 salt 意味着：不知道口令的一方既解不开密文，也无法完成握手
- * （口令不同 → 派生出的密钥不同 → 确认值与记录校验都失败）。因此口令同时提供
- * 服务器认证、客户端认证与访问控制，不需要额外分发证书。
+ * （口令不同 → 派生出的密钥不同 → 确认值与记录校验都失败）。握手里的服务器确认值
+ * 提供服务器认证；客户端认证由第一条记录完成——目标请求头用 k_c2s 加密，服务器能解开
+ * 就说明客户端掌握口令。因此口令同时提供双向认证与访问控制，不需要额外分发证书。
  *
  * 记录层：| type(1) | len(2,=明文长度+16) | 密文 | tag(16) |，AAD 为前三字节，与
  * TLS 记录层同构；nonce = 4 字节方向前缀 ‖ 8 字节单调计数器，计数器不重用即不会
@@ -27,7 +28,9 @@ const { Duplex } = require('node:stream');
 const net = require('node:net');
 const { SocketReader, ipv6ToString } = require('./util.js');
 
-const VERSION = 0x01;
+// 协议版本：2.x 早期为 0x01。改为 0x02 是因为握手去掉了客户端确认值、
+// 记录层去掉了 FIN 帧——线上格式不兼容，版本号必须能一眼区分出来。
+const VERSION = 0x02;
 const PUBLIC_KEY_LENGTH = 32;
 const CONFIRM_LENGTH = 32;
 const CIPHER = 'chacha20-poly1305';
@@ -64,9 +67,9 @@ const STATUS_LABEL = {
   [STATUS.ADDRESS_TYPE_NOT_SUPPORTED]: '地址类型不支持',
 };
 
-// 帧类型：FIN 让半关闭能穿过隧道（任一侧 shutdown 写侧后仍能收到完整响应）。
+// 帧类型：只有数据帧。半关闭由每条隧道独占的那条 TCP 连接的 FIN 传递——1:1 连接模型下
+// 隧道内再定义一个 FIN 帧与 TCP 半关闭重复，协议里不需要第二套结束语义。
 const FRAME_DATA = 0x00;
-const FRAME_FIN = 0x01;
 const FRAME_HEADER_LENGTH = 3;
 const MAX_PAYLOAD_LENGTH = 16 * 1024;
 
@@ -82,7 +85,6 @@ const SCRYPT = { N: 1 << 15, r: 8, p: 1, maxmem: 128 * (1 << 15) * 8 * 2 };
 const PSK_SALT = Buffer.from('simple-tunnel/psk/v1', 'utf8');
 const INFO_PREFIX = Buffer.from('simple-tunnel/v1', 'utf8');
 const LABEL_SERVER_CONFIRM = Buffer.from('server-confirm', 'utf8');
-const LABEL_CLIENT_CONFIRM = Buffer.from('client-confirm', 'utf8');
 
 const CONNECT_ERROR_STATUS = {
   ECONNREFUSED: STATUS.CONNECTION_REFUSED,
@@ -218,8 +220,8 @@ function encodeTarget(host, port) {
 
 /**
  * 加密隧道，对上层是一个 Duplex：
- *   写 → 切成数据帧加密发给对端；读到对端 FIN（或 TCP FIN）→ 可读侧 end。
- * 两端都允许半关闭：write 侧 end() 只发一帧 FIN 并半关闭 TCP 写侧，读侧仍可继续收数据。
+ *   写 → 切成数据帧加密发给对端；读到对端 TCP FIN → 可读侧 end。
+ * 两端都允许半关闭：write 侧 end() 只半关闭 TCP 写侧（即 TCP FIN），读侧仍可继续收数据。
  *
  * 握手刚结束时隧道里通常已经有解密好的字节（目标请求头、应答状态码），调用方用
  * readExactly() 精确取走；取剩的字节留在内部队列，之后 pipe/read 会按序拿到，不会丢也不会重排。
@@ -230,6 +232,11 @@ class TunnelSocket extends Duplex {
     super({ allowHalfOpen: true });
     const sending = role === 'client' ? keys.c2s : keys.s2c;
     const receiving = role === 'client' ? keys.s2c : keys.c2s;
+
+    // 常驻 error 监听（与两端 socket 的处理一致）：握手完成到 relay() 接管之间有一段时间，
+    // 期间底层 RST 之类的隧道级错误若无人接管，会变成未捕获的 'error' 事件并杀掉进程。
+    // 上层照样能通过 readExactly/pipe 拿到失败，不会被这条监听吞掉。
+    this.on('error', () => {});
 
     this.raw = raw;
     this.sendKey = sending.key;
@@ -246,7 +253,6 @@ class TunnelSocket extends Duplex {
     this.flowStarted = false; // 是否已进入流式读取（之后不允许精确读取）
     this.remoteEnded = false;
     this.readEnded = false;
-    this.writeEnded = false;
     this.rawPaused = false;
     this.failure = null;
 
@@ -376,7 +382,7 @@ class TunnelSocket extends Duplex {
   }
 
   decryptFrame(type, frame) {
-    if (this.remoteEnded) return; // FIN 之后的数据一律忽略
+    if (this.remoteEnded) return; // 对端已结束写侧，之后到达的数据一律忽略
     if (this.recvCounter >= MAX_RECORDS) throw new Error('隧道记录数超过上限');
 
     const length = frame.readUInt16BE(1);
@@ -397,12 +403,6 @@ class TunnelSocket extends Duplex {
       throw new Error('隧道帧校验失败：口令不一致或数据被篡改');
     }
 
-    if (type === FRAME_FIN) {
-      this.remoteEnded = true;
-      this.settleExact();
-      this.pump();
-      return;
-    }
     if (type !== FRAME_DATA) throw new Error(`未知帧类型 0x${type.toString(16)}`);
 
     if (plain.length > 0) {
@@ -502,20 +502,12 @@ class TunnelSocket extends Duplex {
   }
 
   _final(callback) {
-    this.writeEnded = true;
-    // 先发 FIN 帧（让对端知道我们不再写数据），再半关闭 TCP 写侧：读侧仍然收得到数据。
+    // 半关闭 TCP 写侧：对端读到 FIN 即认为本方向数据结束，读侧仍继续收数据。
     if (this.raw.destroyed) {
       callback();
       return;
     }
-    let frame;
-    try {
-      frame = this.encryptFrame(FRAME_FIN, Buffer.alloc(0));
-    } catch (err) {
-      callback(err);
-      return;
-    }
-    this.raw.write(frame, () => this.raw.end(callback));
+    this.raw.end(callback);
   }
 
   _destroy(err, callback) {
@@ -543,7 +535,7 @@ function takeLeftover(reader) {
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
-/** 服务器侧握手：读客户端临时公钥 → 回自己的公钥与确认值 → 校验客户端确认值。 */
+/** 服务器侧握手：读客户端临时公钥 → 回自己的公钥与确认值（客户端身份由第一条记录证明）。 */
 async function serverHandshake(raw, psk) {
   const reader = new SocketReader(raw);
   try {
@@ -559,11 +551,8 @@ async function serverHandshake(raw, psk) {
     const confirm = confirmTag(keys.s2c.key, LABEL_SERVER_CONFIRM, transcript);
     raw.write(Buffer.concat([Buffer.from([VERSION]), ephemeral.publicRaw, confirm]));
 
-    const clientConfirm = await reader.read(CONFIRM_LENGTH);
-    if (!equalConstantTime(clientConfirm, confirmTag(keys.c2s.key, LABEL_CLIENT_CONFIRM, transcript))) {
-      throw new Error('口令不一致（客户端确认值校验失败）');
-    }
-
+    // 不再单独做客户端确认值：客户端身份由接下来的第一条记录证明——目标请求头用
+    // k_c2s 加密，口令不同就解不开，readTarget() 会在连接上游之前失败。
     return new TunnelSocket(raw, keys, 'server', takeLeftover(reader));
   } catch (err) {
     reader.release();
@@ -571,7 +560,7 @@ async function serverHandshake(raw, psk) {
   }
 }
 
-/** 客户端侧握手：发临时公钥 → 校验服务器确认值（口令不符在这里暴露）→ 回确认值。 */
+/** 客户端侧握手：发临时公钥 → 校验服务器确认值（口令不符在这里暴露）。 */
 async function clientHandshake(raw, psk) {
   const reader = new SocketReader(raw);
   try {
@@ -591,7 +580,6 @@ async function clientHandshake(raw, psk) {
       throw new Error('口令不一致或对端不是本协议的服务器');
     }
 
-    raw.write(confirmTag(keys.c2s.key, LABEL_CLIENT_CONFIRM, transcript));
     return new TunnelSocket(raw, keys, 'client', takeLeftover(reader));
   } catch (err) {
     reader.release();
@@ -606,7 +594,6 @@ module.exports = {
   derivePsk,
   pskFingerprint,
   encodeTarget,
-  TunnelSocket,
   serverHandshake,
   clientHandshake,
 };

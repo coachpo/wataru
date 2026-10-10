@@ -2,7 +2,7 @@
   "name": "simple-tunnel",
   "version": "2.0.0",
   "private": true,
-  "description": "极简加密隧道：服务器只做加密中转，客户端在本机跑 SOCKS5（零依赖，预共享口令）",
+  "description": "极简加密隧道：服务器只做加密中转，客户端在本机跑 SOCKS5/HTTP 代理（零依赖，预共享口令）",
   "type": "commonjs",
   "main": "server.js",
   "bin": {
@@ -14,6 +14,10 @@
     "server": "node server.js",
     "client": "node client.js",
     "daemon": "node daemon.js",
+    "up": "bin/tunnel up",
+    "down": "bin/tunnel down",
+    "status": "bin/tunnel status",
+    "logs": "bin/tunnel logs",
     "test": "node --test test/tunnel.test.js test/e2e.test.js"
   },
   "engines": {
