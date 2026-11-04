@@ -9,6 +9,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const crypto = require('node:crypto');
+const { finished } = require('node:stream/promises');
 
 const {
   STATUS,
@@ -307,6 +308,78 @@ test('双向大流量转发 + 半关闭：写侧 end 后仍能收回全部数据
 
   assert.equal(received.length, payload.length);
   assert.equal(hash(received), hash(payload));
+});
+
+test('背压取消：当前、排队写入与结束等待均恰好一次失败', { timeout: 15_000 }, async (t) => {
+  const payload = Buffer.alloc(64 * 1024 * 1024, 0x5a);
+  for (const cancellation of ['远端 RST', '主动错误销毁', '主动普通销毁']) {
+    await t.test(cancellation, { timeout: 5_000 }, async (t) => {
+      let ready;
+      const paused = new Promise((resolve) => { ready = resolve; });
+      const server = await startServer(PSK, async (tunnel) => {
+        tunnel.write(Buffer.from([STATUS.OK]));
+        tunnel.raw.pause();
+        ready(tunnel);
+      });
+      t.after(() => server.close());
+      const tunnel = await openTunnel(server.port, PSK, { host: '192.0.2.20', port: 8080 });
+      t.after(() => tunnel.destroy());
+      assert.equal((await tunnel.readExactly(1))[0], STATUS.OK);
+      const peer = await paused;
+      const calls = Array.from({ length: 3 }, () => ({ count: 0, error: undefined }));
+      const callback = (index) => (error) => { calls[index].count += 1; calls[index].error = error; };
+      const completion = finished(tunnel).then(() => ({ success: true }), (error) => ({ error }));
+      const closed = new Promise((resolve) => tunnel.once('close', resolve));
+      tunnel.write(payload, callback(0));
+      tunnel.write(Buffer.from('queued write'), callback(1));
+      tunnel.end(callback(2));
+      await waitUntil(() => tunnel.raw.writableNeedDrain && tunnel.raw.listenerCount('drain') > 0);
+      if (cancellation === '远端 RST') peer.raw.resetAndDestroy();
+      else if (cancellation === '主动错误销毁') tunnel.destroy(new Error('cancel pending upload'));
+      else tunnel.destroy();
+      await closed;
+      const result = await completion;
+      await new Promise(setImmediate);
+      assert.ok(result.error instanceof Error, 'finished 必须失败，不能误报写入完成');
+      for (const [index, call] of calls.entries()) {
+        assert.equal(call.count, 1, `第 ${index + 1} 个写入 / end 回调必须恰好一次完成`);
+        assert.ok(call.error instanceof Error, '取消不能将未发送的字节报告为写入成功');
+      }
+      assert.equal(tunnel.raw.listenerCount('drain'), 0, '销毁后不能保留等待续写的 drain 监听');
+      assert.equal(tunnel.writableLength, 0, '已取消的排队写入必须完成收尾');
+    });
+  }
+});
+
+test('背压恢复：drain 后续写完整数据并认证半关闭', { timeout: 10_000 }, async (t) => {
+  const payload = Buffer.alloc(8 * 1024 * 1024, 0x6b);
+  let ready;
+  const paused = new Promise((resolve) => { ready = resolve; });
+  const server = await startServer(PSK, async (tunnel) => {
+    tunnel.write(Buffer.from([STATUS.OK]));
+    tunnel.raw.pause();
+    ready(tunnel);
+  });
+  t.after(() => server.close());
+  const tunnel = await openTunnel(server.port, PSK, { host: '192.0.2.21', port: 8080 });
+  t.after(() => tunnel.destroy());
+  assert.equal((await tunnel.readExactly(1))[0], STATUS.OK);
+  const peer = await paused;
+  const received = [];
+  peer.on('data', (chunk) => received.push(chunk));
+  peer.once('end', () => peer.end());
+  tunnel.resume();
+  const completion = finished(tunnel);
+  let calls = 0;
+  let writeError;
+  tunnel.end(payload, (error) => { calls += 1; writeError = error; });
+  await waitUntil(() => tunnel.raw.writableNeedDrain && tunnel.raw.listenerCount('drain') > 0);
+  peer.raw.resume();
+  await completion;
+  assert.equal(calls, 1);
+  assert.equal(writeError ?? null, null);
+  assert.deepEqual(Buffer.concat(received), payload);
+  assert.equal(tunnel.raw.listenerCount('drain'), 0);
 });
 
 test('线上是密文：记录不含任何明文片段', async (t) => {

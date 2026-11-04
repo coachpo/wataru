@@ -87,7 +87,7 @@ bin/tunnel down
 | --- | --- |
 | SOCKS5 | 无本地认证，仅 TCP CONNECT；支持 IPv4、IPv6、域名 |
 | HTTP CONNECT | 支持 authority，默认目标端口 443，成功后透传 |
-| 普通 HTTP 代理 | 支持 `http://` 绝对地址、IPv6 字面量、跨目标 keep-alive 与 pipeline；默认端口 80 |
+| 普通 HTTP 代理 | 支持 `http://` 绝对地址、IPv6 字面量、跨目标 keep-alive 与 pipeline；安全方法组可并行，有副作用的方法保持处理顺序；默认端口 80 |
 | DNS | 域名目标由服务器系统解析器处理；正 / 负缓存默认 60 / 5 秒 |
 | 并发 | 每角色接入连接默认上限 1024，可配置；`0` 不设此上限 |
 | 不支持 | SOCKS4、BIND、UDP ASSOCIATE、UDP / QUIC / HTTP3、多用户身份、出口 ACL、流量统计 |
@@ -98,14 +98,14 @@ bin/tunnel down
 - 本地 SOCKS5 和 HTTP 都无认证，保持回环监听；服务器共享口令持有者能使用其可达的出口与内网资源。
 - 隧道只加密 client 到 server 的链路，不替代 HTTPS，也不伪装成 TLS。
 - 协议 `0x03` 通过认证结束记录和干净 TCP EOF 检测流截断，仍不能证明目标应用已持久化或完成处理；应用级确认不可由隧道替代。
-- HTTP 请求头由 Node.js 内置解析器按 `maxHeaderSize=16 KiB` 限制，超限回 `400`，正文不计入此限制。客户端 `--connect-timeout` 是拨号、隧道握手与目标应答的共同期限；建立成功后不限制空闲时间。
+- HTTP 请求头由 Node.js 内置解析器按 `maxHeaderSize=16 KiB` 限制，正文不计入此限制。没有待处理请求时，解析错误 / 超限回 `400`；已有请求或响应未完成时重置连接，避免错误报文混入前序响应。客户端 `--connect-timeout` 是拨号、隧道握手与目标应答的共同期限；建立成功后不限制空闲时间。
 - 仓库未提供独立密码学审计、长期稳定性或跨平台验证结论，本次也未开展这些验证；完整信任模型见[安全边界](docs/security.md)。
 
 ## 测试与开发
 
 ```bash
 npm test
-# node --test test/tunnel.test.js test/e2e.test.js test/client-tunnel.test.js test/http-proxy.test.js test/server-cancel.test.js
+# node --test test/tunnel.test.js test/e2e.test.js test/client-tunnel.test.js test/http-proxy.test.js test/http-failure.test.js test/server-cancel.test.js
 ```
 
-现有测试覆盖握手、地址编码、大流量、背压、认证半关闭、截断拒绝、代理功能、跨目标 HTTP 路由、头部边界、IPv6、建链期限与取消和握手后 RST 回归。历史问题及修复映射见[审阅记录](docs/review-2026-11-04.md#修复状态与回归映射)，开发检查见[贡献指南](CONTRIBUTING.md)。
+现有测试覆盖握手、地址编码、大流量、背压恢复与取消、认证半关闭、截断向应用传播、代理功能、跨目标 HTTP 路由与处理顺序、头部边界、IPv6、建链期限和交接。历史问题及后续修复见[审阅记录](docs/review-2026-11-04.md#7f48e55-复核及后续修复)，开发检查见[贡献指南](CONTRIBUTING.md)。

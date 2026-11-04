@@ -255,6 +255,7 @@ class TunnelSocket extends Duplex {
     this.readEnded = false;
     this.rawPaused = false;
     this.failure = null;
+    this.cancelWrite = null;
 
     this.onRawData = (chunk) => {
       try {
@@ -485,30 +486,40 @@ class TunnelSocket extends Duplex {
   _write(chunk, encoding, callback) {
     const payload = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
 
-    // 一块明文会被切成多帧（单帧上限 16 KiB）。底层写满时必须只暂停、不能丢弃：
-    // 早期实现在背压处直接 return，把本次剩下的帧连同后续排队数据一起截断，
-    // 上层表现就是“对端永远等不到后面的数据”。
+    // 底层写满时保留本次剩余数据；销毁必须同时取消 drain 并完成此写入。
     let offset = 0;
+    let completed = false;
+    const finish = (err) => {
+      if (completed) return;
+      completed = true;
+      this.raw.off('drain', writeRemainingFrames);
+      if (this.cancelWrite === finish) this.cancelWrite = null;
+      callback(err);
+    };
     const writeRemainingFrames = () => {
+      if (completed) return;
+      if (this.destroyed || this.raw.destroyed) {
+        finish(this.failure ?? new Error('隧道已关闭，无法继续写入'));
+        return;
+      }
       try {
         while (offset < payload.length) {
           const end = Math.min(offset + MAX_PAYLOAD_LENGTH, payload.length);
           const frame = this.encryptFrame(FRAME_DATA, payload.subarray(offset, end));
           offset = end;
           if (!this.raw.write(frame)) {
-            // 等底层清空后接着写剩下的帧（不能在背压处丢弃剩余帧）；
-            // 底层已销毁时 Node 会以错误回调本次写入，stream 由 _destroy 收拾。
-            this.raw.once('drain', writeRemainingFrames);
+            if (!completed) this.raw.once('drain', writeRemainingFrames);
             return;
           }
         }
       } catch (err) {
-        callback(err);
+        finish(err);
         return;
       }
-      callback();
+      finish();
     };
 
+    this.cancelWrite = finish;
     writeRemainingFrames();
   }
 
@@ -537,6 +548,10 @@ class TunnelSocket extends Duplex {
       if (err && typeof this.raw.resetAndDestroy === 'function') this.raw.resetAndDestroy();
       else this.raw.destroy();
     }
+    // 完成在途 _write 后，Writable 才能以错误释放排队写入和 end 等待者。
+    const cancelWrite = this.cancelWrite;
+    this.cancelWrite = null;
+    if (cancelWrite !== null) cancelWrite(this.failure);
     callback(err);
   }
 }

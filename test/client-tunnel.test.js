@@ -3,12 +3,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { openTunnel } = require('../client-tunnel.js');
 const { dial } = require('../util.js');
 const { STATUS, derivePsk, serverHandshake } = require('../tunnel.js');
 
-const PSK = derivePsk('client-deadline-test-password');
+const PASSWORD = 'client-deadline-test-password';
+const PSK = derivePsk(PASSWORD);
 const TARGET = { host: 'target.example', port: 443 };
 
 function deferred() {
@@ -149,4 +152,110 @@ test('dial 不丢失同步 DNS lookup 中的取消', { timeout: 3000 }, async ()
       else callback(null, '127.0.0.1', 4);
     },
   }), (err) => err === reason);
+});
+
+async function invalidStatusBatchServer(t, invalidRecord) {
+  const closed = deferred();
+  const port = await listen(t, (raw) => {
+    raw.once('close', () => closed.resolve());
+    serverHandshake(raw, PSK).then(async (tunnel) => {
+      await tunnel.readTarget();
+      const status = tunnel.encryptFrame(0x00, Buffer.from([STATUS.OK]));
+      // 一次写入成功状态与后续坏记录，覆盖精确读取已完成、但流已同步失败的交接。
+      raw.write(Buffer.concat([status, invalidRecord(tunnel)]));
+    }).catch(() => raw.destroy());
+  });
+  return { port, closed: closed.promise };
+}
+
+const invalidBatches = [
+  ['认证失败的数据记录', () => {
+    const frame = Buffer.alloc(19);
+    frame.writeUInt16BE(16, 1);
+    return frame;
+  }],
+  ['有载荷的认证结束记录', (tunnel) => tunnel.encryptFrame(0x01, Buffer.from('not-empty'))],
+];
+
+for (const [name, invalidRecord] of invalidBatches) {
+  test(`成功状态与${name}同批到达时不返回失败隧道`, { timeout: 3000 }, async (t) => {
+    const remote = await invalidStatusBatchServer(t, invalidRecord);
+    const { client } = await localClient(t);
+    const result = await openTunnel(config(remote.port, 1000), TARGET, 'test', 'SOCKS5', client);
+    assert.ok(!result.tunnel, '失败流不能作为已建隧道交给调用方');
+    assert.equal(result.error, STATUS.GENERAL_FAILURE);
+    await remote.closed;
+  });
+}
+
+test('完整状态与正文后合法认证半关闭仍可交给应用读取', { timeout: 3000 }, async (t) => {
+  const payload = Buffer.from('complete response before handoff');
+  const port = await listen(t, (raw) => {
+    serverHandshake(raw, PSK).then(async (tunnel) => {
+      await tunnel.readTarget();
+      tunnel.resume();
+      tunnel.end(Buffer.concat([Buffer.from([STATUS.OK]), payload]));
+    }).catch(() => raw.destroy());
+  });
+  const { client } = await localClient(t);
+  const { tunnel } = await openTunnel(config(port, 1000), TARGET, 'test', 'SOCKS5', client);
+  assert.ok(tunnel);
+  t.after(() => tunnel.destroy());
+  assert.deepEqual(await tunnel.readExactly(payload.length), payload);
+  tunnel.end();
+  const rest = [];
+  for await (const chunk of tunnel) rest.push(chunk);
+  assert.equal(Buffer.concat(rest).length, 0);
+});
+
+async function clientProcess(t, serverPort) {
+  const probe = net.createServer();
+  await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const proxyPort = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TUNNEL_')));
+  const child = spawn(process.execPath, [
+    path.join(__dirname, '..', 'client.js'), '--server', `127.0.0.1:${serverPort}`,
+    '--port', String(proxyPort), '--password', PASSWORD,
+  ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'exit');
+    child.kill('SIGTERM');
+    await exited;
+  });
+  await new Promise((resolve, reject) => {
+    let log = '';
+    child.stdout.on('data', (chunk) => {
+      log += chunk;
+      if (log.includes('已监听')) resolve();
+    });
+    child.stderr.on('data', (chunk) => { log += chunk; });
+    child.once('error', reject);
+    child.once('exit', () => reject(new Error(`客户端提前退出: ${log}`)));
+  });
+  return proxyPort;
+}
+
+test('CLI：坏状态批次不会让 SOCKS5 或 CONNECT 错报成功并挂起', { timeout: 5000 }, async (t) => {
+  const remote = await invalidStatusBatchServer(t, invalidBatches[0][1]);
+  const port = await clientProcess(t, remote.port);
+  for (const protocol of ['SOCKS5', 'CONNECT']) {
+    const socket = net.connect({ host: '127.0.0.1', port });
+    socket.on('error', () => {});
+    t.after(() => socket.destroy());
+    const response = new Promise((resolve, reject) => {
+      const chunks = [];
+      socket.on('data', (chunk) => chunks.push(chunk));
+      socket.once('end', () => resolve(Buffer.concat(chunks)));
+      socket.once('error', reject);
+    });
+    await once(socket, 'connect');
+    if (protocol === 'SOCKS5') socket.write(Buffer.from([5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 0, 80]));
+    else socket.write('CONNECT target.example:443 HTTP/1.1\r\nHost: target.example:443\r\n\r\n');
+    const result = await response;
+    if (protocol === 'SOCKS5') assert.deepEqual(result.subarray(0, 4), Buffer.from([5, 0, 5, STATUS.GENERAL_FAILURE]));
+    else assert.match(result.toString(), /^HTTP\/1\.1 502 /);
+    socket.destroy();
+  }
 });

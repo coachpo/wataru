@@ -18,7 +18,7 @@
     "down": "bin/tunnel down",
     "status": "bin/tunnel status",
     "logs": "bin/tunnel logs",
-    "test": "node --test test/tunnel.test.js test/e2e.test.js test/client-tunnel.test.js test/http-proxy.test.js test/server-cancel.test.js"
+    "test": "node --test test/tunnel.test.js test/e2e.test.js test/client-tunnel.test.js test/http-proxy.test.js test/http-failure.test.js test/server-cancel.test.js"
   },
   "engines": {
     "node": ">=18"

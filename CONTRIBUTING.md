@@ -28,7 +28,7 @@ node daemon.js --help
 - `util.js` 维护与密码学无关的 socket、DNS、配置和生命周期工具，避免在两端复制同一套逻辑。
 - `daemon.js` 与 `bin/tunnel` 分别维护子进程监管和用户启停入口；直接 Node.js 命令与快捷脚本的配置行为不同，见 [运维指南](docs/operations.md)。
 
-SOCKS5 / CONNECT 每连接一条隧道；普通 HTTP 每请求一条隧道，代理连接复用时须逐请求选择目标并保持响应顺序。修改流处理时，同时考虑握手残留字节、精确读取、背压、认证半关闭和异步错误传播；新增功能不能依赖静默丢弃数据或吞掉合法错误获得通过。
+SOCKS5 / CONNECT 每连接一条隧道；普通 HTTP 每请求一条隧道，代理连接复用时须逐请求选择目标并保持响应顺序。安全方法组可并行，但非安全方法必须保持处理顺序，不能只排列返回的响应。修改流处理时，同时考虑握手残留字节、精确读取、背压、认证半关闭和异步错误传播；新增功能不能依赖静默丢弃数据或吞掉合法错误获得通过。
 
 ## 验证命令
 
@@ -39,12 +39,13 @@ SOCKS5 / CONNECT 每连接一条隧道；普通 HTTP 每请求一条隧道，代
 | 客户端建链共同期限、取消与拨号 AbortSignal | `node --test test/client-tunnel.test.js` |
 | 服务端目标拨号取消、迟到连接与半关闭 | `node --test test/server-cancel.test.js` |
 | HTTP 跨目标路由、请求头边界、正文与 IPv6 | `node --test test/http-proxy.test.js` |
+| HTTP 响应完整性、pipeline 调度、提前响应与取消 | `node --test test/http-failure.test.js` |
 | 跨模块行为或交付前的完整功能回归 | `npm test` |
 | Bash 语法 | `bash -n bin/tunnel` |
 | 指定 JavaScript 文件语法 | `node --check client.js`（替换为受影响文件） |
 | 文档或补丁空白问题 | `git diff --check` |
 
-`npm test` 等价于 `node --test test/tunnel.test.js test/e2e.test.js test/client-tunnel.test.js test/http-proxy.test.js test/server-cancel.test.js`，定义在 [package.json](package.json)。语法检查不证明运行时正确；行为改动仍需对应测试。
+`npm test` 等价于 `node --test test/tunnel.test.js test/e2e.test.js test/client-tunnel.test.js test/http-proxy.test.js test/http-failure.test.js test/server-cancel.test.js`，定义在 [package.json](package.json)。语法检查不证明运行时正确；行为改动仍需对应测试。
 
 纯文档修改核对事实、链接、锚点和补丁即可，不要求无关的全套测试。仓库目前没有独立的文档检查器或 CI 配置；不要仅为一次文档编辑引入全仓库验证门禁。
 
@@ -59,6 +60,7 @@ SOCKS5 / CONNECT 每连接一条隧道；普通 HTTP 每请求一条隧道，代
 - 线路上没有测试中的明文标记、口令不一致与密文/目标头篡改拒绝。
 - 拆分写入和逐字节写入时的目标头解析、非隧道流量拒绝、relay 故障传播。
 - 数据 / 结束记录截断、记录边界缺少结束记录、非空 / 重复结束、结束后数据拒绝；认证半关闭后排空待读数据，两端拒绝旧版本 `0x02`。
+- 背压期间远端 RST、主动错误销毁与普通销毁，当前 / 排队写入、结束回调和 `finished()` 恰好一次失败；正常 drain 后续写完整。
 
 ### 端到端测试
 
@@ -72,11 +74,13 @@ SOCKS5 / CONNECT 每连接一条隧道；普通 HTTP 每请求一条隧道，代
 
 ### 建链与 HTTP 专项回归
 
-[test/client-tunnel.test.js](test/client-tunnel.test.js) 使用真实 socket，覆盖静默握手 / 目标状态的超时、本地关闭取消、预关闭不拨号、成功建链后允许空闲，以及 `dial()` 的提前 / 同步取消。
+[test/client-tunnel.test.js](test/client-tunnel.test.js) 使用真实 socket，覆盖静默握手 / 目标状态的超时、本地关闭取消、预关闭不拨号、成功建链后允许空闲，以及 `dial()` 的提前 / 同步取消；还验证同批成功状态与坏记录不能交出失败隧道、CLI 不误报成功，以及合法认证 EOF 前的完整正文仍可读取。
 
 [test/server-cancel.test.js](test/server-cancel.test.js) 启动真实服务端，使用 [IPC 拨号门控 fixture](test/fixtures/server-dial-gate.js) 协调 DNS 和拨号完成边界，验证客户端取消不留下迟到的上游连接，合法认证半关闭仍可收到完整响应。fixture 仅由测试进程预加载，不是服务运行配置。
 
 [test/http-proxy.test.js](test/http-proxy.test.js) 使用真实两端进程和 socket，覆盖同一代理 socket 的 A→B→A 路由与凭据 / 正文隔离、跨目标 pipeline、GET / DELETE 分块正文与双向 trailer、整块 / 拆分超长请求头拒绝、头后同批大正文、IPv6 字面量、较大响应头和较多字段、HTTP 半关闭，以及 CONNECT 建链时早到字节不丢失。
+
+[test/http-failure.test.js](test/http-failure.test.js) 使用真实 socket 和门控隧道，覆盖后序错误不能污染或冒充前序响应、HTTP/1.0 关闭分帧截断必须成为连接错误、PUT→GET 处理顺序、安全 GET 仍可并行、提前 413 后排空上传并复用，以及关闭后排队请求不再拨号。
 
 这些测试不等于独立密码学审计、全平台兼容认证或长期运行保证。当前测试未覆盖守护进程/快捷脚本的完整生命周期、配置文件覆盖顺序、DNS 缓存边界、日志轮转、持续运行资源上界等；历史发现与修复映射见 [审阅记录](docs/review-2026-11-04.md)。不要把功能测试通过解释成所有异常路径均已验证。
 

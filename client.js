@@ -35,7 +35,7 @@ const {
   derivePsk,
   pskFingerprint,
 } = require('./tunnel.js');
-const { openTunnel } = require('./client-tunnel.js');
+const { openTunnel, tunnelFailure } = require('./client-tunnel.js');
 const { createHttpProxy } = require('./http-proxy.js');
 
 // SOCKS5（RFC 1928）
@@ -175,6 +175,12 @@ async function connectThroughTunnel(client, reader, request, config, peer) {
   const { tunnel, error } = await openTunnel(config, request, peer, 'SOCKS5', client);
   if (tunnel === undefined) {
     endSoon(client, encodeReply(error));
+    return;
+  }
+  // openTunnel 的 Promise 完成到本轮接管之间，关闭或错误可能已经发生。
+  if (client.destroyed || tunnelFailure(tunnel)) {
+    tunnel.destroy();
+    if (!client.destroyed) endSoon(client, encodeReply(REP.GENERAL_FAILURE));
     return;
   }
 

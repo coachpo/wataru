@@ -3,6 +3,11 @@
 const { dial, formatTarget, log, writeTo } = require('./util.js');
 const { STATUS, STATUS_LABEL, clientHandshake, encodeTarget, mapConnectError } = require('./tunnel.js');
 
+/** 半关闭仍可读；只有错误或完整销毁才使已建隧道不可交接。 */
+function tunnelFailure(tunnel) {
+  return tunnel.errored ?? tunnel.failure ?? (tunnel.destroyed ? new Error('隧道在代理接管前已关闭') : null);
+}
+
 /**
  * 建立一个代理目标的隧道；connectTimeoutMs 是拨号、握手、目标状态的共同期限。
  * client 关闭只取消尚未完成的建链，成功后由调用方接管隧道生命周期。
@@ -29,6 +34,12 @@ async function openTunnel(config, target, peer, tag, client) {
     const err = Object.assign(new Error(`隧道建链超时（${config.connectTimeoutMs}ms）`), { code: 'ETIMEDOUT' });
     controller.abort(err);
   }, config.connectTimeoutMs);
+  const ensureActive = () => {
+    if (client.destroyed && !controller.signal.aborted) onClose();
+    if (controller.signal.aborted) throw controller.signal.reason;
+    const failure = tunnel && tunnelFailure(tunnel);
+    if (failure) throw failure;
+  };
 
   try {
     raw = await dial({
@@ -37,12 +48,13 @@ async function openTunnel(config, target, peer, tag, client) {
       timeoutMs: config.connectTimeoutMs,
       signal: controller.signal,
     });
-    if (controller.signal.aborted) throw controller.signal.reason;
+    ensureActive();
     tunnel = await clientHandshake(raw, config.psk);
-    if (controller.signal.aborted) throw controller.signal.reason;
+    ensureActive();
     writeTo(tunnel, encodeTarget(target.host, target.port));
     const [status] = await tunnel.readExactly(1);
-    if (controller.signal.aborted) throw controller.signal.reason;
+    // readExactly 可能先完成，而同批后续记录已使解码流同步失败。
+    ensureActive();
     if (status !== STATUS.OK) {
       log(`失败 [${tag}] ${peer} → ${targetText}: 服务器返回 ${STATUS_LABEL[status] ?? `0x${status.toString(16)}`}`);
       tunnel.destroy();
@@ -64,4 +76,4 @@ async function openTunnel(config, target, peer, tag, client) {
   }
 }
 
-module.exports = { openTunnel };
+module.exports = { openTunnel, tunnelFailure };
