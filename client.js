@@ -86,7 +86,7 @@ const HELP = [
   '',
   '也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CA_FILE / TUNNEL_TLS_SERVER_NAME，',
   '以及 TUNNEL_SERVER / TUNNEL_PORT / TUNNEL_HOST / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS。',
-  '只支持 TLS 1.3 与 simple-tunnel/4；不接受旧 password 选项或自动降级。',
+  '只支持 TLS 1.3 与 simple-tunnel/5；两端须同步升级，不接受旧 password 选项或自动降级。',
   '',
 ].join('\n');
 
@@ -274,7 +274,7 @@ function main() {
           config.maxConnections || '不限'
         }）`,
       );
-      log('传输: TLS 1.3 / simple-tunnel/4；验证服务器证书，使用独立客户端凭据');
+      log('传输: TLS 1.3 / simple-tunnel/5；验证服务器证书，使用独立客户端凭据');
       if (!isLoopbackHost(config.host)) {
         log('注意: 本地 SOCKS5 正在监听非回环地址，且未启用认证，请确认可信网络。');
       }

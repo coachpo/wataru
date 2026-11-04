@@ -7,14 +7,16 @@ const path = require('node:path');
 const { once } = require('node:events');
 const { spawn } = require('node:child_process');
 const { clientHandshake, encodeTarget, STATUS } = require('../tunnel.js');
-const { TOKEN, childEnv, serverArgs, connectTls } = require('./fixtures/tls.js');
+const { createHttpProxy } = require('../http-proxy.js');
+const { SocketReader } = require('../util.js');
+const { TOKEN, childEnv, serverArgs, connectTls, clientConfig } = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');
 
 async function targetServer(t, handler = () => {}) {
   const sockets = new Set();
   let accepted = 0;
-  const server = net.createServer((socket) => {
+  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     accepted += 1;
     sockets.add(socket);
     socket.on('error', () => {});
@@ -82,6 +84,21 @@ async function connectTunnel(t, port, targetPort) {
   return tunnel;
 }
 
+function finishWrite(tunnel) {
+  return new Promise((resolve, reject) => {
+    tunnel.end((error) => error ? reject(error) : resolve());
+  });
+}
+
+async function finishTargetResponses(target) {
+  // 调用前已确认服务器关闭自己的上游 fd；远端 TCP 的响应半边由目标自己结束。
+  await Promise.all([...target.sockets].map((socket) => new Promise((resolve) => {
+    socket.once('close', resolve);
+    socket.resume();
+    if (!socket.destroyed) socket.end();
+  })));
+}
+
 test('客户端关闭取消服务器仍在 DNS 中的目标拨号', { timeout: 5000 }, async (t) => {
   const target = await targetServer(t);
   const server = await startServer(t, 'dns');
@@ -107,8 +124,119 @@ test('服务器目标连接刚成功时的取消不会遗留上游', { timeout: 
   server.release('release-connect');
   await server.wait('upstream-close');
   assert.equal(target.accepted(), 1);
-  if (target.sockets.size > 0) await Promise.all([...target.sockets].map((socket) => once(socket, 'close')));
+  await finishTargetResponses(target);
   assert.equal(target.sockets.size, 0);
+});
+
+for (const [name, cancellation] of [
+  ['普通销毁', () => undefined],
+  ['错误销毁', () => new Error('cancel after request half-close')],
+]) {
+  test(`END 后${name}仍取消服务器 DNS 中的目标拨号`, { timeout: 5000 }, async (t) => {
+    const target = await targetServer(t);
+    const server = await startServer(t, 'dns');
+    const tunnel = await connectTunnel(t, server.port, target.port);
+    await finishWrite(tunnel);
+    await server.wait('lookup-held');
+    tunnel.destroy(cancellation());
+    await server.wait('ingress-close');
+    assert.equal((await server.wait('dial-rejected')).code, 'ABORT_ERR');
+    await server.wait('upstream-close');
+    server.release('release-lookup');
+    await server.wait('lookup-released');
+    assert.equal(target.accepted(), 0);
+    assert.equal(target.sockets.size, 0);
+    assert.equal(server.child.exitCode, null);
+  });
+
+  test(`END 后${name}仍回收刚成功的迟到目标连接`, { timeout: 5000 }, async (t) => {
+    const target = await targetServer(t);
+    const server = await startServer(t, 'connect');
+    const tunnel = await connectTunnel(t, server.port, target.port);
+    await server.wait('connect-held');
+    await finishWrite(tunnel);
+    tunnel.destroy(cancellation());
+    await server.wait('ingress-close');
+    server.release('release-connect');
+    await server.wait('upstream-close');
+    assert.equal(target.accepted(), 1);
+    await finishTargetResponses(target);
+    assert.equal(target.sockets.size, 0);
+    assert.equal(server.child.exitCode, null);
+  });
+
+  test(`目标已收到 FIN 后${name}仍清理服务器的空闲上游`, { timeout: 5000 }, async (t) => {
+    let receivedEnd;
+    let targetSocket;
+    const halfClosed = new Promise((resolve) => { receivedEnd = resolve; });
+    const target = await targetServer(t, (socket) => {
+      targetSocket = socket;
+      socket.resume();
+      socket.once('end', receivedEnd);
+    });
+    const server = await startServer(t);
+    const tunnel = await connectTunnel(t, server.port, target.port);
+    assert.equal((await tunnel.readExactly(1))[0], STATUS.OK);
+    await finishWrite(tunnel);
+    await halfClosed;
+    assert.equal(targetSocket.destroyed, false, '目标必须保留响应方向，不能由夹具自动关闭');
+    assert.equal(targetSocket.writableEnded, false);
+    const targetClosed = new Promise((resolve) => targetSocket.once('close', resolve));
+    tunnel.destroy(cancellation());
+    await Promise.all([server.wait('ingress-close'), server.wait('upstream-close')]);
+    assert.equal(target.accepted(), 1);
+    assert.equal(server.child.exitCode, null);
+    // TCP 已半关闭的远端不一定立即得知对方完整销毁；服务器自己的上游 fd 必须先关闭。
+    if (!targetSocket.destroyed) targetSocket.end();
+    await targetClosed;
+    assert.equal(target.sockets.size, 0);
+  });
+}
+
+test('CONNECT 半关闭后的本地错误仍通过 relay 取消服务器上游', { timeout: 5000 }, async (t) => {
+  let receivedEnd;
+  let targetSocket;
+  const halfClosed = new Promise((resolve) => { receivedEnd = resolve; });
+  const target = await targetServer(t, (socket) => {
+    targetSocket = socket;
+    socket.resume();
+    socket.once('end', receivedEnd);
+  });
+  const server = await startServer(t);
+  const accept = createHttpProxy(clientConfig(server.port));
+  let local;
+  const proxy = net.createServer({ allowHalfOpen: true }, (socket) => {
+    local = socket;
+    socket.on('error', () => {});
+    accept(socket, new SocketReader(socket));
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const app = net.connect({ host: '127.0.0.1', port: proxy.address().port, allowHalfOpen: true });
+  app.on('error', () => {});
+  t.after(() => {
+    app.destroy();
+    local?.destroy();
+    return new Promise((resolve) => proxy.close(resolve));
+  });
+  await once(app, 'connect');
+  const reader = new SocketReader(app);
+  t.after(() => reader.release());
+  app.write(`CONNECT cancel-target.test:${target.port} HTTP/1.1\r\nHost: cancel-target.test:${target.port}\r\n\r\n`);
+  const success = 'HTTP/1.1 200 Connection Established\r\n\r\n';
+  assert.equal((await reader.read(Buffer.byteLength(success))).toString(), success);
+  reader.release();
+  app.end('complete request');
+  await halfClosed;
+  assert.equal(targetSocket.writableEnded, false);
+  const targetClosed = new Promise((resolve) => targetSocket.once('close', resolve));
+  // 明确注入代理已接受 socket 的异步错误，不依赖各平台 FIN 后 RST 的差异。
+  local.destroy(new Error('local TCP failure after CONNECT half-close'));
+  await Promise.all([server.wait('ingress-close'), server.wait('upstream-close')]);
+  assert.equal(local.destroyed, true);
+  assert.equal(target.accepted(), 1);
+  assert.equal(server.child.exitCode, null);
+  if (!targetSocket.destroyed) targetSocket.end();
+  await targetClosed;
 });
 
 test('等待目标连接时的合法认证半关闭仍可接收响应', { timeout: 5000 }, async (t) => {

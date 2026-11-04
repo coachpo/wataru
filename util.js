@@ -118,9 +118,14 @@ function relay(a, b) {
   const failPeer = (source, peer, err) => {
     source.unpipe(peer);
     peer.unpipe(source);
-    if (peer.destroyed) return;
-    if (peer instanceof net.Socket && typeof peer.resetAndDestroy === 'function') {
+    if (peer.destroyed) {
+      // 分帧流可能正等待 TLS close；再次 destroy 仍须能取消该等待。
+      peer.destroy(err);
+      return;
+    }
+    if (peer instanceof net.Socket && !peer.encrypted && !peer.writableEnded && typeof peer.resetAndDestroy === 'function') {
       // 普通 destroy(err) 仍可能在 TCP 线上发送 FIN；用 RST 告知应用数据不完整。
+      // end() 已请求 shutdown 时不能再 reset；libuv 不支持两者混用。
       try { peer.resetAndDestroy(); }
       catch { peer.destroy(err); }
     } else {
@@ -131,7 +136,7 @@ function relay(a, b) {
     // 源连接已正常结束，不代表对端已排空最后一次写入或认证结束记录。
     // pipe 已负责 end()，让对端完成自己的写侧和待读数据后自行关闭。
     const graceful = !hadError && !source.errored && source.readableEnded && source.writableFinished;
-    if (!graceful && !peer.destroyed) peer.destroy();
+    if (!graceful) peer.destroy();
   };
   a.on('error', (err) => failPeer(a, b, err));
   b.on('error', (err) => failPeer(b, a, err));
@@ -148,7 +153,7 @@ function relay(a, b) {
  */
 function rejectSocket(socket) {
   if (socket.destroyed) return;
-  if (!socket.encrypted && typeof socket.resetAndDestroy === 'function') socket.resetAndDestroy();
+  if (!socket.encrypted && !socket.writableEnded && typeof socket.resetAndDestroy === 'function') socket.resetAndDestroy();
   else socket.destroy();
 }
 

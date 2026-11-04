@@ -70,7 +70,7 @@ const HELP = [
   '',
   '也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CERT_FILE / TUNNEL_TLS_KEY_FILE，',
   '以及 TUNNEL_PORT / TUNNEL_HOST / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS / TUNNEL_DNS_TTL。',
-  '只支持 TLS 1.3 与 simple-tunnel/4；不提供旧协议回退。',
+  '只支持 TLS 1.3 与 simple-tunnel/5；两端须同步升级，不提供旧协议回退。',
   '',
 ].join('\n');
 
@@ -207,7 +207,7 @@ function main() {
     serve: (client) => serve(client, config),
     onListening: () => {
       log(`隧道服务器已监听 ${config.host}:${config.port}（连接上限 ${config.maxConnections || '不限'}）`);
-      log('传输: TLS 1.3 / simple-tunnel/4；客户端认证成功后才连接目标');
+      log('传输: TLS 1.3 / simple-tunnel/5；客户端认证成功后才连接目标');
       if (!isLoopbackHost(config.host)) {
         log('提示: 请保护服务器私钥与客户端凭据；本进程不提供明文代理或旧协议回退。');
       }

@@ -41,35 +41,42 @@ class FramedSocket extends Duplex {
     this.exactWaiters = [];
     this.flowStarted = false; // 是否已进入流式读取（之后不允许精确读取）
     this.receivedEnd = false;
+    this.localEndQueued = false;
+    this.localEndFlushed = false;
     this.remoteEnded = false;
+    this.rawClosed = false;
     this.readEnded = false;
     this.rawPaused = false;
     this.failure = null;
     this.cancelWrite = null;
+    this.cancelFinal = null;
+    this.destroyCallback = null;
 
     this.onRawData = (chunk) => {
       try {
         this.feed(chunk);
       } catch (err) {
-        this.destroy(err);
+        this.fail(err);
       }
     };
     this.onRawEnd = () => {
-      if (this.pending.length > 0 || !this.receivedEnd) {
-        this.destroy(new Error('隧道被截断：TLS 结束前缺少完整应用 END'));
+      if (this.pending.length > 0 || !this.receivedEnd || !this.localEndQueued) {
+        this.fail(new Error('隧道被截断：双向应用 END 完成前 TLS 已结束'));
         return;
       }
       this.remoteEnded = true;
-      this.settleExact();
-      this.pump();
     };
     this.onRawClose = () => {
-      if (!this.destroyed && (!this.remoteEnded || !raw.writableFinished)) {
-        this.destroy(new Error('隧道连接在应用关闭完成前关闭'));
+      this.rawClosed = true;
+      if (!this.remoteEnded || !raw.writableFinished) {
+        this.fail(this.failure ?? new Error('隧道连接在应用关闭完成前关闭'));
+        return;
       }
-      // 正常 TCP close 时上层可能仍未消费完明文，交给 Duplex 排空后自动销毁。
+      this.detachRaw();
+      this.completeDestroy();
+      // 正常 TLS close 时上层可能仍未消费完明文，交给 Duplex 排空后自动销毁。
     };
-    this.onRawError = (err) => this.destroy(err);
+    this.onRawError = (err) => this.fail(err);
 
     raw.on('data', this.onRawData);
     raw.on('end', this.onRawEnd);
@@ -152,7 +159,7 @@ class FramedSocket extends Duplex {
         waiter.resolve(this.takePlain(waiter.n));
         continue;
       }
-      if (this.failure || this.remoteEnded) {
+      if (this.failure || this.receivedEnd) {
         this.exactWaiters.shift();
         waiter.reject(this.failure ?? new Error('隧道在读取完成前关闭'));
         continue;
@@ -185,6 +192,12 @@ class FramedSocket extends Duplex {
     }
     if (offset > 0) this.pending = Buffer.from(this.pending.subarray(offset));
     if (this.receivedEnd && this.pending.length > 0) throw new Error('应用 END 之后仍有数据');
+    // 先验证整批帧，再交付逻辑 EOF；同批 END 后的非法字节不能先变成正常结束。
+    if (this.receivedEnd) {
+      this.settleExact();
+      this.pump();
+      this.endRaw();
+    }
     if (!this.destroyed && this.plainLength > PLAIN_HIGH_WATER) this.pauseRaw();
   }
 
@@ -221,7 +234,7 @@ class FramedSocket extends Duplex {
     // _read() 可能在 plainLength 还高的时候就被调用过一次（当时跳过恢复），
     // 之后又没有新数据来触发它，就会永久停在 paused 状态（写侧虽已写满却无法 drain）。
     if (this.rawPaused && this.plainLength <= PLAIN_LOW_WATER) this.resumeRaw();
-    if (this.plainChunks.length === 0 && this.remoteEnded) {
+    if (this.plainChunks.length === 0 && this.receivedEnd) {
       this.readEnded = true;
       this.push(null);
     }
@@ -285,27 +298,87 @@ class FramedSocket extends Duplex {
       callback(new Error('底层连接已关闭，无法发送应用 END'));
       return;
     }
-    try {
-      // TLS end 排空应用 END 后再关闭写侧；另一方向仍可继续接收。
-      this.raw.end(this.encodeFrame(FRAME_END, Buffer.alloc(0)), callback);
-    } catch (err) {
+    let completed = false;
+    const finish = (err) => {
+      if (completed) return;
+      completed = true;
+      if (this.cancelFinal === finish) this.cancelFinal = null;
+      if (!err) {
+        this.localEndFlushed = true;
+        this.endRaw();
+        err = this.failure ?? undefined;
+      }
       callback(err);
+    };
+    this.cancelFinal = finish;
+    this.localEndQueued = true;
+    try {
+      // END 只结束应用写侧；TLS 保持可写，半关闭后的取消仍能形成提前 TLS EOF。
+      this.raw.write(this.encodeFrame(FRAME_END, Buffer.alloc(0)), finish);
+    } catch (err) {
+      finish(err);
     }
   }
 
-  _destroy(err, callback) {
-    this.failure = err ?? new Error('隧道已关闭');
-    this.settleExact();
+  endRaw() {
+    if (!this.localEndFlushed || !this.receivedEnd || this.raw.writableEnded || this.raw.destroyed) return;
+    try { this.raw.end(); }
+    catch (err) { this.fail(err); }
+  }
+
+  detachRaw() {
     this.raw.off('data', this.onRawData);
     this.raw.off('end', this.onRawEnd);
     this.raw.off('close', this.onRawClose);
     this.raw.off('error', this.onRawError);
-    // TLSWrap 不是可 resetAndDestroy 的 TCP handle；END 缺失会被对端识别。
+  }
+
+  completeDestroy(err) {
+    const callback = this.destroyCallback;
+    if (callback === null) return;
+    this.destroyCallback = null;
+    this.detachRaw();
+    if (err && !this.raw.destroyed) this.raw.destroy(err);
+    callback(err);
+  }
+
+  fail(err) {
+    this.failure = err;
+    this.settleExact();
+    // 自动销毁已开始时 destroy(error) 不再生效；延迟的回调仍须传播 TLS / 尾随帧错误。
+    if (this.destroyCallback !== null) this.completeDestroy(err);
+    else this.destroy(err);
+  }
+
+  destroy(err) {
+    // 自动销毁只是在等待 TLS 关闭，调用方仍可取消这段等待并释放底层连接。
+    if (this.destroyCallback) {
+      this.fail(err ?? new Error('已取消隧道关闭等待'));
+      return this;
+    }
+    return super.destroy(err);
+  }
+
+  _destroy(err, callback) {
+    if (!err && !this.failure && this.receivedEnd && this.localEndFlushed && this.readableEnded && this.writableFinished) {
+      // finished() 仍等待 close；逻辑双向 EOF 不得提前掩盖尚未完成的 TLS 关闭错误。
+      this.destroyCallback = callback;
+      if (this.rawClosed) this.completeDestroy();
+      else this.endRaw();
+      return;
+    }
+    this.failure = err ?? new Error('隧道已关闭');
+    this.settleExact();
+    this.detachRaw();
+    // 未完成双向 END 的 TLS EOF 是取消，即使一方已合法半关闭也不会被误作正常完成。
     if (!this.raw.destroyed) this.raw.destroy(err);
     // 完成在途 _write 后，Writable 才能以错误释放排队写入和 end 等待者。
     const cancelWrite = this.cancelWrite;
     this.cancelWrite = null;
     if (cancelWrite !== null) cancelWrite(this.failure);
+    const cancelFinal = this.cancelFinal;
+    this.cancelFinal = null;
+    if (cancelFinal !== null) cancelFinal(this.failure);
     callback(err);
   }
 }

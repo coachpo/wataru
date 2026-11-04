@@ -1,6 +1,6 @@
 # 运行与配置
 
-命令从仓库根执行。使用 Node.js **24.22.1+（24 LTS）或 26.12.1+（26 LTS）**，范围外 CLI 启动会失败。无第三方依赖，无须 `npm install`；快捷入口另需 Bash、`seq`、`tail` 等工具。实际验证记录见[审阅记录](review-2026-11-04.md#tls-13-传输重构)。
+命令从仓库根执行。使用 Node.js **24.22.1+（24 LTS）或 26.12.1+（26 LTS）**，范围外 CLI 启动会失败。无第三方依赖，无须 `npm install`；快捷入口另需 Bash、`seq`、`tail` 等工具。实际验证记录见[审阅记录](review-2026-11-04.md)。
 
 ## 身份与客户端凭据
 
@@ -93,6 +93,8 @@ ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:57724 %h %p' user@host
 | client | `--server-name` | `TUNNEL_TLS_SERVER_NAME` | 可选 DNS 身份，默认服务器主机；IP 用 IP SAN 检查 |
 
 **期限与取消：**client 的共同期限从 `openTunnel()` 开始，覆盖 TCP、TLS、AUTH 和 RESULT 等待；超时回 SOCKS5 `0x06` / HTTP `504`，清理在途连接。本地完整关闭取消，合法单向结束不取消；交接前检查失败状态，成功后清除期限。它不覆盖本地解析、HTTP 调度屏障、后续正文、目标应用自身 TLS 或业务处理。server 的同名参数仅控制目标 TCP 拨号；隧道关闭也取消 pending / 迟到上游。
+
+`simple-tunnel/5` 的 END 只结束单向应用流，TLS 要等双向 END 完成才关闭；因此半关闭后再取消，仍会释放服务器的待拨号 / 已连接上游。不保证已经收到 TCP FIN 的目标应用立即观察到完整关闭，保证的是本项目持有的连接被回收。完整状态规则见[分帧协议](architecture.md#tls-内的薄应用分帧)。
 
 server TLS 握手默认 30 秒限时；TLS 就绪后 AUTH / OPEN 阶段另有 30 秒 socket 空闲控制，成功建链后取消。数值选项应使用完整十进制整数，不依赖当前 `parseInt` 宽松接受后缀的行为。
 
@@ -212,7 +214,11 @@ launchctl load -w ~/Library/LaunchAgents/com.example.simple-tunnel.plist
 
 ## 升级与兼容性
 
-当前 package `3.0.0` 使用 TLS 1.3 / `simple-tunnel/4`。**旧 `0x01–0x03` 自定义密码协议已经退役，不会互通或自动回退。**
+当前 package `4.0.0` 使用 TLS 1.3 / `simple-tunnel/5`（AUTH `0x05`）。**`simple-tunnel/4` 及旧 `0x01–0x03` 自定义密码协议均不互通，也不会自动回退。** `/5` 保留 DATA/END 格式，但 END 不再立即触发 TLS FIN，必须显式区分新旧半关闭语义。
+
+**从 3.0.0 / `/4` 升级：**可继续使用有效的服务器证书、CA 信任、预期服务器名和独立客户端凭据，无须因为此次升级重新生成秘密。成对更新角色与全部共同模块并重启，不能只升级一端；CLI、端口及本地 SOCKS5 / HTTP 用法不变。可在独立端口成对验证后切换业务。
+
+新部署或从旧口令协议迁移：
 
 1. 先升级到受支持的已修补 24 / 26 LTS。
 2. 为真实服务器准备匹配身份的证书链及私钥；私有 CA 只把公钥证书交客户端。
@@ -224,6 +230,7 @@ launchctl load -w ~/Library/LaunchAgents/com.example.simple-tunnel.plist
 | --- | --- |
 | 1.x（原文档描述，未重新验证发布包） | 服务端本地代理、57789、SOCKS_*，无独立 client |
 | 2.x / 应用版本 0x01–0x03 | client 本地代理、server 加密出口、TUNNEL_* 与旧口令；现已退役 |
-| 3.0.0 / simple-tunnel/4 | TLS 服务器证书 + 独立客户端凭据，薄 DATA/END；仅当前模式 |
+| 3.0.0 / simple-tunnel/4 | 引入 TLS 服务器证书 + 独立客户端凭据；END 后立即 TLS 半关闭，现不再支持 |
+| 4.0.0 / simple-tunnel/5 | END 为逻辑半关闭，双向 END 完成后才关闭 TLS，保留 END 后取消；当前唯一模式 |
 
 本项目没有自动部署、真实证书签发 / 续期或生产验收。升级步骤不代表本次已经完成这些外部操作。

@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const net = require('node:net');
 const tls = require('node:tls');
 const crypto = require('node:crypto');
+const { Duplex } = require('node:stream');
 const { finished } = require('node:stream/promises');
 
 const {
@@ -379,6 +380,35 @@ test('背压取消：当前、排队写入与结束等待均恰好一次失败',
   }
 });
 
+test('END 在途时取消：结束回调与 finished 恰好一次失败', { timeout: 5_000 }, async (t) => {
+  for (const error of [undefined, new Error('cancel pending END')]) {
+    await t.test(error ? '错误销毁' : '普通销毁', async (t) => {
+      const server = await startServer(TOKEN, async (tunnel) => {
+        tunnel.resume();
+        tunnel.write(Buffer.from([STATUS.OK]));
+      });
+      t.after(() => server.close());
+      const tunnel = await openTunnel(server.port, TOKEN, { host: '192.0.2.20', port: 8080 });
+      t.after(() => tunnel.destroy());
+      assert.equal((await tunnel.readExactly(1))[0], STATUS.OK);
+      const completion = finished(tunnel).then(() => null, (failure) => failure);
+      let calls = 0;
+      let endError;
+      tunnel.raw.cork();
+      tunnel.end((failure) => { calls += 1; endError = failure; });
+      assert.ok(tunnel.raw.writableLength > 0, 'END 必须尚未排空');
+      assert.equal(tunnel.writableFinished, false);
+      tunnel.destroy(error);
+      assert.ok(await completion instanceof Error);
+      await new Promise(setImmediate);
+      assert.equal(calls, 1);
+      assert.ok(endError instanceof Error);
+      assert.equal(tunnel.raw.destroyed, true);
+      assert.equal(tunnel.raw.listenerCount('drain'), 0);
+    });
+  }
+});
+
 test('背压恢复：drain 后续写完整数据并认证半关闭', { timeout: 10_000 }, async (t) => {
   const payload = Buffer.alloc(8 * 1024 * 1024, 0x6b);
   let ready;
@@ -740,41 +770,77 @@ test('应用结束：截断、缺失结束、结束后的字节与非法 END 均
   }
 });
 
-test('应用结束：END 先到但 TCP 尚未结束时，不能提前交付 EOF', { timeout: 5_000 }, async (t) => {
+test('应用半关闭：END 交付逻辑 EOF 但保留 TLS，随后底层关闭仍报取消', { timeout: 5_000 }, async (t) => {
   let ready;
-  let outcome;
-  let wireFin;
+  let ended;
   const observing = new Promise((resolve) => { ready = resolve; });
-  const result = new Promise((resolve) => { outcome = resolve; });
-  const finArrived = new Promise((resolve) => { wireFin = resolve; });
-  const sockets = new Set();
-  const server = tls.createServer(serverOptions(), async (raw) => {
-    sockets.add(raw);
-    raw.on('error', () => {});
-    try {
-      const tunnel = await serverHandshake(raw, TOKEN);
-      await tunnel.readTarget();
-      tunnel.on('data', () => {});
-      tunnel.once('end', () => outcome({ normalEnd: true }));
-      tunnel.once('error', (error) => outcome({ normalEnd: false, error }));
-      raw.once('data', wireFin);
-      ready();
-    } catch (error) { outcome({ normalEnd: false, error }); }
+  const logicalEnd = new Promise((resolve) => { ended = resolve; });
+  const server = await startServer(TOKEN, async (tunnel) => {
+    const completion = finished(tunnel).then(() => null, (error) => error);
+    tunnel.once('end', ended);
+    tunnel.resume();
+    ready({ tunnel, completion });
   });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.close(); for (const raw of sockets) raw.destroy(); });
-  const peer = await openWirePeer(server.address().port);
+  t.after(() => server.close());
+  const peer = await openWirePeer(server.port);
   t.after(() => peer.raw.destroy());
   peer.raw.write(peer.frame(0x00, encodeTarget('192.0.2.1', 80)));
-  await observing;
+  const { tunnel, completion } = await observing;
   peer.raw.write(peer.frame(0x01));
-  await finArrived;
-  // 在服务端已读到 END 后再发送残片，确保覆盖跨次 data 的结束后输入。
-  peer.raw.end(Buffer.from([0x00]));
-  const observed = await result;
-  assert.equal(observed.normalEnd, false);
-  assert.match(observed.error.message, /END 之后/);
+  await logicalEnd;
+  assert.equal(tunnel.readableEnded, true);
+  assert.equal(tunnel.raw.readableEnded, false);
+  assert.equal(tunnel.raw.writableEnded, false);
+  peer.raw.destroy();
+  assert.ok(await completion instanceof Error, '对端尚未发送响应 END，不能将 TLS 关闭当成正常结束');
 });
+
+for (const mode of ['正常关闭', '跨批非法尾部', '普通取消', '错误取消', 'relay 错误取消']) {
+  test(`双向 END 后等待 TLS 关闭：${mode}`, { timeout: 5_000 }, async (t) => {
+    let ready;
+    let local;
+    let completed = false;
+    const observing = new Promise((resolve) => { ready = resolve; });
+    const server = await startServer(TOKEN, async (tunnel) => {
+      const completion = finished(tunnel).then(() => null, (error) => error);
+      completion.then(() => { completed = true; });
+      if (mode === 'relay 错误取消') {
+        local = new Duplex({
+          allowHalfOpen: true, autoDestroy: false,
+          read() {}, write(_chunk, _encoding, callback) { callback(); },
+        });
+        relay(tunnel, local);
+        local.push(null);
+      } else {
+        tunnel.resume();
+        tunnel.end();
+      }
+      ready({ tunnel, completion });
+    });
+    t.after(() => server.close());
+    const peer = await openWirePeer(server.port);
+    t.after(() => peer.raw.destroy());
+    const tlsEnd = new Promise((resolve) => peer.raw.once('end', resolve));
+    peer.raw.resume();
+    peer.raw.write(peer.frame(0x00, encodeTarget('192.0.2.1', 80)));
+    const { tunnel, completion } = await observing;
+    peer.raw.write(peer.frame(0x01));
+    await tlsEnd;
+    assert.equal(tunnel.destroyed, true, '应用流已结束，正在排空 TLS 关闭');
+    assert.equal(completed, false, 'finished 必须等待对端 TLS 写侧关闭');
+    const cancellation = new Error('cancel TLS close wait');
+    if (mode === 'relay 错误取消') local.destroy(cancellation);
+    else if (mode.endsWith('取消')) tunnel.destroy(mode === '错误取消' ? cancellation : undefined);
+    else peer.raw.end(mode === '跨批非法尾部' ? Buffer.from([0x00]) : undefined);
+    const error = await completion;
+    if (mode.endsWith('取消')) {
+      assert.ok(error instanceof Error);
+      assert.equal(tunnel.raw.destroyed, true);
+      if (mode.includes('错误')) assert.equal(error, cancellation);
+    } else if (mode === '跨批非法尾部') assert.match(error?.message ?? '', /END 之后/);
+    else assert.equal(error, null);
+  });
+}
 
 test('认证半关闭：TCP 已关闭但尚未消费的明文仍完整交付', { timeout: 5_000 }, async (t) => {
   const payload = crypto.randomBytes(64 * 1024);
@@ -860,20 +926,22 @@ test('无效凭据长度不能被发送到 TLS 通道', { timeout: 5_000 }, asyn
   assert.equal(bytes, 0);
 });
 
-test('TLS 内旧认证版本不能交付目标或回退', { timeout: 5_000 }, async (t) => {
-  let called = false;
-  const server = await startServer(TOKEN, async () => { called = true; });
-  t.after(() => server.close());
-  const raw = await connectTls(server.port);
-  t.after(() => raw.destroy());
-  const closed = new Promise((resolve) => {
-    raw.once('close', resolve);
-    raw.once('end', () => { raw.destroy(); resolve(); });
+for (const version of [0x03, 0x04]) {
+  test(`TLS 内旧认证版本 0x${version.toString(16)} 不能交付目标或回退`, { timeout: 5_000 }, async (t) => {
+    let called = false;
+    const server = await startServer(TOKEN, async () => { called = true; });
+    t.after(() => server.close());
+    const raw = await connectTls(server.port);
+    t.after(() => raw.destroy());
+    const closed = new Promise((resolve) => {
+      raw.once('close', resolve);
+      raw.once('end', () => { raw.destroy(); resolve(); });
+    });
+    raw.write(Buffer.concat([Buffer.from([version]), TOKEN]));
+    await closed;
+    assert.equal(called, false);
   });
-  raw.write(Buffer.concat([Buffer.from([0x03]), TOKEN]));
-  await closed;
-  assert.equal(called, false);
-});
+}
 
 test('精确读取与流式读取互斥，剩余字节仍按序交付', { timeout: 5_000 }, async (t) => {
   const server = await startServer(TOKEN, async (stream) => {

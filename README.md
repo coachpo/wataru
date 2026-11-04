@@ -4,13 +4,13 @@ TLS 1.3 TCP 隧道：**服务器作为出口，客户端在本机提供 SOCKS5 /
 
 ```text
 应用 ── SOCKS5 / HTTP ──> client.js (127.0.0.1:57724)
-                            │ TLS 1.3 + simple-tunnel/4
+                            │ TLS 1.3 + simple-tunnel/5
                          server.js (:57723) ── TCP ──> 目标
 ```
 
 SOCKS5 / CONNECT 每条代理连接对应一条独立 TLS 隧道；普通 HTTP 每次请求独立建隧道，同一代理连接可访问不同目标。应用提交域名时由服务器解析；若应用先在本机解析成 IP，隧道不能消除已经发生的 DNS 查询。
 
-**3.0.0 是不兼容迁移：旧口令协议已退役，没有自动回退。** 两端都需升级，并准备服务器证书与新的随机客户端凭据。
+**4.0.0 使用不兼容的 `simple-tunnel/5`，两端必须一起升级，不回退 `/4` 或旧口令协议。** 从 3.0.0 升级可沿用有效证书和独立客户端凭据；新部署或从旧口令协议迁移时需准备它们。升级步骤见[兼容性说明](docs/operations.md#升级与兼容性)。
 
 ## 文档导航
 
@@ -21,7 +21,7 @@ SOCKS5 / CONNECT 每条代理连接对应一条独立 TLS 隧道；普通 HTTP �
 - [安全边界](docs/security.md)：信任、身份、DNS、日志和完整性限制。
 - [贡献指南](CONTRIBUTING.md)：环境、测试和设计原则。
 - [AGENTS.md](AGENTS.md)：agent 的仓库指引。
-- [审阅与迁移记录](docs/review-2026-11-04.md#tls-13-传输重构)：历史发现、修复和验证范围。
+- [审阅与迁移记录](docs/review-2026-11-04.md)：历史发现、修复和验证范围。
 
 ## 快速开始
 
@@ -100,11 +100,11 @@ bin/tunnel down
 | SOCKS5 | 本地无认证，仅 TCP CONNECT；IPv4、IPv6、域名 |
 | HTTP CONNECT | 默认目标端口 443，成功后透传 |
 | 普通 HTTP | `http://` 绝对地址、IPv6、跨目标 keep-alive / pipeline；安全方法组并行，有副作用的方法保持处理顺序 |
-| 传输 | TLS 1.3 / 标准 ChaCha20-Poly1305 套件，精确 ALPN `simple-tunnel/4`，服务器证书 + 独立客户端凭据 |
+| 传输 | TLS 1.3 / 标准 ChaCha20-Poly1305 套件，精确 ALPN `simple-tunnel/5`，服务器证书 + 独立客户端凭据 |
 | DNS / 并发 | 服务器正 / 负缓存默认 60 / 5 秒；每角色接入上限默认 1024，`0` 不设此上限 |
 | 不支持 | 旧密码协议自动回退、SOCKS4、BIND、UDP / QUIC / HTTP3、多用户身份、出口 ACL、流量统计 |
 
-本地代理仍应保持回环监听；客户端凭据持有者可使用服务器可达的出口。TLS 只保护 client→server 链路，不替代应用的 HTTPS。应用 END 与流错误用于识别截断，不代表远端业务已持久化。完整边界见[安全说明](docs/security.md)。
+本地代理仍应保持回环监听；客户端凭据持有者可使用服务器可达的出口。TLS 只保护 client→server 链路，不替代应用的 HTTPS。应用 END 只结束单向应用流，双向 END 完成前保留 TLS 以识别后续取消；它不代表远端业务已持久化。完整边界见[安全说明](docs/security.md)。
 
 ## 测试与开发
 

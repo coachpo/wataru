@@ -162,26 +162,28 @@ test('TLS 入口不能通过选项降级到 TLS 1.2', { timeout: 5000 }, async (
   assert.equal(application, 0);
 });
 
-for (const protocols of [undefined, ['not-simple-tunnel']]) {
-  test(`TLS 拨号拒绝${protocols ? '不匹配' : '缺失'}的 ALPN`, { timeout: 5000 }, async (t) => {
+for (const protocols of [undefined, ['not-simple-tunnel'], ['simple-tunnel/4']]) {
+  test(`TLS 拨号拒绝 ${protocols?.join(',') ?? '缺失'} ALPN，不回退`, { timeout: 5000 }, async (t) => {
     const port = await listen(t, tls.createServer({ key: KEY, cert: CERT, minVersion: 'TLSv1.3', ALPNProtocols: protocols }, (socket) => socket.resume()));
     await assert.rejects(dialTls(options(port)), (error) => error.code === 'ERR_TUNNEL_ALPN' || /SSL|TLS/.test(error.code));
   });
 }
 
-test('TLS 入口不交接缺失 ALPN 的客户端', { timeout: 5000 }, async (t) => {
-  let application = 0;
-  const port = await listen(t, createTlsServer({ key: KEY, cert: CERT }, () => { application += 1; }));
-  const socket = tls.connect(clientOptions(port, { ALPNProtocols: undefined }));
-  socket.on('error', () => {});
-  t.after(() => socket.destroy());
-  socket.resume();
-  await new Promise((resolve) => {
-    socket.once('end', () => { socket.destroy(); resolve(); });
-    socket.once('close', resolve);
+for (const protocols of [undefined, ['simple-tunnel/4']]) {
+  test(`TLS 入口不交接 ${protocols?.join(',') ?? '缺失'} ALPN 的客户端`, { timeout: 5000 }, async (t) => {
+    let application = 0;
+    const port = await listen(t, createTlsServer({ key: KEY, cert: CERT }, () => { application += 1; }));
+    const socket = tls.connect(clientOptions(port, { ALPNProtocols: protocols }));
+    socket.on('error', () => {});
+    t.after(() => socket.destroy());
+    socket.resume();
+    await new Promise((resolve) => {
+      socket.once('end', () => { socket.destroy(); resolve(); });
+      socket.once('close', resolve);
+    });
+    assert.equal(application, 0);
   });
-  assert.equal(application, 0);
-});
+}
 
 test('TLS 拨号拒绝明文旧服务，不自动回退', { timeout: 5000 }, async (t) => {
   let accepted = 0;

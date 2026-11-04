@@ -24,16 +24,17 @@
 ## 必须保留的实现约束
 
 - CommonJS、Node.js 内置模块、无第三方运行依赖。支持已修补的 24 / 26 LTS，范围以 `package.json` 与 `config.js` 为准；不把声明范围写成逐版本验证结果。
-- 只支持 TLS 1.3 与精确 ALPN `simple-tunnel/4`。证书链、预期主机身份和 ALPN 验证先于客户端凭据发送；不得增加 `rejectUnauthorized:false` 或旧 `0x03` 自动回退。
+- 只支持 TLS 1.3 与精确 ALPN `simple-tunnel/5`、AUTH `0x05`。证书链、预期主机身份和 ALPN 验证先于客户端凭据发送；不得增加 `rejectUnauthorized:false` 或旧 `/4`、自定义密码协议自动回退。不兼容变更须明确版本和两端升级要求。
 - 使用标准 TLS `TLS_CHACHA20_POLY1305_SHA256`；增加套件时先核验运行时的密钥使用预算 / 更新策略，不能误套 ChaCha 与 AES-GCM 的不同界限。
 - 服务器证书身份与独立 32 字节随机客户端凭据不同。格式校验不证明熵；不得恢复旧口令 KDF、指纹或自行实现密钥交换 / AEAD。
 - 服务端只有在 AUTH 成功且完整解析 OPEN 目标后才拨号。服务端未启用 mTLS，不能用其 `authorized=false` 误判客户端认证结果。
 - SOCKS5 / CONNECT 每连接一条 TLS 隧道；普通 HTTP 每请求一条，同一代理连接可跨目标复用。不要无意引入传输多路复用或服务端明文代理。
-- DATA/END 只是 TLS 内应用分帧，长度是载荷长度。END 必须为空；缺失 END、残余帧、重复 END、END 后字节都失败。不能仅凭 TLS `end` 证明认证关闭。
+- DATA/END 只是 TLS 内应用分帧，长度是载荷长度。END 必须为空，表示应用方向 EOF，不立即发送 TLS FIN；只有本地 END 排空且收到对端 END 后才结束 TLS。双向 END 完成前的底层关闭是取消 / 截断；残余帧、重复 END、END 后字节都失败。不能仅凭 TLS `end` 证明认证关闭。
+- 应用半关闭后仍须能取消 pending / 迟到拨号和已连接上游。正常 `finished()` 等待 TLS 关闭；关闭等待期间仍要接收并传播底层 / 分帧错误，不能被已置位的 `destroyed` 吞掉。
 - 保留双向半关闭、精确读取与流式读取互斥、握手残留字节和待读正文顺序。
 - `relay()` 区分正常关闭与异常取消：源端无错误且读写正常结束时，不能销毁仍在排空的对端写入 / END / `_final()`。
 - 背压等待必须续写剩余数据；取消时移除 drain 监听，当前及排队 write / end / finished 恰好一次收尾。
-- socket 与应用分帧流从创建起保持异步 `error` 监听。TLSWrap 不支持 TCP `resetAndDestroy()`；错误仍需向本地应用传播为失败，不能伪装成正常 EOF。
+- socket 与应用分帧流从创建起保持异步 `error` 监听。TLSWrap 或已请求写侧 shutdown 的 socket 不能用 TCP `resetAndDestroy()`；错误仍需传播为失败，不能伪装成正常 EOF。上游自身 fd 必须回收，不承诺已收到 TCP FIN 的外部目标立即观察到完整关闭。
 - `openTunnel()` 与实际接管点都检查本地关闭和隧道失败，不把合法半关闭当错误。HTTP 安全方法组可并行，非安全方法隔开前后处理；提前响应后排空正文或关闭本地连接再复用。
 - 保留既有 1024 接入上限、30 秒阶段空闲 / TLS 握手和默认 15 秒建链配置；默认开发原则不授权擅自删除或收紧它们。
 

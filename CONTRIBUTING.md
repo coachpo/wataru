@@ -4,7 +4,7 @@
 
 ## 环境与准备
 
-- [package.json](package.json) 声明 `^24.22.1 || ^26.12.1`，使用 CommonJS；CLI 会校验该运行时范围。实际测试版本与结果见 [审阅记录](docs/review-2026-11-04.md#tls-13-传输重构)，不是对所有 patch / 平台的认证。
+- [package.json](package.json) 声明 `^24.22.1 || ^26.12.1`，使用 CommonJS；CLI 会校验该运行时范围。实际测试版本与结果见 [审阅记录](docs/review-2026-11-04.md)，不是对所有 patch / 平台的认证。
 - 无第三方运行或测试依赖、没有构建步骤，无须 `npm install`。测试只用 Node.js 内置模块及回环 TCP / TLS。
 - 端到端测试启动临时角色进程；测试 fixture 提供公开的测试 CA、服务器私钥、过期证书和固定凭据，不依赖真实部署。它们只用于测试，绝不可复制到生产。
 - Bash 快捷脚本需 `node`、`seq`、`tail` 等工具；直接 JS 入口不依赖该脚本。launchd 示例不代表已验证跨平台常驻。
@@ -54,11 +54,13 @@ SOCKS5 / CONNECT 每连接一条传输，普通 HTTP 每请求一条。连接复
 
 原始 TCP 源正常关闭后，对端仍须排空待写 DATA 与 END；不能仅用分帧流自回显代替原始 TCP→TLS relay 的关闭回归。正常排空与 RST / 主动取消分别验证，合法半关闭后仍可收到完整响应。
 
+END 是逻辑半关闭，不立即关闭 TLS 写侧；双向 END 完成前的 TLS EOF 必须失败。回归应分别观察应用读侧 EOF 和整个隧道 `finished()`，保证后者等待 TLS 关闭且不漏掉尾随错误；底层关闭后尚未消费的明文仍须按序排空。
+
 [test/tls-transport.test.js](test/tls-transport.test.js) 验证可信 TLS 1.3、错误 CA / 主机名 / 过期证书、旧 TLS / ALPN / 明文拒绝、握手静默超时和取消，以及成功后移除阶段控制。
 
 [test/tls-security.test.js](test/tls-security.test.js) 负责真实配置及授权边界；错误凭据、证书或应用协议不得产生目标连接，凭据不得出现在诊断输出中。新格式只校验 32 字节规范编码，随机熵依赖安全生成来源。
 
-[test/e2e.test.js](test/e2e.test.js) 保留域名远端解析、1 MiB / 8 MiB 双向与背压、并发连接、SOCKS5 / HTTP、keep-alive / CONNECT、失败应答和 RST 不杀进程等真实角色回归。[客户端建链](test/client-tunnel.test.js) 与 [服务端取消](test/server-cancel.test.js) 覆盖静默阶段、提前关闭、迟到拨号与合法半关闭；[IPC fixture](test/fixtures/server-dial-gate.js) 只协调测试进程时序，不用于服务配置。
+[test/e2e.test.js](test/e2e.test.js) 保留域名远端解析、1 MiB / 8 MiB 双向与背压、并发连接、SOCKS5 / HTTP、keep-alive / CONNECT、失败应答和 RST 不杀进程等真实角色回归。[客户端建链](test/client-tunnel.test.js) 与 [服务端取消](test/server-cancel.test.js) 覆盖静默阶段、提前关闭、迟到拨号与合法半关闭；取消还须覆盖先 END、再普通 / 错误销毁，以及目标已收到 FIN 后的空闲上游，确认服务端自身的入口及上游 fd 及时关闭。不要要求已收到 FIN 的外部目标必然立即观察到完整关闭。[IPC fixture](test/fixtures/server-dial-gate.js) 只协调测试进程时序，不用于服务配置。
 
 [HTTP 功能](test/http-proxy.test.js) 与 [故障回归](test/http-failure.test.js) 保留跨目标凭据隔离、分块正文 / trailer、较大响应头、请求头限制、IPv6、关闭分帧截断、非安全方法顺序、安全方法并发、提前响应排空和 CONNECT 早到字节边界。
 
