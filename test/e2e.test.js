@@ -8,18 +8,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
+const tls = require('node:tls');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { once } = require('node:events');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { derivePsk, serverHandshake, clientHandshake, encodeTarget } = require('../tunnel.js');
+const { serverHandshake, clientHandshake, encodeTarget } = require('../tunnel.js');
+const { TOKEN, WRONG_TOKEN, serverOptions, connectTls, childEnv, serverArgs, clientArgs } = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');
-const PASSWORD = 'e2e-password-1';
-
 const children = [];
+const peerSockets = new Set();
 let origin = null;
 let originPort = 0;
 let echoServer = null;
@@ -43,8 +44,8 @@ function freePort() {
   });
 }
 
-function startProcess(args) {
-  const child = spawn(process.execPath, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+function startProcess(args, env = childEnv()) {
+  const child = spawn(process.execPath, args, { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   child.log = '';
   child.stdout.on('data', (chunk) => {
     child.log += chunk.toString();
@@ -183,6 +184,37 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** 在 TLS 外层注入真实 TCP RST，不依赖 TLSSocket 的底层句柄实现。 */
+async function resetTap(t, upstreamPort) {
+  const sockets = new Set();
+  const track = (socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('close', () => sockets.delete(socket));
+    return socket;
+  };
+  const server = net.createServer({ allowHalfOpen: true }, (downstream) => {
+    track(downstream);
+    const upstream = track(net.connect({ host: '127.0.0.1', port: upstreamPort, allowHalfOpen: true }));
+    downstream.pipe(upstream);
+    upstream.pipe(downstream);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  return {
+    port: server.address().port,
+    reset() { for (const socket of sockets) socket.resetAndDestroy(); },
+  };
+}
+
+function trackPeer(socket) {
+  peerSockets.add(socket);
+  socket.once('close', () => peerSockets.delete(socket));
+}
+
 test.before(async () => {
   origin = http.createServer((req, res) => {
     if (req.url === '/big') {
@@ -206,6 +238,7 @@ test.before(async () => {
     res.writeHead(200, { 'content-type': 'text/plain', 'content-length': Buffer.byteLength(message) });
     res.end(message);
   });
+  origin.on('connection', trackPeer);
   await new Promise((resolve) => origin.listen(0, '127.0.0.1', resolve));
   originPort = origin.address().port;
 
@@ -219,31 +252,29 @@ test.before(async () => {
       }
     });
   });
+  echoServer.on('connection', trackPeer);
   await new Promise((resolve) => echoServer.listen(0, '127.0.0.1', resolve));
   echoPort = echoServer.address().port;
 
   serverPort = await freePort();
   clientPort = await freePort();
 
-  const server = startProcess(['server.js', '--host', '127.0.0.1', '--port', String(serverPort), '--password', PASSWORD]);
+  const server = startProcess(serverArgs(serverPort));
   await waitListening(serverPort, server);
 
-  const client = startProcess([
-    'client.js',
-    '--server',
-    `127.0.0.1:${serverPort}`,
-    '--port',
-    String(clientPort),
-    '--password',
-    PASSWORD,
-  ]);
+  const client = startProcess(clientArgs(serverPort, clientPort));
   await waitListening(clientPort, client);
 });
 
-test.after(() => {
-  for (const child of children) child.kill('SIGTERM');
-  origin?.close();
-  echoServer?.close();
+test.after(async () => {
+  for (const socket of peerSockets) socket.destroy();
+  await Promise.all(children.map(async (child) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'exit');
+    child.kill('SIGTERM');
+    await exited;
+  }));
+  await Promise.all([origin, echoServer].filter(Boolean).map((server) => new Promise((resolve) => server.close(resolve))));
 });
 
 test('端到端：域名交给服务器解析（本机不做 DNS）', async () => {
@@ -323,21 +354,13 @@ test('端到端：20 条并发隧道互不干扰', async () => {
   });
 });
 
-test('端到端口令不一致：本地 SOCKS5 回"常规失败"而不是把连接挂住', async () => {
+test('端到端凭据不一致：本地 SOCKS5 回"常规失败"而不是把连接挂住', async () => {
   const badPort = await freePort();
-  const bad = startProcess([
-    'client.js',
-    '--server',
-    `127.0.0.1:${serverPort}`,
-    '--port',
-    String(badPort),
-    '--password',
-    'definitely-wrong-password',
-  ]);
+  const bad = startProcess(clientArgs(serverPort, badPort), childEnv({ TUNNEL_TOKEN: WRONG_TOKEN.toString('base64url') }));
   await waitListening(badPort, bad);
 
   const { socket, rep } = await socksConnect({ socksPort: badPort, targetHost: '127.0.0.1', targetPort: originPort });
-  assert.equal(rep, 1, '口令不一致时应答常规失败');
+  assert.equal(rep, 1, '客户端凭据不一致时应答常规失败');
   socket.destroy();
 });
 
@@ -354,7 +377,7 @@ test('端到端：服务器端口不再接受 SOCKS5 请求', async () => {
       resolve();
     });
   });
-  raw.write(Buffer.from([0x05, 0x01, 0x00]));
+  raw.write(Buffer.from([0x05, 0x01, 0x00, 0x05, 0x01]));
   await closed;
   assert.deepEqual(Buffer.concat(replies), Buffer.alloc(0), '服务器不应给出代理应答');
 });
@@ -411,33 +434,32 @@ test('端到端：HTTP 代理把隧道失败映射为 502，并拒绝非代理�
 });
 
 test('端到端：隧道握手后对端 RST 不会杀掉进程（客户端与服务器都存活）', { timeout: 20_000 }, async (t) => {
-  // 回归：TunnelSocket 必须在创建时常驻 error 监听。此前从握手完成到 relay() 之间
+  // 回归：FramedSocket 必须在创建时常驻 error 监听。此前从握手完成到 relay() 之间
   // 没有任何监听，握手后对端 RST 会变成未捕获的 'error' 事件，进程以非 0 退出。
-  const psk = derivePsk(PASSWORD);
 
   // --- 客户端侧：握手成功后 100ms 立刻 RST 的“坏服务器” ---
-  const rogue = net.createServer({ allowHalfOpen: true }, (raw) => {
+  let rogueTap;
+  const rogueSockets = new Set();
+  const rogue = tls.createServer(serverOptions(), (raw) => {
+    rogueSockets.add(raw);
     raw.on('error', () => {});
-    serverHandshake(raw, psk)
+    raw.once('close', () => rogueSockets.delete(raw));
+    serverHandshake(raw, TOKEN)
       .then((tunnel) => {
         tunnel.on('data', () => {});
-        setTimeout(() => raw.resetAndDestroy(), 100);
+        setTimeout(() => rogueTap.reset(), 100);
       })
       .catch(() => raw.destroy());
   });
   await new Promise((resolve) => rogue.listen(0, '127.0.0.1', resolve));
-  t.after(() => rogue.close());
+  t.after(() => {
+    for (const socket of rogueSockets) socket.destroy();
+    return new Promise((resolve) => rogue.close(resolve));
+  });
+  rogueTap = await resetTap(t, rogue.address().port);
 
   const victimPort = await freePort();
-  const victimClient = startProcess([
-    'client.js',
-    '--server',
-    `127.0.0.1:${rogue.address().port}`,
-    '--port',
-    String(victimPort),
-    '--password',
-    PASSWORD,
-  ]);
+  const victimClient = startProcess(clientArgs(rogueTap.port, victimPort));
   await waitListening(victimPort, victimClient);
 
   const probe = await socksConnect({ socksPort: victimPort, targetHost: 'example.com', targetPort: 80 });
@@ -448,34 +470,22 @@ test('端到端：隧道握手后对端 RST 不会杀掉进程（客户端与服
 
   // --- 服务器侧：握手后只发半个请求头就 RST 的“坏客户端” ---
   const victimServerPort = await freePort();
-  const victimServer = startProcess([
-    'server.js',
-    '--host',
-    '127.0.0.1',
-    '--port',
-    String(victimServerPort),
-    '--password',
-    PASSWORD,
-  ]);
+  const victimServer = startProcess(serverArgs(victimServerPort));
   await waitListening(victimServerPort, victimServer);
 
-  const raw = await new Promise((resolve) => {
-    const socket = net.connect({ port: victimServerPort, host: '127.0.0.1' }, () => resolve(socket));
-    socket.on('error', () => {});
-  });
-  const rogueTunnel = await clientHandshake(raw, psk);
+  const badClientTap = await resetTap(t, victimServerPort);
+  const raw = await connectTls(badClientTap.port);
+  const rogueTunnel = await clientHandshake(raw, TOKEN);
+  t.after(() => rogueTunnel.destroy());
   rogueTunnel.write(encodeTarget('example.com', 80).subarray(0, 2)); // 半个请求头
   await delay(150);
-  raw.resetAndDestroy();
+  badClientTap.reset();
   await delay(300);
   assert.equal(victimServer.exitCode, null, `服务器不应因 RST 退出: ${victimServer.log}`);
 
   // RST 之后服务器必须还能继续服务：另开一条隧道，经回显端口取回 4 字节。
-  const live = await new Promise((resolve) => {
-    const socket = net.connect({ port: victimServerPort, host: '127.0.0.1' }, () => resolve(socket));
-    socket.on('error', () => {});
-  });
-  const liveTunnel = await clientHandshake(live, psk);
+  const live = await connectTls(victimServerPort);
+  const liveTunnel = await clientHandshake(live, TOKEN);
   liveTunnel.write(encodeTarget('127.0.0.1', echoPort));
   const [status] = await liveTunnel.readExactly(1);
   assert.equal(status, 0, 'RST 之后服务器仍应能建立新隧道');
@@ -492,8 +502,7 @@ async function startSilentTunnel(t, handshake) {
   let closed;
   const targetReady = new Promise((resolve) => { ready = resolve; });
   const remoteClosed = new Promise((resolve) => { closed = resolve; });
-  const psk = derivePsk(PASSWORD);
-  const fake = net.createServer((raw) => {
+  const accept = (raw) => {
     sockets.add(raw);
     raw.on('error', () => {});
     raw.once('close', () => { sockets.delete(raw); closed(); });
@@ -501,17 +510,15 @@ async function startSilentTunnel(t, handshake) {
       raw.once('data', ready);
       return;
     }
-    serverHandshake(raw, psk).then(async (tunnel) => {
+    serverHandshake(raw, TOKEN).then(async (tunnel) => {
       await tunnel.readTarget();
       ready();
     }).catch(() => raw.destroy());
-  });
+  };
+  const fake = handshake ? tls.createServer(serverOptions(), accept) : net.createServer(accept);
   await new Promise((resolve) => fake.listen(0, '127.0.0.1', resolve));
   const proxyPort = await freePort();
-  const child = startProcess([
-    'client.js', '--server', `127.0.0.1:${fake.address().port}`,
-    '--port', String(proxyPort), '--connect-timeout', '500', '--password', PASSWORD,
-  ]);
+  const child = startProcess(clientArgs(fake.address().port, proxyPort, ['--connect-timeout', '500']));
   t.after(async () => {
     for (const raw of sockets) raw.destroy();
     await new Promise((resolve) => fake.close(resolve));

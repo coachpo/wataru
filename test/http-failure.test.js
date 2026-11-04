@@ -4,12 +4,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
+const tls = require('node:tls');
 const { once } = require('node:events');
 const { createHttpProxy } = require('../http-proxy.js');
-const { derivePsk, serverHandshake, STATUS } = require('../tunnel.js');
+const { serverHandshake, STATUS } = require('../tunnel.js');
 const { SocketReader, dial, relay } = require('../util.js');
-
-const PSK = derivePsk('http-failure-regression-password');
+const { TOKEN, serverOptions, clientConfig } = require('./fixtures/tls.js');
 
 function deferred() {
   let resolve;
@@ -53,9 +53,10 @@ function fixture(t) {
   };
   const gateway = async (beforeStatus = async () => {}) => {
     let count = 0;
-    const server = net.createServer({ allowHalfOpen: true }, (raw) => {
+    const server = tls.createServer(serverOptions(), (raw) => {
+      track(raw);
       const id = ++count;
-      serverHandshake(raw, PSK).then(async (tunnel) => {
+      serverHandshake(raw, TOKEN).then(async (tunnel) => {
         const target = await tunnel.readTarget();
         const upstream = track(await dial({ ...target, timeoutMs: 2_000 }));
         await beforeStatus({ id, raw, tunnel, upstream, target });
@@ -70,11 +71,7 @@ function fixture(t) {
     return { port: await listen(server), count: () => count };
   };
   const proxy = async (serverPort, onConnection = () => {}) => {
-    const accept = createHttpProxy({
-      psk: PSK,
-      server: { host: '127.0.0.1', port: serverPort },
-      connectTimeoutMs: 2_000,
-    });
+    const accept = createHttpProxy(clientConfig(serverPort, 2_000));
     return listen(net.createServer({ allowHalfOpen: true }, (socket) => {
       onConnection(socket);
       accept(socket, new SocketReader(socket));
@@ -200,8 +197,9 @@ test('HTTP 首次请求超限仍明确返回 400 且不建立隧道', { timeout:
 test('HTTP/1.0 关闭分帧的隧道截断必须传播为应用 TCP 错误', { timeout: 5_000 }, async (t) => {
   const env = fixture(t);
   const prefixReceived = deferred();
-  const gateway = await env.listen(net.createServer({ allowHalfOpen: true }, (raw) => {
-    serverHandshake(raw, PSK).then(async (tunnel) => {
+  const gateway = await env.listen(tls.createServer(serverOptions(), (raw) => {
+    env.track(raw);
+    serverHandshake(raw, TOKEN).then(async (tunnel) => {
       await tunnel.readTarget();
       const headReceived = deferred();
       let request = '';
@@ -213,11 +211,12 @@ test('HTTP/1.0 关闭分帧的隧道截断必须传播为应用 TCP 错误', { t
       await headReceived.promise;
       tunnel.write(Buffer.from('HTTP/1.0 200 OK\r\n\r\nvalid-prefix'));
       await prefixReceived.promise;
-      const write = raw.write;
-      raw.write = function truncatedWrite(frame, ...args) { return write.call(this, frame.subarray(0, -5), ...args); };
-      tunnel.write(Buffer.from('lost-final-data'));
-      raw.write = write;
-      raw.end();
+      // TLS 本身正常结束，但应用 DATA 被截断且缺少 END，仍须向本地传播失败。
+      const payload = Buffer.from('lost-final-data');
+      const frame = Buffer.alloc(3 + payload.length);
+      frame.writeUInt16BE(payload.length, 1);
+      payload.copy(frame, 3);
+      raw.end(frame.subarray(0, -5));
     }).catch(() => raw.destroy());
   }));
   const client = await env.connect(await env.proxy(gateway));

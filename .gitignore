@@ -3,4 +3,5 @@ node_modules/
 .DS_Store
 password
 *.password
+*.token
 tunnel.env

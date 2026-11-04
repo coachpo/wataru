@@ -1,51 +1,48 @@
 # 项目代理指引
 
-本文件适用于整个仓库。项目文档使用中文；文档入口见 [文档索引](docs/README.md)，开发流程与设计原则由 [CONTRIBUTING.md](CONTRIBUTING.md) 维护。
+本文件适用于整个仓库。项目文档使用中文；入口见 [文档索引](docs/README.md)，开发流程与原则由 [CONTRIBUTING.md](CONTRIBUTING.md) 维护。
 
 ## 修改位置
 
 | 需求 | 首先检查 |
 | --- | --- |
-| 本地 SOCKS5 协商、协议分流、代理入口 | `client.js` |
-| 普通 HTTP 逐请求路由、CONNECT、HTTP 头部解析 | `http-proxy.js` |
-| 客户端隧道建链、共同期限与本地关闭取消 | `client-tunnel.js` |
-| 隧道接入、目标连接、服务端 DNS 接入 | `server.js` |
-| 握手、密钥派生、记录层、目标编解码、隧道流 | `tunnel.js` |
-| socket 工具、DNS 缓存、配置解析、监听生命周期 | `util.js` |
-| 子进程监管、重启退避、PID 与信号退出 | `daemon.js` |
-| 配置文件载入、一键启停、状态与日志入口 | `bin/tunnel`、`tunnel.env.example` |
-| 协议不变量 / 真实进程代理行为 | `test/tunnel.test.js` / `test/e2e.test.js` |
-| 建链取消 / HTTP 路由与边界回归 | `test/client-tunnel.test.js` / `test/http-proxy.test.js` |
-| HTTP 错误边界、pipeline 顺序与提前响应 | `test/http-failure.test.js` |
-| 服务端目标拨号取消与迟到建连 | `test/server-cancel.test.js`、`test/fixtures/server-dial-gate.js` |
+| 本地 SOCKS5、协议分流、代理入口 | `client.js` |
+| HTTP 逐请求路由、CONNECT、调度和错误边界 | `http-proxy.js` |
+| 客户端共同建链期限、取消与交接 | `client-tunnel.js` |
+| TLS 拨号、服务器工厂、证书和 ALPN 检查 | `tls-transport.js` |
+| TLS 内客户端认证入口 | `tunnel.js` |
+| DATA/END、精确读取、半关闭与背压 | `framed-socket.js` |
+| 版本 / ALPN、地址编码及共享状态码 | `protocol.js` |
+| 凭据、服务器身份、客户端信任和运行时校验 | `config.js` |
+| 出口接入、目标拨号与服务器 DNS | `server.js` |
+| socket 工具、DNS 缓存和监听生命周期 | `util.js` |
+| 监管 / shell 启停和配置映射 | `daemon.js` / `bin/tunnel`、`tunnel.env.example` |
+| 行为验证 | `test/*.test.js`；测试证书说明见 [贡献指南](CONTRIBUTING.md#环境与准备) |
 
-关系与协议见 [架构](docs/architecture.md)，启停和配置见 [运维](docs/operations.md)，凭据与信任边界见 [安全说明](docs/security.md)。
+关系和格式见 [架构](docs/architecture.md)，配置见 [运维](docs/operations.md)，信任边界见 [安全说明](docs/security.md)。
 
 ## 必须保留的实现约束
 
-- 运行时代码为 CommonJS，仅使用 Node.js 内置模块。不要为文档维护安装依赖或引入锁文件、工具链。
-- `server.js` 只接受加密隧道；本地 SOCKS5 和 HTTP 代理由 `client.js` 同端口提供。SOCKS5 / CONNECT 每连接一条隧道；普通 HTTP 每请求一条隧道，同一代理连接可跨目标复用。不要把代理连接复用误作固定首个目标，也不要无意引入隧道多路复用或服务端明文代理。
-- 当前线协议版本为 `0x03`；握手和记录层由两端共享的 `tunnel.js` 实现。不兼容变更须明确版本与两端升级要求，不能只修改一端。
-- 服务端必须在成功解密、解析首个目标请求头之后才连接上游。地址头和状态字节的精确读取不能吞掉或重排后续业务数据；`readExactly()` 与流式读取互斥。
-- 保留双向半关闭：写侧先发送认证结束记录再 TCP FIN，读侧仍可接收数据。只有认证结束且底层干净 EOF 才可正常结束；缺少结束记录、残余密文或结束后字节必须报错。
-- 保留加解密流的背压传播和分帧续写；底层 `write()` 返回 `false` 不能导致剩余数据丢失。
-- 取消或销毁背压中的写入时，移除 drain 续写监听，并恰好一次以错误完成当前写回调；排队写入、`end()` 和 `finished()` 也必须收尾。
-- socket 与隧道流从创建起就有常驻 `error` 监听，包括握手完成到 `relay()` 接管的窗口。不要用同步 `try/catch` 替代异步错误监听。
-- `openTunnel()` 和 SOCKS5 / HTTP 实际接管点都须排除失败或已销毁隧道；不要把合法半关闭或待读明文当成失败。HTTP 中途错误须传播为连接失败，不能用普通 FIN 掩盖关闭分帧截断，也不能向未完成响应的原始 socket 另写错误状态行。
-- HTTP 安全方法组可并行，非安全方法必须隔开前后请求的处理顺序；提前响应后排空当前请求体或关闭连接，再允许复用。排队中的请求随本地关闭取消。
-- 现有连接上限、握手空闲超时、拨号超时等是已实现行为；默认开发原则不构成删除或收紧它们的授权。
+- CommonJS、Node.js 内置模块、无第三方运行依赖。支持已修补的 24 / 26 LTS，范围以 `package.json` 与 `config.js` 为准；不把声明范围写成逐版本验证结果。
+- 只支持 TLS 1.3 与精确 ALPN `simple-tunnel/4`。证书链、预期主机身份和 ALPN 验证先于客户端凭据发送；不得增加 `rejectUnauthorized:false` 或旧 `0x03` 自动回退。
+- 使用标准 TLS `TLS_CHACHA20_POLY1305_SHA256`；增加套件时先核验运行时的密钥使用预算 / 更新策略，不能误套 ChaCha 与 AES-GCM 的不同界限。
+- 服务器证书身份与独立 32 字节随机客户端凭据不同。格式校验不证明熵；不得恢复旧口令 KDF、指纹或自行实现密钥交换 / AEAD。
+- 服务端只有在 AUTH 成功且完整解析 OPEN 目标后才拨号。服务端未启用 mTLS，不能用其 `authorized=false` 误判客户端认证结果。
+- SOCKS5 / CONNECT 每连接一条 TLS 隧道；普通 HTTP 每请求一条，同一代理连接可跨目标复用。不要无意引入传输多路复用或服务端明文代理。
+- DATA/END 只是 TLS 内应用分帧，长度是载荷长度。END 必须为空；缺失 END、残余帧、重复 END、END 后字节都失败。不能仅凭 TLS `end` 证明认证关闭。
+- 保留双向半关闭、精确读取与流式读取互斥、握手残留字节和待读正文顺序。
+- `relay()` 区分正常关闭与异常取消：源端无错误且读写正常结束时，不能销毁仍在排空的对端写入 / END / `_final()`。
+- 背压等待必须续写剩余数据；取消时移除 drain 监听，当前及排队 write / end / finished 恰好一次收尾。
+- socket 与应用分帧流从创建起保持异步 `error` 监听。TLSWrap 不支持 TCP `resetAndDestroy()`；错误仍需向本地应用传播为失败，不能伪装成正常 EOF。
+- `openTunnel()` 与实际接管点都检查本地关闭和隧道失败，不把合法半关闭当错误。HTTP 安全方法组可并行，非安全方法隔开前后处理；提前响应后排空正文或关闭本地连接再复用。
+- 保留既有 1024 接入上限、30 秒阶段空闲 / TLS 握手和默认 15 秒建链配置；默认开发原则不授权擅自删除或收紧它们。
 
 ## 工作与验证
 
-- 所有下列命令都在仓库根目录运行。按改动范围选择检查：协议用 `node --test test/tunnel.test.js`，客户端建链用 `node --test test/client-tunnel.test.js`，服务端取消用 `node --test test/server-cancel.test.js`，HTTP 路由用 `node --test test/http-proxy.test.js`，HTTP 故障 / 调度用 `node --test test/http-failure.test.js`，角色集成用 `node --test test/e2e.test.js`，跨模块改动用 `npm test`。完整命令和覆盖边界见 [贡献指南](CONTRIBUTING.md)。
-- Bash 修改用 `bash -n bin/tunnel`；JavaScript 语法可用 `node --check <文件>`。这些检查不替代行为测试。
-- `bin/tunnel up/down/restart` 会操作后台进程和状态目录；验证时使用任务专属配置与状态目录，不触碰用户正在运行的实例。
-- `tunnel.env`、口令文件和用户状态目录含本地配置或真实凭据，不作为常规审阅材料读取，不覆写、不提交；使用 `tunnel.env.example` 和临时测试口令。
-- 不确定的平台能力、资源档位和配额先取较宽松的工作假设并记录；默认请求合法，不添加未要求的滥用控制、保守限流或对抗性加固。默认走最佳情况，最坏情况作为具名决策；重审条件见 [设计与开发原则](CONTRIBUTING.md#设计与开发原则)。
-- 按职责保持文件内聚、可导航、可审阅；需要时在任务范围内拆分，不套用统一行数上限，也不为缩短文件制造碎片。
-
-## 文档维护
-
-- 共享事实只保留一个权威归属，通过 [文档索引](docs/README.md) 导航；区分已实现行为、工作假设和待修复问题。
-- 命令、默认值和支持范围以实际源码与 `package.json` 核对；不要把清单中的 Node.js 版本范围写成已经逐版本验证。
-- 根指引已覆盖当前目录差异；只有子目录确有不同命令、职责或约束时才新增嵌套 `AGENTS.md`，不复制父级规则。
+- 所有命令从仓库根执行，按 [贡献指南](CONTRIBUTING.md#验证命令) 选窄测；跨模块改动用 `npm test`。TLS 认证变更同时检查 `test/tls-transport.test.js`、`test/tls-security.test.js`。
+- JS 语法用 `node --check <文件>`；Bash 用 `bash -n bin/tunnel`。语法不替代行为测试。
+- `bin/tunnel up/down/restart` 会操作后台进程；验证只用任务专属配置 / 状态目录，不触碰用户实例。
+- 不读取、覆写或提交真实 `tunnel.env`、客户端凭据、服务器私钥和用户状态；使用样例及测试凭据。仓库 `test/fixtures/tls-*.pem` 是公开测试材料，绝不能用于部署。
+- 共享设计默认：不确定能力先取宽松工作假设并记录；默认请求合法，不添加未要求的滥用控制、保守限流或对抗性加固。最佳情况为默认，最坏情况为具名决策；重审条件见 [贡献指南](CONTRIBUTING.md#设计与开发原则)。
+- 按职责保持文件内聚与可导航，不套统一行数上限，也不为缩短文件制造碎片。
+- 共享事实按 [文档索引](docs/README.md) 归属维护。只有子目录确有实质不同命令或约束时才增嵌套 `AGENTS.md`，不要复制父级规则。

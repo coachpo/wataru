@@ -72,7 +72,7 @@ function loadSecret({ value, file, envValue, name }) {
     return text.replace(/\r?\n$/, '');
   }
   if (envValue !== undefined) return envValue;
-  throw new Error(`必须设置${name}：--password、--password-file 或环境变量`);
+  throw new Error(`必须设置${name}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -111,7 +111,7 @@ function endSoon(socket, payload) {
 }
 
 /**
- * 双向转发，完整关闭时销毁另一侧，错误则传播失败而非伪装成正常 EOF。
+ * 双向转发；正常结束由 pipe 排空，异常关闭清理另一侧，错误传播为失败而非正常 EOF。
  * 两个对象都开 allowHalfOpen：对端 FIN 只关它那一半，所以半关闭可以穿过隧道继续传数据。
  */
 function relay(a, b) {
@@ -127,10 +127,16 @@ function relay(a, b) {
       peer.destroy(err);
     }
   };
+  const onClose = (source, peer, hadError) => {
+    // 源连接已正常结束，不代表对端已排空最后一次写入或认证结束记录。
+    // pipe 已负责 end()，让对端完成自己的写侧和待读数据后自行关闭。
+    const graceful = !hadError && !source.errored && source.readableEnded && source.writableFinished;
+    if (!graceful && !peer.destroyed) peer.destroy();
+  };
   a.on('error', (err) => failPeer(a, b, err));
   b.on('error', (err) => failPeer(b, a, err));
-  a.on('close', () => { if (!b.destroyed) b.destroy(); });
-  b.on('close', () => { if (!a.destroyed) a.destroy(); });
+  a.on('close', (hadError) => onClose(a, b, hadError));
+  b.on('close', (hadError) => onClose(b, a, hadError));
   a.pipe(b);
   b.pipe(a);
 }
@@ -142,7 +148,7 @@ function relay(a, b) {
  */
 function rejectSocket(socket) {
   if (socket.destroyed) return;
-  if (typeof socket.resetAndDestroy === 'function') socket.resetAndDestroy();
+  if (!socket.encrypted && typeof socket.resetAndDestroy === 'function') socket.resetAndDestroy();
   else socket.destroy();
 }
 
@@ -471,7 +477,7 @@ function parseArgv(argv, flags) {
     const eq = arg.indexOf('=');
     const flag = eq === -1 ? arg : arg.slice(0, eq);
     const key = flags[flag];
-    if (key === undefined) throw new Error(`未知参数 ${arg}`);
+    if (key === undefined) throw new Error(`未知参数 ${flag}（TLS 传输不再支持旧 password 选项）`);
     if (BOOLEAN_FLAGS.has(key)) {
       out[key] = true;
       continue;
@@ -505,7 +511,7 @@ function parseNonNegativeInt(value, name) {
   return number;
 }
 
-/** 两端共用的配置项（监听地址/端口、超时、上限、口令）；各自特有的项由调用方补。 */
+/** 两端共用的监听与资源配置；身份和凭据由 config.js 维护。 */
 function loadCommonConfig(args, { defaultHost, defaultPort, portName }) {
   const host = args.host ?? process.env.TUNNEL_HOST ?? defaultHost;
   const port = parsePort(args.port ?? process.env.TUNNEL_PORT ?? defaultPort, portName);
@@ -518,15 +524,7 @@ function loadCommonConfig(args, { defaultHost, defaultPort, portName }) {
     '连接上限',
   );
 
-  const password = loadSecret({
-    value: args.password,
-    file: args.passwordFile,
-    envValue: process.env.TUNNEL_PASSWORD,
-    name: '口令',
-  });
-  if (password === '') throw new Error('口令不能为空');
-
-  return { host, port, connectTimeoutMs, maxConnections, password };
+  return { host, port, connectTimeoutMs, maxConnections };
 }
 
 function isLoopbackHost(host) {
@@ -537,23 +535,28 @@ function isLoopbackHost(host) {
  * 两端共用的监听与生命周期管理：连接上限、被拒日志聚合、启动期/运行期错误分级、信号退出。
  * 每个连接的常驻 error 监听和 ``serve`` 的异常兜底也在这里，两端行为保持一致。
  */
-function startService({ host, port, maxConnections, serve, onListening }) {
+function startService({ host, port, maxConnections, serve, onListening, serverFactory }) {
   const connections = new Set();
-  const server = net.createServer(
-    { keepAlive: true, keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS, allowHalfOpen: true },
-    (client) => {
-      // 常驻 error 监听：客户端可在任何时刻断开（取消、RST），socket 错误不能没人接管。
-      client.on('error', () => {});
-      connections.add(client);
-      client.on('close', () => connections.delete(client));
-      Promise.resolve()
-        .then(() => serve(client))
-        .catch((err) => {
-          log(`会话异常 ${client.remoteAddress}: ${err.message}`);
-          client.destroy();
-        });
-    },
+  const track = (client) => {
+    if (connections.has(client)) return;
+    client.on('error', () => {});
+    connections.add(client);
+    client.once('close', () => connections.delete(client));
+  };
+  const accept = (client) => {
+    track(client);
+    Promise.resolve()
+      .then(() => serve(client))
+      .catch((err) => {
+        log(`会话异常 ${client.remoteAddress}: ${err.message}`);
+        client.destroy();
+      });
+  };
+  const server = serverFactory ? serverFactory(accept) : net.createServer(
+    { keepAlive: true, keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS, allowHalfOpen: true }, accept,
   );
+  // TLS 工厂在安全握手后交付 TLSSocket；不要持有被 TLSWrap 接管的原始 socket。
+  // 未完成的 TLS 握手由 TLSServer 的 handshakeTimeout 管理；退出进程也会关闭其 fd。
 
   // 注意：net.js 的判定是 `maxConnections != null && _connections >= maxConnections`，
   // 所以赋 0 不是“不限制”而是“全部拒绝”。0 留作不限制，保持默认的 undefined。

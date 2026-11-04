@@ -13,8 +13,12 @@
 #   bin/tunnel fg <角色>       前台运行（调试用，Ctrl+C 结束）
 #
 # 配置来自环境变量，或 tunnel.env / ~/.simple-tunnel/env（见 tunnel.env.example）：
-#   TUNNEL_PASSWORD            口令（或 TUNNEL_PASSWORD_FILE）
-#   TUNNEL_PASSWORD_FILE       口令文件（推荐，胜过把口令放进环境变量）
+#   TUNNEL_TOKEN               独立高熵客户端凭据（32 随机字节的 base64url）
+#   TUNNEL_TOKEN_FILE          凭据文件（推荐，不回显凭据）
+#   TUNNEL_TLS_CERT_FILE       server 的 PEM 证书链
+#   TUNNEL_TLS_KEY_FILE        server 的 PEM 私钥
+#   TUNNEL_TLS_CA_FILE         client 的私有 CA（可选，默认 Node.js CA 信任）
+#   TUNNEL_TLS_SERVER_NAME     client 预期的服务器 DNS 身份（可选）
 #   TUNNEL_SERVER              客户端要连的服务器，默认 127.0.0.1:<server 端口>
 #   TUNNEL_SERVER_PORT         服务器监听端口，默认 57723
 #   TUNNEL_SERVER_HOST         服务器监听地址，默认 0.0.0.0
@@ -32,7 +36,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_DIR="${TUNNEL_STATE_DIR:-$HOME/.simple-tunnel}"
 ENV_FILE="${TUNNEL_ENV:-$ROOT/tunnel.env}"
 
-# 配置优先级：环境变量 > 仓库里的 tunnel.env > ~/.simple-tunnel/env
+# 顺序 source，文件直接赋值会覆盖已有环境；后加载文件覆盖前一个。
 for candidate in "$STATE_DIR/env" "$ENV_FILE"; do
   if [ -f "$candidate" ]; then
     # shellcheck disable=SC1090
@@ -51,7 +55,7 @@ info() { printf '%s\n' "$*"; }
 warn() { printf '%s\n' "$*" >&2; }
 
 usage() {
-  sed -n '3,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '3,/^set -u/{ /^set -u/d; p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit 0
 }
 
@@ -104,12 +108,12 @@ role_addr() {
   printf '%s' "${host_port% *}:${host_port##* }"
 }
 
-check_password() {
-  if [ -n "${TUNNEL_PASSWORD:-}" ] || [ -n "${TUNNEL_PASSWORD_FILE:-}" ]; then
+check_token() {
+  if [ -n "${TUNNEL_TOKEN:-}" ] || [ -n "${TUNNEL_TOKEN_FILE:-}" ]; then
     return 0
   fi
-  warn "错误: 未设置口令。"
-  warn "  推荐: 把口令写进权限 600 的文件，然后 export TUNNEL_PASSWORD_FILE=/path/to/password"
+  warn "错误: 未设置 TLS 客户端凭据；旧 TUNNEL_PASSWORD 不再适用。"
+  warn "  推荐: 生成独立的 32 随机字节 base64url 凭据，export TUNNEL_TOKEN_FILE=/path/to/token"
   warn "  或者: 在 $ENV_FILE 里配置（参考 tunnel.env.example）"
   return 1
 }
@@ -117,14 +121,18 @@ check_password() {
 # 组装传递给 server.js / client.js 的参数。
 build_args() {
   ARGS=()
-  if [ -n "${TUNNEL_PASSWORD_FILE:-}" ]; then
-    ARGS+=(--password-file "$TUNNEL_PASSWORD_FILE")
+  if [ -n "${TUNNEL_TOKEN_FILE:-}" ]; then
+    ARGS+=(--token-file "$TUNNEL_TOKEN_FILE")
   fi
   if [ "$1" = server ]; then
     ARGS+=(--host "$SERVER_HOST" --port "$SERVER_PORT")
+    [ -n "${TUNNEL_TLS_CERT_FILE:-}" ] && ARGS+=(--cert-file "$TUNNEL_TLS_CERT_FILE")
+    [ -n "${TUNNEL_TLS_KEY_FILE:-}" ] && ARGS+=(--key-file "$TUNNEL_TLS_KEY_FILE")
     [ -n "${TUNNEL_DNS_TTL:-}" ] && ARGS+=(--dns-ttl "$TUNNEL_DNS_TTL")
   else
     ARGS+=(--host "$LOCAL_HOST" --port "$LOCAL_PORT" --server "${TUNNEL_SERVER:-127.0.0.1:$SERVER_PORT}")
+    [ -n "${TUNNEL_TLS_CA_FILE:-}" ] && ARGS+=(--ca-file "$TUNNEL_TLS_CA_FILE")
+    [ -n "${TUNNEL_TLS_SERVER_NAME:-}" ] && ARGS+=(--server-name "$TUNNEL_TLS_SERVER_NAME")
   fi
   [ -n "${TUNNEL_CONNECT_TIMEOUT_MS:-}" ] && ARGS+=(--connect-timeout "$TUNNEL_CONNECT_TIMEOUT_MS")
   [ -n "${TUNNEL_MAX_CONNECTIONS:-}" ] && ARGS+=(--max-connections "$TUNNEL_MAX_CONNECTIONS")
@@ -155,7 +163,7 @@ start_role() {
     info "$role 已在运行（pid=$(pid_of "$role")）"
     return 0
   fi
-  check_password || return 1
+  check_token || return 1
 
   # 端口预检：端口已被别的程序占用时 daemon 会一直重试，不如直接说清楚。
   if role_port_open "$role"; then
@@ -234,8 +242,8 @@ logs() {
 
 hint() {
   info ""
-  if [ -n "${TUNNEL_PASSWORD_FILE:-}" ]; then
-    info "已用口令文件 ${TUNNEL_PASSWORD_FILE} 启动；两端日志里的“口令指纹”应一致。"
+  if [ -n "${TUNNEL_TOKEN_FILE:-}" ]; then
+    info "已用客户端凭据文件 ${TUNNEL_TOKEN_FILE} 启动；客户端必须信任服务器证书。"
   fi
   info "本机代理用法:"
   info "  curl --socks5-hostname ${LOCAL_HOST/0.0.0.0/127.0.0.1}:$LOCAL_PORT https://example.com"
@@ -294,7 +302,7 @@ case "$COMMAND" in
     ;;
   fg)
     require_role "${2:-}"
-    check_password || exit 1
+    check_token || exit 1
     build_args "$2"
     exec node "$ROOT/$2.js" "${ARGS[@]}"
     ;;

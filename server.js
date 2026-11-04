@@ -30,7 +30,9 @@ const {
   isLoopbackHost,
   startService,
 } = require('./util.js');
-const { derivePsk, pskFingerprint, mapConnectError, serverHandshake, STATUS, STATUS_LABEL } = require('./tunnel.js');
+const { mapConnectError, serverHandshake, STATUS, STATUS_LABEL } = require('./tunnel.js');
+const { createTlsServer } = require('./tls-transport.js');
+const { assertSupportedRuntime, loadToken, loadServerIdentity } = require('./config.js');
 
 const DEFAULT_PORT = 57723;
 const DEFAULT_HOST = '0.0.0.0';
@@ -42,8 +44,9 @@ const FLAGS = {
   '--port': 'port',
   '-h': 'host',
   '--host': 'host',
-  '--password': 'password',
-  '--password-file': 'passwordFile',
+  '--token-file': 'tokenFile',
+  '--cert-file': 'certFile',
+  '--key-file': 'keyFile',
   '--connect-timeout': 'connectTimeoutMs',
   '--max-connections': 'maxConnections',
   '--dns-ttl': 'dnsTtl',
@@ -57,15 +60,17 @@ const HELP = [
   '',
   '  -p, --port <端口>             监听端口（默认 57723）',
   '  -h, --host <地址>             监听地址（默认 0.0.0.0）',
-  '      --password <口令>         预共享口令（必填）',
-  '      --password-file <路径>    从文件读取口令（末尾换行不计入）',
+  '      --token-file <路径>      32 字节随机客户端凭据的 base64url 文件',
+  '      --cert-file <路径>       服务器 PEM 证书链（必填）',
+  '      --key-file <路径>        对应 PEM 私钥（必填，权限应为 600）',
   '      --connect-timeout <毫秒>  连接上游目标的超时（默认 15000）',
   '      --max-connections <数量>  并发连接上限（默认 1024，0 表示不限制）',
   '      --dns-ttl <秒>            DNS 缓存有效期（默认 60，0 表示不缓存）',
   '      --help                    显示本帮助',
   '',
-  '也可用环境变量 TUNNEL_PORT / TUNNEL_HOST / TUNNEL_PASSWORD /',
-  'TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS / TUNNEL_DNS_TTL 配置。',
+  '也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CERT_FILE / TUNNEL_TLS_KEY_FILE，',
+  '以及 TUNNEL_PORT / TUNNEL_HOST / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS / TUNNEL_DNS_TTL。',
+  '只支持 TLS 1.3 与 simple-tunnel/4；不提供旧协议回退。',
   '',
 ].join('\n');
 
@@ -76,6 +81,7 @@ function loadConfig(argv) {
     process.stdout.write(HELP);
     process.exit(0);
   }
+  assertSupportedRuntime();
 
   const common = loadCommonConfig(args, { defaultHost: DEFAULT_HOST, defaultPort: DEFAULT_PORT, portName: '端口' });
   const dnsTtlSeconds = parseNonNegativeInt(
@@ -83,7 +89,7 @@ function loadConfig(argv) {
     'DNS 缓存有效期',
   );
 
-  return { ...common, dnsTtlMs: dnsTtlSeconds * 1000 };
+  return { ...common, dnsTtlMs: dnsTtlSeconds * 1000, token: loadToken(args), ...loadServerIdentity(args) };
 }
 
 /**
@@ -119,11 +125,11 @@ async function serve(client, config) {
 
   let tunnel;
   try {
-    tunnel = await serverHandshake(client, config.psk);
+    tunnel = await serverHandshake(client, config.token);
   } catch (err) {
     config.logHandshakeFailure(`${peer}: ${err.message}`);
-    // 不是本协议的客户端（扫描器、旧版 SOCKS5 客户端、口令不符）：明确用 RST 拒绝。
-    rejectSocket(client);
+    // AUTH 拒绝已由协议层发送失败应答并结束；其他失败直接取消 TLS。
+    if (!client.writableEnded) client.destroy();
     return;
   }
 
@@ -187,24 +193,23 @@ function main() {
   // 握手失败的日志聚合状态挂在 config 上，避免用模块级可变全局。
   config.logHandshakeFailure = createHandshakeFailureLogger();
 
-  config.psk = derivePsk(config.password);
-  const fingerprint = pskFingerprint(config.psk);
-  if (config.password.length < 8) {
-    log(`警告: 口令长度 ${config.password.length}，建议至少 8 位；两端口令一致是唯一的访问控制。`);
-  }
-
   config.dnsLookup = createDnsLookup(config.dnsTtlMs);
 
   startService({
     host: config.host,
     port: config.port,
     maxConnections: config.maxConnections,
+    serverFactory: (accept) => {
+      const server = createTlsServer({ key: config.key, cert: config.cert, handshakeTimeout: HANDSHAKE_TIMEOUT_MS }, accept);
+      server.on('tlsClientError', (err) => config.logHandshakeFailure(err.message));
+      return server;
+    },
     serve: (client) => serve(client, config),
     onListening: () => {
       log(`隧道服务器已监听 ${config.host}:${config.port}（连接上限 ${config.maxConnections || '不限'}）`);
-      log(`口令指纹 ${fingerprint}（客户端应打印同样的指纹）`);
+      log('传输: TLS 1.3 / simple-tunnel/4；客户端认证成功后才连接目标');
       if (!isLoopbackHost(config.host)) {
-        log('提示: 口令即访问控制，请确认它足够强；本进程不做任何本地代理服务。');
+        log('提示: 请保护服务器私钥与客户端凭据；本进程不提供明文代理或旧协议回退。');
       }
     },
   });

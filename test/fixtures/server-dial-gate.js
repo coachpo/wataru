@@ -3,6 +3,7 @@
 // 将真实服务端的 DNS / 拨号完成边界交给父测试协调，不访问外部解析器。
 const dns = require('node:dns');
 const net = require('node:net');
+const tls = require('node:tls');
 const mode = process.env.TUNNEL_TEST_DIAL_GATE;
 const send = (type, extra = {}) => process.send?.({ type, ...extra });
 const targetHost = 'cancel-target.test';
@@ -30,11 +31,12 @@ dns.lookup = function lookup(hostname, options, callback) {
   }
 };
 
-const originalCreateServer = net.createServer;
-net.createServer = function createServer(...args) {
+const originalCreateServer = tls.createServer;
+tls.createServer = function createServer(...args) {
   const server = originalCreateServer.apply(this, args);
   server.once('listening', () => send('listening', { port: server.address().port }));
-  server.on('connection', (socket) => socket.once('close', () => send('ingress-close')));
+  // 以已完成 TLS 的应用入口为关闭门控，避免原始 / TLS 包装 socket 重复通知。
+  server.on('secureConnection', (socket) => socket.once('close', () => send('ingress-close')));
   return server;
 };
 

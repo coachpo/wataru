@@ -1,6 +1,7 @@
 'use strict';
 
-const { dial, formatTarget, log, writeTo } = require('./util.js');
+const { formatTarget, log, writeTo } = require('./util.js');
+const { dialTls } = require('./tls-transport.js');
 const { STATUS, STATUS_LABEL, clientHandshake, encodeTarget, mapConnectError } = require('./tunnel.js');
 
 /** 半关闭仍可读；只有错误或完整销毁才使已建隧道不可交接。 */
@@ -42,14 +43,16 @@ async function openTunnel(config, target, peer, tag, client) {
   };
 
   try {
-    raw = await dial({
+    raw = await dialTls({
       host: config.server.host,
       port: config.server.port,
+      ca: config.ca,
+      servername: config.servername,
       timeoutMs: config.connectTimeoutMs,
       signal: controller.signal,
     });
     ensureActive();
-    tunnel = await clientHandshake(raw, config.psk);
+    tunnel = await clientHandshake(raw, config.token);
     ensureActive();
     writeTo(tunnel, encodeTarget(target.host, target.port));
     const [status] = await tunnel.readExactly(1);

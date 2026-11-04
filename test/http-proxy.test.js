@@ -4,15 +4,16 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
+const tls = require('node:tls');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { createHttpProxy } = require('../http-proxy.js');
-const { derivePsk, serverHandshake, STATUS } = require('../tunnel.js');
+const { serverHandshake, STATUS } = require('../tunnel.js');
 const { SocketReader, relay } = require('../util.js');
+const { TOKEN, serverOptions, clientConfig, childEnv, serverArgs, clientArgs } = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');
-const PASSWORD = 'http-regression-password';
 const children = [];
 const servers = [];
 const sockets = new Set();
@@ -50,7 +51,7 @@ async function freePort() {
 }
 
 async function startProcess(args) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TUNNEL_')));
+  const env = childEnv();
   const child = spawn(process.execPath, args, { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
   await new Promise((resolve, reject) => {
@@ -166,8 +167,8 @@ test.before(async () => {
   originB = await createOrigin('B');
   const serverPort = await freePort();
   proxyPort = await freePort();
-  await startProcess(['server.js', '--host', '127.0.0.1', '--port', String(serverPort), '--password', PASSWORD]);
-  await startProcess(['client.js', '--server', `127.0.0.1:${serverPort}`, '--port', String(proxyPort), '--password', PASSWORD]);
+  await startProcess(serverArgs(serverPort));
+  await startProcess(clientArgs(serverPort, proxyPort));
 });
 
 test.after(async () => {
@@ -330,7 +331,6 @@ test('HTTP GET 分块正文与请求、响应 trailers 均保留', { timeout: 10
 });
 
 test('HTTP CONNECT：等待目标状态期间到达的乐观发送字节不丢失', { timeout: 10_000 }, async (t) => {
-  const psk = derivePsk(PASSWORD);
   const echo = net.createServer((socket) => socket.pipe(socket));
   const echoPort = await listen(echo);
   let releaseStatus;
@@ -339,8 +339,9 @@ test('HTTP CONNECT：等待目标状态期间到达的乐观发送字节不丢�
   let resolveTarget;
   let rejectTarget;
   const targetReady = new Promise((resolve, reject) => { resolveTarget = resolve; rejectTarget = reject; });
-  const gateway = net.createServer({ allowHalfOpen: true }, (raw) => {
-    serverHandshake(raw, psk).then(async (tunnel) => {
+  const gateway = tls.createServer(serverOptions(), (raw) => {
+    track(raw);
+    serverHandshake(raw, TOKEN).then(async (tunnel) => {
       const target = await tunnel.readTarget();
       resolveTarget(target);
       await statusGate;
@@ -354,7 +355,7 @@ test('HTTP CONNECT：等待目标状态期间到达的乐观发送字节不丢�
     });
   });
   const gatewayPort = await listen(gateway);
-  const accept = createHttpProxy({ psk, server: { host: '127.0.0.1', port: gatewayPort }, connectTimeoutMs: 5_000 });
+  const accept = createHttpProxy(clientConfig(gatewayPort));
   let local;
   const proxy = net.createServer({ allowHalfOpen: true }, (socket) => {
     local = socket;

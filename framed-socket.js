@@ -1,0 +1,313 @@
+'use strict';
+
+const tls = require('node:tls');
+const { Duplex } = require('node:stream');
+const { ipv6ToString } = require('./util.js');
+const { ALPN_PROTOCOL, STATUS, ConnectError } = require('./protocol.js');
+const ATYP_IPV4 = 0x01;
+const ATYP_DOMAIN = 0x03;
+const ATYP_IPV6 = 0x04;
+const FRAME_DATA = 0x00;
+const FRAME_END = 0x01;
+const FRAME_HEADER_LENGTH = 3;
+const MAX_PAYLOAD_LENGTH = 16 * 1024;
+const PLAIN_HIGH_WATER = 256 * 1024;
+const PLAIN_LOW_WATER = 64 * 1024;
+
+function assertTlsChannel(raw, client = false) {
+  if (!(raw instanceof tls.TLSSocket) || !raw.encrypted || raw.getProtocol() !== 'TLSv1.3') {
+    throw new Error('隧道只接受 TLS 1.3 连接，不回退旧协议');
+  }
+  if (raw.alpnProtocol !== ALPN_PROTOCOL) throw new Error('隧道 ALPN 不匹配');
+  if (client && !raw.authorized) throw new Error('隧道服务器证书未通过验证');
+}
+
+/** TLS 负责认证与加密；DATA/END 只定义应用字节流和可验证的结束边界。 */
+class FramedSocket extends Duplex {
+  constructor(raw, initial) {
+    assertTlsChannel(raw);
+    super({ allowHalfOpen: true });
+
+    // 常驻 error 监听（与两端 socket 的处理一致）：握手完成到 relay() 接管之间有一段时间，
+    // 期间底层 RST 之类的隧道级错误若无人接管，会变成未捕获的 'error' 事件并杀掉进程。
+    // 上层照样能通过 readExactly/pipe 拿到失败，不会被这条监听吞掉。
+    this.on('error', () => {});
+
+    this.raw = raw;
+
+    this.pending = Buffer.alloc(0); // 已到达但尚未成帧的 TLS 明文
+    this.plainChunks = []; // 已解密、尚未被消费的明文
+    this.plainLength = 0;
+    this.exactWaiters = [];
+    this.flowStarted = false; // 是否已进入流式读取（之后不允许精确读取）
+    this.receivedEnd = false;
+    this.remoteEnded = false;
+    this.readEnded = false;
+    this.rawPaused = false;
+    this.failure = null;
+    this.cancelWrite = null;
+
+    this.onRawData = (chunk) => {
+      try {
+        this.feed(chunk);
+      } catch (err) {
+        this.destroy(err);
+      }
+    };
+    this.onRawEnd = () => {
+      if (this.pending.length > 0 || !this.receivedEnd) {
+        this.destroy(new Error('隧道被截断：TLS 结束前缺少完整应用 END'));
+        return;
+      }
+      this.remoteEnded = true;
+      this.settleExact();
+      this.pump();
+    };
+    this.onRawClose = () => {
+      if (!this.destroyed && (!this.remoteEnded || !raw.writableFinished)) {
+        this.destroy(new Error('隧道连接在应用关闭完成前关闭'));
+      }
+      // 正常 TCP close 时上层可能仍未消费完明文，交给 Duplex 排空后自动销毁。
+    };
+    this.onRawError = (err) => this.destroy(err);
+
+    raw.on('data', this.onRawData);
+    raw.on('end', this.onRawEnd);
+    raw.on('close', this.onRawClose);
+    raw.on('error', this.onRawError);
+    // 握手用的是 'data' 监听（流动模式），这里继续流动，避免中间出现无人接管的窗口。
+    raw.resume();
+
+    try {
+      if (initial && initial.length > 0) this.feed(initial);
+      if (raw.readableEnded) this.onRawEnd();
+      if (raw.destroyed) this.onRawClose();
+    } catch (err) {
+      this.destroy(err);
+      throw err;
+    }
+  }
+
+  /** 精确读取 n 字节分帧后的明文；取剩的字节留在内部队列，之后 pipe 仍按序拿到。 */
+  readExactly(n) {
+    if (this.flowStarted || this.listenerCount('data') > 0 || this.listenerCount('readable') > 0) {
+      return Promise.reject(new Error('隧道已进入流式读取，不能再精确读取'));
+    }
+    if (n <= 0) return Promise.resolve(Buffer.alloc(0));
+    return new Promise((resolve, reject) => {
+      this.exactWaiters.push({ n, resolve, reject });
+      this.settleExact();
+    });
+  }
+
+  /** 读取目标请求头（服务器侧）：| atyp | addr | port(2) |。 */
+  async readTarget() {
+    const [addressType] = await this.readExactly(1);
+
+    let host;
+    if (addressType === ATYP_IPV4) {
+      host = Array.from(await this.readExactly(4)).join('.');
+    } else if (addressType === ATYP_IPV6) {
+      host = ipv6ToString(await this.readExactly(16));
+    } else if (addressType === ATYP_DOMAIN) {
+      const [nameLength] = await this.readExactly(1);
+      if (nameLength === 0) throw new Error('目标域名为空');
+      const nameBytes = await this.readExactly(nameLength);
+      host = nameBytes.toString('utf8');
+    } else {
+      throw new ConnectError(STATUS.ADDRESS_TYPE_NOT_SUPPORTED, `不支持的目标地址类型 0x${addressType.toString(16)}`);
+    }
+
+    const portBytes = await this.readExactly(2);
+    const port = portBytes.readUInt16BE(0);
+    if (port === 0) throw new ConnectError(STATUS.GENERAL_FAILURE, '目标端口为 0');
+    return { host, port };
+  }
+
+  takePlain(n) {
+    const parts = [];
+    let need = n;
+    while (need > 0) {
+      const chunk = this.plainChunks[0];
+      if (chunk.length <= need) {
+        this.plainChunks.shift();
+        this.plainLength -= chunk.length;
+        parts.push(chunk);
+        need -= chunk.length;
+      } else {
+        parts.push(chunk.subarray(0, need));
+        this.plainChunks[0] = chunk.subarray(need);
+        this.plainLength -= need;
+        need = 0;
+      }
+    }
+    return parts.length === 1 ? parts[0] : Buffer.concat(parts, n);
+  }
+
+  settleExact() {
+    while (this.exactWaiters.length > 0) {
+      const waiter = this.exactWaiters[0];
+      if (this.plainLength >= waiter.n) {
+        this.exactWaiters.shift();
+        waiter.resolve(this.takePlain(waiter.n));
+        continue;
+      }
+      if (this.failure || this.remoteEnded) {
+        this.exactWaiters.shift();
+        waiter.reject(this.failure ?? new Error('隧道在读取完成前关闭'));
+        continue;
+      }
+      return;
+    }
+  }
+
+  feed(chunk) {
+    if (this.receivedEnd && chunk.length > 0) throw new Error('应用 END 之后仍有数据');
+    this.pending = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk]);
+    let offset = 0;
+    while (this.pending.length - offset >= FRAME_HEADER_LENGTH) {
+      const type = this.pending[offset];
+      const length = this.pending.readUInt16BE(offset + 1);
+      if (length > MAX_PAYLOAD_LENGTH) throw new Error(`隧道帧长度非法: ${length}`);
+      if (type !== FRAME_DATA && type !== FRAME_END) throw new Error(`未知帧类型 0x${type.toString(16)}`);
+      if (type === FRAME_END && length !== 0) throw new Error('应用 END 的载荷必须为空');
+      if (this.pending.length - offset < FRAME_HEADER_LENGTH + length) break;
+      if (this.receivedEnd) throw new Error('应用 END 之后仍有数据');
+      const body = Buffer.from(this.pending.subarray(offset + FRAME_HEADER_LENGTH, offset + FRAME_HEADER_LENGTH + length));
+      offset += FRAME_HEADER_LENGTH + length;
+      if (type === FRAME_END) this.receivedEnd = true;
+      else if (body.length > 0) {
+        this.plainChunks.push(body);
+        this.plainLength += body.length;
+        this.settleExact();
+        this.pump();
+      }
+    }
+    if (offset > 0) this.pending = Buffer.from(this.pending.subarray(offset));
+    if (this.receivedEnd && this.pending.length > 0) throw new Error('应用 END 之后仍有数据');
+    if (!this.destroyed && this.plainLength > PLAIN_HIGH_WATER) this.pauseRaw();
+  }
+
+  encodeFrame(type, payload) {
+    const header = Buffer.alloc(FRAME_HEADER_LENGTH);
+    header[0] = type;
+    header.writeUInt16BE(payload.length, 1);
+    return Buffer.concat([header, payload]);
+  }
+
+  pauseRaw() {
+    if (this.rawPaused) return;
+    this.rawPaused = true;
+    this.raw.pause();
+  }
+
+  resumeRaw() {
+    if (!this.rawPaused) return;
+    this.rawPaused = false;
+    this.raw.resume();
+  }
+
+  pump() {
+    if (!this.flowStarted || this.readEnded) return;
+    while (this.plainChunks.length > 0) {
+      const chunk = this.plainChunks.shift();
+      this.plainLength -= chunk.length;
+      if (!this.push(chunk)) {
+        this.pauseRaw();
+        return;
+      }
+    }
+    // 明文已降到低水位就立刻恢复底层读取：不能只指望 _read()。
+    // _read() 可能在 plainLength 还高的时候就被调用过一次（当时跳过恢复），
+    // 之后又没有新数据来触发它，就会永久停在 paused 状态（写侧虽已写满却无法 drain）。
+    if (this.rawPaused && this.plainLength <= PLAIN_LOW_WATER) this.resumeRaw();
+    if (this.plainChunks.length === 0 && this.remoteEnded) {
+      this.readEnded = true;
+      this.push(null);
+    }
+  }
+
+  _read() {
+    if (this.exactWaiters.length > 0) {
+      this.destroy(new Error('精确读取未完成时不能同时读取流'));
+      return;
+    }
+    // 第一次被读取即视为进入流式阶段：之后的明文按序 push，不再允许精确读取。
+    this.flowStarted = true;
+    if (this.rawPaused && this.plainLength <= PLAIN_LOW_WATER && this.readableLength < this.readableHighWaterMark) {
+      this.resumeRaw();
+    }
+    this.pump();
+  }
+
+  _write(chunk, encoding, callback) {
+    const payload = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
+
+    // 底层写满时保留本次剩余数据；销毁必须同时取消 drain 并完成此写入。
+    let offset = 0;
+    let completed = false;
+    const finish = (err) => {
+      if (completed) return;
+      completed = true;
+      this.raw.off('drain', writeRemainingFrames);
+      if (this.cancelWrite === finish) this.cancelWrite = null;
+      callback(err);
+    };
+    const writeRemainingFrames = () => {
+      if (completed) return;
+      if (this.destroyed || this.raw.destroyed) {
+        finish(this.failure ?? new Error('隧道已关闭，无法继续写入'));
+        return;
+      }
+      try {
+        while (offset < payload.length) {
+          const end = Math.min(offset + MAX_PAYLOAD_LENGTH, payload.length);
+          const frame = this.encodeFrame(FRAME_DATA, payload.subarray(offset, end));
+          offset = end;
+          if (!this.raw.write(frame)) {
+            if (!completed) this.raw.once('drain', writeRemainingFrames);
+            return;
+          }
+        }
+      } catch (err) {
+        finish(err);
+        return;
+      }
+      finish();
+    };
+
+    this.cancelWrite = finish;
+    writeRemainingFrames();
+  }
+
+  _final(callback) {
+    if (this.raw.destroyed) {
+      callback(new Error('底层连接已关闭，无法发送应用 END'));
+      return;
+    }
+    try {
+      // TLS end 排空应用 END 后再关闭写侧；另一方向仍可继续接收。
+      this.raw.end(this.encodeFrame(FRAME_END, Buffer.alloc(0)), callback);
+    } catch (err) {
+      callback(err);
+    }
+  }
+
+  _destroy(err, callback) {
+    this.failure = err ?? new Error('隧道已关闭');
+    this.settleExact();
+    this.raw.off('data', this.onRawData);
+    this.raw.off('end', this.onRawEnd);
+    this.raw.off('close', this.onRawClose);
+    this.raw.off('error', this.onRawError);
+    // TLSWrap 不是可 resetAndDestroy 的 TCP handle；END 缺失会被对端识别。
+    if (!this.raw.destroyed) this.raw.destroy(err);
+    // 完成在途 _write 后，Writable 才能以错误释放排队写入和 end 等待者。
+    const cancelWrite = this.cancelWrite;
+    this.cancelWrite = null;
+    if (cancelWrite !== null) cancelWrite(this.failure);
+    callback(err);
+  }
+}
+
+module.exports = { FramedSocket, assertTlsChannel };

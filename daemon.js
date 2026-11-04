@@ -31,8 +31,8 @@ const HELP = [
   '',
   '示例:',
   '  node daemon.js                                     # 前台守护服务器，用默认参数',
-  '  node daemon.js -- --port 57723 --password xxxxx    # “--”之后原样传给隧道程序',
-  '  node daemon.js --entry client.js -- --server 1.2.3.4:57723 --password xxxxx',
+  '  node daemon.js -- --port 57723 --token-file /path/to/token --cert-file /path/to/cert --key-file /path/to/key',
+  '  node daemon.js --entry client.js -- --server proxy.example.com:57723 --token-file /path/to/token',
   '  node daemon.js --detach                            # 后台守护',
   '  kill $(cat /tmp/simple-tunnel-daemon.pid)          # 停止（子进程一并停止且不再拉起）',
   '',
@@ -202,8 +202,8 @@ function supervise(config) {
     child = spawn(process.execPath, [config.entry, ...config.proxyArgs], {
       stdio: ['ignore', 'inherit', 'inherit'],
     });
-    const argsText = config.proxyArgs.length > 0 ? `，参数: ${config.proxyArgs.join(' ')}` : '';
-    log(`拉起 ${path.basename(config.entry)} pid=${child.pid}${argsText}`);
+    // 子进程选项可能包含误传的凭据；监听配置由角色本身日志给出，不回显 argv。
+    log(`拉起 ${path.basename(config.entry)} pid=${child.pid}`);
 
     child.on('error', (err) => {
       // spawn 本身失败（入口文件不存在、无执行权限等）

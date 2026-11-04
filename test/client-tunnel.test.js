@@ -3,16 +3,17 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
+const tls = require('node:tls');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { openTunnel } = require('../client-tunnel.js');
-const { dial } = require('../util.js');
-const { STATUS, derivePsk, serverHandshake } = require('../tunnel.js');
+const { dial, SocketReader } = require('../util.js');
+const { STATUS, AUTH_VERSION, serverHandshake } = require('../tunnel.js');
+const { TOKEN, serverOptions, clientConfig, childEnv, clientArgs } = require('./fixtures/tls.js');
 
-const PASSWORD = 'client-deadline-test-password';
-const PSK = derivePsk(PASSWORD);
 const TARGET = { host: 'target.example', port: 443 };
+const ROOT = path.join(__dirname, '..');
 
 function deferred() {
   let resolve;
@@ -20,14 +21,21 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function listen(t, handler) {
+async function listen(t, handler, secure = false) {
   const sockets = new Set();
-  const server = net.createServer((socket) => {
+  const track = (socket) => {
+    if (sockets.has(socket)) return;
     sockets.add(socket);
     socket.on('error', () => {});
     socket.once('close', () => sockets.delete(socket));
+  };
+  const accept = (socket) => {
+    track(socket);
     handler(socket);
-  });
+  };
+  const server = secure ? tls.createServer(serverOptions(), accept) : net.createServer(accept);
+  server.on('connection', track);
+  server.on('tlsClientError', () => {});
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);
@@ -50,29 +58,40 @@ async function localClient(t) {
 }
 
 function config(port, connectTimeoutMs = 100) {
-  return { server: { host: '127.0.0.1', port }, psk: PSK, connectTimeoutMs };
+  return clientConfig(port, connectTimeoutMs);
 }
 
-async function silentServer(t, handshake) {
+async function silentServer(t, stage) {
   const ready = deferred();
   const closed = deferred();
   const port = await listen(t, (raw) => {
     raw.once('close', () => closed.resolve());
-    if (!handshake) {
+    if (stage === 'TLS') {
       raw.resume();
       ready.resolve();
       return;
     }
-    serverHandshake(raw, PSK).then(async (tunnel) => {
+    if (stage === 'AUTH') {
+      const reader = new SocketReader(raw);
+      raw.once('end', () => raw.destroy());
+      reader.read(33).then((auth) => {
+        assert.equal(auth[0], AUTH_VERSION);
+        assert.deepEqual(auth.subarray(1), TOKEN);
+        reader.release();
+        ready.resolve();
+      }).catch(() => raw.destroy());
+      return;
+    }
+    serverHandshake(raw, TOKEN).then(async (tunnel) => {
       await tunnel.readTarget();
       ready.resolve();
     }).catch(() => raw.destroy());
-  });
+  }, stage !== 'TLS');
   return { port, ready: ready.promise, closed: closed.promise };
 }
 
-test('建链期限覆盖静默服务器的握手等待', { timeout: 5000 }, async (t) => {
-  const remote = await silentServer(t, false);
+test('建链期限覆盖静默服务器的 TLS 握手等待', { timeout: 5000 }, async (t) => {
+  const remote = await silentServer(t, 'TLS');
   const { client } = await localClient(t);
   const pending = openTunnel(config(remote.port), TARGET, 'test', 'HTTP', client);
   await remote.ready;
@@ -80,8 +99,17 @@ test('建链期限覆盖静默服务器的握手等待', { timeout: 5000 }, asyn
   await remote.closed;
 });
 
-test('建链期限覆盖握手后的目标状态等待', { timeout: 5000 }, async (t) => {
-  const remote = await silentServer(t, true);
+test('建链期限覆盖 TLS 后的 AUTH 应答等待', { timeout: 5000 }, async (t) => {
+  const remote = await silentServer(t, 'AUTH');
+  const { client } = await localClient(t);
+  const pending = openTunnel(config(remote.port), TARGET, 'test', 'HTTP', client);
+  await remote.ready;
+  assert.deepEqual(await pending, { error: STATUS.TTL_EXPIRED });
+  await remote.closed;
+});
+
+test('建链期限覆盖 AUTH 后的目标状态等待', { timeout: 5000 }, async (t) => {
+  const remote = await silentServer(t, 'STATUS');
   const { client } = await localClient(t);
   const pending = openTunnel(config(remote.port), TARGET, 'test', 'SOCKS5', client);
   await remote.ready;
@@ -89,9 +117,9 @@ test('建链期限覆盖握手后的目标状态等待', { timeout: 5000 }, asyn
   await remote.closed;
 });
 
-for (const handshake of [false, true]) {
-  test(`本地关闭立即取消${handshake ? '目标状态' : '隧道握手'}等待`, { timeout: 3000 }, async (t) => {
-    const remote = await silentServer(t, handshake);
+for (const stage of ['TLS', 'AUTH', 'STATUS']) {
+  test(`本地关闭立即取消 ${stage} 等待`, { timeout: 3000 }, async (t) => {
+    const remote = await silentServer(t, stage);
     const { client, application } = await localClient(t);
     const pending = openTunnel(config(remote.port, 10000), TARGET, 'test', 'HTTP', client);
     await remote.ready;
@@ -112,13 +140,13 @@ test('本地连接预先关闭时不连接服务器', { timeout: 3000 }, async (
 
 test('成功建链后清除期限并允许空闲', { timeout: 5000 }, async (t) => {
   const port = await listen(t, (raw) => {
-    serverHandshake(raw, PSK).then(async (tunnel) => {
+    serverHandshake(raw, TOKEN).then(async (tunnel) => {
       assert.deepEqual(await tunnel.readTarget(), TARGET);
       tunnel.on('data', (chunk) => tunnel.write(chunk));
       tunnel.on('end', () => tunnel.end());
       tunnel.write(Buffer.from([STATUS.OK]));
     }).catch(() => raw.destroy());
-  });
+  }, true);
   const { client } = await localClient(t);
   const listeners = client.listenerCount('close');
   const { tunnel } = await openTunnel(config(port), TARGET, 'test', 'SOCKS5', client);
@@ -158,23 +186,26 @@ async function invalidStatusBatchServer(t, invalidRecord) {
   const closed = deferred();
   const port = await listen(t, (raw) => {
     raw.once('close', () => closed.resolve());
-    serverHandshake(raw, PSK).then(async (tunnel) => {
+    serverHandshake(raw, TOKEN).then(async (tunnel) => {
       await tunnel.readTarget();
-      const status = tunnel.encryptFrame(0x00, Buffer.from([STATUS.OK]));
+      const status = frame(0x00, Buffer.from([STATUS.OK]));
       // 一次写入成功状态与后续坏记录，覆盖精确读取已完成、但流已同步失败的交接。
-      raw.write(Buffer.concat([status, invalidRecord(tunnel)]));
+      raw.write(Buffer.concat([status, invalidRecord()]));
     }).catch(() => raw.destroy());
-  });
+  }, true);
   return { port, closed: closed.promise };
 }
 
+function frame(type, payload = Buffer.alloc(0)) {
+  const head = Buffer.alloc(3);
+  head[0] = type;
+  head.writeUInt16BE(payload.length, 1);
+  return Buffer.concat([head, payload]);
+}
+
 const invalidBatches = [
-  ['认证失败的数据记录', () => {
-    const frame = Buffer.alloc(19);
-    frame.writeUInt16BE(16, 1);
-    return frame;
-  }],
-  ['有载荷的认证结束记录', (tunnel) => tunnel.encryptFrame(0x01, Buffer.from('not-empty'))],
+  ['未知 APP 帧', () => frame(0x7f)],
+  ['有载荷的应用 END', () => frame(0x01, Buffer.from('not-empty'))],
 ];
 
 for (const [name, invalidRecord] of invalidBatches) {
@@ -188,15 +219,15 @@ for (const [name, invalidRecord] of invalidBatches) {
   });
 }
 
-test('完整状态与正文后合法认证半关闭仍可交给应用读取', { timeout: 3000 }, async (t) => {
+test('完整状态与正文后合法应用 END 半关闭仍可交给应用读取', { timeout: 3000 }, async (t) => {
   const payload = Buffer.from('complete response before handoff');
   const port = await listen(t, (raw) => {
-    serverHandshake(raw, PSK).then(async (tunnel) => {
+    serverHandshake(raw, TOKEN).then(async (tunnel) => {
       await tunnel.readTarget();
       tunnel.resume();
       tunnel.end(Buffer.concat([Buffer.from([STATUS.OK]), payload]));
     }).catch(() => raw.destroy());
-  });
+  }, true);
   const { client } = await localClient(t);
   const { tunnel } = await openTunnel(config(port, 1000), TARGET, 'test', 'SOCKS5', client);
   assert.ok(tunnel);
@@ -213,11 +244,9 @@ async function clientProcess(t, serverPort) {
   await new Promise((resolve) => probe.listen(0, '127.0.0.1', resolve));
   const proxyPort = probe.address().port;
   await new Promise((resolve) => probe.close(resolve));
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TUNNEL_')));
-  const child = spawn(process.execPath, [
-    path.join(__dirname, '..', 'client.js'), '--server', `127.0.0.1:${serverPort}`,
-    '--port', String(proxyPort), '--password', PASSWORD,
-  ], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, clientArgs(serverPort, proxyPort), {
+    cwd: ROOT, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'],
+  });
   t.after(async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
     const exited = once(child, 'exit');

@@ -6,11 +6,10 @@ const net = require('node:net');
 const path = require('node:path');
 const { once } = require('node:events');
 const { spawn } = require('node:child_process');
-const { derivePsk, clientHandshake, encodeTarget, STATUS } = require('../tunnel.js');
+const { clientHandshake, encodeTarget, STATUS } = require('../tunnel.js');
+const { TOKEN, childEnv, serverArgs, connectTls } = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');
-const PASSWORD = 'server-cancel-test-password';
-const PSK = derivePsk(PASSWORD);
 
 async function targetServer(t, handler = () => {}) {
   const sockets = new Set();
@@ -34,12 +33,10 @@ async function targetServer(t, handler = () => {}) {
 }
 
 async function startServer(t, mode) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TUNNEL_')));
   const child = spawn(process.execPath, [
     '--require', path.join(__dirname, 'fixtures/server-dial-gate.js'),
-    path.join(ROOT, 'server.js'), '--host', '127.0.0.1', '--port', '0',
-    '--password', PASSWORD, '--dns-ttl', '0', '--connect-timeout', '10000',
-  ], { cwd: ROOT, env: { ...env, TUNNEL_TEST_DIAL_GATE: mode }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    ...serverArgs(0, ['--dns-ttl', '0', '--connect-timeout', '10000']),
+  ], { cwd: ROOT, env: childEnv({ TUNNEL_TEST_DIAL_GATE: mode }), stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let log = '';
   let failure;
   const queued = [];
@@ -77,11 +74,9 @@ async function startServer(t, mode) {
 }
 
 async function connectTunnel(t, port, targetPort) {
-  const raw = net.connect({ host: '127.0.0.1', port, allowHalfOpen: true });
-  raw.on('error', () => {});
+  const raw = await connectTls(port);
   t.after(() => raw.destroy());
-  await once(raw, 'connect');
-  const tunnel = await clientHandshake(raw, PSK);
+  const tunnel = await clientHandshake(raw, TOKEN);
   t.after(() => tunnel.destroy());
   tunnel.write(encodeTarget('cancel-target.test', targetPort));
   return tunnel;

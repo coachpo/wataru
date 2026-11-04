@@ -9,8 +9,8 @@
  * 请求独立建立加密隧道，由服务器连目标。目标域名交给服务器解析（本机不解析，避免 DNS 泄漏），
  * 本机只解析服务器地址本身。
  *
- * 每条连接都做一次临时 X25519 密钥交换：同一条隧道内的记录用同一条密钥，
- * 不同连接之间不复用密钥，因此单条连接的泄露不影响其它连接。
+ * 传输由 TLS 1.3 验证服务器身份并加密；独立客户端凭据在 TLS 内认证。
+ * 应用 DATA/END 分帧保留半关闭与截断判断，不自动回退旧密码协议。
  */
 
 const {
@@ -32,9 +32,8 @@ const {
 } = require('./util.js');
 const {
   STATUS,
-  derivePsk,
-  pskFingerprint,
 } = require('./tunnel.js');
+const { assertSupportedRuntime, loadToken, loadClientTrust } = require('./config.js');
 const { openTunnel, tunnelFailure } = require('./client-tunnel.js');
 const { createHttpProxy } = require('./http-proxy.js');
 
@@ -57,8 +56,9 @@ const DEFAULT_SERVER_PORT = 57723;
 const FLAGS = {
   '-s': 'server',
   '--server': 'server',
-  '--password': 'password',
-  '--password-file': 'passwordFile',
+  '--token-file': 'tokenFile',
+  '--ca-file': 'caFile',
+  '--server-name': 'servername',
   '-p': 'port',
   '--port': 'port',
   '-h': 'host',
@@ -69,22 +69,24 @@ const FLAGS = {
 };
 
 const HELP = [
-  '用法: node client.js --server <主机[:端口]> --password <口令> [选项]',
+  '用法: node client.js --server <主机[:端口]> --token-file <凭据文件> [选项]',
   '',
   '在本机跑一个 SOCKS5 代理，把流量加密后送到远端 server.js；目标由服务器连接与解析。',
   '同一端口也接受 HTTP 代理请求（CONNECT 与绝对地址），两类客户端无需分别配置。',
   '',
   '  -s, --server <主机[:端口]>  远端服务器（端口默认 57723）',
-  '      --password <口令>       与服务器一致的预共享口令（必填）',
-  '      --password-file <路径>  从文件读取口令（末尾换行不计入）',
+  '      --token-file <路径>    32 字节随机凭据的 base64url 文件（43 字符）',
+  '      --ca-file <路径>       私有 CA 文件；省略时使用 Node.js 默认 CA 信任',
+  '      --server-name <DNS名>  预期 TLS 服务器身份；默认使用服务器主机名',
   '  -p, --port <端口>           本地代理监听端口（默认 57724）',
   '  -h, --host <地址>           本地 SOCKS5 监听地址（默认 127.0.0.1）',
   '      --connect-timeout <毫秒> 拨号、隧道握手与目标应答的共同期限（默认 15000）',
   '      --max-connections <数量> 并发连接上限（默认 1024，0 表示不限制）',
   '      --help                  显示本帮助',
   '',
-  '也可用环境变量 TUNNEL_SERVER / TUNNEL_PASSWORD / TUNNEL_PORT / TUNNEL_HOST /',
-  'TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS 配置。',
+  '也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CA_FILE / TUNNEL_TLS_SERVER_NAME，',
+  '以及 TUNNEL_SERVER / TUNNEL_PORT / TUNNEL_HOST / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS。',
+  '只支持 TLS 1.3 与 simple-tunnel/4；不接受旧 password 选项或自动降级。',
   '',
 ].join('\n');
 
@@ -103,6 +105,7 @@ function loadConfig(argv) {
     process.stdout.write(HELP);
     process.exit(0);
   }
+  assertSupportedRuntime();
 
   const serverText = args.server ?? process.env.TUNNEL_SERVER;
   if (serverText === undefined || serverText === '') {
@@ -112,7 +115,7 @@ function loadConfig(argv) {
   if (server === null) throw new Error(`服务器地址不合法: ${serverText}`);
 
   const common = loadCommonConfig(args, { defaultHost: DEFAULT_HOST, defaultPort: DEFAULT_PORT, portName: '本地代理端口' });
-  return { ...common, server };
+  return { ...common, server, token: loadToken(args), ...loadClientTrust(args, server) };
 }
 
 // ---------------------------------------------------------------------------
@@ -258,8 +261,6 @@ function main() {
 
   installProcessGuards();
 
-  config.psk = derivePsk(config.password);
-  const fingerprint = pskFingerprint(config.psk);
   const acceptHttp = createHttpProxy(config);
 
   startService({
@@ -273,7 +274,7 @@ function main() {
           config.maxConnections || '不限'
         }）`,
       );
-      log(`口令指纹 ${fingerprint}（应与服务器一致）`);
+      log('传输: TLS 1.3 / simple-tunnel/4；验证服务器证书，使用独立客户端凭据');
       if (!isLoopbackHost(config.host)) {
         log('注意: 本地 SOCKS5 正在监听非回环地址，且未启用认证，请确认可信网络。');
       }
