@@ -111,16 +111,28 @@ function endSoon(socket, payload) {
 }
 
 /**
- * 双向转发，任意一侧结束时销毁另一侧。
+ * 双向转发，完整关闭时销毁另一侧，错误则传播失败而非伪装成正常 EOF。
  * 两个对象都开 allowHalfOpen：对端 FIN 只关它那一半，所以半关闭可以穿过隧道继续传数据。
  */
 function relay(a, b) {
+  const failPeer = (source, peer, err) => {
+    source.unpipe(peer);
+    peer.unpipe(source);
+    if (peer.destroyed) return;
+    if (peer instanceof net.Socket && typeof peer.resetAndDestroy === 'function') {
+      // 普通 destroy(err) 仍可能在 TCP 线上发送 FIN；用 RST 告知应用数据不完整。
+      try { peer.resetAndDestroy(); }
+      catch { peer.destroy(err); }
+    } else {
+      peer.destroy(err);
+    }
+  };
+  a.on('error', (err) => failPeer(a, b, err));
+  b.on('error', (err) => failPeer(b, a, err));
+  a.on('close', () => { if (!b.destroyed) b.destroy(); });
+  b.on('close', () => { if (!a.destroyed) a.destroy(); });
   a.pipe(b);
   b.pipe(a);
-  a.on('error', () => {});
-  b.on('error', () => {});
-  a.on('close', () => b.destroy());
-  b.on('close', () => a.destroy());
 }
 
 /**
@@ -293,8 +305,14 @@ function formatTarget({ host, port }) {
  * 连接一个 TCP 目标，超时后销毁并抛出带 code='ETIMEDOUT' 的错误。
  * 失败的 errno 由调用方用 tunnel.js 的 mapConnectError 转成状态码。
  */
-function dial({ host, port, timeoutMs, lookup }) {
+function dial({ host, port, timeoutMs, lookup, signal }) {
   return new Promise((resolve, reject) => {
+    const abortError = () => signal.reason ?? Object.assign(new Error('连接已取消'), { code: 'ABORT_ERR' });
+    if (signal?.aborted) {
+      reject(abortError());
+      return;
+    }
+
     let socket;
     try {
       socket = net.connect({
@@ -315,30 +333,35 @@ function dial({ host, port, timeoutMs, lookup }) {
     // 下面 once('error', onError) 只负责连接阶段的失败上报。
     socket.on('error', () => {});
 
-    const onConnect = () => {
+    const cleanup = () => {
       clearTimeout(timer);
+      socket.off('connect', onConnect);
       socket.off('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onConnect = () => {
+      cleanup();
       socket.setNoDelay(true);
       resolve(socket);
     };
     const onError = (err) => {
-      clearTimeout(timer);
-      socket.off('connect', onConnect);
+      cleanup();
       socket.destroy();
       reject(err);
     };
+    const onAbort = () => onError(abortError());
 
     const timer = setTimeout(() => {
-      socket.off('connect', onConnect);
-      socket.off('error', onError);
-      socket.destroy();
       const err = new Error(`${host}:${port} 连接超时（${timeoutMs}ms）`);
       err.code = 'ETIMEDOUT';
-      reject(err);
+      onError(err);
     }, timeoutMs);
 
     socket.once('connect', onConnect);
     socket.once('error', onError);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    // 自定义 lookup 可能在 net.connect 返回前同步取消。
+    if (signal?.aborted) onAbort();
   });
 }
 

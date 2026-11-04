@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const net = require('node:net');
 const http = require('node:http');
 const crypto = require('node:crypto');
+const { once } = require('node:events');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -483,4 +484,69 @@ test('端到端：隧道握手后对端 RST 不会杀掉进程（客户端与服
   assert.equal(echoed.toString(), 'ping');
   liveTunnel.destroy();
   live.destroy();
+});
+
+async function startSilentTunnel(t, handshake) {
+  const sockets = new Set();
+  let ready;
+  let closed;
+  const targetReady = new Promise((resolve) => { ready = resolve; });
+  const remoteClosed = new Promise((resolve) => { closed = resolve; });
+  const psk = derivePsk(PASSWORD);
+  const fake = net.createServer((raw) => {
+    sockets.add(raw);
+    raw.on('error', () => {});
+    raw.once('close', () => { sockets.delete(raw); closed(); });
+    if (!handshake) {
+      raw.once('data', ready);
+      return;
+    }
+    serverHandshake(raw, psk).then(async (tunnel) => {
+      await tunnel.readTarget();
+      ready();
+    }).catch(() => raw.destroy());
+  });
+  await new Promise((resolve) => fake.listen(0, '127.0.0.1', resolve));
+  const proxyPort = await freePort();
+  const child = startProcess([
+    'client.js', '--server', `127.0.0.1:${fake.address().port}`,
+    '--port', String(proxyPort), '--connect-timeout', '500', '--password', PASSWORD,
+  ]);
+  t.after(async () => {
+    for (const raw of sockets) raw.destroy();
+    await new Promise((resolve) => fake.close(resolve));
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
+      child.kill('SIGTERM');
+      await exited;
+    }
+  });
+  await waitListening(proxyPort, child);
+  return { proxyPort, targetReady, remoteClosed };
+}
+
+test('端到端：HTTP 握手 / 目标状态超时返回 504 并关闭远端连接', { timeout: 10_000 }, async (t) => {
+  for (const handshake of [false, true]) {
+    const remote = await startSilentTunnel(t, handshake);
+    const pending = handshake
+      ? httpProxyGet({ proxyPort: remote.proxyPort, target: 'http://target.invalid/' })
+      : httpProxyConnect({ proxyPort: remote.proxyPort, authority: 'target.invalid:443' });
+    await remote.targetReady;
+    const response = await pending;
+    assert.equal(response.status, 504);
+    response.socket?.destroy();
+    await remote.remoteClosed;
+  }
+});
+
+test('端到端：SOCKS5 握手 / 目标状态超时返回 0x06 并关闭远端连接', { timeout: 10_000 }, async (t) => {
+  for (const handshake of [false, true]) {
+    const remote = await startSilentTunnel(t, handshake);
+    const pending = socksConnect({ socksPort: remote.proxyPort, targetHost: 'target.invalid', targetPort: 443 });
+    await remote.targetReady;
+    const { socket, rep } = await pending;
+    assert.equal(rep, 0x06);
+    socket.destroy();
+    await remote.remoteClosed;
+  }
 });

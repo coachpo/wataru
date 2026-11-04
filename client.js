@@ -5,8 +5,8 @@
  * 隧道客户端（解密端）。
  *
  * 本机应用把 127.0.0.1:<本地端口> 当作 SOCKS5 代理使用；同一个端口也接 HTTP 代理
- * （CONNECT 与绝对地址请求），按首字节分流。每条代理连接对应一条到 server.js 的加密
- * 隧道连接，由服务器连目标。目标域名交给服务器解析（本机不解析，避免 DNS 泄漏），
+ * （CONNECT 与绝对地址请求），按首字节分流。每条 SOCKS5 / CONNECT 连接或普通 HTTP
+ * 请求独立建立加密隧道，由服务器连目标。目标域名交给服务器解析（本机不解析，避免 DNS 泄漏），
  * 本机只解析服务器地址本身。
  *
  * 每条连接都做一次临时 X25519 密钥交换：同一条隧道内的记录用同一条密钥，
@@ -24,7 +24,6 @@ const {
   SocketReader,
   ipv6ToString,
   formatTarget,
-  dial,
   parseAuthority,
   parseArgv,
   loadCommonConfig,
@@ -33,13 +32,11 @@ const {
 } = require('./util.js');
 const {
   STATUS,
-  STATUS_LABEL,
   derivePsk,
   pskFingerprint,
-  encodeTarget,
-  clientHandshake,
-  mapConnectError,
 } = require('./tunnel.js');
+const { openTunnel } = require('./client-tunnel.js');
+const { createHttpProxy } = require('./http-proxy.js');
 
 // SOCKS5（RFC 1928）
 const SOCKS_VERSION = 0x05;
@@ -51,11 +48,6 @@ const ATYP_DOMAIN = 0x03;
 const ATYP_IPV6 = 0x04;
 // 应答码取值与隧道状态码一致；本地应答直接用 STATUS，不另立一套常量。
 const REP = STATUS;
-
-// HTTP 代理（与 SOCKS5 共用同一端口，按首字节分流）
-const HTTP_HEAD_MAX_BYTES = 16 * 1024;
-const HTTP_PORT = 80;
-const HTTP_CONNECT_PORT = 443;
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 57724;
@@ -87,7 +79,7 @@ const HELP = [
   '      --password-file <路径>  从文件读取口令（末尾换行不计入）',
   '  -p, --port <端口>           本地代理监听端口（默认 57724）',
   '  -h, --host <地址>           本地 SOCKS5 监听地址（默认 127.0.0.1）',
-  '      --connect-timeout <毫秒> 连接服务器 / 等待隧道应答的超时（默认 15000）',
+  '      --connect-timeout <毫秒> 拨号、隧道握手与目标应答的共同期限（默认 15000）',
   '      --max-connections <数量> 并发连接上限（默认 1024，0 表示不限制）',
   '      --help                  显示本帮助',
   '',
@@ -177,50 +169,10 @@ async function negotiate(client, reader) {
   return { command, host, port };
 }
 
-/**
- * 建立加密隧道并把目标交给服务器，成功后返回 { tunnel }；失败返回 { error: <状态码> }，
- * 由调用方按各自协议回复（SOCKS5 应答 / HTTP 状态行）。tag 只用于日志里区分协议。
- */
-async function openTunnel(config, target, peer, tag) {
-  const targetText = formatTarget(target);
-
-  let raw;
-  try {
-    raw = await dial({
-      host: config.server.host,
-      port: config.server.port,
-      timeoutMs: config.connectTimeoutMs,
-    });
-  } catch (err) {
-    const connectError = mapConnectError(err, `${config.server.host}:${config.server.port}`);
-    log(`失败 [${tag}] ${peer}: 无法连接服务器 ${connectError.message}`);
-    return { error: connectError.status };
-  }
-
-  let tunnel = null;
-  try {
-    tunnel = await clientHandshake(raw, config.psk);
-    writeTo(tunnel, encodeTarget(target.host, target.port));
-    const [status] = await tunnel.readExactly(1);
-    if (status !== REP.OK) {
-      log(`失败 [${tag}] ${peer} → ${targetText}: 服务器返回 ${STATUS_LABEL[status] ?? `0x${status.toString(16)}`}`);
-      tunnel.destroy();
-      return { error: status };
-    }
-  } catch (err) {
-    log(`失败 [${tag}] ${peer} → ${targetText}: ${err.message}`);
-    if (tunnel !== null) tunnel.destroy();
-    else raw.destroy();
-    return { error: REP.GENERAL_FAILURE };
-  }
-
-  return { tunnel };
-}
-
 /** 建立加密隧道并把请求目标交给服务器，成功后把本地 socket 与隧道接通。 */
 async function connectThroughTunnel(client, reader, request, config, peer) {
   const target = formatTarget(request);
-  const { tunnel, error } = await openTunnel(config, request, peer, 'SOCKS5');
+  const { tunnel, error } = await openTunnel(config, request, peer, 'SOCKS5', client);
   if (tunnel === undefined) {
     endSoon(client, encodeReply(error));
     return;
@@ -234,7 +186,7 @@ async function connectThroughTunnel(client, reader, request, config, peer) {
   relay(tunnel, client);
 }
 
-async function serve(client, config) {
+async function serve(client, config, acceptHttp) {
   const peer = `${client.remoteAddress}:${client.remotePort}`;
   client.setNoDelay(true);
   // 握手阶段限时空闲，避免只建立连接不发数据的客户端长期占用描述符。
@@ -256,7 +208,7 @@ async function serve(client, config) {
   }
   if (first[0] !== SOCKS_VERSION) {
     reader.unshift(first);
-    await serveHttp(client, reader, config, peer);
+    acceptHttp(client, reader);
     return;
   }
   reader.unshift(first);
@@ -286,102 +238,6 @@ async function serve(client, config) {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP 代理（与 SOCKS5 共用同一端口，按首字节分流）
-// ---------------------------------------------------------------------------
-//
-// 为什么需要：Node 生态里有不少 HTTP 客户端不区分代理协议，拿到
-// HTTPS_PROXY=socks5h://… 也会照发 "CONNECT host:443 HTTP/1.1"（https-proxy-agent、
-// 各种 SDK 自带的代理实现）。让同一个端口同时接住 SOCKS5 和 HTTP，
-// 这些客户端不必额外配置，也不需要多开一个监听端口。
-
-/** 读取 HTTP 请求头（读到空行为止）；返回请求行解析结果与原始头部字节。 */
-async function readHttpHead(reader) {
-  const head = await reader.waitFor(() => {
-    const buffered = reader.buffered();
-    const crlfEnd = buffered.indexOf('\r\n\r\n');
-    if (crlfEnd !== -1) return reader.take(crlfEnd + 4);
-    const lfEnd = buffered.indexOf('\n\n');
-    if (lfEnd !== -1) return reader.take(lfEnd + 2);
-    if (buffered.length > HTTP_HEAD_MAX_BYTES) {
-      throw new Error(`HTTP 请求头超过 ${HTTP_HEAD_MAX_BYTES} 字节`);
-    }
-    return null;
-  });
-
-  const lineEnd = head.indexOf('\n');
-  const requestLine = (lineEnd === -1 ? head : head.subarray(0, lineEnd)).toString('latin1').trim();
-  const match = /^([A-Za-z]+)[ \t]+(\S+)[ \t]+HTTP\/\d(?:\.\d)?$/.exec(requestLine);
-  if (match === null) throw new Error(`请求行不合法: ${requestLine.slice(0, 80)}`);
-  return { method: match[1].toUpperCase(), target: match[2], head };
-}
-
-/** 把 CONNECT 的 authority 或普通请求的绝对地址解析成隧道目标。 */
-function parseHttpTarget(request) {
-  if (request.method === 'CONNECT') {
-    const authority = parseAuthority(request.target, HTTP_CONNECT_PORT);
-    if (authority === null) throw new Error(`CONNECT 目标不合法: ${request.target.slice(0, 80)}`);
-    return authority;
-  }
-
-  let url;
-  try {
-    url = new URL(request.target);
-  } catch {
-    // 相对地址说明这不是代理请求（例如直接访问本端口），没有可转发的目标。
-    throw new Error(`仅代理请求支持，目标不是绝对地址: ${request.target.slice(0, 80)}`);
-  }
-  if (url.protocol !== 'http:') throw new Error(`不支持的协议 ${url.protocol}`);
-  const port = url.port === '' ? HTTP_PORT : Number(url.port);
-  return { host: url.hostname, port, text: formatTarget({ host: url.hostname, port }) };
-}
-
-/** 隧道侧失败时回一个 HTTP 错误响应；连接不上目标按 502，超时按 504。 */
-function encodeHttpError(status) {
-  const reason = status === STATUS.TTL_EXPIRED ? '504 Gateway Timeout' : '502 Bad Gateway';
-  return Buffer.from(`HTTP/1.1 ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-}
-
-/** HTTP 代理会话：CONNECT 建隧道后透传，绝对地址请求整条转发。 */
-async function serveHttp(client, reader, config, peer) {
-  let request;
-  try {
-    request = await readHttpHead(reader);
-  } catch (err) {
-    log(`拒绝 [HTTP] ${peer}: ${err.message}`);
-    endSoon(client, Buffer.from('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'));
-    return;
-  }
-
-  let target;
-  try {
-    target = parseHttpTarget(request);
-  } catch (err) {
-    log(`拒绝 [HTTP] ${peer}: ${err.message}`);
-    endSoon(client, Buffer.from('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'));
-    return;
-  }
-
-  const targetText = formatTarget(target);
-  const { tunnel, error } = await openTunnel(config, target, peer, 'HTTP');
-  if (tunnel === undefined) {
-    endSoon(client, encodeHttpError(error));
-    return;
-  }
-
-  if (request.method === 'CONNECT') {
-    writeTo(client, Buffer.from('HTTP/1.1 200 Connection Established\r\n\r\n'));
-  } else {
-    // 请求头已经读出来了，原样送进隧道：绝对地址形式源服务器必须接受（RFC 9112 §3.2.2），
-    // 所以不必重写请求行，正文与后续请求都由 pipe 继续转发。
-    writeTo(tunnel, request.head);
-  }
-  for (const chunk of reader.release()) writeTo(tunnel, chunk);
-  client.setTimeout(0); // 隧道可以长期空闲
-  log(`隧道 [HTTP] ${peer} → ${targetText}`);
-  relay(tunnel, client);
-}
-
-// ---------------------------------------------------------------------------
 // 启动
 // ---------------------------------------------------------------------------
 
@@ -398,12 +254,13 @@ function main() {
 
   config.psk = derivePsk(config.password);
   const fingerprint = pskFingerprint(config.psk);
+  const acceptHttp = createHttpProxy(config);
 
   startService({
     host: config.host,
     port: config.port,
     maxConnections: config.maxConnections,
-    serve: (client) => serve(client, config),
+    serve: (client) => serve(client, config, acceptHttp),
     onListening: () => {
       log(
         `本地代理（SOCKS5/HTTP）已监听 ${config.host}:${config.port} → 加密隧道 ${config.server.text}（连接上限 ${

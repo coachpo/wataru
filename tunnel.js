@@ -5,7 +5,7 @@
  *
  * server.js 与 client.js 共用本模块，协议只有这一份实现。
  *
- * 线上只有两样东西是明文：版本号、32 字节临时公钥；之后全是 AEAD 密文。
+ * 握手的版本、公钥和服务器确认 MAC，以及记录头可见；应用字节和结束消息经 AEAD 认证。
  *
  * 密钥派生（两端一致）：
  *   psk  = scrypt(口令, 固定盐)                                   启动时算一次
@@ -18,8 +18,8 @@
  * 提供服务器认证；客户端认证由第一条记录完成——目标请求头用 k_c2s 加密，服务器能解开
  * 就说明客户端掌握口令。因此口令同时提供双向认证与访问控制，不需要额外分发证书。
  *
- * 记录层：| type(1) | len(2,=明文长度+16) | 密文 | tag(16) |，AAD 为前三字节，与
- * TLS 记录层同构；nonce = 4 字节方向前缀 ‖ 8 字节单调计数器，计数器不重用即不会
+ * 记录层：| type(1) | len(2,=明文长度+16) | 密文 | tag(16) |，AAD 为前三字节；
+ * nonce = 4 字节方向前缀 ‖ 8 字节单调计数器，计数器不重用即不会
  * 出现 (key, nonce) 重复。
  */
 
@@ -28,9 +28,8 @@ const { Duplex } = require('node:stream');
 const net = require('node:net');
 const { SocketReader, ipv6ToString } = require('./util.js');
 
-// 协议版本：2.x 早期为 0x01。改为 0x02 是因为握手去掉了客户端确认值、
-// 记录层去掉了 FIN 帧——线上格式不兼容，版本号必须能一眼区分出来。
-const VERSION = 0x02;
+// 结束必须由认证记录证明；不接受仅凭 TCP FIN 结束的旧版本。
+const VERSION = 0x03;
 const PUBLIC_KEY_LENGTH = 32;
 const CONFIRM_LENGTH = 32;
 const CIPHER = 'chacha20-poly1305';
@@ -67,9 +66,9 @@ const STATUS_LABEL = {
   [STATUS.ADDRESS_TYPE_NOT_SUPPORTED]: '地址类型不支持',
 };
 
-// 帧类型：只有数据帧。半关闭由每条隧道独占的那条 TCP 连接的 FIN 传递——1:1 连接模型下
-// 隧道内再定义一个 FIN 帧与 TCP 半关闭重复，协议里不需要第二套结束语义。
+// 每个方向在 TCP FIN 之前发送空载荷 FIN 记录，防止截断被误认为正常结束。
 const FRAME_DATA = 0x00;
+const FRAME_FIN = 0x01;
 const FRAME_HEADER_LENGTH = 3;
 const MAX_PAYLOAD_LENGTH = 16 * 1024;
 
@@ -220,8 +219,8 @@ function encodeTarget(host, port) {
 
 /**
  * 加密隧道，对上层是一个 Duplex：
- *   写 → 切成数据帧加密发给对端；读到对端 TCP FIN → 可读侧 end。
- * 两端都允许半关闭：write 侧 end() 只半关闭 TCP 写侧（即 TCP FIN），读侧仍可继续收数据。
+ *   写 → 切成数据帧加密发给对端；认证 FIN 与 TCP FIN 都到达后 → 可读侧 end。
+ * 两端都允许半关闭：write 侧 end() 发认证 FIN 后半关闭 TCP 写侧，读侧仍可继续收数据。
  *
  * 握手刚结束时隧道里通常已经有解密好的字节（目标请求头、应答状态码），调用方用
  * readExactly() 精确取走；取剩的字节留在内部队列，之后 pipe/read 会按序拿到，不会丢也不会重排。
@@ -251,6 +250,7 @@ class TunnelSocket extends Duplex {
     this.plainLength = 0;
     this.exactWaiters = [];
     this.flowStarted = false; // 是否已进入流式读取（之后不允许精确读取）
+    this.authenticatedEnd = false;
     this.remoteEnded = false;
     this.readEnded = false;
     this.rawPaused = false;
@@ -264,15 +264,19 @@ class TunnelSocket extends Duplex {
       }
     };
     this.onRawEnd = () => {
-      // 对端半关闭；FIN 帧可能已经先到，也可能没发（对端直接关掉写侧）。
+      if (this.cipher.length > 0 || !this.authenticatedEnd) {
+        this.destroy(new Error('隧道被截断：TCP 结束前缺少完整认证结束记录'));
+        return;
+      }
       this.remoteEnded = true;
       this.settleExact();
       this.pump();
     };
     this.onRawClose = () => {
-      this.remoteEnded = true;
-      this.settleExact();
-      if (!this.destroyed) this.destroy();
+      if (!this.destroyed && (!this.remoteEnded || !raw.writableFinished)) {
+        this.destroy(new Error('隧道连接在认证关闭完成前关闭'));
+      }
+      // 正常 TCP close 时上层可能仍未消费完明文，交给 Duplex 排空后自动销毁。
     };
     this.onRawError = (err) => this.destroy(err);
 
@@ -360,6 +364,7 @@ class TunnelSocket extends Duplex {
   }
 
   feed(chunk) {
+    if (this.authenticatedEnd && chunk.length > 0) throw new Error('认证结束记录之后仍有数据');
     this.cipher = this.cipher.length === 0 ? chunk : Buffer.concat([this.cipher, chunk]);
 
     let offset = 0;
@@ -378,11 +383,12 @@ class TunnelSocket extends Duplex {
     }
 
     if (offset > 0) this.cipher = Buffer.from(this.cipher.subarray(offset));
+    if (this.authenticatedEnd && this.cipher.length > 0) throw new Error('认证结束记录之后仍有数据');
     if (!this.destroyed && this.plainLength > PLAIN_HIGH_WATER) this.pauseRaw();
   }
 
   decryptFrame(type, frame) {
-    if (this.remoteEnded) return; // 对端已结束写侧，之后到达的数据一律忽略
+    if (this.authenticatedEnd) throw new Error('认证结束记录之后仍有数据');
     if (this.recvCounter >= MAX_RECORDS) throw new Error('隧道记录数超过上限');
 
     const length = frame.readUInt16BE(1);
@@ -403,6 +409,11 @@ class TunnelSocket extends Duplex {
       throw new Error('隧道帧校验失败：口令不一致或数据被篡改');
     }
 
+    if (type === FRAME_FIN) {
+      if (plain.length !== 0) throw new Error('认证结束记录的载荷必须为空');
+      this.authenticatedEnd = true;
+      return;
+    }
     if (type !== FRAME_DATA) throw new Error(`未知帧类型 0x${type.toString(16)}`);
 
     if (plain.length > 0) {
@@ -502,12 +513,16 @@ class TunnelSocket extends Duplex {
   }
 
   _final(callback) {
-    // 半关闭 TCP 写侧：对端读到 FIN 即认为本方向数据结束，读侧仍继续收数据。
     if (this.raw.destroyed) {
-      callback();
+      callback(new Error('底层连接已关闭，无法发送认证结束记录'));
       return;
     }
-    this.raw.end(callback);
+    try {
+      // socket.end 排空此记录后才发送 TCP FIN；另一方向仍可继续接收。
+      this.raw.end(this.encryptFrame(FRAME_FIN, Buffer.alloc(0)), callback);
+    } catch (err) {
+      callback(err);
+    }
   }
 
   _destroy(err, callback) {

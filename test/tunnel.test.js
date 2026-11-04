@@ -18,7 +18,7 @@ const {
   serverHandshake,
   clientHandshake,
 } = require('../tunnel.js');
-const { relay, dial } = require('../util.js');
+const { relay, dial, SocketReader } = require('../util.js');
 
 const PASSWORD = 'unit-test-password';
 const PSK = derivePsk(PASSWORD);
@@ -154,6 +154,84 @@ async function startTamperTap(upstreamPort, offset) {
   };
 }
 
+/** 独立的线协议客户端，可发送不符合结束契约但认证有效的记录。 */
+async function openWirePeer(port) {
+  const raw = await dial({ host: '127.0.0.1', port, timeoutMs: 5_000 });
+  const reader = new SocketReader(raw);
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('x25519');
+  const publicRaw = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url');
+  raw.write(Buffer.concat([Buffer.from([0x03]), publicRaw]));
+  const reply = await reader.read(65);
+  assert.equal(reply[0], 0x03);
+  const serverPublic = reply.subarray(1, 33);
+  const shared = crypto.diffieHellman({
+    privateKey,
+    publicKey: crypto.createPublicKey({
+      key: { kty: 'OKP', crv: 'X25519', x: serverPublic.toString('base64url') },
+      format: 'jwk',
+    }),
+  });
+  const transcript = Buffer.concat([publicRaw, serverPublic]);
+  const material = Buffer.from(crypto.hkdfSync('sha256', shared, PSK, Buffer.concat([Buffer.from('simple-tunnel/v1'), transcript]), 72));
+  const confirm = crypto.createHmac('sha256', material.subarray(32, 64))
+    .update(Buffer.concat([Buffer.from('server-confirm'), transcript])).digest();
+  assert.deepEqual(reply.subarray(33), confirm);
+  reader.release();
+  let counter = 0;
+  return {
+    raw,
+    frame(type, payload = Buffer.alloc(0)) {
+      const header = Buffer.alloc(3);
+      header[0] = type;
+      header.writeUInt16BE(payload.length + 16, 1);
+      const nonce = Buffer.alloc(12);
+      material.copy(nonce, 0, 64, 68);
+      nonce.writeBigUInt64BE(BigInt(counter++), 4);
+      const cipher = crypto.createCipheriv('chacha20-poly1305', material.subarray(0, 32), nonce, { authTagLength: 16 });
+      cipher.setAAD(header);
+      return Buffer.concat([header, cipher.update(payload), cipher.final(), cipher.getAuthTag()]);
+    },
+  };
+}
+
+/** 建链后截断指定方向的下一条完整记录，再发送普通 TCP FIN。 */
+async function startTruncateTap(upstreamPort) {
+  const sockets = new Set();
+  let direction = null;
+  const server = net.createServer({ allowHalfOpen: true }, (client) => {
+    const upstream = net.connect({ host: '127.0.0.1', port: upstreamPort, allowHalfOpen: true });
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.on('error', () => {});
+      socket.on('close', () => sockets.delete(socket));
+    }
+    const forward = (source, destination, name) => {
+      let buffered = Buffer.alloc(0);
+      let truncated = false;
+      source.on('data', (chunk) => {
+        if (truncated) return;
+        if (direction !== name) { destination.write(chunk); return; }
+        buffered = Buffer.concat([buffered, chunk]);
+        if (buffered.length < 3) return;
+        const recordLength = 3 + buffered.readUInt16BE(1);
+        if (buffered.length < recordLength) return;
+        truncated = true;
+        destination.end(buffered.subarray(0, recordLength - 5));
+      });
+      source.on('end', () => { if (!destination.writableEnded) destination.end(); });
+      source.on('close', () => destination.destroy());
+    };
+    forward(client, upstream, 'client');
+    forward(upstream, client, 'server');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    port: server.address().port,
+    truncateFrom: (role) => { direction = role; },
+    close: () => { server.close(); for (const socket of sockets) socket.destroy(); },
+  };
+}
+
 test('口令派生是确定的，且不同口令派生不同 PSK', () => {
   assert.equal(derivePsk(PASSWORD).length, 32);
   assert.deepEqual(derivePsk(PASSWORD), PSK);
@@ -252,7 +330,7 @@ test('线上是密文：记录不含任何明文片段', async (t) => {
   assert.ok(wire.length > marker.length, '中间人应当看到字节');
   assert.equal(wire.includes(marker), false, '线上不应出现明文负载');
   assert.equal(wire.includes(Buffer.from('secret.example')), false, '线上不应出现目标域名');
-  assert.equal(wire[0], 0x02, '第一个字节是协议版本');
+  assert.equal(wire[0], 0x03, '第一个字节是协议版本');
   tunnel.destroy();
 });
 
@@ -420,4 +498,171 @@ test('relay 在一条隧道崩溃时销毁另一侧', async (t) => {
   tunnel.destroy();
   await peerClosed;
   server.close();
+});
+
+test('relay 将认证截断传播为应用 TCP 错误，而非正常 EOF', { timeout: 10_000 }, async (t) => {
+  for (const receivingRole of ['client', 'server']) {
+    await t.test(`${receivingRole} 解密侧到应用`, async (t) => {
+      let accepted;
+      const socketAccepted = new Promise((resolve) => { accepted = resolve; });
+      const applicationServer = net.createServer({ allowHalfOpen: true }, accepted);
+      await new Promise((resolve) => applicationServer.listen(0, '127.0.0.1', resolve));
+      t.after(() => applicationServer.close());
+      const application = await dial({ host: '127.0.0.1', port: applicationServer.address().port, timeoutMs: 5_000 });
+      t.after(() => application.destroy());
+      const proxySide = await socketAccepted;
+      t.after(() => proxySide.destroy());
+      const observed = new Promise((resolve) => {
+        application.once('error', (error) => resolve({ normalEnd: false, error }));
+        application.once('end', () => resolve({ normalEnd: true }));
+        application.resume();
+      });
+
+      let connected;
+      const serverConnected = new Promise((resolve) => { connected = resolve; });
+      const server = await startServer(PSK, async (tunnel) => {
+        tunnel.write(Buffer.from([STATUS.OK]));
+        connected(tunnel);
+      });
+      t.after(() => server.close());
+      const tap = await startTruncateTap(server.port);
+      t.after(() => tap.close());
+      const client = await openTunnel(tap.port, PSK, { host: '192.0.2.3', port: 80 });
+      t.after(() => client.destroy());
+      const [status] = await client.readExactly(1);
+      assert.equal(status, STATUS.OK);
+      const serverSide = await serverConnected;
+      const receiver = receivingRole === 'client' ? client : serverSide;
+      const sender = receivingRole === 'client' ? serverSide : client;
+      relay(receiver, proxySide);
+      tap.truncateFrom(receivingRole === 'client' ? 'server' : 'client');
+      sender.write(Buffer.from('must-not-silently-disappear'));
+
+      const result = await observed;
+      assert.equal(result.normalEnd, false, '应用必须观察到失败，不可只收到正常 FIN');
+      assert.equal(result.error.code, 'ECONNRESET');
+    });
+  }
+});
+
+test('认证结束：截断、缺失结束、结束后的字节与非法 FIN 均不能变成正常 EOF', { timeout: 10_000 }, async (t) => {
+  const cases = [
+    ['数据记录被截断', (peer) => peer.frame(0x00, Buffer.from('truncated')).subarray(0, -5), /截断/],
+    ['完整数据记录之后缺少 FIN', (peer) => peer.frame(0x00, Buffer.from('complete-prefix')), /截断/],
+    ['FIN 记录被截断', (peer) => peer.frame(0x01).subarray(0, -1), /截断/],
+    ['非空 FIN', (peer) => peer.frame(0x01, Buffer.from('not-empty')), /载荷必须为空/],
+    ['重复 FIN', (peer) => Buffer.concat([peer.frame(0x01), peer.frame(0x01)]), /结束记录之后/],
+    ['FIN 后数据记录', (peer) => Buffer.concat([peer.frame(0x01), peer.frame(0x00, Buffer.from('late'))]), /结束记录之后/],
+    ['FIN 后不足帧头的残片', (peer) => Buffer.concat([peer.frame(0x01), Buffer.from([0x00])]), /结束记录之后/],
+  ];
+  for (const [name, makeRecords, expectedError] of cases) {
+    await t.test(name, async (t) => {
+      let ready;
+      let outcome;
+      const observing = new Promise((resolve) => { ready = resolve; });
+      const result = new Promise((resolve) => { outcome = resolve; });
+      const server = await startServer(PSK, async (tunnel) => {
+        tunnel.on('data', () => {});
+        tunnel.once('end', () => outcome({ normalEnd: true }));
+        tunnel.once('error', (error) => outcome({ normalEnd: false, error }));
+        ready();
+      });
+      t.after(() => server.close());
+      const peer = await openWirePeer(server.port);
+      t.after(() => peer.raw.destroy());
+      peer.raw.write(peer.frame(0x00, encodeTarget('192.0.2.1', 80)));
+      await observing;
+      peer.raw.end(makeRecords(peer));
+      const observed = await result;
+      assert.equal(observed.normalEnd, false, `${name} 必须报错而非正常结束`);
+      assert.match(observed.error.message, expectedError);
+    });
+  }
+});
+
+test('认证结束：FIN 先到但 TCP 尚未结束时，不能提前交付 EOF', { timeout: 5_000 }, async (t) => {
+  let ready;
+  let outcome;
+  let wireFin;
+  const observing = new Promise((resolve) => { ready = resolve; });
+  const result = new Promise((resolve) => { outcome = resolve; });
+  const finArrived = new Promise((resolve) => { wireFin = resolve; });
+  const sockets = new Set();
+  const server = net.createServer({ allowHalfOpen: true }, async (raw) => {
+    sockets.add(raw);
+    raw.on('error', () => {});
+    try {
+      const tunnel = await serverHandshake(raw, PSK);
+      await tunnel.readTarget();
+      tunnel.on('data', () => {});
+      tunnel.once('end', () => outcome({ normalEnd: true }));
+      tunnel.once('error', (error) => outcome({ normalEnd: false, error }));
+      raw.once('data', wireFin);
+      ready();
+    } catch (error) { outcome({ normalEnd: false, error }); }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.close(); for (const raw of sockets) raw.destroy(); });
+  const peer = await openWirePeer(server.address().port);
+  t.after(() => peer.raw.destroy());
+  peer.raw.write(peer.frame(0x00, encodeTarget('192.0.2.1', 80)));
+  await observing;
+  peer.raw.write(peer.frame(0x01));
+  await finArrived;
+  // 在服务端已读到 FIN 后再发送残片，确保覆盖跨次 data 的结束后输入。
+  peer.raw.end(Buffer.from([0x00]));
+  const observed = await result;
+  assert.equal(observed.normalEnd, false);
+  assert.match(observed.error.message, /结束记录之后/);
+});
+
+test('认证半关闭：TCP 已关闭但尚未消费的明文仍完整交付', { timeout: 5_000 }, async (t) => {
+  const payload = crypto.randomBytes(64 * 1024);
+  const server = await startServer(PSK, async (tunnel) => {
+    tunnel.resume();
+    tunnel.end(Buffer.concat([Buffer.from([STATUS.OK]), payload]));
+  });
+  t.after(() => server.close());
+  const raw = await dial({ host: '127.0.0.1', port: server.port, timeoutMs: 5_000 });
+  const closed = new Promise((resolve) => raw.once('close', resolve));
+  const tunnel = await clientHandshake(raw, PSK);
+  tunnel.write(encodeTarget('192.0.2.2', 80));
+  t.after(() => tunnel.destroy());
+  const [status] = await tunnel.readExactly(1);
+  assert.equal(status, STATUS.OK);
+  await new Promise((resolve, reject) => tunnel.end((err) => err ? reject(err) : resolve()));
+  await closed;
+  const received = [];
+  await new Promise((resolve, reject) => {
+    tunnel.on('data', (chunk) => received.push(chunk));
+    tunnel.once('end', resolve);
+    tunnel.once('error', reject);
+  });
+  assert.deepEqual(Buffer.concat(received), payload);
+});
+
+test('线上版本：服务器与客户端均拒绝没有认证结束语义的 v0x02', { timeout: 5_000 }, async (t) => {
+  let handlerCalled = false;
+  const server = await startServer(PSK, async () => { handlerCalled = true; });
+  t.after(() => server.close());
+  const raw = await dial({ host: '127.0.0.1', port: server.port, timeoutMs: 5_000 });
+  const closed = new Promise((resolve) => {
+    raw.once('close', resolve);
+    raw.once('end', () => { raw.destroy(); resolve(); });
+  });
+  raw.write(Buffer.from([0x02]));
+  await closed;
+  assert.equal(handlerCalled, false);
+
+  const oldSockets = new Set();
+  const oldServer = net.createServer((socket) => {
+    oldSockets.add(socket);
+    socket.on('error', () => {});
+    socket.once('data', () => socket.end(Buffer.from([0x02])));
+  });
+  await new Promise((resolve) => oldServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { oldServer.close(); for (const socket of oldSockets) socket.destroy(); });
+  const client = await dial({ host: '127.0.0.1', port: oldServer.address().port, timeoutMs: 5_000 });
+  t.after(() => client.destroy());
+  await assert.rejects(() => clientHandshake(client, PSK), /协议版本不支持: 0x2/);
 });

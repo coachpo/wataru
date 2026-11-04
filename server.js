@@ -137,6 +137,13 @@ async function serve(client, config) {
   }
 
   const targetText = formatTarget(target);
+  const controller = new AbortController();
+  const onTunnelClose = () => {
+    controller.abort(Object.assign(new Error('隧道已关闭，取消目标连接'), { code: 'ABORT_ERR' }));
+  };
+  // end 是合法的单向结束；只有完整关闭才取消尚未接通的目标。
+  tunnel.once('close', onTunnelClose);
+  if (tunnel.destroyed) onTunnelClose();
   let upstream;
   try {
     upstream = await dial({
@@ -144,18 +151,26 @@ async function serve(client, config) {
       port: target.port,
       timeoutMs: config.connectTimeoutMs,
       lookup: config.dnsLookup,
+      signal: controller.signal,
     });
+    // TCP connect 已成功而 await 尚未恢复时，dial 已移除自己的取消监听。
+    if (controller.signal.aborted || tunnel.destroyed) {
+      upstream.destroy();
+      return;
+    }
+    writeTo(tunnel, Buffer.from([STATUS.OK]));
+    client.setTimeout(0); // 隧道可以长期空闲
+    log(`隧道 ${peer} → ${targetText}`);
+    relay(tunnel, upstream);
   } catch (err) {
+    if (controller.signal.aborted || tunnel.destroyed) return;
     const connectError = mapConnectError(err, targetText);
     log(`失败 ${peer} → ${targetText}: ${connectError.message}（应答 ${STATUS_LABEL[connectError.status]}）`);
     endSoon(tunnel, Buffer.from([connectError.status]));
     return;
+  } finally {
+    tunnel.off('close', onTunnelClose);
   }
-
-  writeTo(tunnel, Buffer.from([STATUS.OK]));
-  client.setTimeout(0); // 隧道可以长期空闲
-  log(`隧道 ${peer} → ${targetText}`);
-  relay(tunnel, upstream);
 }
 
 function main() {
