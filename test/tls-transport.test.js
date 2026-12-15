@@ -105,12 +105,17 @@ for (const scenario of [
 ]) {
   test(`TLS 拒绝${scenario.name}，没有验证绕过选项`, { timeout: 5000 }, async (t) => {
     let application = 0;
-    const closed = deferred();
     const server = createTlsServer({ key: KEY, cert: CERT, handshakeTimeout: 100, ...scenario.server }, () => { application += 1; });
-    server.once('tlsClientError', (_error, socket) => socket.once('close', closed.resolve));
+    const failure = once(server, 'tlsClientError');
+    const closed = deferred();
+    // tlsClientError 可能就由 close 发出，须在连接被接受时开始观察底层回收。
+    server.once('connection', (socket) => socket.once('close', closed.resolve));
     const port = await listen(t, server);
     await assert.rejects(dialTls(options(port, scenario.client)), (error) => scenario.code.test(error.code));
+    const [, socket] = await failure;
+    if (!socket.closed) await new Promise((resolve) => socket.once('close', resolve));
     await closed.promise;
+    assert.equal(socket.destroyed, true);
     assert.equal(await connectionCount(server), 0);
     assert.equal(application, 0);
   });
@@ -141,7 +146,7 @@ test('TLS 入口回收静默握手超时连接，不依赖应用错误监听清�
   assert.equal(application, 0);
 });
 
-test('TLS 拨号拒绝只有 TLS 1.2 的服务器，不重试旧协议', { timeout: 5000 }, async (t) => {
+test('TLS 拨号拒绝仅支持 TLS 1.2 的服务器且只尝试一次', { timeout: 5000 }, async (t) => {
   let accepted = 0;
   let application = 0;
   const server = tls.createServer({ key: KEY, cert: CERT, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' }, () => { application += 1; });
@@ -162,14 +167,14 @@ test('TLS 入口不能通过选项降级到 TLS 1.2', { timeout: 5000 }, async (
   assert.equal(application, 0);
 });
 
-for (const protocols of [undefined, ['not-simple-tunnel'], ['simple-tunnel/4']]) {
-  test(`TLS 拨号拒绝 ${protocols?.join(',') ?? '缺失'} ALPN，不回退`, { timeout: 5000 }, async (t) => {
+for (const protocols of [undefined, ['not-simple-tunnel'], ['simple-tunnel/4'], ['simple-tunnel/5']]) {
+  test(`TLS 拨号拒绝 ${protocols?.join(',') ?? '缺失'} ALPN`, { timeout: 5000 }, async (t) => {
     const port = await listen(t, tls.createServer({ key: KEY, cert: CERT, minVersion: 'TLSv1.3', ALPNProtocols: protocols }, (socket) => socket.resume()));
     await assert.rejects(dialTls(options(port)), (error) => error.code === 'ERR_TUNNEL_ALPN' || /SSL|TLS/.test(error.code));
   });
 }
 
-for (const protocols of [undefined, ['simple-tunnel/4']]) {
+for (const protocols of [undefined, ['simple-tunnel/4'], ['simple-tunnel/5']]) {
   test(`TLS 入口不交接 ${protocols?.join(',') ?? '缺失'} ALPN 的客户端`, { timeout: 5000 }, async (t) => {
     let application = 0;
     const port = await listen(t, createTlsServer({ key: KEY, cert: CERT }, () => { application += 1; }));
@@ -185,7 +190,7 @@ for (const protocols of [undefined, ['simple-tunnel/4']]) {
   });
 }
 
-test('TLS 拨号拒绝明文旧服务，不自动回退', { timeout: 5000 }, async (t) => {
+test('TLS 拨号拒绝明文服务且只尝试一次', { timeout: 5000 }, async (t) => {
   let accepted = 0;
   const port = await listen(t, net.createServer((socket) => {
     accepted += 1;
@@ -196,7 +201,7 @@ test('TLS 拨号拒绝明文旧服务，不自动回退', { timeout: 5000 }, asy
   assert.equal(accepted, 1);
 });
 
-test('TLS 入口拒绝旧协议字节，不调用应用处理器', { timeout: 5000 }, async (t) => {
+test('TLS 入口拒绝明文字节，不调用应用处理器', { timeout: 5000 }, async (t) => {
   let application = 0;
   const rejected = deferred();
   const server = createTlsServer({ key: KEY, cert: CERT, handshakeTimeout: 200 }, () => { application += 1; });
@@ -278,4 +283,58 @@ test('TLS 成功后移除拨号阶段的取消与期限，不误杀长期空闲�
   socket.write('still alive');
   assert.equal((await reply)[0].toString(), 'still alive');
   socket.end();
+});
+
+test('握手完成前收到 FIN 立即释放唯一名额，已验证的连接保留半关闭', { timeout: 15000 }, async (t) => {
+  const hello = deferred();
+  const tap = await listen(t, net.createServer((socket) => {
+    socket.once('data', (data) => {
+      hello.resolve(data);
+      socket.end();
+    });
+  }));
+  const probe = tls.connect(clientOptions(tap));
+  probe.on('error', () => {});
+  t.after(() => probe.destroy());
+  const first = await hello.promise;
+  assert.equal(first[0], 0x16);
+  let accepted = 0;
+  const server = createTlsServer({ key: KEY, cert: CERT, handshakeTimeout: 2500 }, (socket) => {
+    accepted++;
+    socket.resume();
+    socket.once('end', () => {
+      assert.equal(socket.writableEnded, false);
+      socket.end('after peer EOF');
+    });
+  });
+  server.maxConnections = 1;
+  const port = await listen(t, server);
+  for (const payload of [Buffer.alloc(0), first.subarray(0, 20), first]) {
+    const failure = deferred();
+    server.once('tlsClientError', (err) => failure.resolve(err));
+    const socket = net.connect(port, '127.0.0.1');
+    socket.on('error', () => {});
+    t.after(() => socket.destroy());
+    const closed = new Promise((resolve) => socket.once('close', resolve));
+    socket.resume();
+    socket.end(payload);
+    await closed;
+    assert.notEqual((await failure.promise).code, 'ERR_TLS_HANDSHAKE_TIMEOUT');
+    assert.equal(accepted, 0);
+    assert.equal(await connectionCount(server), 0);
+  }
+  const client = await dialTls(options(port));
+  t.after(() => client.destroy());
+  const received = [];
+  client.on('data', (chunk) => received.push(chunk));
+  const finished = once(client, 'end');
+  client.end('done');
+  await finished;
+  assert.equal(Buffer.concat(received).toString(), 'after peer EOF');
+  assert.equal(accepted, 1);
+});
+
+test('入口在 TLS 握手完成前收到转发器的 FIN，不能等到拨号超时', { timeout: 5000 }, async (t) => {
+  const port = await listen(t, net.createServer((socket) => socket.end()));
+  await assert.rejects(dialTls(options(port, { timeoutMs: 2000 })), { code: 'ECONNRESET' });
 });

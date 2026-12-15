@@ -1,21 +1,28 @@
 'use strict';
 
 const http = require('node:http');
-const { log, endSoon, writeTo, relay, rejectSocket, parseAuthority, formatTarget } = require('./util.js');
+const {
+  DEFAULT_STALL_TIMEOUT_MS, log, endSoon, writeTo, relay, rejectSocket, parseAuthority, formatTarget,
+} = require('./util.js');
 const { STATUS } = require('./tunnel.js');
 const { openTunnel, tunnelFailure } = require('./client-tunnel.js');
 
 const HTTP_HEAD_MAX_BYTES = 16 * 1024;
+const MAX_ACTIVE_REQUESTS = 4;
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'TRACE']);
 const HOP_HEADERS = new Set([
   'connection', 'proxy-connection', 'keep-alive', 'transfer-encoding',
   'te', 'trailer', 'upgrade', 'proxy-authenticate', 'proxy-authorization',
 ]);
 
-function endToEndHeaders(headers) {
+function forwardHeaders(headers) {
   const removed = new Set(HOP_HEADERS);
   for (const token of String(headers.connection ?? '').split(',')) removed.add(token.trim().toLowerCase());
-  return Object.fromEntries(Object.entries(headers).filter(([name]) => !removed.has(name)));
+  const forwarded = Object.fromEntries(Object.entries(headers).filter(([name]) => !removed.has(name)));
+  // IncomingMessage 已解分块，重建报文时需要保留分块和尾部声明，GET 也可能有正文。
+  if (headers['transfer-encoding']) forwarded['transfer-encoding'] = headers['transfer-encoding'];
+  if (headers.trailer) forwarded.trailer = headers.trailer;
+  return forwarded;
 }
 
 function parseTarget(request) {
@@ -35,26 +42,57 @@ function gatewayStatus(status) {
   return status === STATUS.TTL_EXPIRED ? 504 : 502;
 }
 
-/** HTTP 由内置解析器按请求分帧；代理连接的复用不等于复用同一目标隧道。 */
+/** 同一代理连接上的每个请求独立选择目标并建立隧道。 */
 function createHttpProxy(config) {
   const sessions = new WeakMap();
+  const idleMs = config.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
 
-  function sessionFor(client) {
-    let session = sessions.get(client);
-    if (session) return session;
-    session = { pending: new Set(), safe: new Set(), barrier: Promise.resolve(), closing: false };
+  function attach(client) {
+    const session = {
+      active: new Set(), waiting: [], exclusive: false, closing: false,
+      paused: false, upgrade: null, idle: null,
+    };
     sessions.set(client, session);
+    // 解析器可能同批交付多条请求，也会在上一条正文读完时自动 resume。
+    // 仅在已有完整请求头排队时暂停下一批输入，避免截断当前在途的上传。
+    const holdQueue = () => {
+      if ((session.waiting.length || session.upgrade || session.closing) && !client.isPaused()) {
+        session.paused = true;
+        client.pause();
+      }
+    };
+    const afterBatch = () => {
+      session.idle?.refresh();
+      holdQueue();
+    };
+    client.on('data', afterBatch);
+    client.on('resume', holdQueue);
+    session.detach = () => {
+      client.off('data', afterBatch);
+      client.off('resume', holdQueue);
+    };
     client.once('close', () => {
       session.closing = true;
-      for (const entry of session.pending) entry.finish();
+      clearTimeout(session.idle);
+      session.waiting.length = 0;
+      session.upgrade = null;
+      // CONNECT 已摘除 HTTP 解析器时，后序响应未必收到 close。
+      for (const entry of session.active) entry.finish();
     });
+  }
+
+  function beginRequest(client) {
+    client.setTimeout(0);
+    const session = sessions.get(client);
+    clearTimeout(session.idle);
+    session.idle = null;
     return session;
   }
 
   function failResponse(response, status) {
     if (response.destroyed || response.writableFinished) return;
     const client = response.req.socket;
-    sessionFor(client).closing = true;
+    sessions.get(client).closing = true;
     if (response.headersSent) {
       // 普通 FIN 会把 HTTP/1.0 的关闭分帧截断伪装成完整响应。
       rejectSocket(client);
@@ -65,7 +103,8 @@ function createHttpProxy(config) {
     response.end();
   }
 
-  async function forward(request, response) {
+  async function forward(entry) {
+    const { request, response, progress } = entry;
     let target;
     try {
       target = parseTarget(request);
@@ -75,6 +114,7 @@ function createHttpProxy(config) {
     }
     const client = request.socket;
     const peer = `${client.remoteAddress}:${client.remotePort}`;
+    entry.route = `${peer} → ${formatTarget(target)}`;
     const { tunnel, error } = await openTunnel(config, target, peer, 'HTTP', client);
     if (tunnel === undefined) {
       failResponse(response, gatewayStatus(error));
@@ -85,19 +125,15 @@ function createHttpProxy(config) {
       if (!client.destroyed && !response.destroyed) failResponse(response, 502);
       return;
     }
-    client.setTimeout(0);
-    const headers = endToEndHeaders(request.headers);
+    const headers = forwardHeaders(request.headers);
     headers.host = target.authority;
-    // IncomingMessage 已解分块；显式重建 framing，GET 等方法也可以有分块正文。
-    if (request.headers['transfer-encoding']) headers['transfer-encoding'] = request.headers['transfer-encoding'];
-    if (request.headers.trailer) headers.trailer = request.headers.trailer;
     let outgoing;
     try {
       outgoing = http.request({
         method: request.method,
         path: request.url,
         headers,
-        // 请求首部限额不能顺带限制原本可透传的源站响应。
+        // 请求首部限额不适用于源站响应。
         maxHeaderSize: Number.MAX_SAFE_INTEGER,
         // agent:false 会创建默认 Agent，忽略此处的隧道连接工厂。
         createConnection: () => tunnel,
@@ -107,117 +143,175 @@ function createHttpProxy(config) {
       throw err;
     }
     outgoing.maxHeadersCount = 0;
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
+    entry.release = () => {
+      if (entry.released) return;
+      entry.released = true;
       // 先显式 unpipe，避免目的地稍后 close 时再次暂停正在排空的请求体。
       request.unpipe(outgoing);
+      tunnel.off('data', progress);
+      outgoing.off('drain', progress);
       outgoing.destroy();
       tunnel.destroy();
-      if (response.writableFinished && !client.destroyed && !request.destroyed) request.resume();
+      if (response.writableEnded && !client.destroyed && !request.destroyed) request.resume();
     };
-    request.once('aborted', release);
-    request.once('error', release);
-    response.once('finish', release);
-    response.once('close', release);
-    outgoing.once('error', () => failResponse(response, 502));
-    outgoing.once('response', (upstream) => {
-      const abortResponse = () => {
-        if (!response.writableFinished) {
-          sessionFor(client).closing = true;
-          rejectSocket(client);
-        }
-        release();
-      };
-      upstream.once('error', abortResponse);
-      upstream.once('aborted', abortResponse);
-      try {
-        const responseHeaders = endToEndHeaders(upstream.headers);
-        if (upstream.headers['transfer-encoding']) responseHeaders['transfer-encoding'] = upstream.headers['transfer-encoding'];
-        if (upstream.headers.trailer) responseHeaders.trailer = upstream.headers.trailer;
-        response.writeHead(upstream.statusCode, responseHeaders);
-        upstream.once('end', () => response.addTrailers(upstream.trailers));
-        upstream.pipe(response);
-      } catch (err) {
-        failResponse(response, 502);
-        release();
-      }
+    const fail = () => {
+      if (entry.released) return;
+      failResponse(response, 502);
+      entry.release();
+    };
+    entry.watch();
+    // HTTP 解析器接手后再监听应用字节，既计入拆包响应头，也不把隧道心跳算作进展。
+    outgoing.once('socket', () => {
+      if (!entry.released) tunnel.on('data', progress);
     });
-    request.once('end', () => outgoing.addTrailers(request.trailers));
+    outgoing.on('drain', progress);
+    outgoing.once('error', fail);
+    outgoing.once('response', (upstream) => sendResponse(entry, upstream, fail));
+    request.once('end', () => {
+      if (!entry.released) outgoing.addTrailers(request.trailers);
+    });
     request.pipe(outgoing);
-    log(`隧道 [HTTP] ${peer} → ${formatTarget(target)}`);
+    log(`隧道 [HTTP] ${entry.route}`);
   }
 
-  function dispatch(request, response) {
+  function sendResponse(entry, upstream, fail) {
+    const { response } = entry;
+    upstream.once('error', fail);
+    upstream.once('aborted', fail);
+    try {
+      response.writeHead(upstream.statusCode, forwardHeaders(upstream.headers));
+    } catch {
+      fail();
+      return;
+    }
+    // CONNECT 会让 Node 摘掉普通 HTTP 的 socket drain 转发。
+    // 写满后由该块的写回调唤醒源站读取。
+    upstream.on('data', (chunk) => {
+      if (entry.released) return;
+      const ready = response.write(chunk, (err) => {
+        if (entry.released) return;
+        if (err) return fail();
+        entry.progress();
+        if (!ready) {
+          entry.blocked = false;
+          upstream.resume();
+        }
+      });
+      if (!ready) {
+        entry.blocked = true;
+        upstream.pause();
+      }
+    });
+    upstream.once('end', () => {
+      if (entry.released) return;
+      response.addTrailers(upstream.trailers);
+      response.end();
+    });
+  }
+
+  function start(entry, session) {
+    const { request, response } = entry;
     const client = request.socket;
-    const session = sessionFor(client);
+    let timer;
     let requestEnded = request.readableEnded;
     let responseEnded = response.writableFinished;
-    let settled = false;
-    let resolveDone;
-    const done = new Promise((resolve) => { resolveDone = resolve; });
-    const entry = {
-      finish() {
-        if (settled) return;
-        settled = true;
-        session.pending.delete(entry);
-        request.off('end', onRequestEnd);
-        request.off('aborted', onAbort);
-        response.off('finish', onResponseEnd);
-        response.off('close', onResponseClose);
-        resolveDone();
-      },
-    };
-    const settleIfComplete = () => {
-      if (requestEnded && responseEnded) entry.finish();
-    };
-    const onRequestEnd = () => { requestEnded = true; settleIfComplete(); };
-    const onResponseEnd = () => { responseEnded = true; settleIfComplete(); };
     const onAbort = () => {
       session.closing = true;
       rejectSocket(client);
       entry.finish();
     };
-    const onResponseClose = () => {
-      if (!response.writableFinished || client.destroyed) entry.finish();
-      else { responseEnded = true; settleIfComplete(); }
+    const onRequestEnd = () => {
+      requestEnded = true;
+      entry.progress();
+      if (responseEnded) entry.finish();
     };
-    session.pending.add(entry);
+    const onResponseEnd = () => {
+      responseEnded = true;
+      entry.progress();
+      entry.release?.();
+      if (requestEnded) entry.finish();
+    };
+    const onResponseClose = () => {
+      if (!response.writableFinished) onAbort();
+    };
+    const expire = () => {
+      // 尚未分配 socket 的后序响应若已收齐或正在等待前序写入，由前序请求控制停顿。
+      if (!responseEnded && !response.socket && (response.writableEnded || entry.blocked)) {
+        entry.progress();
+        return;
+      }
+      log(`失败 [HTTP] ${entry.route}: 请求无进展（${idleMs}ms）`);
+      if (response.headersSent) onAbort();
+      else {
+        failResponse(response, 504);
+        entry.release();
+      }
+    };
+    entry.progress = () => timer?.refresh();
+    entry.watch = () => {
+      timer = setTimeout(expire, idleMs);
+      request.on('data', entry.progress);
+    };
+    entry.finish = () => {
+      if (!session.active.delete(entry)) return;
+      clearTimeout(timer);
+      timer = null;
+      request.off('data', entry.progress);
+      request.off('end', onRequestEnd);
+      request.off('aborted', onAbort);
+      response.off('finish', onResponseEnd);
+      response.off('close', onResponseClose);
+      entry.release?.();
+      session.exclusive = false;
+      advance(client, session);
+    };
     request.once('end', onRequestEnd);
     request.once('aborted', onAbort);
     response.once('finish', onResponseEnd);
     response.once('close', onResponseClose);
-
-    // 只有全部为 safe 的一组请求可并行；有副作用的方法隔开前后两组。
-    const safe = SAFE_METHODS.has(request.method);
-    const ready = safe ? session.barrier : Promise.all([session.barrier, ...session.safe]);
-    if (safe) {
-      session.safe.add(done);
-      done.then(() => session.safe.delete(done));
-    } else {
-      session.safe.clear();
-      session.barrier = done;
-    }
-    ready.then(() => {
-      if (session.closing || client.destroyed || request.aborted || response.destroyed) {
-        entry.finish();
-        return;
-      }
-      forward(request, response).catch((err) => {
-        log(`失败 [HTTP]: ${err.message}`);
-        failResponse(response, 502);
-      });
+    forward(entry).catch((err) => {
+      log(`失败 [HTTP]: ${err.message}`);
+      failResponse(response, 502);
+      entry.release?.();
     });
   }
 
+  function advance(client, session) {
+    if (client.destroyed || client.writableEnded || session.closing) return;
+    // 仅连续的安全方法可以并行。非安全方法独占，响应完成且请求体排空才让位。
+    while (session.waiting.length && !session.exclusive && session.active.size < MAX_ACTIVE_REQUESTS) {
+      const entry = session.waiting[0];
+      if (!entry.safe && session.active.size) break;
+      session.waiting.shift();
+      session.active.add(entry);
+      session.exclusive = !entry.safe;
+      start(entry, session);
+      if (session.closing) return;
+    }
+    if (session.waiting.length) return;
+    if (session.upgrade) {
+      if (!session.active.size) {
+        session.detach();
+        session.upgrade();
+        session.upgrade = null;
+      }
+      return;
+    }
+    if (session.paused) {
+      session.paused = false;
+      client.resume();
+    }
+    if (!session.active.size) session.idle = setTimeout(() => client.destroy(), idleMs);
+  }
+
+  function dispatch(request, response) {
+    const session = beginRequest(request.socket);
+    if (session.closing) return;
+    session.waiting.push({ request, response, safe: SAFE_METHODS.has(request.method) });
+    advance(request.socket, session);
+  }
+
   async function connect(request, client, head) {
-    // HTTP 解析器已摘下 data 监听；建链等待期间的乐观发送必须留在 socket 缓冲。
-    client.pause();
-    const session = sessionFor(client);
-    // CONNECT 的原始状态行也不能插入尚未结束的普通 HTTP 响应。
-    await Promise.all([session.barrier, ...session.safe]);
-    if (session.closing || client.destroyed) return;
     let target;
     try {
       target = parseTarget(request);
@@ -226,18 +320,17 @@ function createHttpProxy(config) {
       return;
     }
     const peer = `${client.remoteAddress}:${client.remotePort}`;
-    const { tunnel, error } = await openTunnel(config, target, peer, 'HTTP', client);
+    const { tunnel, error } = await openTunnel(config, target, peer, 'CONNECT', client);
     if (tunnel === undefined || client.destroyed || tunnelFailure(tunnel)) {
       tunnel?.destroy();
       const status = gatewayStatus(error);
       endSoon(client, `HTTP/1.1 ${status} ${status === 504 ? 'Gateway Timeout' : 'Bad Gateway'}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       return;
     }
-    client.setTimeout(0);
     writeTo(client, 'HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head.length > 0) writeTo(tunnel, head);
-    log(`隧道 [HTTP] ${peer} → ${formatTarget(target)}`);
-    relay(tunnel, client);
+    log(`隧道 [CONNECT] ${peer} → ${formatTarget(target)}`);
+    relay(tunnel, client, config.stallTimeoutMs);
   }
 
   const server = http.createServer({
@@ -250,15 +343,21 @@ function createHttpProxy(config) {
   // net 的 allowHalfOpen 不够：HTTP 层也不能在应用 FIN 时结束仍等待隧道的响应。
   server.httpAllowHalfOpen = true;
   server.on('connect', (request, client, head) => {
-    connect(request, client, head).catch((err) => {
-      log(`失败 [HTTP CONNECT]: ${err.message}`);
-      rejectSocket(client);
-    });
+    // CONNECT 只能接在所有普通响应之后，等候时保留同批和随后到达的乐观发送。
+    client.pause();
+    const session = beginRequest(client);
+    session.upgrade = () => {
+      connect(request, client, head).catch((err) => {
+        log(`失败 [HTTP CONNECT]: ${err.message}`);
+        rejectSocket(client);
+      });
+    };
+    advance(client, session);
   });
   server.on('clientError', (err, client) => {
     log(`拒绝 [HTTP]: ${err.message}`);
     const session = sessions.get(client);
-    if (session?.pending.size) {
+    if (session?.active.size) {
       session.closing = true;
       rejectSocket(client);
     } else {
@@ -269,10 +368,10 @@ function createHttpProxy(config) {
   return (client, reader) => {
     // 从首字节嗅探切换到 HTTP 解析器时暂停流动，完整交还已读的头和正文。
     client.pause();
-    sessionFor(client);
     const initial = reader.release();
     for (let i = initial.length - 1; i >= 0; i--) client.unshift(initial[i]);
     server.emit('connection', client);
+    attach(client);
     client.resume();
   };
 }

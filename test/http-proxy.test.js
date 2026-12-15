@@ -79,7 +79,7 @@ async function startProcess(args) {
 async function createOrigin(name, host = '127.0.0.1') {
   const requests = [];
   let connections = 0;
-  // 放宽源站限制，确保超长头部是由代理拒绝，而不是源站代为拒绝。
+  // 源站允许更大的请求头，以便确认超限拒绝发生在代理侧。
   const server = http.createServer({ maxHeaderSize: 64 * 1024 }, (request, response) => {
     const chunks = [];
     request.on('data', (chunk) => chunks.push(chunk));
@@ -197,7 +197,7 @@ test('HTTP keep-alive：同一代理连接 A→B→A 按每次目标路由且不
     headers: { authorization: 'Bearer only-for-B', 'content-type': 'text/plain' }, body: 'body-only-for-B',
   });
   const third = await proxyRequest({ target: `${originA.url}/third`, agent });
-  assert.equal(first.socket, second.socket, '回归必须实际复用同一个代理 socket');
+  assert.equal(first.socket, second.socket, '请求必须实际复用同一个代理 socket');
   assert.equal(second.socket, third.socket);
   assert.deepEqual([first, second, third].map((response) => response.status), [200, 200, 200]);
   assert.deepEqual([first, second, third].map((response) => JSON.parse(response.body).origin), ['A', 'B', 'A']);
@@ -379,11 +379,11 @@ test('HTTP CONNECT：等待目标状态期间到达的乐观发送字节不丢�
     client.once('error', reject);
     client.once('end', () => reject(new Error('CONNECT 在全部乐观发送数据返回前结束')));
   });
-  response.catch(() => {}); // 放行条件失败时仍由清理钩子关闭连接，不产生悬空拒绝。
+  response.catch(() => {}); // 放行前测试失败时清理钩子会先关闭连接，响应可能无人等待。
   client.write(Buffer.concat([request, initial]));
   assert.deepEqual(await targetReady, { host: '127.0.0.1', port: echoPort });
   client.write(later);
-  // 以代理已接收字节数作为放行条件；不依赖一个猜测的网络延迟。
+  // 等代理收到两批字节再返回建链结果，保证覆盖等待期间的乐观发送。
   const deadline = Date.now() + 3_000;
   while (local.bytesRead < request.length + expected.length && Date.now() < deadline) await new Promise(setImmediate);
   assert.ok(local.bytesRead >= request.length + expected.length, '代理应在目标状态放行前收到两段乐观发送数据');

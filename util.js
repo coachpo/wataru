@@ -1,19 +1,10 @@
 'use strict';
 
-/**
- * 通用工具：日志、socket 读写与转发、按需读取、TCP 拨号、DNS 缓存、
- * 以及 server.js 与 client.js 共用的命令行解析与进程启动样板。
- *
- * server.js 与 client.js 共用这里；本文件只放与协议、密码学无关的部分。
- */
-
 const net = require('node:net');
 const dns = require('node:dns');
 const fs = require('node:fs');
 
-// TCP keepalive 首探延迟：回收对端静默消失（休眠、断网、NAT 静默回收）后永久停在
-// ESTABLISHED 的半开连接。合法空闲隧道有探测应答，不会被误杀。
-// 注意 Node 底层按 ~~(ms/1000) 转成整秒，小于 1000ms 的值会退化为系统默认，所以传 30000。
+// TCP keepalive 只能探测当前这一跳；跨转发器的存活检查在已认证的 TLS 中进行。
 const KEEPALIVE_INITIAL_DELAY_MS = 30_000;
 
 // 握手阶段（读首个字节、协议解析、SOCKS5 协商、隧道握手）的空闲上限，进入隧道后取消。
@@ -22,25 +13,23 @@ const HANDSHAKE_TIMEOUT_MS = 30_000;
 // 连接被上限拒绝（drop）与握手失败日志的聚合窗口。
 const DROP_LOG_INTERVAL_MS = 10_000;
 
-// DNS 缓存：正向 TTL 可配，负向短 TTL 用于挡住反复解析失败。
+// 系统查询提交后无法撤销；只向 libuv 提交线程池规模的工作，后续请求留在可取消队列。
+const DNS_LOOKUP_CONCURRENCY = Math.min(1024, Math.max(1, Number.parseInt(process.env.UV_THREADPOOL_SIZE ?? '4', 10) || 1));
 const DNS_NEGATIVE_TTL_MS = 5_000;
 const DNS_CACHE_MAX_ENTRIES = 1024;
 
-// 两端共用的默认值（命令行帮助里的文字与此保持一致）。
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 90_000;
+const DEFAULT_STALL_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_CONNECTIONS = 1024;
 
-// 只置 true、不取值的选项。
 const BOOLEAN_FLAGS = new Set(['help']);
 
-// ---------------------------------------------------------------------------
-// 日志
-// ---------------------------------------------------------------------------
-
 let logSinkBroken = false;
+let logPaused = false;
+let skippedLogs = 0;
 
-// 日志被管道接走而读端先退出时会触发 EPIPE，未处理的 'error' 事件会直接杀掉进程：
-// 对一个长期运行的服务来说，日志没了远比进程没了轻，所以这里只停写、不退出。
+// 日志管道断开时只停止记录，避免 EPIPE 中断代理。
 process.stdout.on('error', () => {
   logSinkBroken = true;
 });
@@ -48,7 +37,20 @@ process.stderr.on('error', () => {});
 
 function log(message) {
   if (logSinkBroken) return;
-  process.stdout.write(`${new Date().toISOString()} ${message}\n`);
+  // 管道读端暂停时不能把后续每条连接日志无限积在 Writable 中。
+  if (logPaused) {
+    skippedLogs += 1;
+    return;
+  }
+  if (!process.stdout.write(`${new Date().toISOString()} ${message}\n`)) {
+    logPaused = true;
+    process.stdout.once('drain', () => {
+      logPaused = false;
+      const count = skippedLogs;
+      skippedLogs = 0;
+      if (count) log(`日志输出恢复，背压期间跳过 ${count} 条`);
+    });
+  }
 }
 
 function fail(message) {
@@ -58,36 +60,26 @@ function fail(message) {
 
 /** 进程级兜底：记日志后用非 0 退出码结束，交由监督者（launchd/systemd/daemon.js）重启。 */
 function installProcessGuards() {
-  // 不建议在未捕获异常后继续服务：那时进程状态已不可信。
   process.on('uncaughtException', (err) => fail(`未捕获异常: ${err?.stack ?? err}`));
   process.on('unhandledRejection', (reason) => fail(`未处理的 Promise 拒绝: ${reason?.stack ?? reason}`));
 }
 
-/** 命令行/环境变量/文件三种来源的口令读取；不做日志，避免泄漏。 */
+/** 文件只去掉末尾一个换行，保留其余字节供凭据格式校验。 */
 function loadSecret({ value, file, envValue, name }) {
   if (value !== undefined && value !== null) return String(value);
   if (file !== undefined && file !== null) {
     const text = fs.readFileSync(file, 'utf8');
-    // 文件通常用 echo/编辑器写入，末尾换行不算口令的一部分。
     return text.replace(/\r?\n$/, '');
   }
   if (envValue !== undefined) return envValue;
   throw new Error(`必须设置${name}`);
 }
 
-// ---------------------------------------------------------------------------
-// socket 读写
-// ---------------------------------------------------------------------------
-
-/** socket 是否还能接受写入（被销毁或我们自己 end 过就不能了）。 */
 function isWritable(socket) {
   return !socket.destroyed && !socket.writableEnded;
 }
 
-/**
- * 尽力写入：对端可能已经断开，此时 Node 会 destroy 并异步 emit 'error'（见 net.js writeAfterFIN）
- * 或直接抛错。这里统一改成“不写、不报错”——调用方从不关心到底写了没写。
- */
+/** 仅用于有限的协商数据，连续正文由流的背压机制发送。 */
 function writeTo(socket, payload) {
   if (!isWritable(socket)) return;
   socket.write(payload);
@@ -110,11 +102,57 @@ function endSoon(socket, payload) {
   else socket.end(done);
 }
 
-/**
- * 双向转发；正常结束由 pipe 排空，异常关闭清理另一侧，错误传播为失败而非正常 EOF。
- * 两个对象都开 allowHalfOpen：对端 FIN 只关它那一半，所以半关闭可以穿过隧道继续传数据。
- */
-function relay(a, b) {
+/** TLS 可以先于应用消费完毕关闭，排空和半关闭的期限必须跟随实际的 TCP 端点。 */
+function pipeToPeer(source, socket, timeoutMs, abort) {
+  if (!(socket instanceof net.Socket) || socket.encrypted) {
+    source.pipe(socket);
+    return;
+  }
+  let timer;
+  const clear = () => {
+    clearTimeout(timer);
+    timer = null;
+  };
+  const wait = (reason) => {
+    if (timer || socket.destroyed) return;
+    timer = setTimeout(() => {
+      const error = Object.assign(new Error(`${reason}（${timeoutMs}ms）`), { code: 'ETIMEDOUT' });
+      if (source.destroyed) log(`转发中断 ${socket.remoteAddress}:${socket.remotePort}: ${error.message}`);
+      abort(source, socket, error);
+      source.destroy(error);
+    }, timeoutMs).unref();
+  };
+  source.on('pause', () => {
+    if (socket.writableNeedDrain) wait('TCP 写入背压未解除');
+  });
+  source.once('end', () => {
+    if (!isWritable(socket)) return;
+    if (socket.writableLength === 0) {
+      socket.end();
+      return;
+    }
+    // 空写的回调排在所有正文之后。未排空前保持可 reset，避免先 end() 再超时
+    // destroy() 让 TCP 以普通 FIN 交付截断的前缀。
+    wait('TCP 写入未排空');
+    socket.write(Buffer.alloc(0), (error) => {
+      if (error || !isWritable(socket)) return;
+      socket.end();
+    });
+  });
+  socket.on('drain', () => { if (!source.readableEnded) clear(); });
+  socket.once('finish', () => {
+    clear();
+    if (socket.readableEnded) return;
+    wait('半关闭后无数据进展');
+    socket.on('data', () => timer?.refresh());
+    socket.once('end', clear);
+  });
+  socket.once('close', clear);
+  source.pipe(socket, { end: false });
+}
+
+/** 正常结束由 pipe 排空，异常关闭清理另一侧，错误传播为失败。 */
+function relay(a, b, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS) {
   const failPeer = (source, peer, err) => {
     source.unpipe(peer);
     peer.unpipe(source);
@@ -134,7 +172,6 @@ function relay(a, b) {
   };
   const onClose = (source, peer, hadError) => {
     // 源连接已正常结束，不代表对端已排空最后一次写入或认证结束记录。
-    // pipe 已负责 end()，让对端完成自己的写侧和待读数据后自行关闭。
     const graceful = !hadError && !source.errored && source.readableEnded && source.writableFinished;
     if (!graceful) peer.destroy();
   };
@@ -142,15 +179,11 @@ function relay(a, b) {
   b.on('error', (err) => failPeer(b, a, err));
   a.on('close', (hadError) => onClose(a, b, hadError));
   b.on('close', (hadError) => onClose(b, a, hadError));
-  a.pipe(b);
-  b.pipe(a);
+  pipeToPeer(a, b, stallTimeoutMs, failPeer);
+  pipeToPeer(b, a, stallTimeoutMs, failPeer);
 }
 
-/**
- * 明确拒绝一个连接：用 RST 结束，而不是温柔的 FIN。
- * 用于“这不是本协议的客户端”这类情况：RST 让对端立刻知道连接被拒，
- * 也避免扫描器把半开连接留在 FIN_WAIT_2 里。
- */
+/** 只对尚未请求 shutdown 的普通 TCP 使用 RST。 */
 function rejectSocket(socket) {
   if (socket.destroyed) return;
   if (!socket.encrypted && !socket.writableEnded && typeof socket.resetAndDestroy === 'function') socket.resetAndDestroy();
@@ -158,14 +191,14 @@ function rejectSocket(socket) {
 }
 
 /** 达到连接上限后被拒的连接按窗口聚合记一行，避免洪峰刷爆日志。 */
-function attachDropLog(server) {
+function attachDropLog(server, maxConnections = server.maxConnections) {
   let dropped = 0;
   let timer = null;
   server.on('drop', () => {
     dropped += 1;
     if (timer !== null) return;
     timer = setTimeout(() => {
-      log(`连接数已达上限 ${server.maxConnections}，${dropped} 个新连接被拒绝`);
+      log(`连接数已达上限 ${maxConnections}，${dropped} 个新连接被拒绝`);
       dropped = 0;
       timer = null;
     }, DROP_LOG_INTERVAL_MS);
@@ -182,8 +215,8 @@ class SocketReader {
     this.socket = socket;
     this.chunks = [];
     this.length = 0;
-    this.error = null;
-    this.ended = false;
+    this.error = socket.errored ?? null;
+    this.ended = socket.readableEnded || socket.destroyed;
     this.waiter = null;
 
     this.onData = (chunk) => {
@@ -219,7 +252,7 @@ class SocketReader {
     return head;
   }
 
-  /** 把已读出的字节放回缓冲头部，用于协议嗅探后回退。 */
+  /** 让协议解析器完整读到用于分流的首字节。 */
   unshift(chunk) {
     this.chunks.unshift(chunk);
     this.length += chunk.length;
@@ -261,7 +294,6 @@ class SocketReader {
     });
   }
 
-  /** 读取固定字节数。 */
   read(n) {
     return this.waitFor(() => (this.length >= n ? this.take(n) : null));
   }
@@ -325,23 +357,28 @@ function dial({ host, port, timeoutMs, lookup, signal }) {
     }
 
     let socket;
+    let lookupController;
     try {
       socket = net.connect({
         host,
         port,
         keepAlive: true,
         keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS,
-        lookup,
+        lookup: lookup && ((hostname, options, callback) => {
+          // 共享解析器使用第四个参数解除单次等待，其他查询仍能继续。
+          lookupController = new AbortController();
+          return lookup(hostname, options, callback, lookupController.signal);
+        }),
         // 对端 FIN 只关闭它那一半：不自动 end 我们的写侧，否则后续写入会变成 EPIPE 销毁。
         allowHalfOpen: true,
       });
     } catch (err) {
+      lookupController?.abort();
       reject(err);
       return;
     }
 
     // 常驻 error 监听：socket 的异步错误（对端 RST、EPIPE 等）不能变成未捕获异常。
-    // 下面 once('error', onError) 只负责连接阶段的失败上报。
     socket.on('error', () => {});
 
     const cleanup = () => {
@@ -358,6 +395,7 @@ function dial({ host, port, timeoutMs, lookup, signal }) {
     const onError = (err) => {
       cleanup();
       socket.destroy();
+      lookupController?.abort();
       reject(err);
     };
     const onAbort = () => onError(abortError());
@@ -406,21 +444,15 @@ function parseAuthority(authority, defaultPort) {
   return { host, port, text: authority };
 }
 
-// ---------------------------------------------------------------------------
-// DNS 缓存
-// ---------------------------------------------------------------------------
-
 /**
- * 带 TTL 的正/负向 DNS 缓存，作为 net.connect 的 lookup 使用。
- * 目的：减少 dns.lookup 对 libuv 线程池（默认 4 线程，且与 fs/crypto 共用）的占用。
- * 同一个域名在一个页面里可能被解析几十次，解析器变慢或失败时这些请求会互相排队，
- * 表现为“整个服务变慢”而不是报错。ttlMs 传 0 即完全不缓存。
- *
- * 注意：net.connect 在 autoSelectFamily（默认开启）下会以 { all: true } 调用 lookup，
- * 此时必须回 [{ address, family }] 数组，回单地址形式会让 Node 报 Invalid IP address。
+ * 作为 net.connect 的 lookup 使用。相同查询共享在途工作，ttlMs 为 0 时逐次独立解析。
+ * 等待者由各自的拨号期限和取消信号管理，最后一人离开即放弃该批次。
  */
-function createDnsLookup(ttlMs) {
+function createDnsLookup(ttlMs, concurrency = DNS_LOOKUP_CONCURRENCY) {
   const entries = new Map();
+  const pending = new Map();
+  const queue = new Set();
+  let active = 0;
 
   const get = (key) => {
     const entry = entries.get(key);
@@ -433,7 +465,6 @@ function createDnsLookup(ttlMs) {
   };
 
   const set = (key, value, ttl) => {
-    if (ttl <= 0) return;
     if (entries.size >= DNS_CACHE_MAX_ENTRIES) {
       // Map 保持插入顺序，直接淘汰最早写入的一条
       entries.delete(entries.keys().next().value);
@@ -441,35 +472,68 @@ function createDnsLookup(ttlMs) {
     entries.set(key, { value, expiresAt: Date.now() + ttl });
   };
 
-  return function cachedLookup(hostname, options, callback) {
-    // IP 字面量无需缓存（net.connect 也不会为它调到这里）
-    if (ttlMs <= 0 || net.isIP(hostname)) return dns.lookup(hostname, options, callback);
-
-    const all = Boolean(options?.all);
-    const key = `${hostname}|${options?.family ?? 0}|${options?.hints ?? 0}|${all}`;
-    const hit = get(key);
-
-    if (hit) {
-      // 缓存命中不回表，直接下一 tick 回调（同步回调会让调用方重入内部状态）
-      return process.nextTick(() => {
-        if (hit.error) callback(hit.error);
-        else if (all) callback(null, hit.addresses.map((entry) => ({ ...entry })));
-        else callback(null, hit.address, hit.family);
-      });
+  function complete(job, result) {
+    active -= 1;
+    // 已放弃的系统查询仍会回调，不得删除同名新查询或覆盖恢复后的地址。
+    if (job.waiters.size) {
+      if (job.key !== null) {
+        pending.delete(job.key);
+        if (!result.error) set(job.key, result, ttlMs);
+        else if (result.error.code === 'ENOTFOUND') set(job.key, result, DNS_NEGATIVE_TTL_MS);
+      }
+      for (const receive of job.waiters) receive(result);
     }
+    pump();
+  }
 
-    dns.lookup(hostname, options, (err, address, family) => {
-      if (err) set(key, { error: err }, DNS_NEGATIVE_TTL_MS);
-      else if (all) set(key, { addresses: address }, ttlMs);
-      else set(key, { address, family }, ttlMs);
-      callback(err, address, family);
-    });
+  function pump() {
+    while (active < concurrency && queue.size) {
+      const job = queue.values().next().value;
+      queue.delete(job);
+      active += 1;
+      const done = (error, address, family) => process.nextTick(complete, job, { error, address, family });
+      // 排队后启动时已离开 net.connect 的调用栈，同步解析异常也要交回原请求。
+      try { dns.lookup(job.hostname, job.options, done); }
+      catch (error) { done(error); }
+    }
+  }
+
+  return function cachedLookup(hostname, options, callback, signal) {
+    if (net.isIP(hostname)) return dns.lookup(hostname, options, callback);
+    const all = Boolean(options?.all);
+    const key = ttlMs > 0 ? `${hostname}|${options?.family ?? 0}|${options?.hints ?? 0}|${all}` : null;
+
+    const deliver = ({ error, address, family }) => {
+      if (signal?.aborted) return;
+      if (error) callback(error);
+      // autoSelectFamily 需要完整的地址列表，各次拨号不得共享可变数组或地址对象。
+      else if (all) callback(null, address.map((entry) => ({ ...entry })));
+      else callback(null, address, family);
+    };
+    const hit = key !== null && get(key);
+    if (hit) return process.nextTick(deliver, hit);
+
+    let job = pending.get(key);
+    if (!job) {
+      job = { key, hostname, options, waiters: new Set() };
+      if (key !== null) pending.set(key, job);
+      queue.add(job);
+    }
+    const cancel = () => {
+      job.waiters.delete(receive);
+      if (job.waiters.size) return;
+      if (key !== null) pending.delete(key);
+      queue.delete(job);
+    };
+    const receive = (result) => {
+      signal?.removeEventListener('abort', cancel);
+      deliver(result);
+    };
+    job.waiters.add(receive);
+    signal?.addEventListener('abort', cancel, { once: true });
+    pump();
   };
 }
-
-// ---------------------------------------------------------------------------
-// 命令行与进程启动样板（server.js / client.js 共用）
-// ---------------------------------------------------------------------------
 
 /**
  * 通用参数解析。flags 是「选项 → 结果字段」的映射，例如 { '-p': 'port', '--port': 'port' }；
@@ -482,7 +546,7 @@ function parseArgv(argv, flags) {
     const eq = arg.indexOf('=');
     const flag = eq === -1 ? arg : arg.slice(0, eq);
     const key = flags[flag];
-    if (key === undefined) throw new Error(`未知参数 ${flag}（TLS 传输不再支持旧 password 选项）`);
+    if (key === undefined) throw new Error(`未知参数 ${flag}`);
     if (BOOLEAN_FLAGS.has(key)) {
       out[key] = true;
       continue;
@@ -499,37 +563,52 @@ function parseArgv(argv, flags) {
 }
 
 function parsePort(value, name) {
-  const port = Number.parseInt(value, 10);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error(`${name}不合法: ${value}`);
+  const port = parseNonNegativeInt(value, name);
+  if (port > 65535) throw new Error(`${name}不合法: ${value}`);
   return port;
 }
 
 function parsePositiveInt(value, name) {
-  const number = Number.parseInt(value, 10);
-  if (!Number.isInteger(number) || number <= 0) throw new Error(`${name}不合法: ${value}`);
+  const number = parseNonNegativeInt(value, name);
+  if (!number) throw new Error(`${name}不合法: ${value}`);
   return number;
 }
 
 function parseNonNegativeInt(value, name) {
-  const number = Number.parseInt(value, 10);
-  if (!Number.isInteger(number) || number < 0) throw new Error(`${name}不合法: ${value}`);
+  const number = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(number)) throw new Error(`${name}不合法: ${value}`);
   return number;
+}
+
+function parseTimeout(value, name) {
+  const ms = parsePositiveInt(value, name);
+  // 超过 Node 定时器范围会被钳到 1ms，导致所有建链或探测立即超时。
+  if (ms > 2_147_483_647) throw new Error(`${name}超过定时器范围: ${value}`);
+  return ms;
 }
 
 /** 两端共用的监听与资源配置；身份和凭据由 config.js 维护。 */
 function loadCommonConfig(args, { defaultHost, defaultPort, portName }) {
   const host = args.host ?? process.env.TUNNEL_HOST ?? defaultHost;
   const port = parsePort(args.port ?? process.env.TUNNEL_PORT ?? defaultPort, portName);
-  const connectTimeoutMs = parsePositiveInt(
+  const connectTimeoutMs = parseTimeout(
     args.connectTimeoutMs ?? process.env.TUNNEL_CONNECT_TIMEOUT_MS ?? DEFAULT_CONNECT_TIMEOUT_MS,
     '连接超时(毫秒)',
+  );
+  const heartbeatTimeoutMs = parseTimeout(
+    args.heartbeatTimeoutMs ?? process.env.TUNNEL_HEARTBEAT_TIMEOUT_MS ?? DEFAULT_HEARTBEAT_TIMEOUT_MS,
+    '隧道存活超时(毫秒)',
+  );
+  const stallTimeoutMs = parseTimeout(
+    args.stallTimeoutMs ?? process.env.TUNNEL_STALL_TIMEOUT_MS ?? DEFAULT_STALL_TIMEOUT_MS,
+    '无进展超时(毫秒)',
   );
   const maxConnections = parseNonNegativeInt(
     args.maxConnections ?? process.env.TUNNEL_MAX_CONNECTIONS ?? DEFAULT_MAX_CONNECTIONS,
     '连接上限',
   );
 
-  return { host, port, connectTimeoutMs, maxConnections };
+  return { host, port, connectTimeoutMs, heartbeatTimeoutMs, stallTimeoutMs, maxConnections };
 }
 
 function isLoopbackHost(host) {
@@ -550,8 +629,19 @@ function startService({ host, port, maxConnections, serve, onListening, serverFa
   };
   const accept = (client) => {
     track(client);
+    const trackUpstream = (upstream) => {
+      // 双向 END 可早于目标 TCP 的最后一次 drain。此时仍占用一个出口名额。
+      client.once('close', () => {
+        if (upstream.destroyed) return;
+        track(upstream);
+        if (maxConnections > 0) {
+          server.maxConnections--;
+          upstream.once('close', () => { server.maxConnections++; });
+        }
+      });
+    };
     Promise.resolve()
-      .then(() => serve(client))
+      .then(() => serve(client, trackUpstream))
       .catch((err) => {
         log(`会话异常 ${client.remoteAddress}: ${err.message}`);
         client.destroy();
@@ -563,21 +653,20 @@ function startService({ host, port, maxConnections, serve, onListening, serverFa
   // TLS 工厂在安全握手后交付 TLSSocket；不要持有被 TLSWrap 接管的原始 socket。
   // 未完成的 TLS 握手由 TLSServer 的 handshakeTimeout 管理；退出进程也会关闭其 fd。
 
-  // 注意：net.js 的判定是 `maxConnections != null && _connections >= maxConnections`，
-  // 所以赋 0 不是“不限制”而是“全部拒绝”。0 留作不限制，保持默认的 undefined。
+  // Node 的 0 会拒绝全部连接，CLI 配置为 0 时保留未设置的状态。
   if (maxConnections > 0) server.maxConnections = maxConnections;
-  attachDropLog(server);
+  attachDropLog(server, maxConnections);
 
   let listening = false; // 已成功监听；用于区分启动期与运行期错误
 
   server.on('listening', () => {
     listening = true;
-    onListening();
+    const address = server.address();
+    onListening(address.port);
+    if (process.connected) process.send({ type: 'listening', host, port: address.port });
   });
 
-  // 只有启动阶段失败才致命（端口被占、参数非法等没有自愈可能）；运行期的监听错误记一行继续服务，
-  // 不能因为一次 accept 失败就退整进程。
-  // 注：fd 用尽（EMFILE/ENFILE）不会走到这里——libuv 自己会暂停 accept 并在 fd 释放后恢复。
+  // 启动失败交给监管者处理。运行中的单次 accept 错误不能中断其他会话。
   server.on('error', (err) => {
     if (!listening) {
       if (err.code === 'EADDRINUSE') fail(`端口 ${port} 已被占用`);
@@ -597,12 +686,17 @@ function startService({ host, port, maxConnections, serve, onListening, serverFa
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  if (process.env.SIMPLE_TUNNEL_SUPERVISED === '1' && process.send) {
+    process.once('disconnect', () => shutdown('disconnect'));
+  }
 
   return server;
 }
 
 module.exports = {
   KEEPALIVE_INITIAL_DELAY_MS,
+  DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  DEFAULT_STALL_TIMEOUT_MS,
   HANDSHAKE_TIMEOUT_MS,
   DROP_LOG_INTERVAL_MS,
   log,
@@ -622,6 +716,7 @@ module.exports = {
   createDnsLookup,
   parseArgv,
   parsePositiveInt,
+  parseTimeout,
   parseNonNegativeInt,
   parsePort,
   loadCommonConfig,

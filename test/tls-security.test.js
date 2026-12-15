@@ -242,21 +242,26 @@ test('CLI：错误客户端凭据失败且不得连接目标', { timeout: 6000 }
   assert.equal(server.process.output().includes(f.WRONG_TOKEN.toString('base64url')), false);
 });
 
-test('CLI：旧 AUTH 版本或错误 token 后拼接 OPEN 都不能绕过认证', { timeout: 6000 }, async (t) => {
+test('CLI：AUTH 版本、凭据或存活期限无效时，即使紧跟 OPEN 也不连接目标', { timeout: 6000 }, async (t) => {
   const env = fixture(t);
   const destination = await target(t, env);
   const server = await realServer(t);
-  for (const [version, token] of [[3, f.TOKEN], [AUTH_VERSION, f.WRONG_TOKEN]]) {
+  for (const [version, token, ms] of [
+    [3, f.TOKEN, 90_000], [AUTH_VERSION, f.WRONG_TOKEN, 90_000],
+    [AUTH_VERSION, f.TOKEN, 0], [AUTH_VERSION, f.TOKEN, 0x80000000],
+  ]) {
     const socket = env.track(await f.connectTls(server.port));
     const closed = collect(socket);
-    socket.write(Buffer.concat([Buffer.from([version]), token, frame(encodeTarget('127.0.0.1', destination.port))]));
+    const timer = Buffer.alloc(4);
+    timer.writeUInt32BE(ms);
+    socket.write(Buffer.concat([Buffer.from([version]), token, timer, frame(encodeTarget('127.0.0.1', destination.port))]));
     await closed;
     assert.equal(destination.connections(), 0);
   }
   assert.equal(server.process.child.exitCode, null);
 });
 
-test('CLI：TLS 入口拒绝旧明文协议，客户端也不向旧端点回退', { timeout: 6000 }, async (t) => {
+test('CLI：TLS 入口拒绝明文，客户端仅尝试 TLS', { timeout: 6000 }, async (t) => {
   const env = fixture(t);
   const destination = await target(t, env);
   const server = await realServer(t);
@@ -266,32 +271,36 @@ test('CLI：TLS 入口拒绝旧明文协议，客户端也不向旧端点回退'
   plain.write(Buffer.concat([Buffer.from([3]), Buffer.alloc(32)]));
   await plainClosed;
   assert.equal(destination.connections(), 0);
-  let legacyConnections = 0;
+  let plainConnections = 0;
   const firstBytes = [];
-  const legacyPort = await env.listen(net.createServer((socket) => {
-    legacyConnections += 1;
+  const plainPort = await env.listen(net.createServer((socket) => {
+    plainConnections += 1;
     socket.once('data', (chunk) => {
       firstBytes.push(chunk[0]);
       socket.end(Buffer.concat([Buffer.from([3]), Buffer.alloc(64)]));
     });
   }));
-  const client = await realClient(t, legacyPort);
+  const client = await realClient(t, plainPort);
   const { socket, head } = await proxyConnect(env, client.port, destination.port);
   assert.match(head, /^HTTP\/1\.1 502 /);
   await collect(socket);
-  assert.equal(legacyConnections, 1, 'TLS 失败后不能另建旧协议连接');
-  assert.deepEqual(firstBytes, [0x16], '客户端只发送 TLS ClientHello，而非旧版 hello');
+  assert.equal(plainConnections, 1, 'TLS 失败后不得继续拨号');
+  assert.deepEqual(firstBytes, [0x16], '首个 TLS 记录必须是握手');
   assert.equal(destination.connections(), 0);
 });
 
-test('CLI：缺少身份、凭据格式错误及旧选项均明确失败且不回显秘密', { timeout: 10000 }, async (t) => {
-  const marker = 'legacy-secret-must-not-be-logged';
+test('CLI：缺少身份、凭据格式错误及未知选项均明确失败且不回显秘密', { timeout: 10000 }, async (t) => {
+  const marker = 'secret-must-not-be-logged';
   const cases = [
     { name: '缺少服务器身份', args: ['server.js', '--port', '0'], env: f.childEnv(), expected: /cert-file.*key-file/ },
     { name: '缺少客户端凭据', args: f.serverArgs(0), env: f.childEnv({ TUNNEL_TOKEN: undefined }), expected: /凭据/ },
-    { name: '弱口令不再作为凭据', args: f.serverArgs(0), env: f.childEnv({ TUNNEL_TOKEN: marker }), expected: /32 字节.*base64url/ },
+    { name: '凭据长度或格式错误', args: f.serverArgs(0), env: f.childEnv({ TUNNEL_TOKEN: marker }), expected: /32 字节.*base64url/ },
     { name: '证书与私钥不匹配', args: f.serverArgs(0, ['--cert-file', f.CA_FILE]), env: f.childEnv(), expected: /key values mismatch|KEY_VALUES_MISMATCH/i },
-    { name: '旧 password 选项', args: ['client.js', `--password=${marker}`], env: f.childEnv(), expected: /未知参数 --password/ },
+    { name: '拒绝 --password 参数', args: ['client.js', `--password=${marker}`], env: f.childEnv(), expected: /未知参数 --password/ },
+    { name: '带后缀的端口', args: f.clientArgs(443, '57724x'), env: f.childEnv(), expected: /端口不合法/ },
+    { name: '建链期限超出 Node 定时器范围', args: f.serverArgs(0, ['--connect-timeout', '2147483648']), env: f.childEnv(), expected: /超过定时器范围/ },
+    { name: '心跳期限不能为零', args: f.clientArgs(443, 0, ['--heartbeat-timeout', '0']), env: f.childEnv(), expected: /存活超时.*不合法/ },
+    { name: '无进展期限需要完整的毫秒值', args: f.serverArgs(0), env: f.childEnv({ TUNNEL_STALL_TIMEOUT_MS: '30s' }), expected: /无进展超时.*不合法/ },
     { name: '不接受内联 token', args: ['client.js', `--token=${f.TOKEN_TEXT}`], env: f.childEnv(), expected: /未知参数 --token/ },
   ];
   for (const scenario of cases) {

@@ -1,10 +1,5 @@
 'use strict';
 
-/**
- * 端到端测试：真的启动 server.js 与 client.js 两个进程，用最小 SOCKS5 客户通过隧道取数据。
- * 覆盖单测碰不到的部分：命令行参数、默认值、真实进程间的转发与失败应答。
- */
-
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
@@ -32,7 +27,6 @@ function hash(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
-/** 让操作系统分配一个空闲端口（先占后放，供子进程监听用）。 */
 function freePort() {
   return new Promise((resolve, reject) => {
     const probe = net.createServer();
@@ -78,7 +72,7 @@ async function waitListening(port, child) {
   throw new Error(`等待 ${port} 监听超时: ${child.log}`);
 }
 
-/** 最小 SOCKS5 客户端：只支持无认证 + CONNECT，返回已连通的 socket 与服务端应答码。 */
+/** 仅协商无认证 CONNECT。调用方需检查 rep，失败应答也会返回 socket。 */
 function socksConnect({ socksPort, targetHost, targetPort }) {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ port: socksPort, host: '127.0.0.1' });
@@ -112,7 +106,7 @@ function socksConnect({ socksPort, targetHost, targetPort }) {
         return;
       }
 
-      // CONNECT 应答：| ver | rep | rsv | atyp | addr | port |
+      // 应答地址长度依赖 ATYP。应答之后同批收到的业务字节交还给调用方。
       if (buffer.length < 5) return;
       const rep = buffer[1];
       const atyp = buffer[3];
@@ -137,7 +131,7 @@ function readAll(socket) {
   });
 }
 
-/** 通过本地 SOCKS5 发一个 HTTP/1.1 请求（Connection: close）并解析响应。 */
+/** 只用于返回定长正文的测试源站，通过 Connection: close 读取完整响应。 */
 async function httpThroughTunnel({ socksPort, targetHost, targetPort, method = 'GET', path: urlPath = '/', body = Buffer.alloc(0) }) {
   const { socket, rep } = await socksConnect({ socksPort, targetHost, targetPort });
   assert.equal(rep, 0, `CONNECT 应答码应为 0，收到 ${rep}`);
@@ -157,7 +151,6 @@ async function httpThroughTunnel({ socksPort, targetHost, targetPort, method = '
   return { status, head: headText, body: raw.subarray(split + 4) };
 }
 
-/** 经本地 HTTP 代理发绝对地址请求（代理形式），直接拿到状态码与正文。 */
 function httpProxyGet({ proxyPort, target, agent }) {
   return new Promise((resolve, reject) => {
     const request = http.request({ host: '127.0.0.1', port: proxyPort, path: target, method: 'GET', agent }, (response) => {
@@ -170,7 +163,6 @@ function httpProxyGet({ proxyPort, target, agent }) {
   });
 }
 
-/** 经本地 HTTP 代理发 CONNECT，把已建立的隧道 socket 交给调用方。 */
 function httpProxyConnect({ proxyPort, authority }) {
   return new Promise((resolve, reject) => {
     const request = http.request({ host: '127.0.0.1', port: proxyPort, method: 'CONNECT', path: authority });
@@ -242,7 +234,7 @@ test.before(async () => {
   await new Promise((resolve) => origin.listen(0, '127.0.0.1', resolve));
   originPort = origin.address().port;
 
-  // 原始 TCP 回显：收到什么立刻回什么，用来制造“上下行同时流动”的背压场景。
+  // 边读边回显，使上下行同时承受背压。
   echoServer = net.createServer((socket) => {
     socket.on('error', () => {});
     socket.on('data', (chunk) => {
@@ -277,8 +269,7 @@ test.after(async () => {
   await Promise.all([origin, echoServer].filter(Boolean).map((server) => new Promise((resolve) => server.close(resolve))));
 });
 
-test('端到端：域名交给服务器解析（本机不做 DNS）', async () => {
-  // 目标是 localhost：本地 SOCKS5 只按字符串转发，解析发生在服务器侧。
+test('端到端：SOCKS5 提交域名访问 HTTP 目标', async () => {
   const response = await httpThroughTunnel({
     socksPort: clientPort,
     targetHost: 'localhost',
@@ -312,11 +303,8 @@ test('端到端：1 MiB 上行与下行都完整', async () => {
   assert.equal(hash(echoed.body), hash(upload));
 });
 
-test('端到端：8 MiB 双向同时流动不被截断（背压回归）', { timeout: 20_000 }, async () => {
-  // 回归测试：单帧上限 16 KiB，一块明文会被切成多帧。
-  // 早期实现在底层写满时直接丢掉本次剩余帧并等待 drain，同时漏掉 raw 的恢复时机，
-  // 于是一旦出现背压连接就静默停住。回显型流量（WebSocket 流式响应、隧道里跑代理）
-  // 会让上下行同时有大块数据，1 MiB 时缓冲吃得下不会触发，必须用更大的载荷。
+test('端到端：8 MiB 双向同时传输保持完整', { timeout: 20_000 }, async () => {
+  // 大块写入会拆成多帧，遇到背压时必须在 drain 后续写剩余字节。
   const { socket, rep } = await socksConnect({ socksPort: clientPort, targetHost: '127.0.0.1', targetPort: echoPort });
   assert.equal(rep, 0, `CONNECT 应答码应为 0，收到 ${rep}`);
 
@@ -364,7 +352,7 @@ test('端到端凭据不一致：本地 SOCKS5 回"常规失败"而不是把连�
   socket.destroy();
 });
 
-test('端到端：服务器端口不再接受 SOCKS5 请求', async () => {
+test('端到端：服务端 TLS 入口拒绝 SOCKS5 请求', async () => {
   const raw = net.connect({ port: serverPort, host: '127.0.0.1' });
   raw.on('error', () => {});
   const replies = [];
@@ -421,7 +409,6 @@ test('端到端：HTTP 代理把隧道失败映射为 502，并拒绝非代理�
   const failed = await httpProxyGet({ proxyPort: clientPort, target: `http://127.0.0.1:${deadPort}/nope` });
   assert.equal(failed.status, 502, '目标连不上时应答 502（而不是把连接挂住）');
 
-  // 相对地址不是代理请求（例如把代理端口当成网站直接访问）。
   const relative = await new Promise((resolve, reject) => {
     const request = http.request({ host: '127.0.0.1', port: clientPort, path: '/relative', method: 'GET' }, (response) => {
       response.resume();
@@ -434,10 +421,7 @@ test('端到端：HTTP 代理把隧道失败映射为 502，并拒绝非代理�
 });
 
 test('端到端：隧道握手后对端 RST 不会杀掉进程（客户端与服务器都存活）', { timeout: 20_000 }, async (t) => {
-  // 回归：FramedSocket 必须在创建时常驻 error 监听。此前从握手完成到 relay() 之间
-  // 没有任何监听，握手后对端 RST 会变成未捕获的 'error' 事件，进程以非 0 退出。
-
-  // --- 客户端侧：握手成功后 100ms 立刻 RST 的“坏服务器” ---
+  // 在 AUTH 成功、客户端仍等待目标结果时断开，覆盖 relay 接管前的异步错误。
   let rogueTap;
   const rogueSockets = new Set();
   const rogue = tls.createServer(serverOptions(), (raw) => {
@@ -468,7 +452,7 @@ test('端到端：隧道握手后对端 RST 不会杀掉进程（客户端与服
   await delay(300);
   assert.equal(victimClient.exitCode, null, `客户端不应因 RST 退出: ${victimClient.log}`);
 
-  // --- 服务器侧：握手后只发半个请求头就 RST 的“坏客户端” ---
+  // 只发送 OPEN 前缀，使服务器在等待读取完整目标时收到 RST。
   const victimServerPort = await freePort();
   const victimServer = startProcess(serverArgs(victimServerPort));
   await waitListening(victimServerPort, victimServer);
@@ -477,13 +461,13 @@ test('端到端：隧道握手后对端 RST 不会杀掉进程（客户端与服
   const raw = await connectTls(badClientTap.port);
   const rogueTunnel = await clientHandshake(raw, TOKEN);
   t.after(() => rogueTunnel.destroy());
-  rogueTunnel.write(encodeTarget('example.com', 80).subarray(0, 2)); // 半个请求头
+  rogueTunnel.write(encodeTarget('example.com', 80).subarray(0, 2));
   await delay(150);
   badClientTap.reset();
   await delay(300);
   assert.equal(victimServer.exitCode, null, `服务器不应因 RST 退出: ${victimServer.log}`);
 
-  // RST 之后服务器必须还能继续服务：另开一条隧道，经回显端口取回 4 字节。
+  // 用独立连接确认服务器仍能转发数据。
   const live = await connectTls(victimServerPort);
   const liveTunnel = await clientHandshake(live, TOKEN);
   liveTunnel.write(encodeTarget('127.0.0.1', echoPort));

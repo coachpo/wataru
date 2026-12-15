@@ -1,7 +1,7 @@
 'use strict';
 
 const { timingSafeEqual } = require('node:crypto');
-const { SocketReader } = require('./util.js');
+const { SocketReader, DEFAULT_HEARTBEAT_TIMEOUT_MS } = require('./util.js');
 const protocol = require('./protocol.js');
 const { FramedSocket, assertTlsChannel } = require('./framed-socket.js');
 const { AUTH_VERSION, TOKEN_LENGTH, AUTH_OK, AUTH_REJECTED } = protocol;
@@ -20,14 +20,26 @@ function takeLeftover(reader) {
   const remaining = reader.release();
   return remaining.length === 1 ? remaining[0] : Buffer.concat(remaining);
 }
-function framed(raw, reader) {
-  const stream = new FramedSocket(raw, takeLeftover(reader));
+function encodeTimeout(ms) {
+  const field = Buffer.alloc(4);
+  field.writeUInt32BE(ms);
+  return field;
+}
+
+async function readTimeout(reader) {
+  const ms = (await reader.read(4)).readUInt32BE();
+  if (!ms || ms > 2_147_483_647) throw new Error('对端隧道存活超时超出定时器范围');
+  return ms;
+}
+
+function framed(raw, reader, heartbeatMs, peerMs) {
+  const stream = new FramedSocket(raw, takeLeftover(reader), heartbeatMs, peerMs);
   if (stream.destroyed) throw stream.failure;
   return stream;
 }
 
 /** 只在 TLS 1.3 通道中验证凭据；成功前不交付 OPEN，也不连接目标。 */
-async function serverHandshake(raw, token) {
+async function serverHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEOUT_MS) {
   guardRaw(raw);
   assertTlsChannel(raw);
   assertToken(token);
@@ -42,29 +54,31 @@ async function serverHandshake(raw, token) {
       error.code = 'ERR_TUNNEL_AUTH';
       throw error;
     }
-    raw.write(Buffer.from([AUTH_OK]));
-    return framed(raw, reader);
+    const peerMs = await readTimeout(reader);
+    raw.write(Buffer.concat([Buffer.from([AUTH_OK]), encodeTimeout(heartbeatMs)]));
+    return framed(raw, reader, heartbeatMs, peerMs);
   } catch (err) {
     reader.release();
     throw err;
   }
 }
 
-/** 证书及 ALPN 检查先于凭据发送，没有旧协议回退分支。 */
-async function clientHandshake(raw, token) {
+/** 证书身份及 ALPN 检查必须先于凭据发送。 */
+async function clientHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEOUT_MS) {
   guardRaw(raw);
   assertTlsChannel(raw, true);
   assertToken(token);
   const reader = new SocketReader(raw);
   try {
-    raw.write(Buffer.concat([Buffer.from([AUTH_VERSION]), token]));
+    raw.write(Buffer.concat([Buffer.from([AUTH_VERSION]), token, encodeTimeout(heartbeatMs)]));
     const [status] = await reader.read(1);
     if (status !== AUTH_OK) {
       const error = new Error('客户端凭据认证失败');
       error.code = 'ERR_TUNNEL_AUTH';
       throw error;
     }
-    return framed(raw, reader);
+    const peerMs = await readTimeout(reader);
+    return framed(raw, reader, heartbeatMs, peerMs);
   } catch (err) {
     reader.release();
     throw err;

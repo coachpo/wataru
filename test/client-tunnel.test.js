@@ -74,9 +74,10 @@ async function silentServer(t, stage) {
     if (stage === 'AUTH') {
       const reader = new SocketReader(raw);
       raw.once('end', () => raw.destroy());
-      reader.read(33).then((auth) => {
+      reader.read(37).then((auth) => {
         assert.equal(auth[0], AUTH_VERSION);
-        assert.deepEqual(auth.subarray(1), TOKEN);
+        assert.deepEqual(auth.subarray(1, 33), TOKEN);
+        assert.equal(auth.readUInt32BE(33), 90_000);
         reader.release();
         ready.resolve();
       }).catch(() => raw.destroy());
@@ -90,32 +91,22 @@ async function silentServer(t, stage) {
   return { port, ready: ready.promise, closed: closed.promise };
 }
 
-test('建链期限覆盖静默服务器的 TLS 握手等待', { timeout: 5000 }, async (t) => {
-  const remote = await silentServer(t, 'TLS');
-  const { client } = await localClient(t);
-  const pending = openTunnel(config(remote.port), TARGET, 'test', 'HTTP', client);
-  await remote.ready;
-  assert.deepEqual(await pending, { error: STATUS.TTL_EXPIRED });
-  await remote.closed;
-});
-
-test('建链期限覆盖 TLS 后的 AUTH 应答等待', { timeout: 5000 }, async (t) => {
-  const remote = await silentServer(t, 'AUTH');
-  const { client } = await localClient(t);
-  const pending = openTunnel(config(remote.port), TARGET, 'test', 'HTTP', client);
-  await remote.ready;
-  assert.deepEqual(await pending, { error: STATUS.TTL_EXPIRED });
-  await remote.closed;
-});
-
-test('建链期限覆盖 AUTH 后的目标状态等待', { timeout: 5000 }, async (t) => {
-  const remote = await silentServer(t, 'STATUS');
-  const { client } = await localClient(t);
-  const pending = openTunnel(config(remote.port), TARGET, 'test', 'SOCKS5', client);
-  await remote.ready;
-  assert.deepEqual(await pending, { error: STATUS.TTL_EXPIRED });
-  await remote.closed;
-});
+for (const stage of ['TLS', 'AUTH', 'STATUS']) {
+  test(`建链共同期限覆盖 ${stage} 等待`, { timeout: 5000 }, async (t) => {
+    const remote = await silentServer(t, stage);
+    const { client } = await localClient(t);
+    // 保留真实 TCP/TLS 和对端关闭检查，让短期限不依赖宿主调度到握手的速度。
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const pending = openTunnel(config(remote.port), TARGET, 'test', stage === 'STATUS' ? 'SOCKS5' : 'HTTP', client);
+    t.mock.timers.tick(60);
+    await remote.ready;
+    t.mock.timers.tick(39);
+    assert.equal(await Promise.race([pending, new Promise((resolve) => setImmediate(resolve, 'pending'))]), 'pending');
+    t.mock.timers.tick(1);
+    assert.deepEqual(await pending, { error: STATUS.TTL_EXPIRED });
+    await remote.closed;
+  });
+}
 
 for (const stage of ['TLS', 'AUTH', 'STATUS']) {
   test(`本地关闭立即取消 ${stage} 等待`, { timeout: 3000 }, async (t) => {
@@ -149,11 +140,12 @@ test('成功建链后清除期限并允许空闲', { timeout: 5000 }, async (t) 
   }, true);
   const { client } = await localClient(t);
   const listeners = client.listenerCount('close');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { tunnel } = await openTunnel(config(port), TARGET, 'test', 'SOCKS5', client);
   assert.ok(tunnel);
   t.after(() => tunnel.destroy());
   assert.equal(client.listenerCount('close'), listeners);
-  await new Promise((resolve) => setTimeout(resolve, 250));
+  t.mock.timers.tick(250);
   assert.equal(tunnel.destroyed, false);
   tunnel.write(Buffer.from('still alive'));
   assert.equal((await tunnel.readExactly(11)).toString(), 'still alive');

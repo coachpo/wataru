@@ -2,8 +2,8 @@
 
 const net = require('node:net');
 
-const ALPN_PROTOCOL = 'simple-tunnel/5';
-const AUTH_VERSION = 0x05;
+const ALPN_PROTOCOL = 'simple-tunnel/6';
+const AUTH_VERSION = 0x06;
 const TOKEN_LENGTH = 32;
 const AUTH_OK = 0x00;
 const AUTH_REJECTED = 0x01;

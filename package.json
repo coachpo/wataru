@@ -1,6 +1,6 @@
 {
   "name": "simple-tunnel",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "private": true,
   "description": "TLS 1.3 隧道：服务器证书、独立客户端凭据、本地 SOCKS5/HTTP 代理与显式流结束（零依赖）",
   "type": "commonjs",
@@ -18,7 +18,8 @@
     "down": "bin/tunnel down",
     "status": "bin/tunnel status",
     "logs": "bin/tunnel logs",
-    "test": "node --test test/tunnel.test.js test/tls-transport.test.js test/tls-security.test.js test/e2e.test.js test/client-tunnel.test.js test/http-proxy.test.js test/http-failure.test.js test/server-cancel.test.js"
+    "test": "node --test \"test/*.test.js\"",
+    "test:soak": "node test/soak.js"
   },
   "engines": {
     "node": "^24.22.1 || ^26.12.1"

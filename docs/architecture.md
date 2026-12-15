@@ -1,113 +1,115 @@
 # 架构与协议
 
-本文维护当前实现。旧 PSK / `0x01–0x03` 和 TLS `simple-tunnel/4` 格式仅作为[历史记录](review-2026-11-04.md)，不再受支持。使用见[项目入口](../README.md)，配置见[运维](operations.md)，信任见[安全边界](security.md)。
+[文档导航](README.md) · [运行手册](operations.md) · [安全边界](security.md)
 
-## 组件与依赖
+## 连接关系
 
 ```text
-应用 ── SOCKS5 / HTTP ──> client.js / http-proxy.js
-                             │ client-tunnel.js
-                             │ TLS 1.3 + simple-tunnel/5
-                             ↓
-                         server.js ── TCP ──> 目标
-
-两端共用：tls-transport.js → tunnel.js AUTH → framed-socket.js DATA/END
-          protocol.js（常量 / 地址 / 状态）   util.js（socket / DNS / relay）
-配置：config.js       监管：bin/tunnel → daemon.js → 角色进程
+入口应用
+  │ SOCKS5、HTTP 或 CONNECT
+  ▼
+client.js ── 普通 HTTP 与 CONNECT 交给 http-proxy.js
+  │ client-tunnel.js 为一个目标建立隧道
+  ▼
+tls-transport.js → tunnel.js → framed-socket.js
+  ║ TLS 1.3 内的 AUTH、地址、结果、数据、方向结束和心跳
+  ║ 中间可以经过本地 TCP 转发器或端口映射
+  ▼
+server.js ── util.js 系统解析和 TCP 拨号 ── 目标
 ```
 
-SOCKS5 / CONNECT 每连接一条 TLS 传输；普通 HTTP 每请求一条，同一代理连接可跨目标。每条传输只连接一个上游，不做传输多路复用。只有 client→server 链路由本隧道加密；目标本身的 HTTPS 等端到端加密仍保留。
+两种部署只改变两端之间的 TCP 通路。客户端在入口本机终止隧道 TLS，向应用交付解密后的目标字节。服务端在出口终止另一端 TLS，对应用提交的域名进行解析。每条隧道只承载一个目标。没有传输池、会话恢复或请求重放。
 
-| 文件 | 责任 |
+## 模块职责
+
+| 模块 | 行为边界 |
 | --- | --- |
-| [client.js](../client.js) | 本地协议分流与 SOCKS5 协商 |
-| [http-proxy.js](../http-proxy.js) | HTTP 请求路由、CONNECT、pipeline 调度和错误边界 |
-| [client-tunnel.js](../client-tunnel.js) | TCP / TLS / AUTH / 目标结果的共同期限、取消和交接检查 |
-| [tls-transport.js](../tls-transport.js) | TLS 客户端可信拨号、TLS 服务端工厂；不负责客户端 token 认证 |
-| [tunnel.js](../tunnel.js) | TLS 就绪后执行 AUTH，交接为应用分帧流 |
-| [framed-socket.js](../framed-socket.js) | DATA/END Duplex、精确读取、背压、半关闭、EOF 与取消 |
-| [protocol.js](../protocol.js) | ALPN / 应用版本、地址编码及 SOCKS 状态 |
-| [config.js](../config.js) | 受支持运行时、凭据格式、服务器 PEM 身份和客户端 CA / 名称 |
-| [server.js](../server.js) | 认证和目标解析后拨号、服务器 DNS、出口 relay |
-| [util.js](../util.js) | socket 工具、DNS、监听、信号与 relay；不实现密码记录 |
-| [daemon.js](../daemon.js)、[bin/tunnel](../bin/tunnel) | 子进程监管及 shell 用户入口，不参与流量 |
+| [client.js](../client.js) | 本地监听、首字节分流、SOCKS5 协商与接管 |
+| [http-proxy.js](../http-proxy.js) | 普通 HTTP 逐请求路由、调度、报文转发和 CONNECT 切换 |
+| [client-tunnel.js](../client-tunnel.js) | 客户端建链总期限、关闭取消和交接校验 |
+| [tls-transport.js](../tls-transport.js) | TLS 拨号、服务器工厂、证书身份与 ALPN 校验 |
+| [tunnel.js](../tunnel.js) | TLS 内认证、交换存活期限和交还握手余留字节 |
+| [framed-socket.js](../framed-socket.js) | 应用层 Duplex、精确读取、帧编解码、心跳、背压与关闭 |
+| [protocol.js](../protocol.js) | 协议标识、目标编码、结果码和连接错误映射 |
+| [server.js](../server.js) | 认证后接入、目标拨号、取消、结果交付和出口转发 |
+| [config.js](../config.js) | 运行时范围、凭据编码、服务器证书和客户端信任 |
+| [util.js](../util.js) | 共享参数、监听、日志、DNS 调度、TCP 拨号及双向转发 |
+| [daemon.js](../daemon.js)、[bin/tunnel](../bin/tunnel) | 进程监管、就绪控制和启动配置，不处理业务字节 |
 
-运行时仅 Node.js 内置模块，没有数据库或构建产物。
+## 线上协议
 
-## 连接生命周期
+多字节整数均为网络字节序。TCP、TLS 记录、应用帧和应用写入的分界彼此独立。握手、地址和结果都按字节数读取，解析器必须保留同批后续字节。
 
-TLS 传输使用标准 `TLS_CHACHA20_POLY1305_SHA256` 套件，密码实现与记录序号仍由 OpenSSL 管理。它延续旧传输使用的算法与较宽记录空间，不把 ChaCha 的预算套给 AES-GCM，也不依赖未验证的主动 KeyUpdate 能力。当前没有实际最大吞吐 / 容量承诺；若未来增加其他套件，需要同时核验目标运行时的密钥使用预算与更新策略，而不是引入猜测性的流量上限。
+### 传输与认证
 
-1. 服务器使用 `createTlsServer()` 接受 TLS 连接；客户端本地监听仍是 SOCKS5 / HTTP 明文入口。TLS 握手阶段由工厂的超时与失败回收管理，TLS 就绪后交付的 `TLSSocket` 纳入共享连接生命周期。
-2. 客户端解析本地目标后，`openTunnel()` 调用 `dialTls()`；TLS 为 1.3，证书链、预期主机身份及精确 ALPN 必须通过。
-3. 只有验证通过后才发送独立客户端凭据；服务器 AUTH 通过后才交付应用流。
-4. 客户端发送 OPEN 目标前缀，服务器完整解析后才 `dial()` 上游。服务器域名经系统 `dns.lookup` 缓存解析，IP 字面量不需查询。
-5. 服务器在 DATA 流回一个 RESULT 状态字节。客户端每次异步阶段后及实际接管前检查本地关闭 / 流失败；然后回复本地成功或发上游 HTTP 请求。
-6. SOCKS5 / CONNECT 与服务器出口用双向 `relay()`；普通 HTTP 由内置请求 / 响应流按报文转发。写侧发送应用 END 只结束该方向的应用流，仍保留 TLS 写侧；本地 END 排空且收到对端 END 后才结束 TLS。
+1. 客户端连接配置的 TCP 地址。双方只交接 TLS 1.3、套件 `TLS_CHACHA20_POLY1305_SHA256`、ALPN `simple-tunnel/6` 的连接。TLS 握手完成前收到 FIN，服务端即结束该连接。通过校验后交付的 TLS 通道才允许独立关闭读写方向。
+2. 客户端验证证书链与预期 DNS 或 IP 身份，确认 ALPN 后才发 AUTH。服务器按版本和固定长度凭据进行校验，不使用 mTLS。
+3. 两端在 TLS 内交换下表字节。认证成功后进入帧流，服务器只在完整读到 OPEN 后解析域名和拨号。
 
-客户端默认 15 秒共同期限从开始建立传输到收到目标结果，包含 TCP、TLS、AUTH 和目标等待，不包含本地解析、HTTP 顺序屏障、后续业务或成功后的空闲。关闭取消在途阶段；合法单向结束不当作取消。服务器同名参数仅控制目标 TCP 拨号，隧道关闭也会取消 pending / 迟到上游。
+| 消息 | 字段顺序 |
+| --- | --- |
+| 客户端 AUTH | 版本 `0x06` 1 字节、凭据原始值 32 字节、客户端存活期限 4 字节 |
+| 服务端通过 | `0x00` 1 字节、服务端存活期限 4 字节 |
+| 服务端凭据不符 | `0x01` 1 字节，随后关闭 |
 
-## TLS 与 AUTH
+存活期限以毫秒计，范围为 1 至 2147483647。版本不符、期限非法、握手截断或非成功应答均终止建链。每端按本地期限判断失联，双方使用较小期限计算发送间隔。
 
-客户端使用 Node.js 默认 CA 信任，或显式提供私有 CA；使用标准主机名 / IP SAN 检查。DNS 身份明确用于 SNI；连接 IP 时可指定预期 DNS 身份。没有关闭证书校验的配置。精确协商 **`simple-tunnel/5`**，TLS / 身份 / ALPN 失败直接终止，不尝试旧端点。
+### 帧与应用字节流
 
-这是 TLS 上的专用应用协议，**不是远端 HTTPS CONNECT 代理**。Node.js / OpenSSL 负责密钥交换、密码套件、TLS 记录与加密；应用不再包含 X25519、scrypt、HKDF、确认 HMAC、自定义 nonce / AEAD 或口令指纹。
+每帧包含 1 字节类型、2 字节载荷长度和对应载荷。长度只计算载荷。所有帧都在 TLS 内。
 
-AUTH 在 TLS 内、应用分帧前执行：
+| 类型 | 载荷 | 语义 |
+| --- | --- | --- |
+| `0x00 DATA` | 0 至 16384 字节 | 正常应用数据，零长度不产生应用字节 |
+| `0x01 END` | 空 | 本方向应用 EOF，只允许一次 |
+| `0x02 HEARTBEAT` | 空 | 单向存活信号，不进入应用数据，不需要应答 |
 
-```text
-客户端 → 服务器  | AUTH_VERSION=0x05:1 | token:32 |
-服务器 → 客户端  | AUTH_OK=0x00 或 AUTH_REJECTED=0x01:1 |
-```
+未知类型、超长、非法载荷、残帧、重复 END 或 END 之后的 DATA 都是错误。END 后只允许完整合法的心跳。解析同批帧时先检查相邻的非法尾部，再交付应用 EOF。后续错误无法撤销已交付的前缀或 EOF。
 
-凭据文件存储 32 个随机字节的规范 base64url 文本（43 字符），网络发送解码后的 32 字节；格式校验不保证熵。服务器以常量时间比较固定长度凭据；认证失败不交付目标，也不拨号。未启用 mTLS，服务端不依赖 `TLSSocket.authorized` 来判断客户端身份。
+### 目标与结果
 
-## TLS 内的薄应用分帧
+OPEN 和 RESULT 分别是两个方向 DATA 流的前缀，允许跨帧。OPEN 依次为地址类型、地址和 2 字节非零端口。
 
-AUTH 成功后，每个方向使用：
+| 地址类型 | 地址字段 |
+| --- | --- |
+| `0x01` | IPv4 的 4 字节 |
+| `0x03` | 1 字节非零长度及相应数量的 UTF-8 域名字节 |
+| `0x04` | IPv6 的 16 字节 |
 
-```text
-| type:1 | payloadLength:2，大端 | payload:payloadLength |
-```
+服务器向客户端交付一次单字节 RESULT。成功后剩余 DATA 是应用字节。客户端收到成功码还要确认本地连接和隧道都可交接。已经失败的上游不能报告成功，合法的单向结束仍可读取反向数据。
 
-- `DATA=0x00`，载荷最多 16 KiB；大写入分成多帧。
-- `END=0x01`，载荷长度必须为 0，表示本方向的应用字节已结束；不是 TLS FIN，也不新增 CANCEL 帧。
-- 长度仅指应用载荷，不再包含 16 字节密码标签。帧头和载荷都在 TLS 内，不自行认证或加密。
-- 未知类型、超长、不完整帧、非空 / 重复 END、END 后任何字节均失败。
-- 收到 END 后，先验证同批剩余字节，再按序排空明文并交付应用读侧 EOF；不等待 TLS EOF，因而目标可在请求半关闭后继续响应。END 后跨次到达的非法字节仍使隧道失败，不能回滚已经交付的前缀或 EOF。
-- 本地 END 排空且收到对端 END 后才关闭 TLS 写侧；双向 END 完成前发生 TLS EOF / 关闭属于取消或截断，不能变成正常整隧道结束。`end()` 后再 `destroy()` 因而仍能触发对端取消清理。
-- 整个隧道的正常 `finished()` 等待 TLS 实际关闭，保留关闭期间的错误监听；TLS 先关闭而应用尚未读完时，已缓冲明文仍须排空。**仅有 TLS `end` 不能证明收到 `close_notify`**；完整性仍依靠 TLS 认证的应用 END，而非裸 EOF。
+| 结果 | SOCKS5 REP 对应语义 |
+| --- | --- |
+| `0x00` | 成功 |
+| `0x01`、`0x02` | 常规失败、规则不允许 |
+| `0x03`、`0x04` | 网络不可达、主机不可达 |
+| `0x05`、`0x06` | 连接拒绝、超时 |
+| `0x07`、`0x08` | 命令不支持、地址类型不支持 |
 
-### OPEN 与 RESULT
+## 半关闭与资源回收
 
-二者是 DATA 字节流的固定阶段含义，不是另外两个帧类型：
+- `SocketReader` 将握手尾部按序归还。帧流的 `readExactly()` 与流式读取互斥。精确读取等待足够字节后才完成，流式读取根据消费速度暂停和恢复 TLS 读取。内部明文队列使用 256 KiB 高水位和 64 KiB 低水位。
+- 写入按 16 KiB 分帧。底层写满后在 `drain` 续写未发送部分。取消时移除等待监听，当前及排队的写入、结束回调和 `finished()` 都要收尾一次。
+- END 只结束应用方向。写侧排空本地 END 且读到对端 END 后才结束 TLS 写侧。双向 END 未完成时遇到 TLS EOF 或异常关闭按取消或截断处理。应用半关闭后仍能取消在途拨号、迟到的连接和活动上游。
+- `finished()` 等待 TLS 实际关闭。自动销毁进入关闭等待时，仍须传播 TLS 错误、尾部错误、取消和超时。TLS 先正常关闭时，已接收的应用字节仍要交付。
+- `relay()` 让正常结束的源保留对端的排空机会。最后一块 TCP 数据写完才调用 `end()`，排空期限持续到实际 TCP 端点。失败时对尚可重置的普通 TCP 发送 RST。已请求写侧 shutdown 的 socket 和 TLSWrap 禁用 `resetAndDestroy()`。
+- 已建隧道分别定时发送心跳。发送不依赖另一方向有没有数据，控制写最多一条在途。仅对端送达的 TLS 应用字节刷新接收期限。主动停读时由 TCP 排空或 HTTP 请求期限约束，恢复读取时重新计时。双向 END 后停止心跳，TLS 关闭等待有独立期限。
 
-```text
-客户端首段 DATA  | atyp | addr | port:2，大端 |
-服务器首段 DATA  | SOCKS STATUS:1 |
-随后             应用字节流，直至各方向 END
-```
+## 代理调度
 
-地址复用 SOCKS5：IPv4 `0x01` 加 4 字节、域名 `0x03` 加长度和域名字节、IPv6 `0x04` 加 16 字节。拒绝空域名、未知地址类型和端口 0；文本 IPv6 编码只接受十六进制分组 / `::`，不接受内嵌点分 IPv4，SOCKS 二进制 IPv6 会先格式化。前缀可跨帧 / 跨次到达，不要求一次读齐。
+**SOCKS5** 使用无认证方式，只接受 TCP CONNECT。方法协商失败回 `0xff`。代理应答的绑定地址为 `0.0.0.0:0`。请求解析完即暂停读取，建链时的早到字节按序交还给双向流。
 
-状态与 SOCKS5 REP 一致：`0x00` 成功，`0x01–0x08` 为常规失败、拒绝、网络 / 主机不可达、连接拒绝、超时、命令 / 地址类型不支持。HTTP 将超时映射 `504`，其他隧道失败为 `502`。
+**HTTP CONNECT** 使用 authority，默认端口 443。IPv6 目标写作 `[IPv6]:port`，编码器接受十六进制分组与 `::`，内嵌 IPv4 请写成十六进制，例如 `[::ffff:c000:201]:443`。等待前序普通报文完成再写状态行，建链期间暂停本地读取。成功后先转发同批早到数据，然后透传双向 TCP。
 
-## 本地协议与 DNS
+**普通 HTTP** 接受 `http://` 绝对地址。每个请求都从 URL 确定目标并独立建链，按目标更新 Host，移除逐跳字段、代理认证字段以及 Connection 指定的字段。分块正文和 trailer 经解析后重建。
 
-- SOCKS5 仅协商无认证方式和 TCP CONNECT；BIND / UDP ASSOCIATE 回 `0x07`，无可接受方法回 `0xFF`。
-- HTTP CONNECT 不向目标转发其请求头；状态行等待前序 HTTP 完成，建链暂停读取保留早到字节。
-- 普通 HTTP 只接受 `http://` 绝对目标，每请求路由并独立建传输；清理逐跳 / 代理认证头，按 URL 更新 Host，重建分块与 trailer。
-- 每本地连接的 GET / HEAD / OPTIONS / TRACE 组可并行；其他方法隔开前后处理，正文排空且响应完成才释放屏障。本地关闭后 queued 请求不再拨号。
-- 提前响应先 unpipe / 清理上游，再排空本地正文后复用。已有报文未完成时的解析错误以 RST 失败，不能插入原始 `400`；无 pending 请求时仍回 `400`。
-- 请求头按 Node.js `maxHeaderSize=16 KiB` 计数，正文不计；响应解析保持宽松预算 `Number.MAX_SAFE_INTEGER` 与 `maxHeadersCount=0`，不是内存 / 容量保证。
-- DNS 正缓存默认 60 秒、负缓存 5 秒、最多 1024 项，按最早插入淘汰；禁用时直接用系统解析器。缓存键包含 hostname、family、hints、all。
+- 同一代理连接按接收顺序调度。连续 GET、HEAD、OPTIONS、TRACE 最多同时处理 4 条，响应按请求顺序写回。其他方法独占，前序请求体与响应都完成后才开始。
+- 已有完整请求头等待时暂停下一批输入，解析器同批交付的请求仍可排队。不能暂停当前必须读完的请求体。后序已排队的响应受前序写入顺序约束，静默请求各自计时。
+- 提前响应需摘除上传管道、释放对应隧道、排空剩余请求体或关闭本地连接。取消覆盖活动请求和等待队列。HTTP 解析器为 CONNECT 移交连接时，前序写入仍按实际写回调解除背压。
+- 已有未完成报文时，解析错误不能直接写入原始错误行。已开始的不完整响应需要显式失败，避免应用把关闭分帧的前缀当作完整响应。
 
-## 实现不变量
+## DNS 和接入名额
 
-- 精确读取与流读取互斥，释放握手读取器时交还尾部，不能吞掉或重排数据。
-- 保留 `allowHalfOpen` 与 HTTP 层 `httpAllowHalfOpen`。正常源 close（无错误且读写都完成）不等于对端已排空；relay 不能取消待写 DATA / END / `_final()`。
-- 写背压必须在 drain 后续写；取消恰好一次完成当前和 queued write / end / finished。读侧高 / 低水位为 256 / 64 KiB，不是进程硬内存上界。
-- socket / 分帧流从创建起常驻异步错误监听。TLSWrap 和已请求写侧 shutdown 的 TCP socket 不能用 reset 接口；取消必须回收服务端自身的上游 fd，不能依赖已半关闭的外部目标立即观察到 close。应用错误向本地传播为失败，不能掩盖关闭分帧截断。
-- 已交付的合法前缀不会被后续错误回滚。END 不代表目标业务已提交或持久化，见[安全边界](security.md#完整性限制)。
+出口使用系统 `dns.lookup`，IP 字面量直接拨号。启用缓存时按主机、地址族、hints 和 all 合并在途工作，给各次拨号独立的候选地址列表。取消只移除该等待者。无人等待的任务退出队列，已提交的系统查询实际返回后释放名额，结果不能覆盖其他批次。
 
-保持既有连接数和阶段控制；后续改动原则与检查见[贡献指南](../CONTRIBUTING.md)。
+系统查询提交量按 `UV_THREADPOOL_SIZE` 的规模约束，默认 4，上限 1024。调用方的取消不能中断已经执行的系统查询。接入上限按角色的入站连接计算，包含正在握手的连接。TLS 关闭后尚在排空的上游继续占用出口名额。默认值、超时和资源边界见[运行手册](operations.md)。

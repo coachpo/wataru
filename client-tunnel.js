@@ -18,6 +18,7 @@ async function openTunnel(config, target, peer, tag, client) {
   if (client.destroyed) return { error: STATUS.GENERAL_FAILURE };
 
   const controller = new AbortController();
+  let stage = 'TCP/TLS';
   let raw;
   let tunnel;
   const onClose = () => {
@@ -52,8 +53,10 @@ async function openTunnel(config, target, peer, tag, client) {
       signal: controller.signal,
     });
     ensureActive();
-    tunnel = await clientHandshake(raw, config.token);
+    stage = 'AUTH';
+    tunnel = await clientHandshake(raw, config.token, config.heartbeatTimeoutMs);
     ensureActive();
+    stage = 'OPEN/RESULT';
     writeTo(tunnel, encodeTarget(target.host, target.port));
     const [status] = await tunnel.readExactly(1);
     // readExactly 可能先完成，而同批后续记录已使解码流同步失败。
@@ -63,12 +66,14 @@ async function openTunnel(config, target, peer, tag, client) {
       tunnel.destroy();
       return { error: status };
     }
+    tunnel.monitor();
+    tunnel.once('error', (err) => log(`中断 [${tag}] ${peer} → ${targetText}: ${err.message}`));
     return { tunnel };
   } catch (err) {
     const failure = controller.signal.aborted ? controller.signal.reason : err;
     const connectError = mapConnectError(failure, raw ? targetText : `${config.server.host}:${config.server.port}`);
-    if (raw) log(`失败 [${tag}] ${peer} → ${targetText}: ${failure.message}`);
-    else log(`失败 [${tag}] ${peer}: 无法连接服务器 ${connectError.message}`);
+    const detail = failure.code ? `${failure.code} ${failure.message}` : failure.message;
+    log(`失败 [${tag}/${stage}] ${peer} → ${targetText}: ${detail}`);
     tunnel?.destroy();
     raw?.destroy();
     return { error: connectError.status };

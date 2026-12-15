@@ -4,7 +4,7 @@ const net = require('node:net');
 const tls = require('node:tls');
 const { ALPN_PROTOCOL } = require('./protocol.js');
 const { HANDSHAKE_TIMEOUT_MS, KEEPALIVE_INITIAL_DELAY_MS } = require('./util.js');
-// 延续原传输的 ChaCha 记录预算，不假定 Node 暴露了主动 AES KeyUpdate 策略。
+// 变更套件时需要单独核对 TLS 记录的密钥用量与运行时的 KeyUpdate 策略。
 const TLS_CIPHERS = 'TLS_CHACHA20_POLY1305_SHA256';
 
 function transportError(code, message) {
@@ -104,14 +104,16 @@ function dialTls({ host = 'localhost', port, ca, servername, timeoutMs = 15_000,
   });
 }
 
-/** TLS 入口不接受旧协议；客户端凭据认证由上层在 secureConnection 后执行。 */
+/** 客户端凭据认证由上层在 secureConnection 后执行。 */
 function createTlsServer(options, listener) {
   const server = tls.createServer({
     ...options,
     minVersion: 'TLSv1.3',
     ciphers: TLS_CIPHERS,
     ALPNProtocols: [ALPN_PROTOCOL],
-    allowHalfOpen: true,
+    // 握手前的 FIN 意味着对端无法再完成 TLS。让 Node 立即回收此连接，
+    // 避免等待握手期限才释放名额并把主动离开记为超时。
+    allowHalfOpen: false,
     keepAlive: true,
     keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS,
     handshakeTimeout: options.handshakeTimeout ?? HANDSHAKE_TIMEOUT_MS,
@@ -126,9 +128,11 @@ function createTlsServer(options, listener) {
       socket.destroy(transportError('ERR_TUNNEL_ALPN', '客户端未协商所需应用协议'));
       return;
     }
+    // 安全通道交接后，双向关闭顺序由上层协议控制。
+    socket.allowHalfOpen = true;
     if (typeof listener === 'function') listener(socket);
   });
-  // allowHalfOpen 下握手超时本身不保证关闭连接；失败阶段仍由工厂回收。
+  // 对端仅保持静默时没有 FIN，握手超时仍须主动回收。
   server.on('tlsClientError', (_error, socket) => socket.destroy());
   return server;
 }

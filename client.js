@@ -1,18 +1,6 @@
 #!/usr/bin/env node
 'use strict';
 
-/**
- * 隧道客户端（解密端）。
- *
- * 本机应用把 127.0.0.1:<本地端口> 当作 SOCKS5 代理使用；同一个端口也接 HTTP 代理
- * （CONNECT 与绝对地址请求），按首字节分流。每条 SOCKS5 / CONNECT 连接或普通 HTTP
- * 请求独立建立加密隧道，由服务器连目标。目标域名交给服务器解析（本机不解析，避免 DNS 泄漏），
- * 本机只解析服务器地址本身。
- *
- * 传输由 TLS 1.3 验证服务器身份并加密；独立客户端凭据在 TLS 内认证。
- * 应用 DATA/END 分帧保留半关闭与截断判断，不自动回退旧密码协议。
- */
-
 const {
   HANDSHAKE_TIMEOUT_MS,
   log,
@@ -52,7 +40,6 @@ const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 57724;
 const DEFAULT_SERVER_PORT = 57723;
 
-// 选项 → 结果字段（解析和取值在 util.js 的 parseArgv）。
 const FLAGS = {
   '-s': 'server',
   '--server': 'server',
@@ -64,6 +51,8 @@ const FLAGS = {
   '-h': 'host',
   '--host': 'host',
   '--connect-timeout': 'connectTimeoutMs',
+  '--heartbeat-timeout': 'heartbeatTimeoutMs',
+  '--stall-timeout': 'stallTimeoutMs',
   '--max-connections': 'maxConnections',
   '--help': 'help',
 };
@@ -71,22 +60,24 @@ const FLAGS = {
 const HELP = [
   '用法: node client.js --server <主机[:端口]> --token-file <凭据文件> [选项]',
   '',
-  '在本机跑一个 SOCKS5 代理，把流量加密后送到远端 server.js；目标由服务器连接与解析。',
-  '同一端口也接受 HTTP 代理请求（CONNECT 与绝对地址），两类客户端无需分别配置。',
+  '在同一端口提供 SOCKS5、普通 HTTP 和 CONNECT 代理，目标由出口服务器解析并连接。',
   '',
-  '  -s, --server <主机[:端口]>  远端服务器（端口默认 57723）',
+  '  -s, --server <主机[:端口]>  实际拨号地址，转发时填写入口本地转发端口（默认 57723）',
   '      --token-file <路径>    32 字节随机凭据的 base64url 文件（43 字符）',
   '      --ca-file <路径>       私有 CA 文件；省略时使用 Node.js 默认 CA 信任',
-  '      --server-name <DNS名>  预期 TLS 服务器身份；默认使用服务器主机名',
+  '      --server-name <DNS名或IP> 预期 TLS 身份，独立于本地转发端口的地址',
   '  -p, --port <端口>           本地代理监听端口（默认 57724）',
-  '  -h, --host <地址>           本地 SOCKS5 监听地址（默认 127.0.0.1）',
+  '  -h, --host <地址>           本地 SOCKS5/HTTP 监听地址（默认 127.0.0.1）',
   '      --connect-timeout <毫秒> 拨号、隧道握手与目标应答的共同期限（默认 15000）',
+  '      --heartbeat-timeout <毫秒> 隧道存活超时（默认 90000）',
+  '      --stall-timeout <毫秒> 背压、半关闭及普通 HTTP 无进展超时（默认 300000）',
   '      --max-connections <数量> 并发连接上限（默认 1024，0 表示不限制）',
   '      --help                  显示本帮助',
   '',
   '也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CA_FILE / TUNNEL_TLS_SERVER_NAME，',
   '以及 TUNNEL_SERVER / TUNNEL_PORT / TUNNEL_HOST / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS。',
-  '只支持 TLS 1.3 与 simple-tunnel/5；两端须同步升级，不接受旧 password 选项或自动降级。',
+  '存活与无进展期限可用 TUNNEL_HEARTBEAT_TIMEOUT_MS / TUNNEL_STALL_TIMEOUT_MS。',
+  '仅接受 TLS 1.3 与 simple-tunnel/6，必须验证服务器身份并提供独立凭据。',
   '',
 ].join('\n');
 
@@ -117,10 +108,6 @@ function loadConfig(argv) {
   const common = loadCommonConfig(args, { defaultHost: DEFAULT_HOST, defaultPort: DEFAULT_PORT, portName: '本地代理端口' });
   return { ...common, server, token: loadToken(args), ...loadClientTrust(args, server) };
 }
-
-// ---------------------------------------------------------------------------
-// SOCKS5（本地客户端侧）
-// ---------------------------------------------------------------------------
 
 /** 组装 SOCKS5 应答报文；本代理不做绑定，BND.ADDR/BND.PORT 一律回 0.0.0.0:0。 */
 function encodeReply(rep) {
@@ -172,15 +159,19 @@ async function negotiate(client, reader) {
   return { command, host, port };
 }
 
-/** 建立加密隧道并把请求目标交给服务器，成功后把本地 socket 与隧道接通。 */
 async function connectThroughTunnel(client, reader, request, config, peer) {
+  // 等待跨网握手时让 TCP 背压接管；把同批早到正文交还给 pipe，避免在 JS 里排队。
+  client.setTimeout(0);
+  client.pause();
+  const initial = reader.release();
+  for (let i = initial.length - 1; i >= 0; i--) client.unshift(initial[i]);
   const target = formatTarget(request);
   const { tunnel, error } = await openTunnel(config, request, peer, 'SOCKS5', client);
   if (tunnel === undefined) {
     endSoon(client, encodeReply(error));
     return;
   }
-  // openTunnel 的 Promise 完成到本轮接管之间，关闭或错误可能已经发生。
+  // openTunnel 解析 Promise 后，到接管前仍可能有关闭或错误。
   if (client.destroyed || tunnelFailure(tunnel)) {
     tunnel.destroy();
     if (!client.destroyed) endSoon(client, encodeReply(REP.GENERAL_FAILURE));
@@ -188,31 +179,27 @@ async function connectThroughTunnel(client, reader, request, config, peer) {
   }
 
   writeTo(client, encodeReply(REP.OK));
-  // 协商期间到达的业务数据不能被丢掉，转发进隧道后再进入 pipe。
-  for (const chunk of reader.release()) writeTo(tunnel, chunk);
-  client.setTimeout(0); // 隧道可以长期空闲
   log(`隧道 [SOCKS5] ${peer} → ${target}`);
-  relay(tunnel, client);
+  relay(tunnel, client, config.stallTimeoutMs);
 }
 
 async function serve(client, config, acceptHttp) {
   const peer = `${client.remoteAddress}:${client.remotePort}`;
   client.setNoDelay(true);
-  // 握手阶段限时空闲，避免只建立连接不发数据的客户端长期占用描述符。
   client.setTimeout(HANDSHAKE_TIMEOUT_MS, () => {
     log(`拒绝 ${peer}: 握手超时（${HANDSHAKE_TIMEOUT_MS}ms）`);
     client.destroy();
   });
   const reader = new SocketReader(client);
 
-  // 同端口分流：SOCKS5 首字节固定是 0x05，HTTP 请求行必然以字母开头，两者不会混淆。
-  // 嗅探到的字节放回缓冲，两种协议接下来都按原样解析。
+  // 两个解析器都需要看到用于分流的首字节。
   let first;
   try {
     first = await reader.read(1);
-  } catch (err) {
-    // 握手超时那条路径自己已经记过日志，这里只在连接还活着时补记，避免重复。
-    if (!client.destroyed) log(`拒绝 ${peer}: ${err.message}`);
+  } catch {
+    // 空连接探测在首字节前发送 FIN，allowHalfOpen 下需主动释放这一侧。
+    reader.release();
+    client.destroy();
     return;
   }
   if (first[0] !== SOCKS_VERSION) {
@@ -246,10 +233,6 @@ async function serve(client, config, acceptHttp) {
   await connectThroughTunnel(client, reader, request, config, peer);
 }
 
-// ---------------------------------------------------------------------------
-// 启动
-// ---------------------------------------------------------------------------
-
 function main() {
   let config;
   try {
@@ -268,15 +251,15 @@ function main() {
     port: config.port,
     maxConnections: config.maxConnections,
     serve: (client) => serve(client, config, acceptHttp),
-    onListening: () => {
+    onListening: (port) => {
       log(
-        `本地代理（SOCKS5/HTTP）已监听 ${config.host}:${config.port} → 加密隧道 ${config.server.text}（连接上限 ${
+        `本地代理（SOCKS5/HTTP）已监听 ${config.host}:${port} → 加密隧道 ${config.server.text}（连接上限 ${
           config.maxConnections || '不限'
         }）`,
       );
-      log('传输: TLS 1.3 / simple-tunnel/5；验证服务器证书，使用独立客户端凭据');
+      log(`传输: TLS 1.3 / simple-tunnel/6；建链 ${config.connectTimeoutMs}ms，存活 ${config.heartbeatTimeoutMs}ms，无进展 ${config.stallTimeoutMs}ms`);
       if (!isLoopbackHost(config.host)) {
-        log('注意: 本地 SOCKS5 正在监听非回环地址，且未启用认证，请确认可信网络。');
+        log('注意: 本地 SOCKS5/HTTP 代理监听非回环地址，且未启用认证，请确认可信网络。');
       }
     },
   });

@@ -15,10 +15,12 @@ const ROOT = path.join(__dirname, '..');
 
 async function targetServer(t, handler = () => {}) {
   const sockets = new Set();
+  const first = Promise.withResolvers();
   let accepted = 0;
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     accepted += 1;
     sockets.add(socket);
+    first.resolve(socket);
     socket.on('error', () => {});
     socket.once('close', () => sockets.delete(socket));
     handler(socket);
@@ -31,7 +33,7 @@ async function targetServer(t, handler = () => {}) {
     for (const socket of sockets) socket.destroy();
     return new Promise((resolve) => server.close(resolve));
   });
-  return { port: server.address().port, sockets, accepted: () => accepted };
+  return { port: server.address().port, sockets, first: first.promise, accepted: () => accepted };
 }
 
 async function startServer(t, mode) {
@@ -91,7 +93,7 @@ function finishWrite(tunnel) {
 }
 
 async function finishTargetResponses(target) {
-  // 调用前已确认服务器关闭自己的上游 fd；远端 TCP 的响应半边由目标自己结束。
+  // 先验证出口释放了上游 fd，目标端保留的响应方向由夹具自行关闭。
   await Promise.all([...target.sockets].map((socket) => new Promise((resolve) => {
     socket.once('close', resolve);
     socket.resume();
@@ -118,7 +120,7 @@ test('服务器目标连接刚成功时的取消不会遗留上游', { timeout: 
   const target = await targetServer(t);
   const server = await startServer(t, 'connect');
   const tunnel = await connectTunnel(t, server.port, target.port);
-  await server.wait('connect-held');
+  await Promise.all([server.wait('connect-held'), target.first]);
   tunnel.destroy();
   await server.wait('ingress-close');
   server.release('release-connect');
@@ -153,7 +155,7 @@ for (const [name, cancellation] of [
     const target = await targetServer(t);
     const server = await startServer(t, 'connect');
     const tunnel = await connectTunnel(t, server.port, target.port);
-    await server.wait('connect-held');
+    await Promise.all([server.wait('connect-held'), target.first]);
     await finishWrite(tunnel);
     tunnel.destroy(cancellation());
     await server.wait('ingress-close');
@@ -186,7 +188,7 @@ for (const [name, cancellation] of [
     await Promise.all([server.wait('ingress-close'), server.wait('upstream-close')]);
     assert.equal(target.accepted(), 1);
     assert.equal(server.child.exitCode, null);
-    // TCP 已半关闭的远端不一定立即得知对方完整销毁；服务器自己的上游 fd 必须先关闭。
+    // 已收到 TCP FIN 的目标未必能立即感知出口完整关闭。
     if (!targetSocket.destroyed) targetSocket.end();
     await targetClosed;
     assert.equal(target.sockets.size, 0);
@@ -229,7 +231,7 @@ test('CONNECT 半关闭后的本地错误仍通过 relay 取消服务器上游',
   await halfClosed;
   assert.equal(targetSocket.writableEnded, false);
   const targetClosed = new Promise((resolve) => targetSocket.once('close', resolve));
-  // 明确注入代理已接受 socket 的异步错误，不依赖各平台 FIN 后 RST 的差异。
+  // 直接向代理侧 socket 注入异步错误，避开各平台在 FIN 后处理 RST 的差异。
   local.destroy(new Error('local TCP failure after CONNECT half-close'));
   await Promise.all([server.wait('ingress-close'), server.wait('upstream-close')]);
   assert.equal(local.destroyed, true);
@@ -254,5 +256,19 @@ test('等待目标连接时的合法认证半关闭仍可接收响应', { timeou
   for await (const chunk of tunnel) chunks.push(chunk);
   assert.equal(Buffer.concat(chunks).toString(), 'response after half-close');
   assert.equal(target.accepted(), 1);
+  assert.equal(server.child.exitCode, null);
+});
+
+test('目标在拨号完成到接管之间复位时不能报告连接成功', { timeout: 5000 }, async (t) => {
+  const target = await targetServer(t);
+  const server = await startServer(t, 'connect');
+  const tunnel = await connectTunnel(t, server.port, target.port);
+  // TCP connect 和另一进程的 accept 回调没有固定的先后顺序。
+  const [socket] = await Promise.all([target.first, server.wait('connect-held')]);
+  socket.resetAndDestroy();
+  await server.wait('upstream-close');
+  server.release('release-connect');
+  assert.equal((await tunnel.readExactly(1))[0], STATUS.GENERAL_FAILURE);
+  await server.wait('ingress-close');
   assert.equal(server.child.exitCode, null);
 });

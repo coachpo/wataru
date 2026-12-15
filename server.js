@@ -1,16 +1,6 @@
 #!/usr/bin/env node
 'use strict';
 
-/**
- * 加密隧道服务器（中转端）。
- *
- * 只做三件事：完成隧道握手（解密客户端流量）、按客户端要求连接上游目标、双向加密转发。
- * 本进程不提供任何本地 SOCKS5 / HTTP 代理服务；客户端用 client.js 在本机跑 SOCKS5。
- *
- * 对端（client.js）发来的每条隧道连接对应一个目标，服务器用系统解析器（带 TTL 缓存）
- * 解析目标域名，因此客户端本机不会泄漏 DNS 查询。
- */
-
 const {
   HANDSHAKE_TIMEOUT_MS,
   DROP_LOG_INTERVAL_MS,
@@ -20,7 +10,6 @@ const {
   writeTo,
   endSoon,
   relay,
-  rejectSocket,
   formatTarget,
   dial,
   createDnsLookup,
@@ -35,10 +24,9 @@ const { createTlsServer } = require('./tls-transport.js');
 const { assertSupportedRuntime, loadToken, loadServerIdentity } = require('./config.js');
 
 const DEFAULT_PORT = 57723;
-const DEFAULT_HOST = '0.0.0.0';
+const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_DNS_TTL_SECONDS = 60;
 
-// 选项 → 结果字段（解析和取值在 util.js 的 parseArgv）。
 const FLAGS = {
   '-p': 'port',
   '--port': 'port',
@@ -48,6 +36,8 @@ const FLAGS = {
   '--cert-file': 'certFile',
   '--key-file': 'keyFile',
   '--connect-timeout': 'connectTimeoutMs',
+  '--heartbeat-timeout': 'heartbeatTimeoutMs',
+  '--stall-timeout': 'stallTimeoutMs',
   '--max-connections': 'maxConnections',
   '--dns-ttl': 'dnsTtl',
   '--help': 'help',
@@ -59,18 +49,21 @@ const HELP = [
   '加密隧道中转端：解密客户端流量 → 连接目标 → 加密回传。不提供本地 SOCKS5/HTTP 代理。',
   '',
   '  -p, --port <端口>             监听端口（默认 57723）',
-  '  -h, --host <地址>             监听地址（默认 0.0.0.0）',
+  '  -h, --host <地址>             监听地址（默认 127.0.0.1）',
   '      --token-file <路径>      32 字节随机客户端凭据的 base64url 文件',
   '      --cert-file <路径>       服务器 PEM 证书链（必填）',
   '      --key-file <路径>        对应 PEM 私钥（必填，权限应为 600）',
   '      --connect-timeout <毫秒>  连接上游目标的超时（默认 15000）',
+  '      --heartbeat-timeout <毫秒> 隧道存活超时（默认 90000）',
+  '      --stall-timeout <毫秒>    背压与半关闭无进展超时（默认 300000）',
   '      --max-connections <数量>  并发连接上限（默认 1024，0 表示不限制）',
   '      --dns-ttl <秒>            DNS 缓存有效期（默认 60，0 表示不缓存）',
   '      --help                    显示本帮助',
   '',
   '也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CERT_FILE / TUNNEL_TLS_KEY_FILE，',
   '以及 TUNNEL_PORT / TUNNEL_HOST / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS / TUNNEL_DNS_TTL。',
-  '只支持 TLS 1.3 与 simple-tunnel/5；两端须同步升级，不提供旧协议回退。',
+  '存活与无进展期限可用 TUNNEL_HEARTBEAT_TIMEOUT_MS / TUNNEL_STALL_TIMEOUT_MS。',
+  '仅接受 TLS 1.3 与 simple-tunnel/6，客户端认证成功后才连接目标。',
   '',
 ].join('\n');
 
@@ -92,42 +85,41 @@ function loadConfig(argv) {
   return { ...common, dnsTtlMs: dnsTtlSeconds * 1000, token: loadToken(args), ...loadServerIdentity(args) };
 }
 
-/**
- * 握手失败的日志聚合：服务器默认监听 0.0.0.0，端口会被扫描器敲，
- * 逐条记日志既没用又会把有价值的行淹掉。
- */
+/** 同一窗口内区分 TLS、AUTH、OPEN，避免最后一条错误掩盖其他阶段的失败。 */
 function createHandshakeFailureLogger() {
-  let count = 0;
-  let last = '';
+  const stages = new Map();
   let timer = null;
-  return (message) => {
-    count += 1;
-    last = message;
+  return (stage, error, peer) => {
+    const bucket = stages.get(stage) ?? { count: 0, timeouts: 0 };
+    bucket.count++;
+    if (error.code === 'ETIMEDOUT' || error.code === 'ERR_TLS_HANDSHAKE_TIMEOUT') bucket.timeouts++;
+    bucket.last = peer ? `${peer}: ${error.message}` : error.message;
+    stages.set(stage, bucket);
     if (timer !== null) return;
     timer = setTimeout(() => {
-      log(`握手失败 ${count} 次（最近一次: ${last}）`);
-      count = 0;
-      last = '';
+      for (const [phase, { count, timeouts, last }] of stages) {
+        log(`握手失败 [${phase}] ${count} 次，其中超时 ${timeouts} 次（最近一次: ${last}）`);
+      }
+      stages.clear();
       timer = null;
     }, DROP_LOG_INTERVAL_MS);
     timer.unref();
   };
 }
 
-async function serve(client, config) {
+async function serve(client, config, trackUpstream) {
   const peer = `${client.remoteAddress}:${client.remotePort}`;
   client.setNoDelay(true);
-  // 握手阶段限时空闲：只建连接不发数据的客户端不会长期占用描述符。
-  client.setTimeout(HANDSHAKE_TIMEOUT_MS, () => {
-    log(`拒绝 ${peer}: 握手超时（${HANDSHAKE_TIMEOUT_MS}ms）`);
-    rejectSocket(client);
-  });
+  const onTimeout = () => {
+    client.destroy(Object.assign(new Error(`握手阶段空闲超时（${HANDSHAKE_TIMEOUT_MS}ms）`), { code: 'ETIMEDOUT' }));
+  };
+  client.setTimeout(HANDSHAKE_TIMEOUT_MS, onTimeout);
 
   let tunnel;
   try {
-    tunnel = await serverHandshake(client, config.token);
+    tunnel = await serverHandshake(client, config.token, config.heartbeatTimeoutMs);
   } catch (err) {
-    config.logHandshakeFailure(`${peer}: ${err.message}`);
+    config.logHandshakeFailure('AUTH', err, peer);
     // AUTH 拒绝已由协议层发送失败应答并结束；其他失败直接取消 TLS。
     if (!client.writableEnded) client.destroy();
     return;
@@ -137,11 +129,13 @@ async function serve(client, config) {
   try {
     target = await tunnel.readTarget();
   } catch (err) {
-    config.logHandshakeFailure(`${peer}: 目标请求头无效（${err.message}）`);
+    config.logHandshakeFailure('OPEN', err, peer);
     tunnel.destroy();
     return;
   }
 
+  client.setTimeout(0);
+  client.off('timeout', onTimeout);
   const targetText = formatTarget(target);
   const controller = new AbortController();
   const onTunnelClose = () => {
@@ -164,11 +158,12 @@ async function serve(client, config) {
       upstream.destroy();
       return;
     }
-    writeTo(tunnel, Buffer.from([STATUS.OK]));
-    client.setTimeout(0); // 隧道可以长期空闲
-    log(`隧道 ${peer} → ${targetText}`);
-    relay(tunnel, upstream);
+    // 上游也可能在 connect 与接管之间复位。单向 FIN 仍能交给 relay 正常转发。
+    if (upstream.destroyed || upstream.errored) {
+      throw upstream.errored ?? new Error('目标连接在接管前关闭');
+    }
   } catch (err) {
+    upstream?.destroy();
     if (controller.signal.aborted || tunnel.destroyed) return;
     const connectError = mapConnectError(err, targetText);
     log(`失败 ${peer} → ${targetText}: ${connectError.message}（应答 ${STATUS_LABEL[connectError.status]}）`);
@@ -177,6 +172,13 @@ async function serve(client, config) {
   } finally {
     tunnel.off('close', onTunnelClose);
   }
+  // RESULT 只发送一次，成功后的故障必须通过关闭传播，不能再插入状态字节。
+  trackUpstream(upstream);
+  writeTo(tunnel, Buffer.from([STATUS.OK]));
+  tunnel.monitor();
+  tunnel.once('error', (err) => log(`中断 [出口] ${peer} → ${targetText}: ${err.message}`));
+  log(`隧道 ${peer} → ${targetText}`);
+  relay(tunnel, upstream, config.stallTimeoutMs);
 }
 
 function main() {
@@ -190,7 +192,6 @@ function main() {
 
   installProcessGuards();
 
-  // 握手失败的日志聚合状态挂在 config 上，避免用模块级可变全局。
   config.logHandshakeFailure = createHandshakeFailureLogger();
 
   config.dnsLookup = createDnsLookup(config.dnsTtlMs);
@@ -201,15 +202,15 @@ function main() {
     maxConnections: config.maxConnections,
     serverFactory: (accept) => {
       const server = createTlsServer({ key: config.key, cert: config.cert, handshakeTimeout: HANDSHAKE_TIMEOUT_MS }, accept);
-      server.on('tlsClientError', (err) => config.logHandshakeFailure(err.message));
+      server.on('tlsClientError', (err) => config.logHandshakeFailure('TLS', err));
       return server;
     },
-    serve: (client) => serve(client, config),
-    onListening: () => {
-      log(`隧道服务器已监听 ${config.host}:${config.port}（连接上限 ${config.maxConnections || '不限'}）`);
-      log('传输: TLS 1.3 / simple-tunnel/5；客户端认证成功后才连接目标');
+    serve: (client, trackUpstream) => serve(client, config, trackUpstream),
+    onListening: (port) => {
+      log(`隧道服务器已监听 ${config.host}:${port}（连接上限 ${config.maxConnections || '不限'}）`);
+      log(`传输: TLS 1.3 / simple-tunnel/6；目标拨号 ${config.connectTimeoutMs}ms，存活 ${config.heartbeatTimeoutMs}ms，无进展 ${config.stallTimeoutMs}ms`);
       if (!isLoopbackHost(config.host)) {
-        log('提示: 请保护服务器私钥与客户端凭据；本进程不提供明文代理或旧协议回退。');
+        log('注意: TLS 入口监听非回环地址，请核对可访问该端口的网络范围。');
       }
     },
   });

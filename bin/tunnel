@@ -5,7 +5,7 @@
 # 用法:
 #   bin/tunnel up              启动两端（同机自测/同机部署；server 57723、client 57724）
 #   bin/tunnel down            停止两端
-#   bin/tunnel status          查看两端状态
+#   bin/tunnel status [角色]   查询监管状态与实际监听地址（默认两端）
 #   bin/tunnel logs [角色]     跟踪日志（默认两端）
 #   bin/tunnel start <角色>    启动 server 或 client
 #   bin/tunnel stop <角色>     停止
@@ -18,17 +18,21 @@
 #   TUNNEL_TLS_CERT_FILE       server 的 PEM 证书链
 #   TUNNEL_TLS_KEY_FILE        server 的 PEM 私钥
 #   TUNNEL_TLS_CA_FILE         client 的私有 CA（可选，默认 Node.js CA 信任）
-#   TUNNEL_TLS_SERVER_NAME     client 预期的服务器 DNS 身份（可选）
-#   TUNNEL_SERVER              客户端要连的服务器，默认 127.0.0.1:<server 端口>
+#   TUNNEL_TLS_SERVER_NAME     client 预期的服务器 DNS 名或 IP（可选）
+#   TUNNEL_SERVER              实际拨号地址，转发时填入口本地转发端口，默认 127.0.0.1:<server 端口>
 #   TUNNEL_SERVER_PORT         服务器监听端口，默认 57723
-#   TUNNEL_SERVER_HOST         服务器监听地址，默认 0.0.0.0
+#   TUNNEL_SERVER_HOST         服务器监听地址，默认 127.0.0.1
 #   TUNNEL_LOCAL_PORT          本地代理端口，默认 57724
 #   TUNNEL_LOCAL_HOST          本地代理监听地址，默认 127.0.0.1
 #   TUNNEL_DNS_TTL             服务器 DNS 缓存秒数（可选）
 #   TUNNEL_CONNECT_TIMEOUT_MS  连接超时毫秒（可选）
+#   TUNNEL_HEARTBEAT_TIMEOUT_MS  已建隧道存活超时毫秒（可选）
+#   TUNNEL_STALL_TIMEOUT_MS    背压、半关闭与普通 HTTP 无进展超时毫秒（可选）
 #   TUNNEL_MAX_CONNECTIONS     连接上限（可选）
+#   TUNNEL_STATE_DIR           状态目录，默认 ~/.simple-tunnel
+#   TUNNEL_ENV                 第二个配置文件，默认项目根目录的 tunnel.env
 #
-# 后台进程由 daemon.js 监管：异常退出自动拉起，SIGTERM 停止后不再拉起。
+# 后台进程由 daemon.js 监管：角色退出后自动拉起，向 daemon 发送 SIGTERM 停止监管。
 
 set -u
 
@@ -47,7 +51,7 @@ for candidate in "$STATE_DIR/env" "$ENV_FILE"; do
 done
 
 SERVER_PORT="${TUNNEL_SERVER_PORT:-${TUNNEL_PORT:-57723}}"
-SERVER_HOST="${TUNNEL_SERVER_HOST:-0.0.0.0}"
+SERVER_HOST="${TUNNEL_SERVER_HOST:-127.0.0.1}"
 LOCAL_PORT="${TUNNEL_LOCAL_PORT:-57724}"
 LOCAL_HOST="${TUNNEL_LOCAL_HOST:-127.0.0.1}"
 
@@ -56,63 +60,16 @@ warn() { printf '%s\n' "$*" >&2; }
 
 usage() {
   sed -n '3,/^set -u/{ /^set -u/d; p; }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-  exit 0
+  exit "${1:-0}"
 }
 
 role_file() { printf '%s/%s.%s' "$STATE_DIR" "$1" "$2"; }
-
-# 返回存活的 pid；没有则返回 1。
-pid_of() {
-  local pid_file pid
-  pid_file="$(role_file "$1" pid)"
-  [ -f "$pid_file" ] || return 1
-  pid="$(cat "$pid_file" 2>/dev/null)"
-  [ -n "$pid" ] || return 1
-  kill -0 "$pid" 2>/dev/null || return 1
-  printf '%s' "$pid"
-}
-
-# 探测端口是否有监听（0.0.0.0 / :: 归一化到 127.0.0.1）。
-port_open() {
-  local host="$1" port="$2"
-  case "$host" in 0.0.0.0|::|'') host=127.0.0.1 ;; esac
-  node -e '
-    const socket = require("node:net").connect({ host: process.argv[1], port: Number(process.argv[2]) });
-    socket.setTimeout(500);
-    socket.on("connect", () => { socket.destroy(); process.exit(0); });
-    socket.on("timeout", () => { socket.destroy(); process.exit(1); });
-    socket.on("error", () => process.exit(1));
-  ' "$host" "$port"
-}
-
-# 角色对应的监听地址与端口。
-role_port() {
-  if [ "$1" = server ]; then
-    printf '%s %s' "$SERVER_HOST" "$SERVER_PORT"
-  else
-    printf '%s %s' "$LOCAL_HOST" "$LOCAL_PORT"
-  fi
-}
-
-role_port_open() {
-  local host_port
-  host_port="$(role_port "$1")"
-  # shellcheck disable=SC2086
-  port_open $host_port
-}
-
-# 供日志/状态显示的 host:port 写法
-role_addr() {
-  local host_port
-  host_port="$(role_port "$1")"
-  printf '%s' "${host_port% *}:${host_port##* }"
-}
 
 check_token() {
   if [ -n "${TUNNEL_TOKEN:-}" ] || [ -n "${TUNNEL_TOKEN_FILE:-}" ]; then
     return 0
   fi
-  warn "错误: 未设置 TLS 客户端凭据；旧 TUNNEL_PASSWORD 不再适用。"
+  warn "错误: 未设置客户端认证凭据。"
   warn "  推荐: 生成独立的 32 随机字节 base64url 凭据，export TUNNEL_TOKEN_FILE=/path/to/token"
   warn "  或者: 在 $ENV_FILE 里配置（参考 tunnel.env.example）"
   return 1
@@ -139,116 +96,61 @@ build_args() {
   return 0
 }
 
-status_role() {
-  local role="$1" pid state
-  if ! pid="$(pid_of "$role")"; then
-    printf '%-7s 未运行\n' "$role"
-    return 1
-  fi
-  if role_port_open "$role"; then state="运行中"; else state="已退出（端口未监听）"; fi
-  if [ "$role" = server ]; then
-    printf '%-7s %s pid=%s 监听 %s\n' "$role" "$state" "$pid" "$(role_addr "$role")"
-  else
-    printf '%-7s %s pid=%s 本地代理 %s → %s\n' "$role" "$state" "$pid" "$(role_addr "$role")" "${TUNNEL_SERVER:-127.0.0.1:$SERVER_PORT}"
-  fi
-  pid_of "$role" >/dev/null
+control_role() {
+  node "$ROOT/daemon.js" --entry "$ROOT/$1.js" --pid-file "$(role_file "$1" pid)" "$2"
 }
 
 start_role() {
-  local role="$1" pid_file log_file
+  local role="$1" pid_file log_file status
   pid_file="$(role_file "$role" pid)"
   log_file="$(role_file "$role" log)"
 
-  if pid_of "$role" >/dev/null; then
-    info "$role 已在运行（pid=$(pid_of "$role")）"
-    return 0
+  if [ -f "$pid_file" ]; then
+    control_role "$role" --status
+    status=$?
+    # 监管进程在退避中会自行拉起，只有 PID 失效时才另行启动。
+    if [ "$status" -ne 3 ]; then return "$status"; fi
   fi
   check_token || return 1
-
-  # 端口预检：端口已被别的程序占用时 daemon 会一直重试，不如直接说清楚。
-  if role_port_open "$role"; then
-    warn "错误: ${role} 要监听的 $(role_addr "$role") 已有程序在监听。"
-    warn "  若是上次没退干净的实例，先: bin/tunnel stop ${role}"
-    warn "  否则换端口: TUNNEL_SERVER_PORT / TUNNEL_LOCAL_PORT（或写进 tunnel.env）"
-    return 1
-  fi
-
-  mkdir -p "$STATE_DIR"
+  mkdir -p -m 700 "$STATE_DIR" || return 1
   build_args "$role"
-  info "启动 $role: node $role.js ${ARGS[*]}"
-  info "  日志: $log_file"
-
   if ! node "$ROOT/daemon.js" --entry "$ROOT/$role.js" --detach --log "$log_file" --pid-file "$pid_file" -- "${ARGS[@]}"; then
-    warn "启动 $role 失败"
+    warn "启动 $role 失败，最近日志:"
+    if [ -f "$log_file" ]; then tail -n 8 "$log_file" >&2; fi
     return 1
   fi
-
-  # 等守护进程写下 pid 文件，再等端口真正监听——只看 pid 会把“子进程起不来、
-  # 守护进程还在按退避重试”误报成成功。
-  local i
-  for i in $(seq 1 40); do
-    [ -f "$pid_file" ] && break
-    sleep 0.1
-  done
-  for i in $(seq 1 30); do
-    role_port_open "$role" && break
-    sleep 0.1
-  done
-  if ! role_port_open "$role"; then
-    warn "$role 启动后 3 秒内端口没有监听，最近日志:"
-    tail -n 8 "$log_file" >&2 2>/dev/null
-    stop_role "$role"
-    return 1
-  fi
-  status_role "$role"
-}
-
-stop_role() {
-  local role="$1" pid
-  if ! pid="$(pid_of "$role")"; then
-    rm -f "$(role_file "$role" pid)"
-    info "$role 未在运行"
-    return 0
-  fi
-
-  info "停止 ${role}（pid=${pid}）…"
-  kill "$pid" 2>/dev/null
-  local i
-  for i in $(seq 1 60); do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 0.1
-  done
-  if kill -0 "$pid" 2>/dev/null; then
-    warn "$role 未在 6 秒内退出，强制结束"
-    kill -9 "$pid" 2>/dev/null
-  fi
-  rm -f "$(role_file "$role" pid)"
-  info "$role 已停止"
+  if [ "$role" = client ] && [ "$LOCAL_PORT" != 0 ]; then hint; fi
 }
 
 logs() {
-  # 用字符串而不是数组：bash 3.2 在 set -u 下展开空数组会报未绑定变量。
-  local files="" role
+  local role file
+  local files=()
   for role in "$@"; do
-    [ -f "$(role_file "$role" log)" ] && files="$files $(role_file "$role" log)"
+    file="$(role_file "$role" log)"
+    [ -f "$file" ] && files+=("$file")
   done
-  if [ -z "$files" ]; then
+  if [ "${#files[@]}" -eq 0 ]; then
     warn "还没有日志文件（先 start/up）"
     return 1
   fi
-  # shellcheck disable=SC2086
-  tail -n 40 -f $files
+  tail -n 40 -f "${files[@]}"
 }
 
 hint() {
+  local host="$LOCAL_HOST"
+  case "$host" in
+    0.0.0.0) host=127.0.0.1 ;;
+    ::) host='[::1]' ;;
+    *:*) host="[$host]" ;;
+  esac
   info ""
   if [ -n "${TUNNEL_TOKEN_FILE:-}" ]; then
     info "已用客户端凭据文件 ${TUNNEL_TOKEN_FILE} 启动；客户端必须信任服务器证书。"
   fi
   info "本机代理用法:"
-  info "  curl --socks5-hostname ${LOCAL_HOST/0.0.0.0/127.0.0.1}:$LOCAL_PORT https://example.com"
-  info "  curl -x http://${LOCAL_HOST/0.0.0.0/127.0.0.1}:$LOCAL_PORT https://example.com"
-  info "  export https_proxy=socks5h://127.0.0.1:$LOCAL_PORT http_proxy=http://127.0.0.1:$LOCAL_PORT"
+  info "  curl --socks5-hostname '$host:$LOCAL_PORT' https://example.com"
+  info "  curl -x 'http://$host:$LOCAL_PORT' https://example.com"
+  info "  export https_proxy='socks5h://$host:$LOCAL_PORT' http_proxy='http://$host:$LOCAL_PORT'"
   info ""
   info "常用: bin/tunnel status | logs | down"
 }
@@ -266,39 +168,44 @@ case "$COMMAND" in
     usage
     ;;
   up)
-    start_role server && start_role client && hint
+    start_role server && start_role client
     ;;
   down)
-    stop_role client
-    stop_role server
+    result=0
+    control_role client --stop || result=1
+    control_role server --stop || result=1
+    exit "$result"
     ;;
   status)
     if [ "${2:-}" = "" ]; then
-      status_role server
-      status_role client
+      result=0
+      control_role server --status || result=1
+      control_role client --status || result=1
+      exit "$result"
     else
-      status_role "$2"
+      require_role "$2"
+      control_role "$2" --status
     fi
     ;;
   logs)
     if [ "${2:-}" = "" ]; then
       logs server client
     else
+      require_role "$2"
       logs "$2"
     fi
     ;;
   start)
     require_role "${2:-}"
     start_role "$2"
-    [ "$2" = client ] && hint
     ;;
   stop)
     require_role "${2:-}"
-    stop_role "$2"
+    control_role "$2" --stop
     ;;
   restart)
     require_role "${2:-}"
-    stop_role "$2" && start_role "$2"
+    control_role "$2" --stop && start_role "$2"
     ;;
   fg)
     require_role "${2:-}"
@@ -308,6 +215,6 @@ case "$COMMAND" in
     ;;
   *)
     warn "未知命令: $COMMAND"
-    usage
+    usage 2
     ;;
 esac

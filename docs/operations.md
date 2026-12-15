@@ -1,236 +1,173 @@
-# 运行与配置
+# 运行手册
 
-命令从仓库根执行。使用 Node.js **24.22.1+（24 LTS）或 26.12.1+（26 LTS）**，范围外 CLI 启动会失败。无第三方依赖，无须 `npm install`；快捷入口另需 Bash、`seq`、`tail` 等工具。实际验证记录见[审阅记录](review-2026-11-04.md)。
+[文档导航](README.md) · [身份与凭据](identity.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
 
-## 身份与客户端凭据
+使用 Node.js `^24.22.1 || ^26.12.1`，从项目根目录执行命令。核心角色只需要 Node.js 内置模块。命令示例使用 Bash 语法。分机部署时，入口电脑只运行 client，出口电脑只运行 server。按相应部署指南另行维持转发工具。
 
-### 服务器证书与客户端信任
+## 直接运行
 
-服务器必须提供 PEM 证书链和匹配私钥。证书 SAN 应包含客户端预期的 DNS 名，或其直接使用的 IP SAN；证书不能过期，私钥建议权限 `600`。当前 CLI 不提供加密私钥的口令选项，需提供可直接读取的 PEM 私钥。
-
-- **公网 CA：**按 CA 的签发 / 续期流程取得真实主机证书，客户端可使用 Node.js 默认 CA 信任。
-- **私有 CA：**由你管理的 CA 签发服务器证书；把 CA **公钥证书**交给客户端，用 `--ca-file` 信任。自定义 CA 文件可以是 PEM 证书集合。
-- **绝不向客户端分发服务器私钥。** 项目不会自动申请、签发、部署或续期真实证书。
-- 仓库 `test/fixtures/tls-*.pem` 是公开测试材料，包含测试私钥及故意过期的证书，**不可用于生产**。
-
-`--server-name proxy.example.com` 表示预期的隧道服务器 DNS 身份，同时用于 SNI 与标准 hostname 检查；它不是目标站点名。连接 IP、证书为 DNS 身份时显式指定该值；直接用 IP 身份则在 `--server` 使用该 IP，并配置对应 IP SAN。没有跳过证书验证的参数。
-
-### 客户端凭据
-
-独立凭据必须由 32 个安全随机字节编码成规范 base64url 文本（43 字符）。只生成一次，再安全复制到两端：
+前台运行便于核对配置、查看实时日志。下面假设私有 CA、出口端口 `57723` 和本地转发端口 `57725`。按所选映射替换端口。
 
 ```bash
-mkdir -p "$HOME/.simple-tunnel"
-if [ ! -e "$HOME/.simple-tunnel/client.token" ]; then
-  (umask 077; node -e 'console.log(require("node:crypto").randomBytes(32).toString("base64url"))' > "$HOME/.simple-tunnel/client.token")
-fi
-chmod 600 "$HOME/.simple-tunnel/client.token"
+# 出口电脑
+D="$HOME/.simple-tunnel/identity"
+node server.js --host 127.0.0.1 --port 57723 --token-file "$D/client.token" \
+  --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem"
 ```
-
-不要覆盖正在使用的凭据，不要分别生成不同值，也不要从服务器私钥派生 token。编码校验只能确认格式，不能证明随机熵。核心支持 `--token-file`、`TUNNEL_TOKEN_FILE` 或 `TUNNEL_TOKEN`，没有内联 `--token` 或旧 `--password` 参数；优先使用文件，避免环境变量成为额外暴露面。
-
-## 直接运行两个角色
-
-服务器：
 
 ```bash
-node server.js --token-file /path/to/client.token \
-  --cert-file /path/to/server-chain.pem --key-file /path/to/server-key.pem
-# 默认 0.0.0.0:57723；同机自测可加 --host 127.0.0.1
+# 入口电脑
+D="$HOME/.simple-tunnel/identity"
+node client.js --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
+  --server-name exit.tunnel.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
 ```
 
-客户端（将服务器名替换为真实可达身份；公网可信证书可省略 CA 文件）：
+前台用 Ctrl+C 或向对应角色发送 SIGTERM 停止，再执行启动命令即可重启。停止会关闭监听和在途连接。用启动日志确认监听地址，用[代理请求](#应用与连通性检查)验证整条链路。前台直接运行的进程不受 `bin/tunnel status` 管理。
 
-```bash
-node client.js --server proxy.example.com:57723 --token-file /path/to/client.token \
-  --ca-file /path/to/private-ca.pem
-# 默认本地 SOCKS5 / HTTP 127.0.0.1:57724
-```
+## 参数与默认值
 
-若 TCP 地址是 IP、证书身份为 DNS，追加 `--server-name proxy.example.com`。只有证书、TLS 版本与 ALPN 验证成功后才发送 token；AUTH 成功且 OPEN 目标完整解析后服务器才拨号。
+`node server.js --help` 和 `node client.js --help` 可查看入口说明。值参数可写作 `--flag value` 或 `--flag=value`。优先级依次为命令行、环境变量、默认值。直接运行 Node.js 和 npm 角色命令均不加载 Bash 配置文件。
 
-建议复制整个仓库。手动最小部署的共同文件为 `protocol.js`、`config.js`、`tls-transport.js`、`tunnel.js`、`framed-socket.js`、`util.js`；服务器另需 `server.js`，客户端另需 `client.js`、`client-tunnel.js`、`http-proxy.js`。监督和快捷入口另需 `daemon.js`、`bin/tunnel`。
-
-直接 Node 入口不读取 shell 配置 `tunnel.env`；但会读取下表的环境变量，包括 `TUNNEL_TOKEN_FILE`。
-
-### 应用代理设置
-
-```bash
-curl --socks5-hostname 127.0.0.1:57724 https://example.com
-curl -x http://127.0.0.1:57724 https://example.com
-export https_proxy=socks5h://127.0.0.1:57724 http_proxy=http://127.0.0.1:57724
-git -c http.proxy=socks5h://127.0.0.1:57724 clone https://github.com/user/repo.git
-# 需要本机 nc 支持 -X / -x
-ssh -o ProxyCommand='nc -X 5 -x 127.0.0.1:57724 %h %p' user@host
-```
-
-环境变量采纳取决于应用。macOS 可在“系统设置 → 网络 → 当前服务 → 详细信息 → 代理”设 SOCKS 为 `127.0.0.1:57724`，但设置本身不保证应用提交域名；`socks5h` / `--socks5-hostname` 才明确要求远端目标解析。
-
-普通 HTTP 支持 IPv6 绝对地址、跨目标 keep-alive / pipeline。安全方法组可并行，有副作用的方法等待前序正文与响应完成。提前 `413` 等响应后排空当前请求体再复用；CONNECT 回复也等待前序 HTTP 完成，并保留建链期间早到的字节。
-
-请求头遵循 Node.js `maxHeaderSize=16 KiB` 计数，正文不计。无 pending 请求时，超限 / 解析错误回 `400`；已有报文未完成则重置连接，防止错误文本混入正文。CONNECT 的 IPv6 文本仅接受十六进制分组 / `::`；如 `::ffff:192.0.2.1` 可改为 `::ffff:c000:201`。
-
-## 核心 CLI 配置
-
-普通选项按 **CLI > 环境变量 > 默认值**，支持 `--flag value` 和 `--flag=value`。凭据来源为 **`--token-file` > `TUNNEL_TOKEN_FILE` > `TUNNEL_TOKEN`**。文件只移除一个末尾 LF / CRLF，不去掉其他空白；空值和非规范编码报错，错误不回显 token。
-
-| 参数 | 环境变量 | server 默认 | client 默认 | 说明 |
+| 公共参数 | 环境变量 | 服务端默认 | 客户端默认 | 含义 |
 | --- | --- | --- | --- | --- |
-| `-p, --port` | `TUNNEL_PORT` | `57723` | `57724` | 监听端口，`0` 由系统分配 |
-| `-h, --host` | `TUNNEL_HOST` | `0.0.0.0` | `127.0.0.1` | 监听地址 |
-| `--token-file` | `TUNNEL_TOKEN_FILE` / `TUNNEL_TOKEN` | 必填其一 | 必填其一 | 32 字节随机凭据的 base64url 文本 |
-| `--connect-timeout` | `TUNNEL_CONNECT_TIMEOUT_MS` | `15000` | `15000` | 正整数毫秒，作用范围见下文 |
-| `--max-connections` | `TUNNEL_MAX_CONNECTIONS` | `1024` | `1024` | 接入上限，`0` 不设此上限 |
-| `--help` | 无 | — | — | 输出帮助退出 |
+| `-h`、`--host` | `TUNNEL_HOST` | `127.0.0.1` | `127.0.0.1` | 监听地址 |
+| `-p`、`--port` | `TUNNEL_PORT` | `57723` | `57724` | 监听端口，0 表示系统分配 |
+| `--token-file` | `TUNNEL_TOKEN_FILE` | 必须提供凭据 | 同左 | 文件优先，环境值 `TUNNEL_TOKEN` 仅在未指定文件时使用 |
+| `--connect-timeout` | `TUNNEL_CONNECT_TIMEOUT_MS` | 15000 | 15000 | 出口拨号或入口建链总期限，毫秒 |
+| `--heartbeat-timeout` | `TUNNEL_HEARTBEAT_TIMEOUT_MS` | 90000 | 90000 | 已建隧道接收静默期限，毫秒 |
+| `--stall-timeout` | `TUNNEL_STALL_TIMEOUT_MS` | 300000 | 300000 | TCP 排空、半关闭后停顿，客户端还用于普通 HTTP，毫秒 |
+| `--max-connections` | `TUNNEL_MAX_CONNECTIONS` | 1024 | 1024 | 入站连接上限，0 取消此上限 |
 
-| 角色 | 参数 | 环境变量 | 要求 / 默认 |
+| 角色 | 参数 | 环境变量 | 含义 |
 | --- | --- | --- | --- |
-| server | `--cert-file` | `TUNNEL_TLS_CERT_FILE` | 必填，PEM 证书链 |
-| server | `--key-file` | `TUNNEL_TLS_KEY_FILE` | 必填，匹配 PEM 私钥 |
-| server | `--dns-ttl` | `TUNNEL_DNS_TTL` | 正缓存秒数 `60`；`0` 完全禁用正 / 负缓存 |
-| client | `-s, --server` | `TUNNEL_SERVER` | 必填，`host[:port]` / `[v6][:port]`，默认端口 `57723` |
-| client | `--ca-file` | `TUNNEL_TLS_CA_FILE` | 可选；省略使用 Node.js 默认 CA 信任 |
-| client | `--server-name` | `TUNNEL_TLS_SERVER_NAME` | 可选 DNS 身份，默认服务器主机；IP 用 IP SAN 检查 |
+| server | `--cert-file` | `TUNNEL_TLS_CERT_FILE` | 必填，PEM 服务器证书链 |
+| server | `--key-file` | `TUNNEL_TLS_KEY_FILE` | 必填，匹配证书的 PEM 私钥 |
+| server | `--dns-ttl` | `TUNNEL_DNS_TTL` | 正缓存秒数，默认 60，0 禁用正负缓存和在途合并 |
+| client | `-s`、`--server` | `TUNNEL_SERVER` | 必填，客户端实际连接的 `host[:port]` 或 `[IPv6][:port]`，省略端口用 57723 |
+| client | `--server-name` | `TUNNEL_TLS_SERVER_NAME` | 预期证书 DNS 名或 IP，默认取拨号主机。转发端口通常需显式指定 |
+| client | `--ca-file` | `TUNNEL_TLS_CA_FILE` | PEM 信任证书集合，省略时用 Node.js 默认 CA |
 
-**期限与取消：**client 的共同期限从 `openTunnel()` 开始，覆盖 TCP、TLS、AUTH 和 RESULT 等待；超时回 SOCKS5 `0x06` / HTTP `504`，清理在途连接。本地完整关闭取消，合法单向结束不取消；交接前检查失败状态，成功后清除期限。它不覆盖本地解析、HTTP 调度屏障、后续正文、目标应用自身 TLS 或业务处理。server 的同名参数仅控制目标 TCP 拨号；隧道关闭也取消 pending / 迟到上游。
+端口、超时、连接上限和 DNS TTL 使用完整十进制整数。监听端口范围 0 至 65535，连接目标端口范围 1 至 65535。超时范围 1 至 2147483647 毫秒。凭据文件只忽略末尾的一个 LF 或 CRLF。格式和签发步骤见[身份与凭据](identity.md)。
 
-`simple-tunnel/5` 的 END 只结束单向应用流，TLS 要等双向 END 完成才关闭；因此半关闭后再取消，仍会释放服务器的待拨号 / 已连接上游。不保证已经收到 TCP FIN 的目标应用立即观察到完整关闭，保证的是本项目持有的连接被回收。完整状态规则见[分帧协议](architecture.md#tls-内的薄应用分帧)。
+## 期限与恢复
 
-server TLS 握手默认 30 秒限时；TLS 就绪后 AUTH / OPEN 阶段另有 30 秒 socket 空闲控制，成功建链后取消。数值选项应使用完整十进制整数，不依赖当前 `parseInt` 宽松接受后缀的行为。
-
-## 快捷入口 bin/tunnel
-
-按 [tunnel.env.example](../tunnel.env.example) 设置证书、凭据及信任，保留已有文件。同机测试可配置 `TUNNEL_SERVER_HOST=127.0.0.1`，客户端证书身份仍须匹配。
-
-```bash
-bin/tunnel up                  # 顺序启动 server、client；适合同机
-bin/tunnel status              # 或 status server / status client
-bin/tunnel logs                # 或 logs server / logs client
-bin/tunnel down                # 先 client，再 server
-bin/tunnel start server        # 分机服务器
-bin/tunnel start client        # 分机客户端，配置远端 TUNNEL_SERVER
-bin/tunnel stop client
-bin/tunnel restart client
-bin/tunnel fg client           # 前台，不经 daemon
-```
-
-无参数等同 `status`；`logs` 的 Ctrl+C 只退出跟踪。npm 有 `up / down / status / logs` 别名；`npm run server / client` 直接运行角色，不加载 shell 配置。
-
-### 配置加载顺序
-
-脚本先用调用方环境确定 `STATE_DIR=${TUNNEL_STATE_DIR:-$HOME/.simple-tunnel}` 和 `ENV_FILE=${TUNNEL_ENV:-<仓库>/tunnel.env}`，再依次 source：
-
-1. `$STATE_DIR/env`（存在时）；
-2. `$ENV_FILE`（存在时）。
-
-后加载文件的直接赋值覆盖先前值，**也会覆盖已 export 的调用方环境**。配置可自行用条件赋值保留环境。source 可执行任意 shell，且 `set -a` 导出赋值，只能加载可信文件。
-
-因此 `TUNNEL_SERVER_PORT=60000 bin/tunnel up` 未必覆盖文件内值。测试要隔离 `TUNNEL_STATE_DIR` 和 `TUNNEL_ENV`，不要覆盖真实配置。
-
-### 快捷脚本变量
-
-| 变量 | 默认 / 作用 |
+| 场景 | 如何计时和恢复 |
 | --- | --- |
-| `TUNNEL_TOKEN_FILE` / `TUNNEL_TOKEN` | 必填其一；文件转为 `--token-file`，优先于环境 token |
-| `TUNNEL_TLS_CERT_FILE` / `TUNNEL_TLS_KEY_FILE` | server 必需，转为证书 / 私钥参数 |
-| `TUNNEL_TLS_CA_FILE` / `TUNNEL_TLS_SERVER_NAME` | client 可选，转为 CA / DNS 身份参数 |
-| `TUNNEL_SERVER` | 默认 `127.0.0.1:<server端口>` |
-| `TUNNEL_SERVER_PORT` | 先取 `TUNNEL_PORT`，再回退 `57723` |
-| `TUNNEL_SERVER_HOST` | `0.0.0.0` |
-| `TUNNEL_LOCAL_PORT` / `TUNNEL_LOCAL_HOST` | `57724` / `127.0.0.1`，不取核心角色端口 / 地址作为回退 |
-| `TUNNEL_STATE_DIR` | `~/.simple-tunnel`，PID / 日志及可选 env |
-| `TUNNEL_ENV` | `<仓库>/tunnel.env`，第二个配置文件 |
-| `TUNNEL_DNS_TTL`、`TUNNEL_CONNECT_TIMEOUT_MS`、`TUNNEL_MAX_CONNECTIONS` | 转为对应角色选项，未设用核心默认 |
+| 本地解析与服务端握手 | 本地首字节与首个代理请求的协商空闲期限 30 秒。出口 TLS 握手限时 30 秒，通过后 AUTH 和 OPEN 共用 30 秒 socket 空闲控制。解析完成后交给建链或拨号期限 |
+| 客户端建链 | 每条隧道从 TCP 拨号起到收到目标结果共用 `--connect-timeout`，包含 TLS、AUTH 和出口拨号。排队等待先前 HTTP 请求时尚未开始。需要容纳跨网握手和出口解析时，可单独调长客户端的值 |
+| 出口拨号 | 完整解析目标后开始，系统 DNS、排队和 TCP 连接共用出口的 `--connect-timeout`。隧道取消时释放调用方，迟到的地址或连接不能交给其他请求 |
+| 已建隧道 | 双方独立按较小存活期限的三分之一发送心跳，正常接收时按各自的存活期限检测断流。停读期间用消费进度判断。双向 END 后等待 TLS 关闭也受本地存活期限约束 |
+| TCP 转发 | 持续写背压、最后一块未排空，或向本地 TCP 转发 EOF 后反向一直无数据，受该端 `--stall-timeout` 约束。健康的全双工 SOCKS5 和 CONNECT 可长期空闲 |
+| 普通 HTTP | 目标接通后按请求观察上传、响应及写入进展。等待前序报文的已排队响应按顺序释放。空闲 keep-alive 及提前响应后剩余正文也有期限。隧道心跳不能刷新 HTTP 进展 |
+| 进程与转发器 | 单条失败只结束相应连接或受影响的 HTTP 会话。重新发起请求会新建 TCP 和 TLS 连接。转发器服务、端口、身份策略和设备在线状态由外部工具负责 |
 
-脚本传入角色专属 host / port，核心 `TUNNEL_HOST` 不会覆盖它们。旧 `TUNNEL_PASSWORD*` 不再作为凭据读取，也不会触发旧协议；只有旧配置会启动失败。
+这些值是定时器预算。进程挂起或事件循环受阻可能推迟处理。需要较长的静默上传、等待响应或慢读时，按对应阶段调整参数。全双工字节流中，隧道对端存活无法判断远端业务是否卡住，应用仍应设置自己的请求期限。
 
-## 状态与日志
+TCP keepalive 首探延迟为 30 秒，只作用于当前一跳。出口的 DNS 缓存最多 1024 项，`ENOTFOUND` 短缓存 5 秒，其他解析错误不缓存。系统查询已提交后不能从 JavaScript 中撤销，若底层解析器持续不返回，依赖域名的请求会等到期限。参见 [Node.js DNS](https://nodejs.org/docs/latest-v24.x/api/dns.html) 与 [libuv 线程池](https://docs.libuv.org/en/v1.x/threadpool.html)。
 
-- 文件为 `<state>/server.pid`、`client.pid`、`server.log`、`client.log`；PID 是 daemon。日志跟踪为 `tail -n 40 -f`。
-- 启动检查 token 变量与端口，先最多 40 轮等 PID（100ms 间隔），再最多 30 轮探测监听（失败后 100ms，另计每次最多 500ms 的 TCP 探测与进程耗时）。不是总共 3 秒；失败打印日志末尾并停该角色。client 失败不会回滚已启动的 server。
-- `status` 只检查 PID 和 TCP 连接，不验证 TLS 身份、AUTH、目标或完整代理请求；端口未监听但 daemon 存活时也可能返回成功。TLS 端口探测不是端到端健康证明。
-- `stop` 发 SIGTERM，最多约 6 秒再 SIGKILL，删除 PID；PID 不是原子锁或身份验证，不盲删正在使用的文件。
-- daemon 不再回显子进程 argv，角色不打印口令指纹；日志仍含来源 / 目标及错误路径。没有内建轮转和保留期，见[安全边界](security.md#本地代理dns-与日志)。
+连接上限包含出口仍在排空的上游。普通 HTTP 每个本地连接最多同时处理 4 个安全请求。请求头预算 16 KiB，正文流式转发。源站响应解析使用 `Number.MAX_SAFE_INTEGER` 的头部预算并取消字段数量上限，以保留大字段。接入上限、流的高水位和解析配置都不能保证进程内存硬上界。
 
-### daemon 单独使用
+## 快捷脚本
+
+`bin/tunnel` 需要 Bash、Node.js 和常用命令行工具。先根据 [tunnel.env.example](../tunnel.env.example) 在两台电脑分别写好角色配置。只为出口配置服务器私钥。下面假设两台电脑各自使用 `$HOME/.simple-tunnel/role.env`。
 
 ```bash
-node daemon.js -- --token-file /path/to/client.token --cert-file /path/to/server-chain.pem --key-file /path/to/server-key.pem
-node daemon.js --entry client.js -- --server proxy.example.com:57723 --token-file /path/to/client.token --ca-file /path/to/private-ca.pem
-node daemon.js --detach --log /path/to/server.log --pid-file /path/to/server.pid -- --token-file /path/to/client.token --cert-file /path/to/server-chain.pem --key-file /path/to/server-key.pem
-# 确认 PID 属于目标守护进程后
-kill "$(cat /path/to/server.pid)"
+export TUNNEL_ENV="$HOME/.simple-tunnel/role.env"
+export TUNNEL_STATE_DIR="$HOME/.simple-tunnel/state"
 ```
 
-daemon 不加载 `tunnel.env`；`--` 后原样交角色，之前为监管选项：`--entry` 默认同目录 server，`--restart-delay` 默认 1000ms，`--max-delay` 默认 30000ms 且不得小于基值，`--detach` 后台，`--log` 默认 `/tmp/simple-tunnel.log`，`--pid-file` 默认 `/tmp/simple-tunnel-daemon.pid`。
+在执行各命令的终端保持这两个路径一致。脚本首先按调用方环境确定状态目录和配置路径。状态目录默认 `$HOME/.simple-tunnel`，配置文件默认项目根目录的 `tunnel.env`。脚本依次用 Bash 加载存在的 `$TUNNEL_STATE_DIR/env` 和 `$TUNNEL_ENV`，自动导出赋值。后加载的赋值可以覆盖调用方环境。不要加载不受信任的文件。
 
-子进程任何退出均重启，包括 0。存活不足 10 秒的退避从 **2→4→8→16→30 秒**开始；存活至少 10 秒后回 1 秒。停止应向 daemon 发 SIGINT / SIGTERM：转发后不再重启，5 秒未退则 SIGKILL，再等最多约 1 秒退出。直接角色停止会立即断开连接，不保证完成在途业务。
-
-### macOS launchd 示例
-
-可让 launchd 直接监督角色，不叠加 daemon。模板放 `~/Library/LaunchAgents/com.example.simple-tunnel.plist`，先替换支持版本的 Node、仓库、凭据、证书与私钥绝对路径：
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.example.simple-tunnel</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/path/to/supported-node/bin/node</string>
-    <string>/path/to/socks/server.js</string>
-    <string>--token-file</string><string>/path/to/client.token</string>
-    <string>--cert-file</string><string>/path/to/server-chain.pem</string>
-    <string>--key-file</string><string>/path/to/server-key.pem</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/tmp/simple-tunnel.log</string>
-  <key>StandardErrorPath</key><string>/tmp/simple-tunnel.err</string>
-</dict>
-</plist>
-```
-
-```bash
-launchctl load -w ~/Library/LaunchAgents/com.example.simple-tunnel.plist
-```
-
-这是部署模板，本次未安装或验证 launchd；需核对目标 macOS 的命令和路径，没有自动证书续期或日志轮转。
-
-## 运行机制与排障
-
-保留 TCP keepalive 首探 30 秒、接入上限默认 1024（0 不设）、drop / 握手错误 10 秒聚合、DNS 正 / 负缓存 60 / 5 秒、启动错误非 0 退出及运行监听错误日志、进程级兜底和日志管道容忍。正常源 close 不能取消对端待写 END，异常取消与 HTTP 中途失败仍要传播错误。
-
-排障顺序：
-
-1. 先核对实际 Node 版本及加载的两个配置文件，不仅看 shell export。
-2. 检查证书 / 私钥匹配、有效期、链与权限，以及 client 预期 DNS / IP SAN。不要用关闭验证“解决”证书错误。
-3. 核对双方 token 来源，不能沿用旧人工口令；日志不会显示值或可离线筛选的指纹。
-4. 区分 `400`（可按序返回的输入错误）、`502`（TLS / AUTH / 目标失败）、`504`（共同期限）。已有响应未完成时可能直接重置，而非再返回状态行。
-5. 完整连通性要实际代理请求；仅监听不证明证书、凭据或出口可用。对外检查由操作者按环境执行。
-
-功能测试不证明数周稳定性、内存硬上界或完整跨平台兼容。
-
-## 升级与兼容性
-
-当前 package `4.0.0` 使用 TLS 1.3 / `simple-tunnel/5`（AUTH `0x05`）。**`simple-tunnel/4` 及旧 `0x01–0x03` 自定义密码协议均不互通，也不会自动回退。** `/5` 保留 DATA/END 格式，但 END 不再立即触发 TLS FIN，必须显式区分新旧半关闭语义。
-
-**从 3.0.0 / `/4` 升级：**可继续使用有效的服务器证书、CA 信任、预期服务器名和独立客户端凭据，无须因为此次升级重新生成秘密。成对更新角色与全部共同模块并重启，不能只升级一端；CLI、端口及本地 SOCKS5 / HTTP 用法不变。可在独立端口成对验证后切换业务。
-
-新部署或从旧口令协议迁移：
-
-1. 先升级到受支持的已修补 24 / 26 LTS。
-2. 为真实服务器准备匹配身份的证书链及私钥；私有 CA 只把公钥证书交客户端。
-3. 生成新的独立 32 字节随机客户端凭据，安全配置两端；移除旧 password 参数，人工合并现有 env，不覆盖真实秘密。
-4. 同时更新角色及全部共同模块，并重启两端。可显式用不同端口分阶段验证，但 TLS 验证失败时不得偷偷改连旧协议。
-5. 确认错误证书 / token 失败、正确配置可代理、半关闭和取消符合需要，再切换业务。应用仍指向本地 `57724`，不是远端 TLS 入口。
-
-| 历史版本 | 历史差异 / 当前处理 |
+| 脚本设置 | 用途和默认值 |
 | --- | --- |
-| 1.x（原文档描述，未重新验证发布包） | 服务端本地代理、57789、SOCKS_*，无独立 client |
-| 2.x / 应用版本 0x01–0x03 | client 本地代理、server 加密出口、TUNNEL_* 与旧口令；现已退役 |
-| 3.0.0 / simple-tunnel/4 | 引入 TLS 服务器证书 + 独立客户端凭据；END 后立即 TLS 半关闭，现不再支持 |
-| 4.0.0 / simple-tunnel/5 | END 为逻辑半关闭，双向 END 完成后才关闭 TLS，保留 END 后取消；当前唯一模式 |
+| `TUNNEL_SERVER_HOST`、`TUNNEL_SERVER_PORT` | 出口监听，默认 `127.0.0.1`。端口未设时取 `TUNNEL_PORT`，再取 57723 |
+| `TUNNEL_LOCAL_HOST`、`TUNNEL_LOCAL_PORT` | 入口监听，默认 `127.0.0.1:57724` |
+| `TUNNEL_SERVER` | 入口的拨号地址，未设时取 `127.0.0.1:<出口监听端口>`。分机时填入口转发器地址 |
 
-本项目没有自动部署、真实证书签发 / 续期或生产验收。升级步骤不代表本次已经完成这些外部操作。
+脚本显式传入角色专属的监听值，`TUNNEL_HOST` 对脚本无效。凭据、证书、超时、DNS 和接入上限使用参数表中的变量。
+
+```bash
+# 出口电脑
+bin/tunnel start server
+bin/tunnel status server
+```
+
+```bash
+# 入口电脑
+bin/tunnel start client
+bin/tunnel status client
+```
+
+按需要单独选择维护命令。
+
+| 操作 | 出口电脑 | 入口电脑 |
+| --- | --- | --- |
+| 跟踪日志 | `bin/tunnel logs server` | `bin/tunnel logs client` |
+| 重启 | `bin/tunnel restart server` | `bin/tunnel restart client` |
+| 停止 | `bin/tunnel stop server` | `bin/tunnel stop client` |
+
+- `start` 启动后台监管并等待首次监听确认。已在运行时返回当前状态，修改配置后用 `restart`。首次启动失败或等待超过 15 秒时检查日志。前台使用 `bin/tunnel fg server` 或 `bin/tunnel fg client`，直接运行角色。
+- `status` 查询监管通道，不建立业务 TCP 连接。单角色已就绪返回 0，启动中、退避中或通信失败返回 1，未运行返回 3。就绪只表示角色已报告监听。服务端、客户端及转发链路的完整检查仍需代理请求。
+- `logs` 跟踪最后 40 行和后续输出，Ctrl+C 只退出跟踪。状态目录中的 `server.pid`、`client.pid` 记录监管进程 PID，`server.log`、`client.log` 为各自的追加日志。
+- PID 用于定位控制通道。命令通过通道核对入口和 PID 文件，不直接向这个号码发停止信号。确认通道没有监听者时，启动或停止命令可清理未变化的失效记录。通信超时、权限失败或入口不匹配会报错。不要删除活动的 PID 文件和控制套接字。
+- 同机使用 `bin/tunnel up` 依次启动两个角色，`bin/tunnel down` 依次停止 client、server。若 client 启动失败，server 继续运行。省略角色的 `status`、`logs` 用于两端同机，任一端未就绪时总状态为非零。无参数等同 `status`。分机请使用单角色命令。
+
+## 长期运行
+
+每个角色选择一个监管者。操作系统服务管理器可直接运行部署指南的 Node.js 命令，用绝对路径指定程序和文件，设置工作目录、退出重启、状态检查及日志输出。macOS 可用 [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) 的 `ProgramArguments`、`RunAtLoad` 和 `KeepAlive`。用户级 LaunchAgent 依赖登录会话。启动后通过对应管理器查状态、停启，避免另一个监管者重复绑定同一端口。
+
+也可使用快捷脚本内置的 `daemon.js`。它监管角色进程，自身随主机退出时需要外部启动机制。下面展示在出口单独使用 daemon 的方式，状态目录必须存在。
+
+```bash
+D="$HOME/.simple-tunnel/identity"
+S="$HOME/.simple-tunnel/state"
+mkdir -p "$S"
+node daemon.js --entry server.js --detach --pid-file "$S/server.pid" --log "$S/server.log" -- \
+  --token-file "$D/client.token" --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem"
+node daemon.js --entry server.js --pid-file "$S/server.pid" --status
+```
+
+停止该实例时，在同一终端执行 `node daemon.js --entry server.js --pid-file "$S/server.pid" --stop`。
+
+- `--` 后原样传角色。监管参数 `--entry` 默认为同目录的 `server.js`，`--pid-file` 默认 `/tmp/simple-tunnel-daemon.pid`，`--log` 默认 `/tmp/simple-tunnel.log`，只用于后台输出。多实例使用不同路径。`--status`、`--stop` 和 `--detach` 互斥。控制命令需使用相同入口和 PID 文件。
+- 不加 `--detach` 时前台监管，初次子进程退出也会重试。后台模式等内置角色第一次监听，普通脚本只确认已产生子进程。就绪后子进程退出均重启，包括退出码 0。存活不足 10 秒时，等待从基值的两倍开始逐步加倍，最多加倍 10 次，并受上限约束。存活达到 10 秒后重置为基值。`--restart-delay` 默认 1000 毫秒，`--max-delay` 默认 30000 毫秒且不得小于基值。
+- 停止监管使用 `--stop` 或向监管进程发送 SIGINT / SIGTERM。监管者停止重启并转发信号，5 秒未退出则结束子进程。内置角色与监管者的 IPC 断开时退出。
+- 后台日志持续追加，没有内建轮转。长期运行时交给宿主日志服务管理，或采用适用于持续打开文件描述符的外部轮转方式。检查可用磁盘、证书期限、设备在线和映射状态。仅重命名日志文件不会让在运行的进程重新打开路径。
+
+## 应用与连通性检查
+
+下面用 `P` 表示入口应用代理。端口映射示例将它设为 `127.0.0.1:40513`。使用已知响应的目标，关闭 curl 的直连例外，分别验证域名 SOCKS5、普通 HTTP 和 CONNECT。
+
+```bash
+P=127.0.0.1:57724
+curl --noproxy "" -fsS --max-time 75 --socks5-hostname "$P" https://example.com/
+curl --noproxy "" -fsS --max-time 75 -x "http://$P" http://example.com/
+curl --noproxy "" -fsS --max-time 75 -x "http://$P" https://example.com/
+```
+
+在应用内选择 SOCKS5 并启用代理端域名解析，或设 HTTP 和 HTTPS 代理为同一个本地地址。支持环境变量的命令行程序可在单条命令前使用 `https_proxy="socks5h://$P"` 或 `http_proxy="http://$P"`。只有客户端日志里的隧道成功、出口目标记录和应用收到的预期响应相互对应，才能确认这次请求端到端完成。
+
+## 切换转发方式
+
+1. 确认出口进程的实际监听地址、证书身份和凭据。如果两个工具均可转到这个地址，可保持同一服务端持续运行。否则先按所选指南协调出口监听与目标端口。
+2. 按 [Cloudflare 指南](cloudflare.md)或[映射指南](port-mapping.md)启用所选转发。两者不要求同时运行。若本地端口冲突，先停止专属转发或选择其他空闲端口。
+3. 把客户端 `--server` 或 `TUNNEL_SERVER` 改为所选工具的本地 TCP 端口。示例分别为 `127.0.0.1:57725` 和 `127.0.0.1:40512`。只有实际证书身份或信任根变化时才改相应 TLS 选项。
+4. 保持客户端代理端口即可沿用应用设置。若采用另一指南的示例代理端口，同步修改应用。重启客户端，检查三种代理请求，再停用不需要的专属转发。切换会中断在途连接。客户端不会自动切换转发方式。
+
+## 日志与排障
+
+前台读终端输出，后台用快捷脚本的 `logs` 或宿主管理器。日志时间为 UTC 的 ISO 8601 格式。来源为当前 TCP 对端，经过转发后常为本机地址。箭头后为应用目标，IPv6 目标用方括号表示。下表给出诊断顺序。
+
+| 观察 | 含义和操作 |
+| --- | --- |
+| 启动错误或无监听 | 查 Node 范围、配置加载顺序、文件路径、端口占用。角色启动失败会非零退出 |
+| `[daemon]`、`pid=`、`child=` | 监管者与子进程标识。子进程退出记录含 code、signal、存活时间，重启记录含等待毫秒数、累计次数 |
+| `失败 [SOCKS5/TCP/TLS]` 等 | 方括号包含协议和失败阶段。先检查转发器入口和 TCP 类型路由，再核对证书链、身份、时间及 ALPN。AUTH 检查两端凭据，OPEN/RESULT 检查出口拨号 |
+| `握手失败 [TLS]`、`[AUTH]`、`[OPEN]` | 服务端按阶段在 10 秒窗口聚合总数、超时数、最近一次错误。仅连接端口的健康探测也可能触发。聚合行不能定位中间哪个网络节点失败 |
+| `隧道`、`隧道 [HTTP]` 等 | 目标 TCP 接通或代理开始转发，并不证明目标业务已结束。失败日志中的目标和状态可用于区分解析、拒绝及超时 |
+| SOCKS5 非零 REP、HTTP 400 / 502 / 504 | 查[结果码](architecture.md#目标与结果)。400 表示本地 HTTP 输入问题。建链超时或普通请求无进展可返回 504。其他网关故障包括已建隧道失联可返回 502。响应已开始时可能直接重置连接 |
+| `中断`、`转发中断`、`请求无进展` | 区分隧道收不到对端数据、TCP 写入积压、半关闭后无数据、普通 HTTP 无进展或等待 TLS 关闭。检查两端日志、应用读写和目标状态，确认新请求能否成功 |
+| `连接数已达上限` | 10 秒内拒绝的连接数。检查未完成握手和停滞连接、系统文件描述符和转发器状态 |
+| `日志输出恢复` | 输出管道背压期间跳过的日志条数。管道断开时进程停止向该输出写日志，代理继续运行 |
+
+时间对应只提供排障线索。网络切换后若既有 TCP 连接已失败，应在外部连通恢复后用新的应用连接检查。不要以关闭证书验证、重复提交有副作用的请求或重启无关进程来掩盖问题。

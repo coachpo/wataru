@@ -9,6 +9,7 @@ const ATYP_DOMAIN = 0x03;
 const ATYP_IPV6 = 0x04;
 const FRAME_DATA = 0x00;
 const FRAME_END = 0x01;
+const FRAME_HEARTBEAT = 0x02;
 const FRAME_HEADER_LENGTH = 3;
 const MAX_PAYLOAD_LENGTH = 16 * 1024;
 const PLAIN_HIGH_WATER = 256 * 1024;
@@ -16,21 +17,19 @@ const PLAIN_LOW_WATER = 64 * 1024;
 
 function assertTlsChannel(raw, client = false) {
   if (!(raw instanceof tls.TLSSocket) || !raw.encrypted || raw.getProtocol() !== 'TLSv1.3') {
-    throw new Error('隧道只接受 TLS 1.3 连接，不回退旧协议');
+    throw new Error('隧道只接受 TLS 1.3 连接');
   }
   if (raw.alpnProtocol !== ALPN_PROTOCOL) throw new Error('隧道 ALPN 不匹配');
   if (client && !raw.authorized) throw new Error('隧道服务器证书未通过验证');
 }
 
-/** TLS 负责认证与加密；DATA/END 只定义应用字节流和可验证的结束边界。 */
+/** TLS 负责认证与加密。控制帧始终留在分帧层，应用流只能读到 DATA 和单向 EOF。 */
 class FramedSocket extends Duplex {
-  constructor(raw, initial) {
+  constructor(raw, initial, heartbeatMs, peerMs) {
     assertTlsChannel(raw);
     super({ allowHalfOpen: true });
 
-    // 常驻 error 监听（与两端 socket 的处理一致）：握手完成到 relay() 接管之间有一段时间，
-    // 期间底层 RST 之类的隧道级错误若无人接管，会变成未捕获的 'error' 事件并杀掉进程。
-    // 上层照样能通过 readExactly/pipe 拿到失败，不会被这条监听吞掉。
+    // 握手和 relay 接管之间也可能收到 RST，常驻监听避免异步错误无人接收。
     this.on('error', () => {});
 
     this.raw = raw;
@@ -51,9 +50,16 @@ class FramedSocket extends Duplex {
     this.cancelWrite = null;
     this.cancelFinal = null;
     this.destroyCallback = null;
+    this.timeoutMs = heartbeatMs;
+    this.peerMs = peerMs;
+    this.heartbeat = null;
+    this.silence = null;
+    this.closeTimer = null;
+    this.controlPending = false;
 
     this.onRawData = (chunk) => {
       try {
+        this.silence?.refresh();
         this.feed(chunk);
       } catch (err) {
         this.fail(err);
@@ -95,6 +101,40 @@ class FramedSocket extends Duplex {
     }
   }
 
+  /** 仅在目标接通后启动。TCP 保活只能触达本地转发器，不能代替对端的 TLS 流量。 */
+  monitor() {
+    // 单向大流量时，等待对端回包会把探测排在整个发送队列后面。
+    // 两个方向独立发送，即使持续收到数据也要向对端报告存活。
+    const interval = Math.max(1, Math.floor(Math.min(this.timeoutMs, this.peerMs) / 3));
+    this.heartbeat = setInterval(() => this.sendHeartbeat(), interval).unref();
+    this.silence = setTimeout(() => {
+      // 本地主动停读期间由 TCP 排空或 HTTP 请求期限负责，恢复时重新计时。
+      if (this.rawPaused) return;
+      this.fail(Object.assign(new Error(`隧道未收到对端数据（${this.timeoutMs}ms）`), { code: 'ETIMEDOUT' }));
+    }, this.timeoutMs).unref();
+  }
+
+  stopMonitor() {
+    clearInterval(this.heartbeat);
+    clearTimeout(this.silence);
+    this.heartbeat = null;
+    this.silence = null;
+  }
+
+  sendHeartbeat() {
+    // 控制帧可以在应用 END 后发送，但不能排到 TLS FIN 后。背压时合并在途控制写。
+    if (this.raw.writableEnded || this.raw.destroyed || this.controlPending) return;
+    this.controlPending = true;
+    try {
+      this.raw.write(this.encodeFrame(FRAME_HEARTBEAT, Buffer.alloc(0)), (err) => {
+        this.controlPending = false;
+        if (err && !this.raw.destroyed) this.fail(err);
+      });
+    } catch (err) {
+      this.fail(err);
+    }
+  }
+
   /** 精确读取 n 字节分帧后的明文；取剩的字节留在内部队列，之后 pipe 仍按序拿到。 */
   readExactly(n) {
     if (this.flowStarted || this.listenerCount('data') > 0 || this.listenerCount('readable') > 0) {
@@ -104,6 +144,8 @@ class FramedSocket extends Duplex {
     return new Promise((resolve, reject) => {
       this.exactWaiters.push({ n, resolve, reject });
       this.settleExact();
+      // 精确读取也可能先耗尽高水位队列；未进入流式阶段时不会有 _read() 唤醒它。
+      if (this.rawPaused && (this.exactWaiters.length || this.plainLength <= PLAIN_LOW_WATER)) this.resumeRaw();
     });
   }
 
@@ -169,21 +211,26 @@ class FramedSocket extends Duplex {
   }
 
   feed(chunk) {
-    if (this.receivedEnd && chunk.length > 0) throw new Error('应用 END 之后仍有数据');
     this.pending = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk]);
     let offset = 0;
     while (this.pending.length - offset >= FRAME_HEADER_LENGTH) {
       const type = this.pending[offset];
+      if (this.receivedEnd && type !== FRAME_HEARTBEAT) throw new Error('应用 END 之后仍有数据');
       const length = this.pending.readUInt16BE(offset + 1);
       if (length > MAX_PAYLOAD_LENGTH) throw new Error(`隧道帧长度非法: ${length}`);
+      if (type === FRAME_HEARTBEAT) {
+        if (length !== 0) throw new Error('心跳帧的载荷必须为空');
+        offset += FRAME_HEADER_LENGTH;
+        continue;
+      }
       if (type !== FRAME_DATA && type !== FRAME_END) throw new Error(`未知帧类型 0x${type.toString(16)}`);
       if (type === FRAME_END && length !== 0) throw new Error('应用 END 的载荷必须为空');
       if (this.pending.length - offset < FRAME_HEADER_LENGTH + length) break;
-      if (this.receivedEnd) throw new Error('应用 END 之后仍有数据');
       const body = Buffer.from(this.pending.subarray(offset + FRAME_HEADER_LENGTH, offset + FRAME_HEADER_LENGTH + length));
       offset += FRAME_HEADER_LENGTH + length;
-      if (type === FRAME_END) this.receivedEnd = true;
-      else if (body.length > 0) {
+      if (type === FRAME_END) {
+        this.receivedEnd = true;
+      } else if (body.length > 0) {
         this.plainChunks.push(body);
         this.plainLength += body.length;
         this.settleExact();
@@ -191,14 +238,18 @@ class FramedSocket extends Duplex {
       }
     }
     if (offset > 0) this.pending = Buffer.from(this.pending.subarray(offset));
-    if (this.receivedEnd && this.pending.length > 0) throw new Error('应用 END 之后仍有数据');
+    if (this.receivedEnd && this.pending.length > 0 && this.pending[0] !== FRAME_HEARTBEAT) {
+      throw new Error('应用 END 之后仍有数据');
+    }
     // 先验证整批帧，再交付逻辑 EOF；同批 END 后的非法字节不能先变成正常结束。
     if (this.receivedEnd) {
+      // 之后只允许控制帧，滞留的明文不应挡住底层关闭。
+      this.resumeRaw();
       this.settleExact();
       this.pump();
       this.endRaw();
     }
-    if (!this.destroyed && this.plainLength > PLAIN_HIGH_WATER) this.pauseRaw();
+    if (!this.destroyed && !this.exactWaiters.length && this.plainLength > PLAIN_HIGH_WATER) this.pauseRaw();
   }
 
   encodeFrame(type, payload) {
@@ -209,7 +260,7 @@ class FramedSocket extends Duplex {
   }
 
   pauseRaw() {
-    if (this.rawPaused) return;
+    if (this.rawPaused || this.receivedEnd) return;
     this.rawPaused = true;
     this.raw.pause();
   }
@@ -217,6 +268,7 @@ class FramedSocket extends Duplex {
   resumeRaw() {
     if (!this.rawPaused) return;
     this.rawPaused = false;
+    this.silence?.refresh();
     this.raw.resume();
   }
 
@@ -230,9 +282,7 @@ class FramedSocket extends Duplex {
         return;
       }
     }
-    // 明文已降到低水位就立刻恢复底层读取：不能只指望 _read()。
-    // _read() 可能在 plainLength 还高的时候就被调用过一次（当时跳过恢复），
-    // 之后又没有新数据来触发它，就会永久停在 paused 状态（写侧虽已写满却无法 drain）。
+    // _read() 可能在高水位时已经调用，排空至低水位后必须主动恢复底层读取。
     if (this.rawPaused && this.plainLength <= PLAIN_LOW_WATER) this.resumeRaw();
     if (this.plainChunks.length === 0 && this.receivedEnd) {
       this.readEnded = true;
@@ -245,7 +295,7 @@ class FramedSocket extends Duplex {
       this.destroy(new Error('精确读取未完成时不能同时读取流'));
       return;
     }
-    // 第一次被读取即视为进入流式阶段：之后的明文按序 push，不再允许精确读取。
+    // 第一次被读取即视为进入流式阶段：之后的明文按序 push，禁止精确读取。
     this.flowStarted = true;
     if (this.rawPaused && this.plainLength <= PLAIN_LOW_WATER && this.readableLength < this.readableHighWaterMark) {
       this.resumeRaw();
@@ -256,7 +306,7 @@ class FramedSocket extends Duplex {
   _write(chunk, encoding, callback) {
     const payload = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding);
 
-    // 底层写满时保留本次剩余数据；销毁必须同时取消 drain 并完成此写入。
+    // 底层写满时保留尚未发送的数据；销毁必须同时取消 drain 并完成此写入。
     let offset = 0;
     let completed = false;
     const finish = (err) => {
@@ -322,11 +372,18 @@ class FramedSocket extends Duplex {
 
   endRaw() {
     if (!this.localEndFlushed || !this.receivedEnd || this.raw.writableEnded || this.raw.destroyed) return;
+    this.stopMonitor();
+    // 即使应用 Duplex 已自动销毁，TLS 关闭阶段也必须有且仅有一个最终期限。
+    this.closeTimer = setTimeout(() => {
+      this.fail(Object.assign(new Error(`等待 TLS 关闭超时（${this.timeoutMs}ms）`), { code: 'ETIMEDOUT' }));
+    }, this.timeoutMs).unref();
     try { this.raw.end(); }
     catch (err) { this.fail(err); }
   }
 
   detachRaw() {
+    this.stopMonitor();
+    clearTimeout(this.closeTimer);
     this.raw.off('data', this.onRawData);
     this.raw.off('end', this.onRawEnd);
     this.raw.off('close', this.onRawClose);
@@ -345,7 +402,7 @@ class FramedSocket extends Duplex {
   fail(err) {
     this.failure = err;
     this.settleExact();
-    // 自动销毁已开始时 destroy(error) 不再生效；延迟的回调仍须传播 TLS / 尾随帧错误。
+    // 自动销毁期间重复调用 destroy(error) 无效；延迟的回调仍须传播 TLS / 尾随帧错误。
     if (this.destroyCallback !== null) this.completeDestroy(err);
     else this.destroy(err);
   }
