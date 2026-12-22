@@ -3,7 +3,7 @@
 const net = require('node:net');
 const tls = require('node:tls');
 const { ALPN_PROTOCOL } = require('./protocol.js');
-const { HANDSHAKE_TIMEOUT_MS, KEEPALIVE_INITIAL_DELAY_MS } = require('./util.js');
+const { HANDSHAKE_TIMEOUT_MS, KEEPALIVE_INITIAL_DELAY_MS } = require('../shared/config.js');
 // 变更套件时需要单独核对 TLS 记录的密钥用量与运行时的 KeyUpdate 策略。
 const TLS_CIPHERS = 'TLS_CHACHA20_POLY1305_SHA256';
 

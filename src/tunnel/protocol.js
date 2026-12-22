@@ -4,7 +4,6 @@ const net = require('node:net');
 
 const ALPN_PROTOCOL = 'simple-tunnel/6';
 const AUTH_VERSION = 0x06;
-const TOKEN_LENGTH = 32;
 const AUTH_OK = 0x00;
 const AUTH_REJECTED = 0x01;
 const STATUS = {
@@ -86,6 +85,6 @@ function encodeTarget(host, port) {
 }
 
 module.exports = {
-  ALPN_PROTOCOL, AUTH_VERSION, TOKEN_LENGTH, AUTH_OK, AUTH_REJECTED,
+  ALPN_PROTOCOL, AUTH_VERSION, AUTH_OK, AUTH_REJECTED,
   STATUS, STATUS_LABEL, ConnectError, mapConnectError, encodeTarget,
 };

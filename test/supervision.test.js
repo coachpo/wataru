@@ -9,7 +9,7 @@ const net = require('node:net');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
-const { SocketReader } = require('../util.js');
+const { SocketReader } = require('../src/shared/socket-reader.js');
 const f = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');
@@ -192,7 +192,7 @@ test('daemon：后台启动核实 PID 文件和入口，普通脚本无需实现
 
 test('日志输出管道停读时有界，恢复后报告跳过的日志并能继续记录', { timeout: 20000 }, async (t) => {
   const script = `
-    const { log } = require('./util.js');
+    const { log } = require('./src/shared/log.js');
     const line = 'a'.repeat(4096);
     for (let i = 0; i < 4096; i++) log(line);
     process.send({ queued: process.stdout.writableLength, limit: process.stdout.writableHighWaterMark });

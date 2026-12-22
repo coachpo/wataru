@@ -9,7 +9,7 @@ const net = require('node:net');
 const tls = require('node:tls');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { encodeTarget, AUTH_VERSION } = require('../protocol.js');
+const { encodeTarget, AUTH_VERSION } = require('../src/tunnel/protocol.js');
 const f = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');

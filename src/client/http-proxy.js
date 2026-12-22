@@ -1,11 +1,12 @@
 'use strict';
 
 const http = require('node:http');
-const {
-  DEFAULT_STALL_TIMEOUT_MS, log, endSoon, writeTo, relay, rejectSocket, parseAuthority, formatTarget,
-} = require('./util.js');
-const { STATUS } = require('./tunnel.js');
-const { openTunnel, tunnelFailure } = require('./client-tunnel.js');
+const { parseAuthority, formatTarget } = require('../shared/address.js');
+const { DEFAULT_STALL_TIMEOUT_MS } = require('../shared/config.js');
+const { log } = require('../shared/log.js');
+const { endSoon, writeTo, relay, rejectSocket } = require('../shared/relay.js');
+const { STATUS } = require('../tunnel/protocol.js');
+const { openTunnel, tunnelFailure } = require('./open-tunnel.js');
 
 const HTTP_HEAD_MAX_BYTES = 16 * 1024;
 const MAX_ACTIVE_REQUESTS = 4;

@@ -8,33 +8,44 @@
 入口应用
   │ SOCKS5、HTTP 或 CONNECT
   ▼
-client.js ── 普通 HTTP 与 CONNECT 交给 http-proxy.js
-  │ client-tunnel.js 为一个目标建立隧道
+client/main.js ── 按首字节交给 socks5.js 或 http-proxy.js
+  │ client/open-tunnel.js 为一个目标建立隧道
   ▼
-tls-transport.js → tunnel.js → framed-socket.js
+tls-transport.js → handshake.js → framed-socket.js
   ║ TLS 1.3 内的 AUTH、地址、结果、数据、方向结束和心跳
   ║ 中间可以经过本地 TCP 转发器或端口映射
   ▼
-server.js ── util.js 系统解析和 TCP 拨号 ── 目标
+server/main.js ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
 ```
 
 两种部署只改变两端之间的 TCP 通路。客户端在入口本机终止隧道 TLS，向应用交付解密后的目标字节。服务端在出口终止另一端 TLS，对应用提交的域名进行解析。每条隧道只承载一个目标。没有传输池、会话恢复或请求重放。
 
 ## 模块职责
 
-| 模块 | 行为边界 |
+根目录的 [client.js](../client.js) 和 [server.js](../server.js) 分别启动对应的 `main.js`。[daemon.js](../daemon.js) 和 [bin/tunnel](../bin/tunnel) 负责进程监管、就绪控制和启动配置，不处理业务字节。
+
+`src/client/` 和 `src/server/` 互不引用，共用 `src/tunnel/` 中的隧道协议和 `src/shared/` 中的基础模块。隧道层可以依赖基础模块，基础模块不依赖隧道层或任一端。
+
+| 模块（相对 `src/`） | 行为边界 |
 | --- | --- |
-| [client.js](../client.js) | 本地监听、首字节分流、SOCKS5 协商与接管 |
-| [http-proxy.js](../http-proxy.js) | 普通 HTTP 逐请求路由、调度、报文转发和 CONNECT 切换 |
-| [client-tunnel.js](../client-tunnel.js) | 客户端建链总期限、关闭取消和交接校验 |
-| [tls-transport.js](../tls-transport.js) | TLS 拨号、服务器工厂、证书身份与 ALPN 校验 |
-| [tunnel.js](../tunnel.js) | TLS 内认证、交换存活期限和交还握手余留字节 |
-| [framed-socket.js](../framed-socket.js) | 应用层 Duplex、精确读取、帧编解码、心跳、背压与关闭 |
-| [protocol.js](../protocol.js) | 协议标识、目标编码、结果码和连接错误映射 |
-| [server.js](../server.js) | 认证后接入、目标拨号、取消、结果交付和出口转发 |
-| [config.js](../config.js) | 运行时范围、凭据编码、服务器证书和客户端信任 |
-| [util.js](../util.js) | 共享参数、监听、日志、DNS 调度、TCP 拨号及双向转发 |
-| [daemon.js](../daemon.js)、[bin/tunnel](../bin/tunnel) | 进程监管、就绪控制和启动配置，不处理业务字节 |
+| [client/main.js](../src/client/main.js) | 本地监听、首字节分流 |
+| [client/socks5.js](../src/client/socks5.js) | SOCKS5 协商、请求解析和连接接管 |
+| [client/http-proxy.js](../src/client/http-proxy.js) | 普通 HTTP 逐请求路由、调度、报文转发和 CONNECT 切换 |
+| [client/open-tunnel.js](../src/client/open-tunnel.js) | 客户端建链总期限、关闭取消和交接校验 |
+| [server/main.js](../src/server/main.js) | 出口接入、认证后读取目标、取消拨号、结果交付和转发 |
+| [server/dial.js](../src/server/dial.js) | 目标 TCP 拨号、超时与取消 |
+| [server/dns.js](../src/server/dns.js) | 系统解析调度、在途查询共享与缓存 |
+| [tunnel/tls-transport.js](../src/tunnel/tls-transport.js) | TLS 拨号、服务器工厂、证书身份与 ALPN 校验 |
+| [tunnel/handshake.js](../src/tunnel/handshake.js) | TLS 内认证、交换存活期限和交还握手余留字节 |
+| [tunnel/framed-socket.js](../src/tunnel/framed-socket.js) | 应用层 Duplex、精确读取、帧编解码、心跳、背压与关闭 |
+| [tunnel/protocol.js](../src/tunnel/protocol.js) | 协议标识、目标编码、结果码和连接错误映射 |
+| [shared/config.js](../src/shared/config.js) | 运行时范围、两端公共配置、凭据编码、服务器证书和客户端信任 |
+| [shared/cli.js](../src/shared/cli.js) | 命令行选项与数值解析 |
+| [shared/address.js](../src/shared/address.js) | 主机与端口解析、地址格式化和回环判断 |
+| [shared/socket-reader.js](../src/shared/socket-reader.js) | 握手期间按需读取字节，交还未消费数据 |
+| [shared/relay.js](../src/shared/relay.js) | 双向转发、TCP 排空和半关闭 |
+| [shared/service.js](../src/shared/service.js) | 监听、连接上限、就绪通知和进程退出 |
+| [shared/log.js](../src/shared/log.js) | 日志背压、错误输出和进程级异常处理 |
 
 ## 线上协议
 

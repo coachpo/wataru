@@ -1,10 +1,10 @@
 'use strict';
 
 const { timingSafeEqual } = require('node:crypto');
-const { SocketReader, DEFAULT_HEARTBEAT_TIMEOUT_MS } = require('./util.js');
-const protocol = require('./protocol.js');
+const { DEFAULT_HEARTBEAT_TIMEOUT_MS, TOKEN_LENGTH } = require('../shared/config.js');
+const { SocketReader } = require('../shared/socket-reader.js');
 const { FramedSocket, assertTlsChannel } = require('./framed-socket.js');
-const { AUTH_VERSION, TOKEN_LENGTH, AUTH_OK, AUTH_REJECTED } = protocol;
+const { AUTH_VERSION, AUTH_OK, AUTH_REJECTED } = require('./protocol.js');
 
 const guarded = new WeakSet();
 function guardRaw(raw) {
@@ -85,4 +85,4 @@ async function clientHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEO
   }
 }
 
-module.exports = { ...protocol, clientHandshake, serverHandshake };
+module.exports = { clientHandshake, serverHandshake };

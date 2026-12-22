@@ -6,8 +6,8 @@ const dns = require('node:dns');
 const net = require('node:net');
 const tls = require('node:tls');
 const { once } = require('node:events');
-const { dialTls, createTlsServer } = require('../tls-transport.js');
-const { ALPN_PROTOCOL } = require('../protocol.js');
+const { dialTls, createTlsServer } = require('../src/tunnel/tls-transport.js');
+const { ALPN_PROTOCOL } = require('../src/tunnel/protocol.js');
 const { CA, CERT, KEY, WRONG_CA, EXPIRED_CERT, clientOptions } = require('./fixtures/tls.js');
 
 function deferred() {

@@ -7,9 +7,12 @@ const net = require('node:net');
 const tls = require('node:tls');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
-const { createHttpProxy } = require('../http-proxy.js');
-const { serverHandshake, STATUS } = require('../tunnel.js');
-const { SocketReader, dial, relay } = require('../util.js');
+const { createHttpProxy } = require('../src/client/http-proxy.js');
+const { serverHandshake } = require('../src/tunnel/handshake.js');
+const { STATUS } = require('../src/tunnel/protocol.js');
+const { SocketReader } = require('../src/shared/socket-reader.js');
+const { dial } = require('../src/server/dial.js');
+const { relay } = require('../src/shared/relay.js');
 const { TOKEN, serverOptions, clientConfig } = require('./fixtures/tls.js');
 
 function deferred() {

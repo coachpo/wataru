@@ -5,7 +5,8 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
-const { log: writeLog, fail, parseTimeout } = require('./util.js');
+const { log: writeLog, fail } = require('./src/shared/log.js');
+const { parseTimeout } = require('./src/shared/cli.js');
 
 const DEFAULT_ENTRY = path.join(__dirname, 'server.js');
 const ROLE_ENTRIES = new Set([DEFAULT_ENTRY, path.join(__dirname, 'client.js')]);

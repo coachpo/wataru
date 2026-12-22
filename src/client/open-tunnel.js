@@ -1,8 +1,11 @@
 'use strict';
 
-const { formatTarget, log, writeTo } = require('./util.js');
-const { dialTls } = require('./tls-transport.js');
-const { STATUS, STATUS_LABEL, clientHandshake, encodeTarget, mapConnectError } = require('./tunnel.js');
+const { formatTarget } = require('../shared/address.js');
+const { log } = require('../shared/log.js');
+const { writeTo } = require('../shared/relay.js');
+const { clientHandshake } = require('../tunnel/handshake.js');
+const { STATUS, STATUS_LABEL, encodeTarget, mapConnectError } = require('../tunnel/protocol.js');
+const { dialTls } = require('../tunnel/tls-transport.js');
 
 /** 半关闭仍可读；只有错误或完整销毁才使已建隧道不可交接。 */
 function tunnelFailure(tunnel) {

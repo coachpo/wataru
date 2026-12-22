@@ -13,15 +13,11 @@ const crypto = require('node:crypto');
 const { Duplex } = require('node:stream');
 const { finished } = require('node:stream/promises');
 
-const {
-  STATUS,
-  encodeTarget,
-  serverHandshake,
-  clientHandshake,
-  AUTH_VERSION,
-  AUTH_OK,
-} = require('../tunnel.js');
-const { relay, dial, SocketReader } = require('../util.js');
+const { STATUS, encodeTarget, AUTH_VERSION, AUTH_OK } = require('../src/tunnel/protocol.js');
+const { serverHandshake, clientHandshake } = require('../src/tunnel/handshake.js');
+const { relay } = require('../src/shared/relay.js');
+const { dial } = require('../src/server/dial.js');
+const { SocketReader } = require('../src/shared/socket-reader.js');
 
 const { TOKEN, WRONG_TOKEN, serverOptions, connectTls } = require('./fixtures/tls.js');
 

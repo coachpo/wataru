@@ -4,15 +4,15 @@
 const dns = require('node:dns');
 const fs = require('node:fs');
 const { basename } = require('node:path');
-const util = require('../../util.js');
+const relayModule = require('../../src/shared/relay.js');
 const lookup = dns.lookup;
 let resolutions = 0;
 const role = basename(process.argv[1]);
 
 if (process.env.TUNNEL_TEST_CORK === role) {
-  const relay = util.relay;
+  const relay = relayModule.relay;
   let first = true;
-  util.relay = (tunnel, socket, ...args) => {
+  relayModule.relay = (tunnel, socket, ...args) => {
     // 用真实 TCP 写队列保持一次排空等待，避免依赖各平台内核的发送缓冲大小。
     if (first) socket.cork();
     first = false;

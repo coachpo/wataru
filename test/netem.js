@@ -11,7 +11,7 @@ const net = require('node:net');
 const { buffer } = require('node:stream/consumers');
 const test = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
-const { SocketReader } = require('../util.js');
+const { SocketReader } = require('../src/shared/socket-reader.js');
 const { childEnv, clientArgs, serverArgs } = require('./fixtures/tls.js');
 
 const model = process.argv[2];

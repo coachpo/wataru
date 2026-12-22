@@ -8,9 +8,11 @@ const tls = require('node:tls');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { createHttpProxy } = require('../http-proxy.js');
-const { serverHandshake, STATUS } = require('../tunnel.js');
-const { SocketReader, relay } = require('../util.js');
+const { createHttpProxy } = require('../src/client/http-proxy.js');
+const { serverHandshake } = require('../src/tunnel/handshake.js');
+const { STATUS } = require('../src/tunnel/protocol.js');
+const { SocketReader } = require('../src/shared/socket-reader.js');
+const { relay } = require('../src/shared/relay.js');
 const { TOKEN, serverOptions, clientConfig, childEnv, serverArgs, clientArgs } = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');

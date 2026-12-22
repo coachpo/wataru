@@ -10,7 +10,8 @@ const { once } = require('node:events');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
-const { serverHandshake, clientHandshake, encodeTarget } = require('../tunnel.js');
+const { serverHandshake, clientHandshake } = require('../src/tunnel/handshake.js');
+const { encodeTarget } = require('../src/tunnel/protocol.js');
 const { TOKEN, WRONG_TOKEN, serverOptions, connectTls, childEnv, serverArgs, clientArgs } = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');

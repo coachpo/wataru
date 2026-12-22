@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const tls = require('node:tls');
 const { once } = require('node:events');
-const { ALPN_PROTOCOL } = require('../../protocol.js');
+const { ALPN_PROTOCOL } = require('../../src/tunnel/protocol.js');
 
 const CA_FILE = path.join(__dirname, 'tls-ca.pem');
 const CERT_FILE = path.join(__dirname, 'tls-server.pem');

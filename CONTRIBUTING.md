@@ -14,10 +14,11 @@ engine=(docker)
 image=node:24-bookworm
 
 run_tunnel_check() {
-  tar --format=ustar -cf - ./*.js package.json bin/tunnel tunnel.env.example \
+  tar --format=ustar -cf - ./*.js src/*/*.js package.json bin/tunnel tunnel.env.example \
     test/*.js test/fixtures/*.js test/fixtures/tls-*.pem |
-    "${engine[@]}" run --rm --init -i --network none -w /tmp/project "$image" \
-      sh -ec 'tar xf -; exec "$@"' -- "$@"
+    "${engine[@]}" run --rm --init -i --network none -w /tmp/project \
+      -e HOME=/tmp -e TUNNEL_ENV=/tmp/tunnel.env -e TUNNEL_STATE_DIR=/tmp/tunnel-state \
+      "$image" sh -ec 'tar xf -; exec "$@"' -- "$@"
 }
 
 run_tunnel_check node --version
@@ -42,7 +43,7 @@ run_tunnel_check npm test
 | 单文件语法 | `node --check client.js`、`bash -n bin/tunnel`、`bash -n tunnel.env.example` |
 
 ```bash
-run_tunnel_check sh -ec 'for file in ./*.js test/*.js test/fixtures/*.js; do node --check "$file"; done'
+run_tunnel_check sh -ec 'for file in ./*.js src/*/*.js test/*.js test/fixtures/*.js; do node --check "$file"; done'
 run_tunnel_check bash -n bin/tunnel
 run_tunnel_check bash -n tunnel.env.example
 git diff --check
@@ -83,9 +84,10 @@ A 用两个独立 TCP 转发点表示入口和出口连接器，B 用一个独�
       cp -L "$lib" /tools/
     done'
   for model in A B; do
-    tar --format=ustar -cf - ./*.js test/netem.js test/fixtures/tls.js test/fixtures/tls-*.pem package.json |
+    tar --format=ustar -cf - ./*.js src/*/*.js test/netem.js test/fixtures/tls.js test/fixtures/tls-*.pem package.json |
       "${engine[@]}" run --rm --init -i --network none --cap-add NET_ADMIN \
         -w /tmp/project -v "$tools:/tools:ro" -e LD_LIBRARY_PATH=/tools \
+        -e HOME=/tmp -e TUNNEL_ENV=/tmp/tunnel.env -e TUNNEL_STATE_DIR=/tmp/tunnel-state \
         -e PATH=/tools:/usr/local/bin:/usr/sbin:/usr/bin:/bin "$image" \
         bash -euc 'tar xf -; node test/netem.js "$1"' -- "$model"
   done

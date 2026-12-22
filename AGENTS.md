@@ -6,15 +6,18 @@
 
 | 需求 | 首先检查 |
 | --- | --- |
-| 本地协议分流与 SOCKS5 | `client.js` |
-| 普通 HTTP、CONNECT、排队和无进展期限 | `http-proxy.js` |
-| 客户端建链期限、失败映射和交接 | `client-tunnel.js` |
-| TLS 拨号、服务器工厂、证书与 ALPN | `tls-transport.js` |
-| 认证与存活期限交换 | `tunnel.js`、`protocol.js` |
-| DATA、END、心跳、精确读取和流背压 | `framed-socket.js` |
-| 凭据、信任和运行时范围 | `config.js`、`package.json` |
-| 出口接入、目标拨号、取消与聚合诊断 | `server.js` |
-| 共享配置、TCP 排空、DNS 及监听管理 | `util.js` |
+| 启动入口与 npm 命令 | `client.js`、`server.js`、`package.json` |
+| 本地协议分流与 SOCKS5 | `src/client/main.js`、`src/client/socks5.js` |
+| 普通 HTTP、CONNECT、排队和无进展期限 | `src/client/http-proxy.js` |
+| 客户端建链期限、失败映射和交接 | `src/client/open-tunnel.js` |
+| 出口接入、取消与聚合诊断 | `src/server/main.js` |
+| 目标拨号与 DNS 调度 | `src/server/dial.js`、`src/server/dns.js` |
+| TLS 拨号、服务器工厂、证书与 ALPN | `src/tunnel/tls-transport.js` |
+| 认证与存活期限交换 | `src/tunnel/handshake.js`、`src/tunnel/protocol.js` |
+| DATA、END、心跳、精确读取和流背压 | `src/tunnel/framed-socket.js` |
+| 参数、凭据、信任和运行时范围 | `src/shared/cli.js`、`src/shared/config.js`、`package.json` |
+| 地址处理、握手读取与 TCP 排空 | `src/shared/address.js`、`src/shared/socket-reader.js`、`src/shared/relay.js` |
+| 监听管理与日志 | `src/shared/service.js`、`src/shared/log.js` |
 | 监管与脚本启动 | `daemon.js`、`bin/tunnel`、`tunnel.env.example` |
 | 行为验证与受控转发模型 | `test/*.test.js`、`test/fixtures/`、`test/soak.js`、`test/netem.js` |
 

@@ -6,8 +6,8 @@ const { once } = require('node:events');
 const http = require('node:http');
 const net = require('node:net');
 const { setTimeout: delay } = require('node:timers/promises');
-const { SocketReader } = require('../../util.js');
-const { encodeTarget } = require('../../protocol.js');
+const { SocketReader } = require('../../src/shared/socket-reader.js');
+const { encodeTarget } = require('../../src/tunnel/protocol.js');
 const { childEnv, clientArgs, serverArgs } = require('./tls.js');
 
 const HOST = '127.0.0.1';

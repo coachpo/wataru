@@ -2,7 +2,7 @@
 
 const tls = require('node:tls');
 const { Duplex } = require('node:stream');
-const { ipv6ToString } = require('./util.js');
+const { ipv6ToString } = require('../shared/address.js');
 const { ALPN_PROTOCOL, STATUS, ConnectError } = require('./protocol.js');
 const ATYP_IPV4 = 0x01;
 const ATYP_DOMAIN = 0x03;

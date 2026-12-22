@@ -46,9 +46,9 @@ net.connect = function connect(options, ...args) {
   return socket;
 };
 
-const util = require('../../util.js');
-const originalDial = util.dial;
-util.dial = async function dial(options) {
+const dialModule = require('../../src/server/dial.js');
+const originalDial = dialModule.dial;
+dialModule.dial = async function dial(options) {
   if (options.host !== targetHost) return originalDial(options);
   try {
     const socket = await originalDial(options);

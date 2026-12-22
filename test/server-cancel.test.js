@@ -6,9 +6,10 @@ const net = require('node:net');
 const path = require('node:path');
 const { once } = require('node:events');
 const { spawn } = require('node:child_process');
-const { clientHandshake, encodeTarget, STATUS } = require('../tunnel.js');
-const { createHttpProxy } = require('../http-proxy.js');
-const { SocketReader } = require('../util.js');
+const { clientHandshake } = require('../src/tunnel/handshake.js');
+const { encodeTarget, STATUS } = require('../src/tunnel/protocol.js');
+const { createHttpProxy } = require('../src/client/http-proxy.js');
+const { SocketReader } = require('../src/shared/socket-reader.js');
 const { TOKEN, childEnv, serverArgs, connectTls, clientConfig } = require('./fixtures/tls.js');
 
 const ROOT = path.join(__dirname, '..');

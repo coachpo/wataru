@@ -7,9 +7,11 @@ const tls = require('node:tls');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { openTunnel } = require('../client-tunnel.js');
-const { dial, SocketReader } = require('../util.js');
-const { STATUS, AUTH_VERSION, serverHandshake } = require('../tunnel.js');
+const { openTunnel } = require('../src/client/open-tunnel.js');
+const { dial } = require('../src/server/dial.js');
+const { SocketReader } = require('../src/shared/socket-reader.js');
+const { STATUS, AUTH_VERSION } = require('../src/tunnel/protocol.js');
+const { serverHandshake } = require('../src/tunnel/handshake.js');
 const { TOKEN, serverOptions, clientConfig, childEnv, clientArgs } = require('./fixtures/tls.js');
 
 const TARGET = { host: 'target.example', port: 443 };
