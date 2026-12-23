@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+use crate::account::Account;
 use crate::{Config, Error, Role, status::State};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use uu_identity::Provider;
 use uu_mapping::{Pipe, Stats};
 use uu_rtc::{Peer, Side};
 use uu_signaling::Signal;
@@ -28,6 +28,10 @@ impl Error {
                     uu_identity::Error::Denied
                         | uu_identity::Error::InvalidRequest
                         | uu_identity::Error::InvalidResponse
+                        | uu_identity::Error::InvalidConfig
+                        | uu_identity::Error::Storage
+                        | uu_identity::Error::MissingKey
+                        | uu_identity::Error::Api(_)
                 )
                 | Self::Signal(
                     uu_signaling::Error::Denied
@@ -42,7 +46,7 @@ impl Error {
 pub struct Daemon {
     role: Role,
     cfg: Config,
-    provider: Provider,
+    provider: Account,
     turn_ca: Option<Vec<u8>>,
     state: watch::Sender<State>,
     stats: Arc<Stats>,
@@ -53,6 +57,7 @@ impl Daemon {
     pub fn new(
         role: Role,
         cfg: Config,
+        provider: Account,
         state: watch::Sender<State>,
         stats: Arc<Stats>,
         stop: CancellationToken,
@@ -65,7 +70,7 @@ impl Daemon {
             .transpose()?;
         Ok(Self {
             role,
-            provider: cfg.provider(),
+            provider,
             cfg,
             state,
             stats,
@@ -84,11 +89,13 @@ impl Daemon {
                     _=self.stop.cancelled()=>break,
                     current=self.provider.status()=>current,
                 };
-                if !current.is_ok_and(|s| s.state == uu_identity::State::Authorized) {
-                    tokio::select! {
+                match current {
+                    Ok(s) if s.state == uu_identity::State::Authorized => {}
+                    Err(error) if error.terminal() => return Err(error),
+                    _ => tokio::select! {
                         _=self.stop.cancelled()=>break,
                         _=sleep(Duration::from_secs(2))=>continue,
-                    }
+                    },
                 }
             }
             self.state.send_modify(|s| {
@@ -141,31 +148,51 @@ impl Daemon {
     }
 
     async fn generation(&self) -> Result<(), Error> {
-        let ticket = tokio::select! {
+        let (ticket, lease) = tokio::select! {
             _=self.stop.cancelled()=>return Ok(()),
             ticket=self.provider.room(self.role,self.cfg.session.device.as_deref())=>ticket?,
         };
-        if self.cfg.session.loopback_only
-            && !ticket
-                .signaling_server
-                .strip_prefix("wss://")
-                .and_then(|s| s.split('/').next())
-                .and_then(|s| s.parse::<SocketAddr>().ok())
-                .is_some_and(|s| s.ip().is_loopback())
-        {
-            return Err(Error::Config(
-                "loopback signaling requires a local IP and port",
-            ));
-        }
         self.state.send_modify(|s| {
             s.identity = "authorized";
             s.session = "waiting_peer";
             s.signaling = "pairing";
         });
-        let config = ticket.ice.clone();
+        let result = self.paired(ticket, lease.as_ref()).await;
+        if let (Err(Error::Signal(uu_signaling::Error::LoginRequired)), Some(lease)) =
+            (&result, lease)
+        {
+            lease.expire()?;
+        }
+        result
+    }
+
+    async fn paired(
+        &self,
+        ticket: crate::account::Grant,
+        lease: Option<&uu_identity::LoginLease<'_>>,
+    ) -> Result<(), Error> {
+        // A separate login/devices command can revoke the current account
+        // while we wait for a peer or relay a long-lived stream.
+        let watch_login = async {
+            if let Some(lease) = lease {
+                loop {
+                    sleep(Duration::from_secs(1)).await;
+                    lease.check()?;
+                }
+            }
+            std::future::pending::<Result<(), Error>>().await
+        };
+        tokio::pin!(watch_login);
+        let published = || {
+            self.state.send_modify(|s| {
+                s.signaling = "online";
+                s.error = None;
+            })
+        };
         let mut signal = tokio::select! {
             _=self.stop.cancelled()=>return Ok(()),
-            s=Signal::connect(ticket,self.cfg.session.signaling_ca.as_deref())=>s?,
+            result=&mut watch_login=>return result,
+            s=ticket.pair(self.cfg.session.signaling_ca.as_deref(),self.cfg.session.loopback_only,published)=>s?,
         };
         self.state.send_modify(|s| {
             s.signaling = "online";
@@ -175,28 +202,64 @@ impl Daemon {
             Role::Client => Side::Client,
             Role::Host => Side::Host,
         };
-        let mut peer =
-            Peer::new(side, self.cfg.network(), &config, self.turn_ca.as_deref()).await?;
-        let result = tokio::select! {
-            _=self.stop.cancelled()=>Ok(()),
-            result=timeout(SETUP_TIMEOUT,self.negotiate(&mut signal,&mut peer))=>match result {
-                Err(_)=>Err(Error::Timeout),
-                Ok(Err(e))=>Err(e),
-                Ok(Ok(()))=>self.relay(&mut signal,&peer).await,
+        // A room is not a peer. Do not initialize ICE until a mapping request
+        // has been acknowledged for this pair.
+        let mut peer = match Peer::new(
+            side,
+            self.cfg.network(),
+            signal.ice(),
+            self.turn_ca.as_deref(),
+        )
+        .await
+        {
+            Ok(peer) => peer,
+            Err(error) => {
+                Self::close_signal(&mut signal).await?;
+                return Err(error.into());
             }
+        };
+        let session = async {
+            timeout(SETUP_TIMEOUT, self.negotiate(&mut signal, &mut peer))
+                .await
+                .map_err(|_| Error::Timeout)??;
+            if let Some(lease) = lease {
+                lease.check()?;
+            }
+            self.relay(&mut signal, &peer).await
+        };
+        let result = tokio::select! {
+            biased;
+            _=self.stop.cancelled()=>Ok(()),
+            result=&mut watch_login=>result,
+            result=session=>result,
         };
         self.state.send_modify(|s| {
             s.session = "closing";
             s.listeners.clear();
         });
-        let (_, closed) = tokio::join!(signal.close(), peer.close());
+        let (signaling, closed) = tokio::join!(Self::close_signal(&mut signal), peer.close());
+        signaling?;
         result?;
         closed?;
         Ok(())
     }
 
+    async fn close_signal(signal: &mut Signal) -> Result<(), Error> {
+        signal.close().await;
+        // A setup failure or deadline can win the race with a room rejection.
+        // Once closed, monitor returns the already settled outcome immediately.
+        if let Err(uu_signaling::Error::LoginRequired) = signal.monitor().await {
+            return Err(uu_signaling::Error::LoginRequired.into());
+        }
+        Ok(())
+    }
+
     async fn negotiate(&self, signal: &mut Signal, peer: &mut Peer) -> Result<(), Error> {
-        let local = peer.gather().await?;
+        let local = tokio::select! {
+            biased;
+            result=signal.monitor()=>{result?;return Err(uu_signaling::Error::Released.into())}
+            local=peer.gather()=>local?,
+        };
         let description = uu_signaling::Description {
             sdp: local.sdp,
             certificate: local.certificate,
@@ -216,6 +279,18 @@ impl Daemon {
             sdp: remote.sdp,
             certificate: remote.certificate,
         };
+        let candidates = signal
+            .take_candidates()
+            .map(|incoming| (peer.candidate_sink(), incoming));
+        let feed = async move {
+            if let Some((sink, mut incoming)) = candidates {
+                while let Some(line) = incoming.recv().await {
+                    sink.add(&line)?;
+                }
+            }
+            // Only monitor() can distinguish revocation from network loss.
+            std::future::pending::<Result<(), Error>>().await
+        };
         tokio::select! {
             biased;
             result=signal.monitor()=>{result?;Err(uu_signaling::Error::Released.into())}
@@ -224,6 +299,7 @@ impl Daemon {
                 self.state.send_modify(|s|s.route(route));
                 Ok(())
             }
+            result=feed=>result,
         }
     }
 

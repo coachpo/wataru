@@ -24,6 +24,7 @@ use uu_wire::{Frame, MAX_MESSAGE};
 use webrtc_sctp::association::{Association, Config as SctpConfig};
 use webrtc_util::Conn;
 
+pub use ice::CandidateSink;
 pub use session::Description;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,7 +90,7 @@ pub enum Error {
 /// when a deadline cancels gathering, exchange or the association handshake.
 pub struct Peer {
     side: Side,
-    ice: ice::Ice,
+    ice: Arc<ice::Ice>,
     certificate: Certificate,
     dtls: Option<Arc<DTLSConn>>,
     association: Option<Arc<Association>>,
@@ -121,7 +122,7 @@ impl Peer {
         let ice = ice::Ice::new(side, network, config, turn_ca, net).await?;
         Ok(Self {
             side,
-            ice,
+            ice: Arc::new(ice),
             certificate,
             dtls: None,
             association: None,
@@ -151,15 +152,23 @@ impl Peer {
         self.ice.route.clone()
     }
 
+    /// Enable remote trickle ICE for this generation before calling `connect`.
+    /// With a sink, an offer or answer can arrive before any usable candidates.
+    /// Feed it only events for this authorized peer, within the setup deadline.
+    pub fn candidate_sink(&self) -> CandidateSink {
+        self.ice.candidate_sink()
+    }
+
     pub async fn connect(&mut self, remote: Description) -> Result<Route, Error> {
         let remote = remote.remote(self.side, self.ice.network)?;
+        if remote.candidates.is_empty() && !self.ice.trickle_enabled() {
+            return Err(Error::NoRoute);
+        }
         let mut trust = RootCertStore::empty();
         trust.add(remote.cert.clone()).map_err(|_| Error::Dtls)?;
         let agent = &self.ice.agent;
         for candidate in remote.candidates {
-            agent
-                .add_remote_candidate(&candidate)
-                .map_err(|_| Error::Ice)?;
+            self.ice.submit(&candidate)?;
         }
         let client = self.side == Side::Client;
         let (_cancel, rx) = mpsc::channel(1);
@@ -242,6 +251,7 @@ impl Peer {
     }
 
     pub async fn close(mut self) -> Result<(), Error> {
+        self.ice.retire();
         let stopped = timeout(Duration::from_secs(3), async {
             self.channels.take();
             if let Some(assoc) = self.association.take() {

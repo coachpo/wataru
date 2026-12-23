@@ -2,5 +2,9 @@
 /dist/
 *.sock
 *.status.lock
+*.login.lock
+*.write.lock
+.uu-state/
+*.account.json
 *.log
 .DS_Store

@@ -2,16 +2,30 @@
 
 ## 本地文件
 
-配置文件使用 TOML，相对路径以配置文件所在目录为基准。两端通过 Unix socket 访问本地身份提供者（Provider）。参考[客户端示例](../examples/client.toml)和[主机示例](../examples/host.toml)填写各自的授权配置。提供者路径和状态路径应放在当前用户管理的可信目录，不复用其他应用的数据目录、账号文件、终端环境或其他用户状态。
+配置文件使用 TOML，相对路径以配置文件所在目录为基准。请使用当前用户独占、可写且持久化的目录，不复用其他应用的账号文件。
+
+| 身份模式 | 配置项 | 示例 |
+| --- | --- | --- |
+| Direct（内置账号登录） | `[identity.direct]` | [回环客户端](../examples/direct-client.toml)、[回环主机](../examples/direct-host.toml) |
+| Provider（本地身份提供者） | `identity.provider` | [客户端](../examples/client.toml)、[主机](../examples/host.toml) |
+
+每个端点必须选择一种身份模式。两种模式使用不同的配对流程，失败时不会互相回退。
+
+源码默认构建只用于回环测试，不能用示例登录网易。使用[带固定 HTTPS 服务的构建](../crates/uu-identity/README.md)时，首登可直接使用包内应用身份和默认签名值。**无配置登录与加载一份配置后运行是两个独立操作。** 下表是显式指定配置时的规则。
 
 | 字段 | 契约 |
 | --- | --- |
 | `identity.profile` | 非空本地身份配置名，不是认证凭据。 |
-| `identity.provider` | 可信本地授权提供者的 Unix socket。其职责见[接口](../crates/uu-identity/README.md)。 |
-| `session.device` | 仅客户端，必填。当前配置一次选择一台主机。 |
+| `identity.direct.device_name` | 可选，首次登记时上报的设备名。缺省时用程序角色或产品名加安装标识前八位生成，不读取主机名。 |
+| `identity.direct.state_file` | 默认角色可省略，其他 profile 必填。保存设备标识和账号授权。每个设备独占，不能提交、公开或跨设备复制。显式指定的路径不会自动合并默认账号。 |
+| `identity.direct.api_base` | 仅回环测试包必填，使用回环 IP 的 HTTPS 源，不含路径、凭据、查询或片段；固定源构建必须省略。 |
+| `identity.direct.api_ca` | 可选，HTTPS 根证书 PEM；指定时替代 WebPKI 根，独立于 WSS、TURN 和内层 TLS。若发行包已内置专用 HTTPS 根，不能再指定。 |
+| `identity.direct.sign_key` | 仅有意覆盖应用默认值时设置。正常使用省略，也不需要设置环境变量。 |
+| `identity.provider` | 仅 Provider 模式，指定可信本地授权服务的 Unix socket。 |
+| `session.device` | 客户端 `run` / `check-config` 必填；登录及查询设备时可省略。一次选择一台主机。 |
 | `session.signaling_ca` | 可选 WSS 信任根 PEM；未指定使用 WebPKI 根。 |
 | `session.turn_ca` | 可选 TURN/TLS 信任根 PEM，与 WSS 和项目内层 TLS 分离。 |
-| `session.loopback_only` | 默认 false。隔离测试设为 true，仅允许回环 WSS 地址、ICE 服务和候选；测试还要使用独立网络空间。 |
+| `session.loopback_only` | 默认 false。回环测试包的 Direct 模式必须为 true；限制 HTTPS、WSS、ICE 服务与候选为回环地址。隔离测试还需独立网络空间。 |
 | `[[mapping]]` | 仅客户端，可重复。每项含 `listen`（回环 IP:端口）和 `service`。端口 0 由系统分配，重新配对后可能变化；用 `status` 查询。 |
 | `[services.<名称>]` | 仅主机，至少一项。每项含一个 `target`，必须是带非零端口的回环 IP。名称只用 ASCII 字母、数字、点、下划线和短横线，1–128 字节。 |
 
@@ -31,28 +45,96 @@ stall_timeout_ms = 300000
 
 分别是每会话流数、每流每方向接收额度、OPEN/拨号等待期限、写入/确认/半关闭无进展期限。信令意外断开时，最后一项还限定旧会话总排空时间。它不限制健康双向空闲流的存活时间。不能将其等同于业务服务的请求超时。
 
-## 命令
+## 固定源登录
 
-以下以 `uu-client` 为例，主机换成 `uu-host` 和对应配置文件。除本地校验、版本与帮助外，使用前需有获准的提供者；本仓库不提供真实网易账号登录。
+以下步骤只适用于已指定应用和 HTTPS 服务的固定源包。当前交付的回环包不能登录网易。首次使用时分别在两端执行：
+
+```sh
+# Linux：在 SSH 登录后的 UTF-8 终端运行；远程单命令可用 ssh -t 分配 PTY。
+uu-host login
+uu-host status
+
+# macOS：在本机终端运行。
+uu-client login
+uu-client devices
+```
+
+`login`、`status` 和 `devices` 不带 `--config` 时只使用当前用户和角色的默认身份，不搜索当前目录的 TOML 或其他应用数据。首次登记前先持久化随机安装标识；获得设备 ID 后立即落盘。登记失败后手动重试沿用这些标识，二维码被取消不必重新登记。服务端若已登记但未收到其响应，客户端不能确认服务端是否完成，不能保证服务端幂等。
+
+状态目录为绝对路径 `XDG_STATE_HOME` 下的 `uu-transport/`，未提供有效绝对路径时用 `~/.local/state/uu-transport/`。两者都不可用时拒绝操作，不回退到工作目录。目录由当前用户独占；程序创建时设为 0700，账号及锁文件为 0600。主机使用 `host.account.json`，客户端使用 `client.account.json`。重启服务和重新登录要使用相同系统用户及状态目录。授权过期后再次执行对应的 `login`。
+
+## 双端映射示例
+
+以下示例适用于固定源构建。使用默认角色名和空的 `[identity.direct]` 表，让 `run` 复用不带配置执行 `login` 时保存的授权。示例直接映射 TCP，不包含 simple-tunnel 的内层认证。
+
+**Linux 主机：`host.toml`**。服务 `web` 只指向主机本地的 TCP 端口。
+
+```toml
+[identity]
+profile = "host"
+
+[identity.direct]
+
+[services.web]
+target = "127.0.0.1:8080"
+```
+
+**macOS 客户端：`client.toml`**。将 `HOST_DEVICE_ID` 替换为 `uu-client devices` 返回的在线主机 ID。客户端和主机的服务名必须一致。
+
+```toml
+[identity]
+profile = "client"
+
+[identity.direct]
+
+[session]
+device = "HOST_DEVICE_ID"
+
+[[mapping]]
+listen = "127.0.0.1:18080"
+service = "web"
+```
+
+结合 [simple-tunnel](architecture.md#与-simple-tunnel-的关系) 使用时，主机改为 `[services.simple-tunnel]`、`target = "127.0.0.1:39821"`；客户端改为 `service = "simple-tunnel"`、`listen = "127.0.0.1:40512"`。不要照搬回环测试配置的 API 地址、独立状态文件或回环策略。
+
+登录不会创建监听或选择目标。`run` 和 `check-config` 必须指定配置文件，并检查路由和所填的 WSS、TURN 信任文件。`login`、`devices` 和 `status` 不要求这些信任文件预先到位。
+
+## 显式配置的命令
+
+以下以 Direct 模式为例，假定已有与构建匹配的授权服务、两端配置及各自的可写状态目录，不适用于真实 UU 服务。在 Linux 设备上使用同一用户、同一份配置完成首次授权和运行。登录只需身份配置，不要求先知道目标设备或端口。
+
+```sh
+# 在有 UTF-8 伪终端的 SSH 会话中执行；从另一台机器调用时用 ssh -t 分配 PTY。
+uu-host login --config host.toml
+uu-host check-config --config host.toml
+uu-host run --config host.toml
+```
+
+`login` 将带静区的 Unicode 二维码写到控制终端，不将二维码、链接或票据写到重定向的标准输出和标准错误。用等宽字体、浅色前景深色背景，增大终端宽度以避免自动折行。扫码后在移动端确认；只有返回 `{"state":"authorized"}` 才算授权成功。无控制终端时在发出网络请求前失败。Ctrl-C 可取消登录。授权过期时用同一命令重新扫码，不需要先删除设备文件。
+
+`run` 是前台进程，既不读终端，也不自动发起登录。需在 SSH 退出后持续运行时由已有的进程管理器启动，输入可接空设备；本程序不安装服务或设置开机自启。重启后保持相同状态文件、授权域和可用权限；授权仍有效时会直接申请新房间。另开终端执行 `uu-host status --config host.toml`。当 `signaling=online` 且 `session=waiting_peer` 时，已收到成功的房间上线确认，尚未建立数据通道。
+
+在 macOS 客户端上：
 
 ```sh
 uu-client --help
 uu-client version
-uu-client check-config --config client.toml
 uu-client login --config client.toml
 uu-client devices --config client.toml
+# 把在线、已授权的主机 ID 写入 session.device，再检查完整规则。
+uu-client check-config --config client.toml
 uu-client run --config client.toml
 # 在另一终端执行：
 uu-client status --config client.toml
 ```
 
-`login` 显式请求提供者完成首次或重新授权。长期进程不会自行打开登录窗口。先在主机启动 `uu-host run`，再由客户端选择已获准的设备。每个实例前台运行，SIGINT 或 SIGTERM 停止；不会自动修改系统服务、登录项或网络设置。
+Direct 模式下，`devices` 列出本账号绑定和其他账号共享的设备。Provider 模式下，`login`、`devices` 和 `status` 都要显式传入 `--config`。授权交互和设备列表由[本地提供者](../crates/uu-identity/README.md#provider-模式)管理，不使用内置扫码流程。两种模式下都可以用 SIGINT 或 SIGTERM 停止 `run`。
 
 每个配置旁有只读状态接口 `<配置文件>.status.sock` 和实例锁 `<配置文件>.status.lock`。需要可写目录和足够短的 Unix 路径。命令不会抢占活动实例，也不删除不识别的 socket。正常退出后清理这两个文件。若配置路径发生变化，应先停旧进程，不按新路径接管。
 
 ## 状态判读
 
-`status` 对运行实例返回一条 JSON；未运行时尝试读取提供者的身份状态。若提供者也不可用，命令会报告错误而不是伪造在线结果。
+不带配置的 `status` 只报告 `role` 与 `identity`，不推断常驻进程是否在线。指定 `--config` 才查询对应运行实例；未运行时读取本地授权快照或查询提供者。停机时的 `authorized` 只表示本地已有未过期的授权，不保证服务端仍接受，也不表示在线。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -65,4 +147,4 @@ uu-client status --config client.toml
 | `streams` | connecting、active、draining 为瞬时计数；opened、failed、bytes_sent、bytes_received 为本进程累计；last_failure 为最近流错误类别。 |
 | `error` | 最近一次会话错误；新会话接通后清空。没有原始票据、SDP 和业务正文。 |
 
-`connected` 仅证明两端映射会话建立，不证明业务服务成功。固定服务不存在或拒绝时检查主机服务名、目标监听、内层证书及认证。看到 `waiting_login` 时通过提供者恢复授权；看到 `reconnecting` 时等待新一代就绪后重新发起业务请求。旧 TCP 不迁移，不自动重放。
+`connected` 仅证明两端映射会话建立，不证明业务服务成功。固定服务不存在或拒绝时检查主机服务名、目标监听、内层证书及认证。看到 `waiting_login` 时另开终端用相同配置执行 `login`；常驻进程会检查新授权并自动申请新房间。看到 `reconnecting` 时等待新一代就绪后重新发起业务请求。旧 TCP 不迁移，不自动重放。

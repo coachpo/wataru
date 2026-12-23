@@ -4,7 +4,7 @@
 
 ## 环境和源码
 
-需要 Rust/Cargo 1.100.1、rustfmt、Clippy、C 编译器、Python 3.9+、Bash、file 和相应的 readelf 或 otool。下文用 `BIN` 表示编译产物目录，示例为原生 release。使用交叉工具链时，指定 Cargo 的 `--target` 和对应链接器、标准库及可执行测试目标的运行环境，BIN 改为对应目标的 release 目录。
+需要 Rust/Cargo 1.100.1、rustfmt、Clippy、C 编译器、Python 3.9+、Bash、file 和相应的 readelf 或 otool。下文用 `BIN` 表示编译产物目录，示例为原生 release。使用交叉工具链时，指定 Cargo 的 `--target` 和对应链接器、标准库及可执行测试目标的运行环境，BIN 改为对应目标的 release 目录。运行独立 ELF 还必须提供目标架构的加载器和 glibc，Cargo runner 只对 Cargo 启动的程序生效。
 
 - 在只做依赖准备的临时容器中执行 `cargo fetch --locked --target <目标三元组>`，缓存放临时卷中。Linux 验收使用 node:24-bookworm 和官方 Rust 组件归档（对照发行清单中的 SHA-256），不需要 Docker 特权。测试及构建容器用 `--network none` 复用已准备的临时工具卷和缓存。
 - 复制本项目的 Cargo.toml、Cargo.lock、crates、examples、tests、LICENSE。不要带入 target 或 dist。应用联调时另将 simple-tunnel 的 client.js、server.js、package.json、src 及其 test/fixtures 下的 tls-ca.pem、tls-server.pem、tls-server-key.pem 作为 `simple-tunnel/` 子目录复制。不要使用部署凭据或复制实际配置。
@@ -26,6 +26,8 @@ TARGET=$(rustc -vV | sed -n 's/^host: //p')
 bash tests/network-only.sh "$TARGET" "$BIN"
 "$BIN/uu-client" check-config --config examples/client.toml
 "$BIN/uu-host" check-config --config examples/host.toml
+"$BIN/uu-client" check-config --config examples/direct-client.toml
+"$BIN/uu-host" check-config --config examples/direct-host.toml
 ```
 
 - [网络依赖检查](../tests/network-only.sh)检查目标架构、依赖闭包与系统库。另检查 crates 下各 src/ 的模块声明和运行入口，确认没有桌面、桌面升级、终端、文件访问、键鼠、采集及媒体处理器。编译期检查和运行时协商检查不能互相代替。
@@ -34,7 +36,79 @@ bash tests/network-only.sh "$TARGET" "$BIN"
 - [TURN 夹具](../crates/uu-rtc/examples/relay-fixture.rs)测试 Binding、认证分配、双向载荷及 TLS 错名拒绝；`--all-targets` 会包含 example 的测试。
 - [映射测试](../crates/uu-mapping/tests/mapping.rs)覆盖双向 FIN、慢读、单槽队列、多流隔离、错误、超时、撤销、代次和排空。身份及信令夹具覆盖过期、授权失败、WSS 信任、会话隔离和心跳。
 
-## 二进制联调
+## 账号与信令联调
+
+使用默认源码构建，不传入真实账号或应用参数。以下命令在只有 lo 的一次性 Linux 容器里运行。独立读码检查需要测试工具 `zbarimg`；本次使用 Debian bookworm 的 zbar-tools 0.23.92，禁止 DBus 和图形窗口。其依赖不属于 Rust 服务，也不进入无头运行根目录。脚本清除 UU 变量，生成测试 CA 与合成票据。
+
+```bash
+set -euo pipefail
+python3 -IB tests/direct.py "$BIN" --default-only --decode-qr --trickle-only --tunnel simple-tunnel
+python3 -IB tests/direct.py "$BIN" --default-only --decode-qr --expire-gathering
+for mode in udp tcp tls; do
+  python3 -IB tests/direct.py "$BIN" --mode "$mode" --decode-qr --tunnel simple-tunnel
+done
+```
+
+[direct.py](../tests/direct.py) 的 HTTPS 服务独立校验方法、路径、应用字段、签名、实际登记信息、确认顺序和账号请求，拒绝错误签名。配合[房间夹具](../crates/uu-signaling/examples/direct-fixture.rs)核对 WSS 房间授权、上线、控制附件及 SOAC 路由。不会启动 Unix 身份服务。主机首次建房返回纯文本 503，检查退避；设备在收到上线确认前后分别返回离线和在线。
+
+- `--default-only`：两端均不写 `sign_key`，不给 `UU_SIGN_KEY`。不加此参数时，另验证错误配置遭拒、环境覆盖和空环境值回退。无控制终端的登录必须在发 HTTPS 请求前失败，保存的账号不能含应用密钥。
+- `--decode-qr`：将伪终端实际收到的 UTF-8 字符按上下两个模块还原为内存灰度图，用 ZBar 解码并逐字核对**本次随机挑战**，通过后才允许模拟确认。不加此选项只检查完整字符矩阵，不能声称独立解码。
+- `--trickle-only`：从 SDP 删除所有候选，主机在 offer 之前收到独立候选，客户端在 answer 后接收候选。必须实际完成数据交换。单独的 `--expire-gathering` 场景在两端发出 UDP 分配请求、都还在协商时撤销主机授权；不应等到建链超时才处理撤销。
+- 正常联调验证 HTTP 和二进制回声，在途离场后重新申请房间、核对旧业务没重放，再在有活动上传时通过独立 CLI 触发 1120，要求监听消失及活动、建链、排空流归零。Linux 的 `--tunnel` 加入两个 Node 进程；Mac 临时副本使用 `--native-loopback` 且不加 `--tunnel`。
+
+### 独立验证打包默认值
+
+只在一次性 Linux 容器的副本中使用与源码默认值**不同**的公开合成值和固定回环源。需要 OpenSSL 3；`CARGO_TARGET_DIR` 指向可丢弃的临时卷。下例使用单独的构建目录，生成只用于本次回环测试的 HTTPS 身份。程序只内置公开证书和合成应用参数，测试服务端的私钥不在程序中。不要在工作树执行。
+
+```bash
+set -euo pipefail
+test -n "$CARGO_TARGET_DIR"
+issuer=$(mktemp -d "$CARGO_TARGET_DIR/issuer.XXXXXXXX")
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 1 \
+  -subj '/CN=offline.local' -addext 'subjectAltName=IP:127.0.0.1' \
+  -addext 'basicConstraints=critical,CA:FALSE' \
+  -keyout "$issuer/key.pem" -out "$issuer/server.pem"
+profile=$(mktemp /tmp/uu-synthetic-profile.XXXXXXXX)
+python3 -IB - "$profile" "$issuer/server.pem" <<'PY'
+import json, sys
+from pathlib import Path
+app=json.loads(Path("crates/uu-identity/src/loopback.json").read_text())
+app.update(issuer={"https":"https://127.0.0.1:18443"},sign_key="uu-transport-packaged-fixture-v1",
+           api_ca_pem=Path(sys.argv[2]).read_text())
+Path(sys.argv[1]).write_text(json.dumps(app))
+PY
+UU_TRANSPORT_APPLICATION="$profile" cargo build --locked --offline --workspace --release --bins --examples --target-dir "$CARGO_TARGET_DIR/standalone"
+unlink "$profile"
+BIN="$CARGO_TARGET_DIR/standalone/release"
+python3 -IB tests/direct.py "$BIN" --default-only --expect-packaged-default --issuer-fixture "$issuer" \
+  --decode-qr --trickle-only --mode tls --tunnel simple-tunnel
+```
+
+`--issuer-fixture` 仅供 Python 签发端定位合成证书和私钥，**不传给待测程序**。两端执行不带 `--config` 的 `login`、`devices` 和本地 `status`，主机和客户端的默认记录不能串用。`run` 仍需 TOML 指定路由，但不写应用信息、账号 API 信任文件、签名值、设备名或状态文件。确认输出 `configless_login=true`。只用 `--expect-packaged-default` 时，测试通过配置指定测试 CA 和状态路径。它能验证固定源与默认签名值，不能验证无配置首登。
+
+### Linux SSH 首登与无终端冷启动
+
+[headless.py](../tests/headless.py) 必须分两次在**不同**的 Docker 容器执行。均为 `--rm --init --network none`，不发布端口，不挂载真实用户目录，不需要特权容器。使用相同测试包、只含源码副本的测试目录、独立的 HTTPS/WSS 服务和一个临时卷。用绝对路径 `STATE` 指向卷内尚不存在的子目录。两次容器之间仅通过此目录交接合成设备授权和模拟签发端的独立记录。两步应在测试令牌 600 秒的有效期内完成。
+
+1. 首个测试容器准备 OpenSSH 客户端与服务程序、专用非 root 用户 `uu-qr-test`（家目录 `/home/uu-qr-test`）、sshd 权限分离用户和 `/run/sshd`。均只在临时容器内准备，不启动系统 SSH 服务。确认 `sshd`、`ssh`、`ssh-keygen`、`zbarimg` 在 PATH。执行：
+
+   ```bash
+   python3 -IB tests/headless.py "$BIN" enroll "$STATE" --tunnel simple-tunnel
+   ```
+
+   夹具在回环启动限定单个命令的 OpenSSH，生成一次性测试密钥、固定主机公钥，使用 `ssh -tt`。解码经 SSH 传输的二维码，核对授权响应及账户文件权限。无配置场景下，非 root 用户只收到二进制和 SSH 测试公钥，不提供 TOML 或账号服务 CA 文件。在宽松 umask 下核查 0700 目录和 0600 账号及锁文件，并用相同 UID 在不同工作目录、不带 TTY 执行 `status`，确认无网络请求。结束后销毁该容器。
+
+2. 在新容器中准备相同二进制和源码副本、Node、ldd、chroot、zbarimg。无需 sshd 或前一个容器的密钥。执行：
+
+   ```bash
+   python3 -IB tests/headless.py "$BIN" resume "$STATE" --tunnel simple-tunnel
+   ```
+
+   主机只带动态加载器、libgcc_s、libc、libm 运行；根目录无终端、图形库或系统服务。确认冷启动零登记、零扫码，客户端看到设备在线；传输中撤销主机授权，另一个 CLI 经本地 PTY 重新扫码，原守护进程恢复。检查 HTTP 请求顺序、二进制接入次数、主机 fd、两侧流数量、状态文件和端口回收。这里是跨容器复制合成授权后在新的 chroot 中启动，不是同一 UID 的原地重启或物理断电实验。
+
+验证上面生成的无配置测试包时，使用该包的 `BIN`，在两次容器中都保留临时签发端的同一测试目录，并在**两条命令末尾**加 `--expect-packaged-default --issuer-fixture "$issuer"`。两步都应输出 `configless_login=true`。普通回环构建不加这两个参数。完成后销毁临时卷，包括临时测试证书、私钥和合成授权。
+
+## Provider 模式回归
 
 在隔离 Linux 容器的副本根执行，要求 Node `^24.22.1 || ^26.12.1`。保持 18080、18081、18082、40512、39821、8080 可供测试使用。每轮在新的临时目录签发测试身份和证书。
 
@@ -50,16 +124,19 @@ done
 
 ## Mac 到 Linux 的隔离检查
 
-在获准的 Mac 原生临时副本中，准备 Mac release 目录（含 uu-client）和 Linux ARM64 release 目录（含 uu-host、examples/uu-fixture、examples/relay-fixture）。确认本机回环端口 18080 可用，不接管已有监听。OrbStack 中应已有 `node:24-bookworm`，夹具使用 `--pull=never --network none --rm`，不发布端口。测试脚本和二进制均取自本次受控副本。
+在获准的 Mac 原生临时副本中，准备 Mac release 目录（含 uu-client）和 Linux ARM64 release 目录（含 uu-host、examples/uu-fixture、examples/direct-fixture、examples/relay-fixture）。确认本机回环端口 18080 可用，不接管已有监听。OrbStack 中应已有 `node:24-bookworm`，夹具使用 `--pull=never --network none --rm`，不发布端口。测试脚本和二进制均取自本次受控副本，使用源码默认回环包。
 
 ```bash
 python3 -IB tests/mac_linux.py "$MAC_BIN" "$LINUX_BIN"
 
 # 仅在明确获准在 Mac 运行隔离 Node 客户端时执行。SIMPLE_TUNNEL 为项目源码目录。
 python3 -IB tests/mac_linux.py "$MAC_BIN" "$LINUX_BIN" --tunnel "$SIMPLE_TUNNEL"
+python3 -IB tests/mac_linux.py "$MAC_BIN" "$LINUX_BIN" --tunnel "$SIMPLE_TUNNEL" --direct-account
 ```
 
 [跨平台夹具](../tests/mac_linux.py)只将合成身份接口、回环 WSS 和本地 TURN/TLS 的测试端点经容器标准流连接，控制消息用于发起故障及核对状态，不代转业务请求。Linux 的 8080 只在容器回环可见。不加 `--tunnel` 时，Mac 入口由 uu-client 直接监听，Linux uu-host 直连 8080，只验证 Rust 双端。
+
+增加 `--direct-account` 后不创建 provider socket。Mac 客户端与 Linux 主机分别在 PTY 执行登录，经独立合成 HTTPS 服务验证登记、应用签名、设备在线及重新建房。二维码检查针对完整字符矩阵；独立解码见 Linux SSH 专项。两端实际使用信令返回的 ICE，不另行注入完整票据。Mac 和隔离容器使用相同的 WSS、TURN 端口号，若端口被占用则停止测试。
 
 加 `--tunnel` 时，[四进程检查](../tests/four_process.py)分别复制 Node 入口和所需源码到临时目录。Mac 客户端只用公开测试 CA，Linux 服务端只用公开测试证书和测试 key；每轮生成独立的合成认证值。Mac 进程使用隔离 HOME、TUNNEL_ENV、TUNNEL_STATE_DIR，不继承真实 Node 启动选项。Mac 侧要求支持的 Node 版本及系统 lsof。
 
@@ -68,7 +145,7 @@ python3 -IB tests/mac_linux.py "$MAC_BIN" "$LINUX_BIN" --tunnel "$SIMPLE_TUNNEL"
 3. 等两端释放旧流。中断期间先确认仍能连到 Mac 的 Node 监听，再发独立请求，断言读不到 HTTP 响应且目标无相应记录。恢复中继后，等待双端代次递增及重新选中中继，用新标识复验。检查 Linux 请求序列，排除旧业务重放。
 4. 比较四个进程 PID 和排空后的文件描述符数量。输出数组 `pids` / `fds` 的顺序为 Mac Node、Mac Rust、Linux Node、Linux Rust；`generation` / `failed` / `streams` 为 Mac Rust、Linux Rust。要求仅断线流记为失败、无残留流且描述符数不高于基线。退出后验证业务端口可重新监听、状态文件清除、Mac 临时目录和容器移除，最后才报告 `passed`。
 
-两项均为隔离的离线检查，不是网易身份、实际中继或公网互通的证明。
+上述各项均为隔离的离线检查，不是网易身份、实际中继或公网互通的证明。
 
 ## 真实 UU
 

@@ -1,5 +1,11 @@
-//! 本地身份提供者持有设备身份。传输进程只接收当前会话所需的一次性授权，
-//! 不读取其他应用的账号状态，也不在后台发起交互式登录。
+//! Direct 在本机完成设备登记和扫码登录；Provider 通过 Unix socket 委托身份管理。
+
+mod api;
+mod application;
+mod enrollment;
+mod store;
+pub use api::{Direct, LoginLease};
+pub use application::DirectConfig;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -20,6 +26,16 @@ const LOGIN_EXPIRED: i32 = 1120;
 pub enum Role {
     Client,
     Host,
+}
+
+impl Role {
+    /// Name of the local device profile used when no configuration is supplied.
+    pub fn default_profile(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Client => "client",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -50,13 +66,41 @@ pub struct Ticket {
     pub ice: Value,
 }
 
+/// 账号房间的短期授权。ICE 不在房间里，配对成功后才由控制信令交付。
+pub struct Room {
+    pub role: Role,
+    pub signaling_list: Vec<String>,
+    pub token: String,
+    pub ws_connect_timeout_ms: u64,
+    pub client_id: String,
+    pub device_id: String,
+    pub controller_platform: u32,
+    pub client_version: String,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Error {
+    #[error(
+        "this build bundles a loopback test application, not an account service; use --config with an isolated test endpoint"
+    )]
+    TestApplication,
+    #[error("no application signing key available for this issuer")]
+    MissingKey,
+    #[error("account API rejected request (code {0})")]
+    Api(i64),
+    #[error("invalid direct identity configuration")]
+    InvalidConfig,
+    #[error("identity state could not be opened or saved")]
+    Storage,
+    #[error("another device login is already in progress")]
+    Busy,
+    #[error("interactive login cancelled or no controlling terminal")]
+    Cancelled,
     #[error("login required or expired")]
     LoginRequired,
-    #[error("identity provider unavailable")]
+    #[error("identity service unavailable")]
     Unavailable,
-    #[error("identity provider timed out")]
+    #[error("identity service timed out")]
     Timeout,
     #[error("identity request denied")]
     Denied,

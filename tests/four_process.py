@@ -130,7 +130,7 @@ def reaped(cfg, *ports):
             test.listen()
 
 
-def guest_control(turn, rust, node, cfg, requests, ended):
+def guest_control(turn, rust, node, cfg, requests, ended, accounts=None):
     """The control channel does not carry business requests or response bodies."""
     version = subprocess.check_output(["node", "--version"], text=True).strip()
     paused = False
@@ -138,6 +138,12 @@ def guest_control(turn, rust, node, cfg, requests, ended):
         for line in sys.stdin:
             op = line.strip()
             running(turn)
+            if op == "confirm" and accounts:
+                require(set(accounts.challenges) == {"client"} and not accounts.confirm.is_set(),
+                        "no open client QR challenge")
+                accounts.confirm.set()
+                print(json.dumps({"confirmed":True}),flush=True)
+                continue
             if op == "pause":
                 turn.send_signal(signal.SIGSTOP)
                 paused = True

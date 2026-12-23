@@ -15,6 +15,26 @@ pub struct Description {
 
 pub(crate) type IceCandidate = Arc<dyn Candidate + Send + Sync>;
 
+/// Embedded and separately signaled candidates have the same address policy.
+/// Only the single bundled UDP component is used, including for TURN over TCP.
+pub(crate) fn parse_candidate(line: &str, scope: Network) -> Result<IceCandidate, Error> {
+    if line.contains(['\r', '\n']) || line.split_whitespace().nth(1) != Some("1") {
+        return Err(Error::Description);
+    }
+    let c = unmarshal_candidate(line).map_err(|_| Error::Description)?;
+    if !c.network_type().is_udp() || c.port() == 0 {
+        return Err(Error::Description);
+    }
+    let ip = c
+        .address()
+        .parse::<IpAddr>()
+        .map_err(|_| Error::Description)?;
+    if scope == Network::Loopback && !ip.is_loopback() {
+        return Err(Error::Policy);
+    }
+    Ok(Arc::new(c))
+}
+
 pub(crate) struct Remote {
     pub cert: CertificateDer<'static>,
     pub ufrag: String,
@@ -90,25 +110,12 @@ impl Description {
         {
             return Err(Error::Description);
         }
-        let mut candidates: Vec<IceCandidate> = Vec::new();
-        for line in self
+        let candidates = self
             .sdp
             .lines()
             .filter_map(|l| l.strip_prefix("a=candidate:"))
-        {
-            let c = unmarshal_candidate(line).map_err(|_| Error::Description)?;
-            let ip = c
-                .address()
-                .parse::<IpAddr>()
-                .map_err(|_| Error::Description)?;
-            if scope == Network::Loopback && !ip.is_loopback() {
-                return Err(Error::Policy);
-            }
-            candidates.push(Arc::new(c));
-        }
-        if candidates.is_empty() {
-            return Err(Error::NoRoute);
-        }
+            .map(|line| parse_candidate(line, scope))
+            .collect::<Result<_, _>>()?;
         Ok(Remote {
             cert,
             ufrag: one("a=ice-ufrag:")?.into(),

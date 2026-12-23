@@ -1,4 +1,5 @@
 //! Process lifecycle shared by the client and the headless host.
+mod account;
 mod config;
 mod runtime;
 mod status;
@@ -16,13 +17,13 @@ pub use uu_identity::Role;
 
 #[derive(Clone, ValueEnum)]
 enum Action {
-    /// Start a foreground network process.
+    /// Run in the foreground using saved authorization. No terminal is required.
     Run,
-    /// Ask the configured local provider for interactive enrollment.
+    /// Enroll or reauthorize this device. Direct login shows a QR on the TTY (SSH: -t).
     Login,
-    /// Read the local process state, or identity status while stopped.
+    /// Read saved authorization, or inspect a specific instance with --config.
     Status,
-    /// List devices authorized by the configured provider.
+    /// List bound or shared devices for the signed-in account.
     Devices,
     /// Validate local configuration without requesting a ticket.
     CheckConfig,
@@ -33,12 +34,13 @@ enum Action {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Data-only TCP mapping for paired peers; requires an authorized identity provider"
+    about = "Data-only TCP mapping with direct QR sign-in or a local identity provider",
+    after_help = "With a fixed-issuer build, login, devices and status use the current user's role profile by default.\nUse [identity.direct] for built-in sign-in, or identity.provider for a Unix provider.\nThe source default is a loopback test application and needs a test configuration."
 )]
 struct Cli {
     #[arg(value_enum)]
     action: Action,
-    /// TOML configuration for this role. Required except for version.
+    /// TOML for this role. Required for run, check-config and external providers.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 }
@@ -63,14 +65,19 @@ enum Error {
     Timeout,
 }
 
-async fn start(role: Role, config: Config, path: PathBuf) -> Result<(), Error> {
+async fn start(
+    role: Role,
+    config: Config,
+    account: account::Account,
+    path: PathBuf,
+) -> Result<(), Error> {
     let mut quit = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let stop = CancellationToken::new();
     let monitor = status::Monitor::bind(path)?;
     let (writer, reader) = watch::channel(status::State::new(role));
     let stats = Arc::new(uu_mapping::Stats::default());
-    let daemon = runtime::Daemon::new(role, config, writer, stats.clone(), stop.clone())?;
+    let daemon = runtime::Daemon::new(role, config, account, writer, stats.clone(), stop.clone())?;
     let service = daemon.serve();
     tokio::pin!(service);
     let status_result = tokio::select! {
@@ -89,18 +96,26 @@ async fn main_for(role: Role, cli: Cli) -> Result<(), Error> {
         println!("{} {}", env!("CARGO_PKG_VERSION"), uu_wire::PROTOCOL);
         return Ok(());
     }
-    let file = cli
-        .config
-        .ok_or(Error::Config("--config PATH is required"))?;
-    let cfg = Config::load(&file, role)?;
-    let path = status::path(&file);
-    let provider = cfg.provider();
-    let response = match cli.action {
-        Action::Run => return start(role, cfg, path).await,
-        Action::Login => json!(provider.login().await?),
-        Action::Devices => json!(provider.devices().await?),
-        Action::CheckConfig => json!({"valid":true,"role":role}),
-        Action::Status => match status::query(&path).await {
+    let route = matches!(cli.action, Action::Run | Action::CheckConfig);
+    let account = match cli.config.as_deref() {
+        Some(file) => {
+            let mut cfg = Config::load(file, route.then_some(role))?;
+            let account = cfg.take_account(role)?;
+            if matches!(cli.action, Action::Run) {
+                return start(role, cfg, account, status::path(file)).await;
+            }
+            account
+        }
+        None if route => return Err(Error::Config("--config PATH is required for routing")),
+        None => Config::packaged_account(role)?,
+    };
+    let response = match (cli.action, cli.config.as_deref()) {
+        (Action::Login, _) => json!(account.login().await?),
+        (Action::Devices, _) => json!(account.devices().await?),
+        (Action::CheckConfig, _) => json!({"valid":true,"role":role}),
+        // Without an instance path we cannot infer that a service is stopped.
+        (Action::Status, None) => json!({"role":role,"identity":account.status().await?.state}),
+        (Action::Status, Some(file)) => match status::query(&status::path(file)).await {
             Ok(value) if value["role"] == json!(role) => value,
             Ok(_) => return Err(Error::Config("status belongs to another role")),
             Err(error)
@@ -109,11 +124,11 @@ async fn main_for(role: Role, cli: Cli) -> Result<(), Error> {
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                json!({"role":role,"session":"stopped","identity":provider.status().await?.state})
+                json!({"role":role,"session":"stopped","identity":account.status().await?.state})
             }
             Err(error) => return Err(error.into()),
         },
-        Action::Version => unreachable!(),
+        (Action::Run | Action::Version, _) => unreachable!(),
     };
     println!("{response}");
     Ok(())

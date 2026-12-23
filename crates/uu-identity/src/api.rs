@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Account-scoped direct API. No credentials or platform impersonation from another application.
+use crate::{
+    Device, Error, LOGIN_EXPIRED, LOGIN_TIMEOUT, MAX_REPLY, RPC_TIMEOUT, Role, Room, Status,
+    application::{Application, DirectConfig},
+    enrollment,
+    store::{Session, Store},
+};
+use hmac::{Hmac, Mac};
+use reqwest::{
+    Client, Method, Url,
+    header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue},
+};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::time::timeout;
+
+fn http(roots_file: Option<&Path>, bundled_ca: Option<&str>) -> Result<Client, Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    let file = roots_file
+        .map(fs::read)
+        .transpose()
+        .map_err(|_| Error::InvalidConfig)?;
+    if let Some(mut pem) = bundled_ca.map(str::as_bytes).or(file.as_deref()) {
+        for cert in rustls_pemfile::certs(&mut pem) {
+            roots
+                .add(cert.map_err(|_| Error::InvalidConfig)?)
+                .map_err(|_| Error::InvalidConfig)?;
+        }
+        if roots.is_empty() {
+            return Err(Error::InvalidConfig);
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| Error::InvalidConfig)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .use_preconfigured_tls(tls)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(RPC_TIMEOUT)
+        .build()
+        .map_err(|_| Error::InvalidConfig)
+}
+
+pub(crate) struct Api {
+    app: Application,
+    origin: Url,
+    client: Client,
+}
+
+fn request_error(e: reqwest::Error) -> Error {
+    if e.is_timeout() {
+        Error::Timeout
+    } else {
+        Error::Unavailable
+    }
+}
+
+fn sensitive(s: &str) -> Result<HeaderValue, Error> {
+    let mut v = HeaderValue::from_str(s).map_err(|_| Error::InvalidResponse)?;
+    v.set_sensitive(true);
+    Ok(v)
+}
+
+impl Api {
+    fn headers(
+        &self,
+        method: &Method,
+        path: &str,
+        body: &[u8],
+        session: &Session,
+    ) -> Result<HeaderMap, Error> {
+        let c = &self.app;
+        let platform = c.platform.to_string();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::InvalidConfig)?
+            .as_secs()
+            .to_string();
+        let mut fields = BTreeMap::from([
+            ("x-param-plat", platform.as_str()),
+            ("x-param-vn", &c.version),
+            ("x-param-vc", &c.version_code),
+            ("x-param-pkgn", &c.app_id),
+            ("x-param-chn", &c.channel),
+            ("x-param-lang", &c.language),
+            ("x-param-cnt", &c.country),
+            ("x-param-ts", &now),
+        ]);
+        for (k, v) in [
+            ("x-param-client-id", &session.client_id),
+            ("x-param-system-id", &session.system_id),
+            ("x-param-device-id", &session.device_id),
+            ("x-param-user-id", &session.user_id),
+        ] {
+            if !v.is_empty() {
+                fields.insert(k, v);
+            }
+        }
+        // Sign exactly the request target and bytes submitted below, including
+        // the distinction between an empty POST and a JSON object.
+        let mut signer = Hmac::<Sha256>::new_from_slice(c.sign_key.as_bytes())
+            .map_err(|_| Error::InvalidConfig)?;
+        signer.update(method.as_str().as_bytes());
+        signer.update(path.as_bytes());
+        let mut headers = HeaderMap::new();
+        for (i, (k, v)) in fields.into_iter().enumerate() {
+            if i != 0 {
+                signer.update(b"&");
+            }
+            signer.update(k.as_bytes());
+            signer.update(b"=");
+            signer.update(v.as_bytes());
+            headers.insert(k, sensitive(v)?);
+        }
+        signer.update(body);
+        headers.insert(
+            "x-param-sign",
+            sensitive(&format!("{:x}", signer.finalize().into_bytes()))?,
+        );
+        headers.insert("accept", HeaderValue::from_static("application/json"));
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_str(&format!(
+                "uu-transport/{} ({}; {})",
+                c.version,
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ))
+            .map_err(|_| Error::InvalidConfig)?,
+        );
+        if !session.token.is_empty() {
+            headers.insert(
+                AUTHORIZATION,
+                sensitive(&format!("Bearer {}", session.token))?,
+            );
+            headers.insert(
+                COOKIE,
+                sensitive(&format!(
+                    "nrd_access_token={}; nrd_csrf_access_token={}",
+                    session.token, session.csrf
+                ))?,
+            );
+            headers.insert("x-csrf-token", sensitive(&session.csrf)?);
+        }
+        Ok(headers)
+    }
+
+    pub(crate) async fn post(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        session: &Session,
+    ) -> Result<Value, Error> {
+        self.request(Method::POST, path, body, session).await
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        session: &Session,
+    ) -> Result<Value, Error> {
+        let mut url = self.origin.clone();
+        url.set_path(path);
+        if url.path() != path {
+            return Err(Error::InvalidRequest);
+        }
+        let body = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
+        let headers = self.headers(&method, path, &body, session)?;
+        let mut req = self.client.request(method, url).headers(headers).body(body);
+        if path.starts_with("/api/v1/qrcode/") {
+            req = req.timeout(Duration::from_secs(60));
+        }
+        let mut response = req.send().await.map_err(request_error)?;
+        let status = response.status();
+        if status.is_server_error() || status.as_u16() == 429 {
+            return Err(Error::Unavailable);
+        }
+        if status.is_redirection() {
+            return Err(Error::Denied);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+            if bytes.len() + chunk.len() > MAX_REPLY as usize {
+                return Err(Error::InvalidResponse);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let mut reply: Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+        match reply["code"].as_i64() {
+            Some(0) if status == reqwest::StatusCode::OK && reply["data"].is_object() => {
+                Ok(reply["data"].take())
+            }
+            Some(code) if code == i64::from(LOGIN_EXPIRED) => Err(Error::LoginRequired),
+            Some(code) if code != 0 => Err(Error::Api(code)),
+            _ => Err(Error::InvalidResponse),
+        }
+    }
+}
+
+/// In-process device and account operations for the configured HTTPS issuer.
+pub struct Direct {
+    api: Api,
+    store: Store,
+    device_name: Option<String>,
+}
+
+/// Binds a room to the precise login used to request it. A late rejection
+/// cannot clear a newer login, even if it is for the same account.
+pub struct LoginLease<'a> {
+    store: &'a Store,
+    revision: String,
+}
+
+impl LoginLease<'_> {
+    /// Fail if this login was replaced, revoked or has reached its local expiry.
+    pub fn check(&self) -> Result<(), Error> {
+        if self.store.authorized()?.revision != self.revision {
+            return Err(Error::LoginRequired);
+        }
+        Ok(())
+    }
+
+    /// Record explicit account invalidation. Do not use for room-ticket expiry.
+    pub fn expire(&self) -> Result<(), Error> {
+        match self.store.authorized() {
+            Ok(current) if current.revision == self.revision => self.store.expire(&current),
+            Ok(_) | Err(Error::LoginRequired) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Direct {
+    /// Validate the application and trust roots without contacting the issuer.
+    /// Resolve relative paths with [DirectConfig::resolve] beforehand.
+    pub fn new(config: DirectConfig, profile: &str, loopback_only: bool) -> Result<Self, Error> {
+        if profile.trim().is_empty() {
+            return Err(Error::InvalidConfig);
+        }
+        let (app, origin) = config.application(loopback_only)?;
+        let binding = json!([origin.as_str(), profile, app.app_id, app.platform]).to_string();
+        let store = match config.state_file {
+            Some(path) => Store::new(path, binding),
+            None => Store::for_user(profile, binding)?,
+        };
+        let client = http(config.api_ca.as_deref(), app.api_ca_pem.as_deref())?;
+        Ok(Self {
+            api: Api {
+                app,
+                origin,
+                client,
+            },
+            store,
+            device_name: config.device_name,
+        })
+    }
+
+    /// Return the local authorization snapshot, not an online presence check.
+    pub fn status(&self) -> Result<Status, Error> {
+        self.store.status()
+    }
+
+    /// Register if necessary. Present each rendered QR only to the operator.
+    /// The callback may cancel; only a confirmed exchange replaces the account.
+    pub async fn login(
+        &self,
+        show: &mut (dyn FnMut(&str) -> Result<(), Error> + Send),
+    ) -> Result<Status, Error> {
+        let c = &self.api.app;
+        timeout(
+            LOGIN_TIMEOUT,
+            enrollment::login(
+                &self.api,
+                &self.store,
+                &c.registration_path,
+                self.device_name.as_deref(),
+                show,
+            ),
+        )
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    async fn account(
+        &self,
+        session: &Session,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, Error> {
+        let result = self.api.request(method, path, body, session).await;
+        if matches!(result, Err(Error::LoginRequired)) {
+            self.store.expire(session)?;
+        }
+        result
+    }
+
+    /// List bound and shared devices visible to the current account.
+    pub async fn devices(&self) -> Result<Vec<Device>, Error> {
+        let session = self.store.authorized()?;
+        let data = self
+            .account(&session, Method::GET, "/api/v1/device/list", None)
+            .await?;
+        devices(&data)
+    }
+
+    /// Hosts create a room; clients join one by opaque device ID. Keep the
+    /// returned lease under observation until the room is closed.
+    pub async fn room(
+        &self,
+        role: Role,
+        target: Option<&str>,
+    ) -> Result<(Room, LoginLease<'_>), Error> {
+        let session = self.store.authorized()?;
+        let (path, body) = match (role, target) {
+            (Role::Host, None) => ("/api/v1/room/create".into(), json!({})),
+            (Role::Client, Some(id)) if id != session.device_id => {
+                (join_path(id)?, json!({"force_join":false}))
+            }
+            _ => return Err(Error::InvalidRequest),
+        };
+        let data = self
+            .account(&session, Method::POST, &path, Some(body))
+            .await?;
+        let token = data["token"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::InvalidResponse)?
+            .into();
+        let mut signaling_list = Vec::new();
+        if role == Role::Host
+            && let Some(server) = data["signaling_server"].as_str().filter(|s| !s.is_empty())
+        {
+            signaling_list.push(server.to_owned());
+        }
+        if let Some(servers) = data["signaling_list"].as_array() {
+            for server in servers {
+                let name = server
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(Error::InvalidResponse)?;
+                if !signaling_list.iter().any(|s| s == name) {
+                    signaling_list.push(name.to_owned());
+                }
+            }
+        }
+        if signaling_list.is_empty() {
+            return Err(Error::InvalidResponse);
+        }
+        let lease = LoginLease {
+            store: &self.store,
+            revision: session.revision,
+        };
+        lease.check()?;
+        Ok((
+            Room {
+                role,
+                signaling_list,
+                token,
+                ws_connect_timeout_ms: data["ws_connect_timeout_ms"].as_u64().unwrap_or_default(),
+                client_id: session.client_id,
+                device_id: session.device_id,
+                controller_platform: self.api.app.controller_platform,
+                client_version: self.api.app.version.clone(),
+            },
+            lease,
+        ))
+    }
+}
+
+fn devices(data: &Value) -> Result<Vec<Device>, Error> {
+    let mut out = Vec::new();
+    let mut listed = false;
+    for key in ["my_binded_devices", "others_shared_devices"] {
+        if data[key].is_null() {
+            continue;
+        }
+        listed = true;
+        for entry in data[key].as_array().ok_or(Error::InvalidResponse)? {
+            let id = entry["device_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(Error::InvalidResponse)?;
+            out.push(Device {
+                id: id.to_owned(),
+                online: entry["status"].as_str() == Some("CONNECTED"),
+            });
+        }
+    }
+    if listed {
+        Ok(out)
+    } else {
+        Err(Error::InvalidResponse)
+    }
+}
+
+fn join_path(id: &str) -> Result<String, Error> {
+    if matches!(id, "" | "." | "..") {
+        return Err(Error::InvalidRequest);
+    }
+    let mut path = String::from("/api/v1/room/join/by_device/");
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            path.push(b as char);
+        } else {
+            use std::fmt::Write;
+            write!(&mut path, "%{b:02X}").unwrap();
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_trusted_origin_receives_the_request_and_redirects_are_not_followed() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ca.pem");
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        fs::write(&root, cert.cert.pem()).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+        let store = Store::new(dir.path().join("state"), "test".into());
+        let login = store.begin().unwrap();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(socket).await.is_err());
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = acceptor.accept(socket).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"POST /enroll HTTP/1.1\r\n"));
+            socket.write_all(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: /wrong\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            socket.shutdown().await.unwrap();
+        };
+        let client = async {
+            for (ca, expected) in [
+                (None, Error::Unavailable),
+                (Some(root.as_path()), Error::Denied),
+            ] {
+                let api = Api {
+                    app: serde_json::from_str(include_str!("loopback.json")).unwrap(),
+                    origin: origin.clone(),
+                    client: http(ca, None).unwrap(),
+                };
+                assert_eq!(
+                    api.post("/enroll", None, &login.session).await,
+                    Err(expected)
+                );
+            }
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn device_id_is_exactly_one_opaque_path_segment() {
+        for id in ["", ".", ".."] {
+            assert_eq!(join_path(id), Err(Error::InvalidRequest));
+        }
+        let path = join_path("a/b%?#猫").unwrap();
+        assert_eq!(path, "/api/v1/room/join/by_device/a%2Fb%25%3F%23%E7%8C%AB");
+        let mut url = Url::parse("https://issuer.invalid/").unwrap();
+        url.set_path(&path);
+        assert_eq!(url.path(), path);
+        assert!(url.query().is_none() && url.fragment().is_none());
+    }
+
+    #[test]
+    fn discover_bound_and_shared_devices_without_exposing_other_metadata() {
+        let data = json!({
+            "my_binded_devices":[{"device_id":"private","status":"DISCONNECTED","user_name":"hidden"}],
+            "others_shared_devices":[{"device_id":"shared","status":"CONNECTED","token":"hidden"}]
+        });
+        let result = serde_json::to_value(devices(&data).unwrap()).unwrap();
+        assert_eq!(
+            result,
+            json!([{"id":"private","online":false},{"id":"shared","online":true}])
+        );
+        assert!(
+            devices(&json!({"my_binded_devices":[]}))
+                .unwrap()
+                .is_empty()
+        );
+        for bad in [
+            json!({}),
+            json!({"my_binded_devices":{}}),
+            json!({"others_shared_devices":[{}]}),
+        ] {
+            assert_eq!(devices(&bad), Err(Error::InvalidResponse));
+        }
+    }
+
+    #[test]
+    fn a_rejected_room_expires_only_the_corresponding_account_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("id"), "test".into());
+        let login = || {
+            let mut attempt = store.begin().unwrap();
+            if attempt.session.device_id.is_empty() {
+                attempt.registered("client".into()).unwrap();
+            }
+            attempt
+                .confirm("same-user".into(), "test".into(), "claim".into(), None)
+                .unwrap();
+            LoginLease {
+                store: &store,
+                revision: store.authorized().unwrap().revision,
+            }
+        };
+        let first = login();
+        first.check().unwrap();
+        let second = login();
+        assert_eq!(first.check(), Err(Error::LoginRequired));
+        first.expire().unwrap();
+        second.check().unwrap();
+        second.expire().unwrap();
+        assert_eq!(second.check(), Err(Error::LoginRequired));
+        assert_eq!(store.status().unwrap().state, crate::State::Expired);
+    }
+}

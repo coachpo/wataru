@@ -1,4 +1,4 @@
-use crate::{Error, Role};
+use crate::{Error, Role, account::Account};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use uu_identity::Provider;
+use uu_identity::{Direct, DirectConfig, Provider};
 use uu_mapping::Limits;
 use uu_rtc::Network;
 
@@ -28,7 +28,8 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     profile: String,
-    provider: PathBuf,
+    provider: Option<PathBuf>,
+    direct: Option<DirectConfig>,
 }
 
 #[derive(Default, Deserialize)]
@@ -63,12 +64,26 @@ struct Options {
 }
 
 impl Config {
-    pub fn load(path: &Path, role: Role) -> Result<Self, Error> {
+    pub fn load(path: &Path, role: Option<Role>) -> Result<Self, Error> {
         let contents = std::fs::read_to_string(path)?;
         // Do not echo a line of user configuration with a TOML parse error.
-        let mut cfg = Self::parse(&contents, role)?;
+        // Enrollment and device discovery precede choosing the target.
+        let mut cfg = match role {
+            Some(role) => Self::parse(&contents, role)?,
+            None => Self::parse_identity(&contents)?,
+        };
         let base = path.parent().unwrap_or(Path::new("."));
-        cfg.identity.provider = base.join(&cfg.identity.provider);
+        if let Some(path) = &mut cfg.identity.provider {
+            *path = base.join(&*path);
+        }
+        if let Some(direct) = &mut cfg.identity.direct {
+            direct.resolve(base)?;
+        }
+        // Login and discovery precede WSS and TURN setup. Neither needs
+        // those trust files or a complete routing table.
+        if role.is_none() {
+            return Ok(cfg);
+        }
         for file in [&mut cfg.session.signaling_ca, &mut cfg.session.turn_ca]
             .into_iter()
             .flatten()
@@ -84,14 +99,26 @@ impl Config {
         Ok(cfg)
     }
 
-    fn parse(contents: &str, role: Role) -> Result<Self, Error> {
+    fn parse_identity(contents: &str) -> Result<Self, Error> {
         let cfg: Self = toml::from_str(contents)
             .map_err(|_| Error::Config("invalid TOML, field or socket address"))?;
-        if cfg.identity.profile.trim().is_empty() || cfg.identity.provider.as_os_str().is_empty() {
+        if cfg.identity.profile.trim().is_empty()
+            || cfg.identity.provider.is_some() == cfg.identity.direct.is_some()
+            || cfg
+                .identity
+                .provider
+                .as_ref()
+                .is_some_and(|s| s.as_os_str().is_empty())
+        {
             return Err(Error::Config(
-                "identity.profile and identity.provider are required",
+                "set identity.profile and exactly one of identity.direct or identity.provider",
             ));
         }
+        Ok(cfg)
+    }
+
+    fn parse(contents: &str, role: Role) -> Result<Self, Error> {
+        let cfg = Self::parse_identity(contents)?;
         match role {
             Role::Client => {
                 if cfg
@@ -154,11 +181,36 @@ impl Config {
         Ok(cfg)
     }
 
-    pub fn provider(&self) -> Provider {
-        Provider::new(
-            self.identity.provider.clone(),
+    pub fn packaged_account(role: Role) -> Result<Account, Error> {
+        Ok(Account::Direct(Box::new(Direct::new(
+            DirectConfig::default(),
+            role.default_profile(),
+            false,
+        )?)))
+    }
+
+    pub fn take_account(&mut self, role: Role) -> Result<Account, Error> {
+        if let Some(direct) = self.identity.direct.take() {
+            if direct.uses_default_state() && self.identity.profile != role.default_profile() {
+                return Err(Error::Config(
+                    "set identity.direct.state_file for a non-default profile",
+                ));
+            }
+            return Ok(Account::Direct(Box::new(Direct::new(
+                direct,
+                &self.identity.profile,
+                self.session.loopback_only,
+            )?)));
+        }
+        let socket = self
+            .identity
+            .provider
+            .take()
+            .ok_or(Error::Config("missing identity provider"))?;
+        Ok(Account::Local(Provider::new(
+            socket,
             self.identity.profile.clone(),
-        )
+        )))
     }
 
     pub fn limits(&self) -> Limits {
@@ -192,6 +244,40 @@ impl Config {
 mod tests {
     use super::*;
     const ID: &str = "[identity]\nprovider='id.sock'\nprofile='test'\n";
+
+    #[test]
+    fn account_commands_ignore_unused_session_roots_but_run_validates_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.toml");
+        std::fs::write(&path, "[identity]\nprofile='host'\n[identity.direct]\n[session]\nsignaling_ca='not-yet-provisioned.pem'\n[services.http]\ntarget='127.0.0.1:8080'").unwrap();
+        let mut cfg = Config::load(&path, None).unwrap();
+        assert!(matches!(
+            cfg.take_account(Role::Client),
+            Err(Error::Config(_))
+        ));
+        assert!(matches!(
+            Config::load(&path, Some(Role::Host)),
+            Err(Error::Config("missing CA file"))
+        ));
+    }
+
+    #[test]
+    fn a_direct_login_needs_neither_a_provider_nor_a_selected_peer() {
+        let direct = "[identity]\nprofile='test'\n[identity.direct]\ndevice_name='host'\nstate_file='state/host.json'\n";
+        assert!(Config::parse_identity(direct).is_ok());
+        assert!(Config::parse(direct, Role::Client).is_err());
+        assert!(Config::parse(direct, Role::Host).is_err());
+        assert!(
+            Config::parse_identity(
+                &direct.replace("[identity.direct]", "provider='id.sock'\n[identity.direct]")
+            )
+            .is_err()
+        );
+        assert!(Config::parse_identity("[identity]\nprofile='test'").is_err());
+        let invalid = format!("{direct}sign_keey='private-marker'\n");
+        let error = Config::parse_identity(&invalid).err().unwrap().to_string();
+        assert!(!error.contains("private-marker"));
+    }
 
     #[test]
     fn only_a_named_local_service_can_be_a_destination() {

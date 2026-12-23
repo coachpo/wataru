@@ -1,6 +1,6 @@
 """Mac Rust client to Linux Rust host, with no external network, routes or ports.
 
-Arguments: MAC_BIN LINUX_BIN [--tunnel SIMPLE_TUNNEL].
+Arguments: MAC_BIN LINUX_BIN [--tunnel SIMPLE_TUNNEL [--direct-account]].
 The optional mode runs the Mac Node client and Linux Node server from copies.
 Only the synthetic identity, WebSocket and TURN/TLS fixtures cross the isolated
 test boundary over docker exec pipes. Neither the application port nor the target
@@ -53,7 +53,12 @@ def stop(proc):
             raise
 
 
-def guest(tunnel):
+def direct_identity(role, endpoint):
+    return (f'[identity]\nprofile="{role}"\n[identity.direct]\napi_base="{endpoint}"\n'
+            f'api_ca="ca.pem"\ndevice_name="{role}"\nstate_file="{role}.account.json"\n')
+
+
+def guest(tunnel, direct_account):
     # The guest receives no host configuration or credentials.
     require({n for _, n in socket.if_nameindex()} == {"lo"}, "use --network none")
     instance = secrets.token_hex(16)
@@ -103,22 +108,47 @@ def guest(tunnel):
 
         turn = spawn("/lab/relay-fixture", root, "tls")
         port = int(read_line(turn.stdout)["address"].split(":")[-1])
-        coordinator = spawn("/lab/uu-fixture", root, root / "ice.json")
-        require(read_line(coordinator.stdout)["ready"], "coordinator not ready")
+        coordinator = spawn("/lab/direct-fixture" if direct_account else "/lab/uu-fixture",
+                            root, root / "ice.json")
+        info = read_line(coordinator.stdout)
+        require(info["ready"], "coordinator not ready")
+        accounts = None
+        ports = {}
+        if direct_account:
+            import direct
+            accounts = direct.Accounts(root,info["url"],False,False)
+            accounts.client_os = "macos"
+            endpoint = accounts.start(stack)
+            ports = dict(https=urlparse(endpoint).port, wss=urlparse(info["url"]).port)
+            for kind, number in ports.items():
+                Path(kind + ".port").write_text(str(number))
         if tunnel:
             node = four_process.start_node(stack, Path("/lab"), root, os.environ, stop, "server")
         target = 39821 if tunnel else 8080
         config = root / "host.toml"
-        config.write_text('[identity]\nprofile="host"\nprovider="provider.sock"\n'
-                          '[session]\nloopback_only=true\nsignaling_ca="ca.pem"\n'
+        identity = (direct_identity("host",endpoint) if direct_account else
+                    '[identity]\nprofile="host"\nprovider="provider.sock"\n')
+        config.write_text(identity + '[session]\nloopback_only=true\nsignaling_ca="ca.pem"\n'
                           f'turn_ca="turn-ca.pem"\n[services.http]\ntarget="127.0.0.1:{target}"\n')
         host = "/lab/uu-host"
-        subprocess.check_output([host,"login","--config",config], timeout=LIMIT)
+        if accounts:
+            direct.login([host,"login","--config",config], accounts)
+            accounts.confirm.clear()
+        else:
+            subprocess.check_output([host,"login","--config",config], timeout=LIMIT)
         rust = spawn(host,"run","--config",config)
+        if accounts:
+            direct.wait_until(lambda: (root / "online-1").exists(), "host room_info")
         print(json.dumps(dict(instance=instance, turn=port, ca=Path("ca.pem").read_text(),
-                              turn_ca=Path("turn-ca.pem").read_text())), flush=True)
+                              turn_ca=Path("turn-ca.pem").read_text(), **ports)), flush=True)
         if tunnel:
-            four_process.guest_control(turn, rust, node, config, seen, ended)
+            four_process.guest_control(turn, rust, node, config, seen, ended, accounts)
+            if accounts:
+                require(not accounts.errors and accounts.count["device/test/init"] == 2
+                        and accounts.count["login/by_qrcode"] == 2
+                        and accounts.count["room/create"] >= 3
+                        and accounts.count["room/join/by_device/host"] >= 2,
+                        "unexpected account or room lifecycle")
         elif sys.stdin.readline():
             state = json.loads(subprocess.check_output([host,"status","--config",config],timeout=5))
             print(json.dumps({"requests":seen,"route":state["route"]}),flush=True)
@@ -143,7 +173,7 @@ def copy(read_fd, write_fd):
 
 def endpoint(which):
     os.chdir("/tmp/guest")
-    # Destinations can only be the two listeners created by the Linux fixture.
+    # Destinations can only be listeners created by the Linux fixtures.
     if which == "identity":
         with socket.socket(socket.AF_UNIX) as s:
             s.connect("provider.sock")
@@ -155,8 +185,8 @@ def endpoint(which):
             Path("wss.port").write_text(str(port))
         sys.stdout.buffer.write(reply)
         return
-    if which == "wss":
-        port = int(Path("wss.port").read_text())
+    if which in ("wss", "https"):
+        port = int(Path(which + ".port").read_text())
     elif which == "turn":
         url = json.loads(Path("ice.json").read_text())["iceServers"][0]["urls"][0]
         port = int(url.split("?")[0].split(":")[-1])
@@ -172,7 +202,7 @@ def endpoint(which):
         copy(s.fileno(),1)
 
 
-def native(mac, linux, tunnel):
+def native(mac, linux, tunnel, direct_account):
     name = "uu-pair-" + secrets.token_hex(6)
     # Finish the guest (including its finally/SIGCONT) before joining docker
     # exec readers. A lost control reply must not leave them blocked on TURN.
@@ -181,7 +211,8 @@ def native(mac, linux, tunnel):
         root = Path(work)
         lab = root / "lab"
         lab.mkdir()
-        for f in ["uu-host","examples/relay-fixture","examples/uu-fixture"]:
+        fixture = "examples/direct-fixture" if direct_account else "examples/uu-fixture"
+        for f in ["uu-host","examples/relay-fixture",fixture]:
             shutil.copy2(linux / f, lab / Path(f).name)
         shutil.copy2(mac / "uu-client", root / "uu-client")
         shutil.copy2(__file__,lab / "check.py")
@@ -190,10 +221,15 @@ def native(mac, linux, tunnel):
             import four_process
             shutil.copy2(four_process.__file__, lab / "four_process.py")
             four_process.stage(tunnel, root, lab)
+        if direct_account:
+            import direct
+            for f in ["direct.py", "acceptance.py"]:
+                shutil.copy2(Path(__file__).with_name(f), lab / f)
         command = ["python3","-IB","/lab/check.py"]
+        mode = "guest-direct" if direct_account else "guest-tunnel" if tunnel else "guest"
         proc = subprocess.Popen(DOCKER + ["run","--pull=never","--init","--rm","--network","none","-i",
             "--name",name,"-v",str(lab)+":/lab:ro","-e","HOME=/tmp/user","-e","TUNNEL_ENV=/tmp/unused",
-            "-e","TUNNEL_STATE_DIR=/tmp/state","node:24-bookworm",*command,"guest-tunnel" if tunnel else "guest"],
+            "-e","TUNNEL_STATE_DIR=/tmp/state","node:24-bookworm",*command,mode],
             stdin=subprocess.PIPE,stdout=subprocess.PIPE)
         def finish():
             with contextlib.suppress(BrokenPipeError):
@@ -233,12 +269,17 @@ def native(mac, linux, tunnel):
                     finally:
                         stop(pipe)
                         thread.join(timeout=3)
-            service=bridges.enter_context(socketserver.ThreadingTCPServer((LO,0),Service))
+            # Keep the WSS and TURN addresses embedded in signed-in signaling
+            # intact. Only the provider fixture can rewrite its own grants.
+            port = ready[kind] if direct_account and kind != "https" else 0
+            service=bridges.enter_context(socketserver.ThreadingTCPServer((LO,port),Service))
             threading.Thread(target=service.serve_forever,daemon=True).start()
             bridges.callback(service.shutdown)
             local_ports[kind]=service.server_address[1]
         expose("turn")
         expose("wss")
+        if direct_account:
+            expose("https")
 
         class Provider(socketserver.StreamRequestHandler):
             def handle(self):
@@ -252,20 +293,36 @@ def native(mac, linux, tunnel):
                     urls[0]=urls[0].replace(":"+str(ready["turn"])+"?",":"+str(local_ports["turn"])+"?")
                 self.wfile.write(json.dumps(data).encode()+b"\n")
 
-        with socketserver.UnixStreamServer(str(root/"provider.sock"),Provider) as provider, contextlib.ExitStack() as session:
-            threading.Thread(target=provider.serve_forever,daemon=True).start()
-            session.callback(provider.shutdown)
+        with contextlib.ExitStack() as session:
+            if direct_account:
+                identity = direct_identity("client",f"https://{LO}:{local_ports['https']}")
+            else:
+                provider = session.enter_context(socketserver.UnixStreamServer(str(root/"provider.sock"),Provider))
+                threading.Thread(target=provider.serve_forever,daemon=True).start()
+                session.callback(provider.shutdown)
+                identity = '[identity]\nprofile="client"\nprovider="provider.sock"\n'
             cfg=root/"client.toml"
             port = four_process.mapping_port() if tunnel else 18080
-            cfg.write_text('[identity]\nprofile="client"\nprovider="provider.sock"\n'
-                           '[session]\ndevice="host"\nloopback_only=true\nsignaling_ca="ca.pem"\n'
+            cfg.write_text(identity + '[session]\ndevice="host"\nloopback_only=true\nsignaling_ca="ca.pem"\n'
                            f'turn_ca="turn-ca.pem"\n[[mapping]]\nservice="http"\nlisten="127.0.0.1:{port}"\n')
             env=dict(HOME=work,CFFIXED_USER_HOME=work,TMPDIR=work,PATH="/usr/bin:/bin",
                      TUNNEL_ENV=work+"/unused",TUNNEL_STATE_DIR=work+"/state")
             def cli(action):
                 return [root/"uu-client",action,"--config",cfg]
-            subprocess.check_output(cli("login"),env=env,cwd=root,timeout=LIMIT)
-            client=subprocess.Popen(cli("run"),stdin=subprocess.DEVNULL,env=env,cwd=root)
+            if direct_account:
+                class RemoteConfirm(threading.Event):
+                    def set(self):
+                        require(rpc("confirm") == {"confirmed":True}, "QR confirmation failed")
+                        super().set()
+                from types import SimpleNamespace
+                challenge = SimpleNamespace(confirm=RemoteConfirm(),decode_qr=False)
+                direct.login(cli("login"),challenge,environment=env)
+                devices = subprocess.check_output(cli("devices"),env=env,cwd=root,timeout=LIMIT)
+                require(json.loads(devices) == [{"id":"host", "online":True}], "host not online")
+            else:
+                subprocess.check_output(cli("login"),env=env,cwd=root,timeout=LIMIT)
+            client=subprocess.Popen(cli("run"),stdin=subprocess.DEVNULL,env=env,cwd=root,
+                                    start_new_session=True)
             session.callback(stop,client)
             end=time.monotonic()+LIMIT
             while time.monotonic()<end:
@@ -298,7 +355,7 @@ def native(mac, linux, tunnel):
     left = subprocess.check_output(DOCKER + ["ps", "-aq", "--filter", "name=^/" + name + "$"], timeout=10)
     require(not left.strip(), "guest container not removed")
     report.update(client="macOS:18080", host="Linux:8080", relay="local TURN/TLS",
-                  four_process=bool(tunnel), passed=True)
+                  four_process=bool(tunnel), direct_account=direct_account, passed=True)
     print(json.dumps(report))
 
 
@@ -308,9 +365,16 @@ if __name__=="__main__":
         parser.add_argument("mac", type=Path)
         parser.add_argument("linux", type=Path)
         parser.add_argument("--tunnel", type=Path)
+        parser.add_argument("--direct-account", action="store_true")
         args = parser.parse_args()
-        native(args.mac.resolve(), args.linux.resolve(), args.tunnel)
+        if args.direct_account and not args.tunnel:
+            parser.error("--direct-account requires --tunnel")
+        native(args.mac.resolve(), args.linux.resolve(), args.tunnel, args.direct_account)
     elif sys.platform=="linux" and len(sys.argv)==2 and Path("/lab/check.py").is_file():
-        guest(sys.argv[1]=="guest-tunnel") if sys.argv[1] in ("guest","guest-tunnel") else endpoint(sys.argv[1])
+        mode = sys.argv[1]
+        if mode in ("guest","guest-tunnel","guest-direct"):
+            guest(mode != "guest", mode == "guest-direct")
+        else:
+            endpoint(mode)
     else:
         raise SystemExit(__doc__)

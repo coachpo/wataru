@@ -15,6 +15,27 @@ pub const CHUNK: usize = 16 * 1024;
 pub const MAX_MESSAGE: usize = 262_144;
 const MAPPING: u32 = 27;
 
+/// Encode ConnectOptions for the port-mapping tool only.
+/// No terminal, desktop, clipboard or media capability is advertised.
+pub fn encode_connect_options(platform: u32, device: &str, version: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    int(1, 9, &mut out);
+    int(8, platform.into(), &mut out);
+    bytes(9, device.as_bytes(), &mut out);
+    int(10, 1, &mut out);
+    bytes(12, version.as_bytes(), &mut out);
+    out
+}
+
+/// Never admit a connection with an unknown, missing or ambiguous tool type.
+pub fn is_mapping_request(input: &[u8]) -> bool {
+    let Ok(fields) = decode_wire(input) else {
+        return false;
+    };
+    let mut types = fields.iter().filter(|f| f.number == 1);
+    matches!(types.next().map(|f| &f.value), Some(WireValue::Varint(9))) && types.next().is_none()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub id: u64,
@@ -184,6 +205,24 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_explicit_mapping_tool_is_accepted() {
+        let payload = encode_connect_options(92, "test", "1");
+        assert_eq!(payload, b"\x08\x09\x40\x5c\x4a\x04test\x50\x01\x62\x011");
+        assert!(is_mapping_request(&payload));
+        for bad in [
+            &[][..],
+            &[8, 1],
+            &[8, 9, 8, 1],
+            &[8, 9, 8, 9],
+            &[10, 1, 9],
+            &[16, 9],
+            &payload[..payload.len() - 1],
+        ] {
+            assert!(!is_mapping_request(bad));
+        }
+    }
 
     #[test]
     fn ordered_frames_preserve_bytes_and_reject_truncation_or_sequence_gaps() {

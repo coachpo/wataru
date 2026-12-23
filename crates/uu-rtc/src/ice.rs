@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Per-room ICE policy. No global proxy or public fallback servers.
-use super::{Error, Network, Route, Side};
+use super::{Error, Network, Route, Side, session};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
-use std::{io::BufReader, net::IpAddr, sync::Arc};
+use std::{
+    io::BufReader,
+    net::IpAddr,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::{Notify, watch};
 use webrtc_ice::{
     agent::{Agent, agent_config::AgentConfig},
@@ -22,17 +29,41 @@ pub(crate) struct Ice {
     pub failed: Arc<Notify>,
     pub route: watch::Receiver<Route>,
     gathered: Arc<Notify>,
+    trickle: AtomicBool,
+}
+
+/// Bound to one signaling generation. Clones do not keep the ICE agent alive.
+#[derive(Clone)]
+pub struct CandidateSink(Weak<Ice>);
+
+impl CandidateSink {
+    /// Submit one remote candidate in a Tokio runtime, without the SDP
+    /// `a=candidate:` prefix. Returns `Error::Closed` after the peer retires.
+    pub fn add(&self, line: &str) -> Result<(), Error> {
+        let ice = self.0.upgrade().ok_or(Error::Closed)?;
+        if !ice.trickle_enabled() {
+            return Err(Error::Closed);
+        }
+        ice.submit(&session::parse_candidate(line, ice.network)?)
+    }
 }
 
 fn configuration(header: &Value, scope: Network) -> Result<(Vec<Url>, bool), Error> {
-    let data = header.get("data").unwrap_or(header);
-    let field = |name: &str| header.get(name).or_else(|| data.get(name));
-    let relay_only = match field("force_relay") {
+    // Both envelope layouts exist. Never let a top-level value shadow a
+    // different policy or a different set of per-peer credentials.
+    let field = |name: &str| {
+        let nested = header.get("data").and_then(|data| data.get(name));
+        match (header.get(name), nested) {
+            (Some(a), Some(b)) if a != b => Err(Error::Policy),
+            (outer, inner) => Ok(outer.or(inner)),
+        }
+    };
+    let relay_only = match field("force_relay")? {
         Some(Value::Bool(b)) => *b,
         None => false,
         _ => return Err(Error::Policy),
     };
-    let servers = field("iceServers")
+    let servers = field("iceServers")?
         .and_then(Value::as_array)
         .ok_or(Error::Policy)?;
     let mut urls = Vec::new();
@@ -165,7 +196,29 @@ impl Ice {
             failed,
             route,
             gathered,
+            trickle: AtomicBool::new(false),
         })
+    }
+
+    pub fn candidate_sink(self: &Arc<Self>) -> CandidateSink {
+        self.trickle.store(true, Ordering::Relaxed);
+        CandidateSink(Arc::downgrade(self))
+    }
+
+    pub fn trickle_enabled(&self) -> bool {
+        self.trickle.load(Ordering::Relaxed)
+    }
+
+    pub fn retire(&self) {
+        self.trickle.store(false, Ordering::Relaxed);
+    }
+
+    pub fn submit(&self, candidate: &session::IceCandidate) -> Result<(), Error> {
+        // AgentInternal deduplicates both sources by Candidate::equal before
+        // forming pairs, including equivalent candidates with different IDs.
+        self.agent
+            .add_remote_candidate(candidate)
+            .map_err(|_| Error::Ice)
     }
 
     pub async fn gather(&self) -> Result<(), Error> {
@@ -187,6 +240,72 @@ impl Ice {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn nested_and_top_level_ice_fields_must_agree() {
+        for config in [
+            json!({"force_relay":false,"data":{"iceServers":[],"force_relay":true}}),
+            json!({"force_relay":true,"data":{"iceServers":[{
+                "urls":"turn:127.0.0.1:3478","username":"u","credential":"p"
+            }],"force_relay":false}}),
+            json!({"force_relay":false,"iceServers":[],"data":{"force_relay":"true"}}),
+            json!({"iceServers":[],"data":{"iceServers":[{"urls":"stun:127.0.0.1:3478"}]}}),
+        ] {
+            assert!(matches!(
+                configuration(&config, Network::Loopback),
+                Err(Error::Policy)
+            ));
+        }
+        let servers = json!([{"urls":"turn:127.0.0.1:3478","username":"u","credential":"p"}]);
+        for config in [
+            json!({"iceServers":servers,"data":{"force_relay":true}}),
+            json!({"force_relay":true,"data":{"iceServers":servers}}),
+            json!({"iceServers":servers,"force_relay":true,
+                   "data":{"iceServers":servers,"force_relay":true}}),
+        ] {
+            let (urls, relay_only) = configuration(&config, Network::Loopback).unwrap();
+            assert!(relay_only);
+            assert_eq!(urls.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_signaling_and_sdp_candidates_form_one_remote_endpoint() {
+        let config = json!({"iceServers":[]});
+        let (mut client, mut host) = tokio::try_join!(
+            crate::Peer::new(Side::Client, Network::Loopback, &config, None),
+            crate::Peer::new(Side::Host, Network::Loopback, &config, None)
+        )
+        .unwrap();
+        let (offer, answer) = tokio::try_join!(client.gather(), host.gather()).unwrap();
+        let sink = client.candidate_sink();
+        let expected = host.ice.agent.get_local_candidates().await.unwrap();
+        let candidate = answer
+            .sdp
+            .lines()
+            .find_map(|line| line.strip_prefix("a=candidate:"))
+            .unwrap();
+        sink.add(candidate).unwrap();
+        sink.add(candidate).unwrap();
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::try_join!(client.connect(answer), host.connect(offer))
+        })
+        .await;
+        let remote = client.ice.agent.get_remote_candidates_stats().await;
+        let (a, b) = tokio::join!(client.close(), host.close());
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(outcome.unwrap().unwrap(), (Route::Direct, Route::Direct));
+        // A Mac may have multiple loopback aliases. Each endpoint advertised
+        // by the host, including the repeated one, must appear exactly once.
+        assert_eq!(remote.len(), expected.len());
+        for endpoint in expected {
+            let matches = remote
+                .iter()
+                .filter(|c| c.ip == endpoint.address() && c.port == endpoint.port());
+            assert_eq!(matches.count(), 1);
+        }
+    }
 
     #[test]
     fn relay_is_mandatory_when_requested_and_offline_scope_never_uses_public_servers() {

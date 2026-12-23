@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
+flate2.workspace = true
+uuid.workspace = true
+uu-wire.workspace = true
 futures-util.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
@@ -17,6 +21,7 @@ uu-identity.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true
 tempfile.workspace = true
 tokio-rustls.workspace = true

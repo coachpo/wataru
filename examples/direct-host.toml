@@ -1,0 +1,16 @@
+# 隔离回环示例，不能连接网易。要复用固定源包的无配置登录，请按 docs/configuration.md 使用空的 identity.direct 表。
+[identity]
+profile = "host"
+
+[identity.direct]
+state_file = ".uu-state/host.account.json"
+device_name = "host"
+api_base = "https://127.0.0.1:18443"
+
+[session]
+# 仅限测试。实际服务需要使用其授权的信任根和网络范围。
+loopback_only = true
+
+# 转发到本机由 simple-tunnel 管理的 TLS 入口，而不是直接访问业务端。
+[services.simple-tunnel]
+target = "127.0.0.1:39821"

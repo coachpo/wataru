@@ -1,11 +1,14 @@
-//! Engine.IO 4 心跳与 Socket.IO 默认命名空间的文本事件。
-//! 提供者负责房间配对，信令层只交换本次会话的端点描述。
+//! 两条信令路径共享的 WSS、Engine.IO 4 和默认命名空间。
+//! 握手、信任和失活期限不能因房间来源而改变。
 
-use super::{Description, Error};
+use super::{
+    Error,
+    packet::{Decoder, Packet},
+};
 use futures_util::{SinkExt, StreamExt};
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
@@ -20,22 +23,22 @@ use tokio_tungstenite::{
         protocol::{WebSocketConfig, frame::coding::CloseCode},
     },
 };
-use uu_identity::Ticket;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+pub(super) const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(super) enum Event {
-    Paired(String),
-    Description(String, Description),
-    Released(String),
+pub(super) enum Authorization<'a> {
+    Provider(&'a str),
+    Room(&'a str),
 }
 
 pub(super) struct Engine {
     ws: Socket,
     ping_window: Duration,
     deadline: Instant,
+    // The local provider contract never accepts ack or binary envelopes.
+    room_decoder: Option<Decoder>,
 }
 
 #[derive(Deserialize)]
@@ -59,9 +62,12 @@ fn transport_error(e: WsError) -> Error {
     }
 }
 
-async fn socket(ticket: Ticket, ca_file: Option<&Path>) -> Result<Socket, Error> {
-    let mut request = ticket
-        .signaling_server
+async fn socket(
+    url: &str,
+    auth: Authorization<'_>,
+    ca_file: Option<&Path>,
+) -> Result<Socket, Error> {
+    let mut request = url
         .into_client_request()
         .map_err(|_| Error::InvalidTicket)?;
     if request.uri().scheme_str() != Some("wss")
@@ -69,14 +75,20 @@ async fn socket(ticket: Ticket, ca_file: Option<&Path>) -> Result<Socket, Error>
             .uri()
             .authority()
             .is_none_or(|a| a.as_str().contains('@'))
-        || ticket.token.is_empty()
     {
         return Err(Error::InvalidTicket);
     }
-    let mut auth = HeaderValue::from_str(&format!("Bearer {}", ticket.token))
-        .map_err(|_| Error::InvalidTicket)?;
-    auth.set_sensitive(true);
-    request.headers_mut().insert(AUTHORIZATION, auth);
+    let mut header = match auth {
+        Authorization::Provider("") | Authorization::Room("") => return Err(Error::InvalidTicket),
+        Authorization::Provider(token) => HeaderValue::from_str(&format!("Bearer {token}")),
+        Authorization::Room(token) => HeaderValue::from_str(token),
+    }
+    .map_err(|_| Error::InvalidTicket)?;
+    header.set_sensitive(true);
+    match auth {
+        Authorization::Provider(_) => request.headers_mut().insert(AUTHORIZATION, header),
+        Authorization::Room(_) => request.headers_mut().insert("X-NRD-AUTH", header),
+    };
 
     let mut roots = RootCertStore::empty();
     if let Some(path) = ca_file {
@@ -109,7 +121,12 @@ async fn socket(ticket: Ticket, ca_file: Option<&Path>) -> Result<Socket, Error>
         Some(Connector::Rustls(Arc::new(tls))),
     )
     .await
-    .map_err(transport_error)?;
+    .map_err(|error| match (transport_error(error), auth) {
+        // A rejected room ticket is not evidence that the underlying
+        // account authorization has expired.
+        (Error::LoginRequired, Authorization::Room(_)) => Error::RoomExpired,
+        (other, _) => other,
+    })?;
     // tungstenite 验证状态码、Upgrade 和 Accept，但不处理未请求的扩展。
     if response.headers().contains_key(SEC_WEBSOCKET_EXTENSIONS) {
         return Err(Error::Protocol);
@@ -125,9 +142,15 @@ async fn read(ws: &mut Socket) -> Result<Message, Error> {
 }
 
 impl Engine {
-    pub(super) async fn open(ticket: Ticket, ca_file: Option<&Path>) -> Result<Self, Error> {
-        timeout(IO_TIMEOUT, async {
-            let mut ws = socket(ticket, ca_file).await?;
+    pub(super) async fn open(
+        url: &str,
+        auth: Authorization<'_>,
+        ca_file: Option<&Path>,
+        limit: Option<Duration>,
+    ) -> Result<Self, Error> {
+        timeout(limit.unwrap_or(IO_TIMEOUT), async {
+            let room_decoder = matches!(auth, Authorization::Room(_)).then(Decoder::default);
+            let mut ws = socket(url, auth, ca_file).await?;
             let Message::Text(open) = read(&mut ws).await? else {
                 return Err(Error::Protocol);
             };
@@ -142,6 +165,7 @@ impl Engine {
                 ws,
                 ping_window,
                 deadline: Instant::now() + ping_window,
+                room_decoder,
             };
             engine.text("40".into()).await?;
             loop {
@@ -156,7 +180,8 @@ impl Engine {
                     }
                     return Err(Error::Protocol);
                 }
-                if engine.handle(message).await?.is_some() {
+                if let Some(packet) = engine.handle(message).await? {
+                    packet.check()?;
                     return Err(Error::Protocol);
                 }
             }
@@ -165,37 +190,21 @@ impl Engine {
         .map_err(|_| Error::Timeout)?
     }
 
-    pub(super) async fn wait_pair(&mut self) -> Result<String, Error> {
-        loop {
-            let message = self.read().await?;
-            match self.handle(message).await? {
-                Some(Event::Paired(session)) => return Ok(session),
-                None => {}
-                _ => return Err(Error::Protocol),
-            }
-        }
-    }
-
-    async fn text(&mut self, data: String) -> Result<(), Error> {
-        if data.len() > MAX_MESSAGE {
+    pub(super) async fn write(&mut self, msg: Message) -> Result<(), Error> {
+        if msg.len() > MAX_MESSAGE {
             return Err(Error::Protocol);
         }
         timeout_at(
             self.deadline.min(Instant::now() + IO_TIMEOUT),
-            self.ws.send(Message::Text(data.into())),
+            self.ws.send(msg),
         )
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(transport_error)
     }
 
-    pub(super) async fn send(
-        &mut self,
-        session: &str,
-        description: Description,
-    ) -> Result<(), Error> {
-        let value = json!(["soac", {"session":session, "data":description}]);
-        self.text(format!("42{value}")).await
+    pub(super) async fn text(&mut self, text: String) -> Result<(), Error> {
+        self.write(Message::text(text)).await
     }
 
     // read 只获取一个完整帧，选中分支后才执行心跳应答等不能取消的写操作。
@@ -208,9 +217,25 @@ impl Engine {
             .map_err(|_| Error::Timeout)?
     }
 
-    pub(super) async fn handle(&mut self, message: Message) -> Result<Option<Event>, Error> {
+    pub(super) async fn next_packet(&mut self) -> Result<Packet, Error> {
+        loop {
+            let message = self.read().await?;
+            if let Some(packet) = self.handle(message).await? {
+                return Ok(packet);
+            }
+        }
+    }
+
+    pub(super) async fn handle(&mut self, message: Message) -> Result<Option<Packet>, Error> {
         let text = match message {
             Message::Text(t) => t,
+            binary @ Message::Binary(_) => {
+                return self
+                    .room_decoder
+                    .as_mut()
+                    .ok_or(Error::Protocol)?
+                    .push(binary);
+            }
             Message::Ping(_) => {
                 // tungstenite 已排队 WebSocket Pong。它不能刷新 Engine.IO 心跳期限。
                 timeout_at(
@@ -244,30 +269,18 @@ impl Engine {
         if matches!(text.as_str(), "41" | "1") {
             return Err(Error::Released);
         }
-        if text.starts_with("44") {
+        if let Some(reason) = text.strip_prefix("44") {
+            if self.room_decoder.is_some()
+                && serde_json::from_str::<Value>(reason).is_ok_and(|v| v["code"] == 1120)
+            {
+                return Err(Error::LoginRequired);
+            }
             return Err(Error::Denied);
         }
-        let (name, mut body): (String, Value) =
-            serde_json::from_str(text.strip_prefix("42").ok_or(Error::Protocol)?)
-                .map_err(|_| Error::Protocol)?;
-        if name == "expired" {
-            return Err(Error::LoginRequired);
+        match &mut self.room_decoder {
+            Some(decoder) => decoder.push(Message::Text(text)),
+            None => Packet::provider(&text).map(Some),
         }
-        let session = body["session"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or(Error::Protocol)?
-            .to_owned();
-        let event = match name.as_str() {
-            "paired" => Event::Paired(session),
-            "released" | "left" | "leave" => Event::Released(session),
-            "soac" => Event::Description(
-                session,
-                serde_json::from_value(body["data"].take()).map_err(|_| Error::Protocol)?,
-            ),
-            _ => return Err(Error::Protocol),
-        };
-        Ok(Some(event))
     }
 
     pub(super) async fn close(&mut self) {

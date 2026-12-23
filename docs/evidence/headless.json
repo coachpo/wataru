@@ -1,0 +1,76 @@
+[
+  {
+    "passed": true,
+    "packaged_default": false,
+    "phase": "enroll",
+    "ssh_pty": true,
+    "qr_decoded": true,
+    "registered": 1
+  },
+  {
+    "passed": true,
+    "packaged_default": false,
+    "phase": "resume",
+    "cold_login_requests": 0,
+    "online": true,
+    "host_tty": false,
+    "libraries": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6"
+    ],
+    "host_fd": [
+      13,
+      13
+    ],
+    "relogin": true,
+    "origin": "921c7a98193e08422545ab84148e5aa9",
+    "requests": [
+      "/probe/3b7daba85772b4f70771b58193ca38ce",
+      "/probe/93207250c56e9ee5fe856fa58077c0ca"
+    ],
+    "ports": [
+      18080,
+      8080
+    ],
+    "reclaimed": true
+  },
+  {
+    "passed": true,
+    "packaged_default": true,
+    "phase": "enroll",
+    "ssh_pty": true,
+    "qr_decoded": true,
+    "registered": 1
+  },
+  {
+    "passed": true,
+    "packaged_default": true,
+    "phase": "resume",
+    "cold_login_requests": 0,
+    "online": true,
+    "host_tty": false,
+    "libraries": [
+      "ld-linux-aarch64.so.1",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6"
+    ],
+    "host_fd": [
+      13,
+      13
+    ],
+    "relogin": true,
+    "origin": "ea1d63e31bdbb8637fd97caa7e0cc53a",
+    "requests": [
+      "/probe/53b1be400997b9ac36af78600d08e985",
+      "/probe/9569c709f8df5f5a02cf58b8a499c697"
+    ],
+    "ports": [
+      18080,
+      8080
+    ],
+    "reclaimed": true
+  }
+]
