@@ -1,0 +1,60 @@
+{
+  "date": "2026-12-23",
+  "viewer": "UU Remote macOS 4.52.0 (643)",
+  "host": "aarch64-unknown-linux-gnu",
+  "environment": "OrbStack on the same Mac",
+  "host_binary_sha256": "093bf0221c83a63af4a096f053013def3e46831e5f9f6d339a336b58dca4c351",
+  "profile": {
+    "interactive_login": true,
+    "config_required": false,
+    "non_root": true,
+    "display_required": false
+  },
+  "checks_per_session": {
+    "loopback_probe": true,
+    "lan_probe": true,
+    "verified_posts": 2,
+    "post_bytes_each": 20971520,
+    "verified_concurrent_gets": 5,
+    "get_bytes_each": 4194304
+  },
+  "host_snapshots_cumulative": [
+    {
+      "generation": 1,
+      "route": "relay",
+      "session": "connected",
+      "opened": 9,
+      "failed": 0,
+      "active": 0,
+      "draining": 0,
+      "connecting": 0,
+      "bytes_received": 41944258,
+      "bytes_sent": 20974338
+    },
+    {
+      "generation": 2,
+      "route": "p2p",
+      "session": "connected",
+      "opened": 18,
+      "failed": 0,
+      "active": 0,
+      "draining": 0,
+      "connecting": 0,
+      "bytes_received": 83888516,
+      "bytes_sent": 41948676
+    },
+    {
+      "generation": 3,
+      "route": "unknown",
+      "session": "waiting_peer",
+      "signaling": "online",
+      "opened": 18,
+      "failed": 0,
+      "active": 0,
+      "draining": 0,
+      "connecting": 0,
+      "bytes_received": 83888516,
+      "bytes_sent": 41948676
+    }
+  ]
+}

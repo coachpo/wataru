@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::account::Account;
-use crate::{Config, Error, Role, status::State};
+use crate::{Config, Error, account, status::State};
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    net::TcpListener,
     sync::{mpsc, watch},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
+use uu_identity::{Direct, LoginLease, Room};
 use uu_mapping::{Pipe, Stats};
-use uu_rtc::{Peer, Side};
+use uu_rtc::Peer;
 use uu_signaling::Signal;
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -18,7 +17,7 @@ const PIPE_SLOTS: usize = 64;
 
 impl Error {
     fn terminal(&self) -> bool {
-        // A bind/configuration error cannot be fixed by allocating more rooms.
+        // A local I/O or configuration error cannot be fixed by allocating more rooms.
         // A stalled or interrupted mapping is scoped to the current session.
         matches!(
             self,
@@ -43,9 +42,8 @@ impl Error {
 }
 
 pub struct Daemon {
-    role: Role,
     cfg: Config,
-    provider: Account,
+    account: Direct,
     turn_ca: Option<Vec<u8>>,
     state: watch::Sender<State>,
     stats: Arc<Stats>,
@@ -54,9 +52,8 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn new(
-        role: Role,
         cfg: Config,
-        provider: Account,
+        account: Direct,
         state: watch::Sender<State>,
         stats: Arc<Stats>,
         stop: CancellationToken,
@@ -68,8 +65,7 @@ impl Daemon {
             .map(std::fs::read)
             .transpose()?;
         Ok(Self {
-            role,
-            provider,
+            account,
             cfg,
             state,
             stats,
@@ -84,13 +80,8 @@ impl Daemon {
         while !self.stop.is_cancelled() {
             if needs_login {
                 // An invalid ticket must not trigger an unattended login attempt.
-                let current = tokio::select! {
-                    _=self.stop.cancelled()=>break,
-                    current=self.provider.status()=>current,
-                };
-                match current {
-                    Ok(s) if s.state == uu_identity::State::Authorized => {}
-                    Err(error) if error.terminal() => return Err(error),
+                match self.account.status()?.state {
+                    uu_identity::State::Authorized => {}
                     _ => tokio::select! {
                         _=self.stop.cancelled()=>break,
                         _=sleep(Duration::from_secs(2))=>continue,
@@ -126,17 +117,23 @@ impl Daemon {
                 if needs_login {
                     s.identity = "login_required";
                 }
-                s.listeners.clear();
                 s.route = "unknown";
                 s.signaling = "offline";
             });
             if error.terminal() {
                 return Err(error);
             }
-            if started.elapsed() >= Duration::from_secs(30) || needs_login {
+            if started.elapsed() >= Duration::from_secs(30)
+                || needs_login
+                || matches!(error, Error::Signal(uu_signaling::Error::Released))
+            {
                 backoff = 1;
             }
-            eprintln!("session ended: {error}; checking again in {backoff}s");
+            if needs_login {
+                eprintln!("authorization required: run 'uu-host login' as the same user");
+            } else {
+                eprintln!("session ended: {error}; checking again in {backoff}s");
+            }
             tokio::select! {
                 _=self.stop.cancelled()=>break,
                 _=sleep(Duration::from_secs(backoff))=>{}
@@ -149,44 +146,38 @@ impl Daemon {
     async fn generation(&self) -> Result<(), Error> {
         let (ticket, lease) = tokio::select! {
             _=self.stop.cancelled()=>return Ok(()),
-            ticket=self.provider.room(self.role,self.cfg.session.device.as_deref())=>ticket?,
+            ticket=self.account.room()=>ticket?,
         };
         self.state.send_modify(|s| {
             s.identity = "authorized";
             s.session = "waiting_peer";
             s.signaling = "pairing";
         });
-        // Existing installations may never need to scan again. Retry missing
-        // cards alongside pairing, without delaying it or outliving this room.
-        let session = self.paired(ticket, lease.as_ref());
+        // A saved login may never scan again. Retry missing cards alongside
+        // pairing, without delaying it or outliving this room.
+        let session = self.paired(ticket, &lease);
         tokio::pin!(session);
         let result = tokio::select! {
             result=&mut session=>result,
-            _=self.provider.sync_host_card(self.role)=>session.await,
+            _=account::sync_host_card(&self.account)=>session.await,
         };
-        if let (Err(Error::Signal(uu_signaling::Error::LoginRequired)), Some(lease)) =
-            (&result, lease.as_ref())
-        {
+        if matches!(
+            result,
+            Err(Error::Signal(uu_signaling::Error::LoginRequired))
+        ) {
             lease.expire()?;
         }
         result
     }
 
-    async fn paired(
-        &self,
-        ticket: crate::account::Grant,
-        lease: Option<&uu_identity::LoginLease<'_>>,
-    ) -> Result<(), Error> {
+    async fn paired(&self, ticket: Room, lease: &LoginLease<'_>) -> Result<(), Error> {
         // A separate login/devices command can revoke the current account
         // while we wait for a peer or relay a long-lived stream.
         let watch_login = async {
-            if let Some(lease) = lease {
-                loop {
-                    sleep(Duration::from_secs(1)).await;
-                    lease.check()?;
-                }
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                lease.check()?;
             }
-            std::future::pending::<Result<(), Error>>().await
         };
         tokio::pin!(watch_login);
         let published = || {
@@ -198,40 +189,28 @@ impl Daemon {
         let mut signal = tokio::select! {
             _=self.stop.cancelled()=>return Ok(()),
             result=&mut watch_login=>return result,
-            s=ticket.pair(self.cfg.session.signaling_ca.as_deref(),self.cfg.session.loopback_only,published)=>s?,
+            s=Signal::connect_room(ticket,self.cfg.session.signaling_ca.as_deref(),self.cfg.session.loopback_only,published)=>s?,
         };
         self.state.send_modify(|s| {
             s.signaling = "online";
             s.session = "negotiating";
         });
-        let side = match self.role {
-            Role::Client => Side::Client,
-            Role::Host => Side::Host,
-        };
         // A room is not a peer. Do not initialize ICE until a mapping request
         // has been acknowledged for this pair.
-        let mut peer = match Peer::new(
-            side,
-            self.cfg.network(),
-            signal.ice(),
-            self.turn_ca.as_deref(),
-        )
-        .await
-        {
-            Ok(peer) => peer,
-            Err(error) => {
-                Self::close_signal(&mut signal).await?;
-                return Err(error.into());
-            }
-        };
+        let mut peer =
+            match Peer::new(self.cfg.network(), signal.ice(), self.turn_ca.as_deref()).await {
+                Ok(peer) => peer,
+                Err(error) => {
+                    Self::close_signal(&mut signal).await?;
+                    return Err(error.into());
+                }
+            };
         let session = async {
             timeout(SETUP_TIMEOUT, self.negotiate(&mut signal, &mut peer))
                 .await
                 .map_err(|_| Error::Timeout)??;
-            if let Some(lease) = lease {
-                lease.check()?;
-            }
-            self.relay(&mut signal, &peer).await
+            lease.check()?;
+            self.relay(&mut signal, &mut peer).await
         };
         let result = tokio::select! {
             biased;
@@ -241,7 +220,6 @@ impl Daemon {
         };
         self.state.send_modify(|s| {
             s.session = "closing";
-            s.listeners.clear();
         });
         let (signaling, closed) = tokio::join!(Self::close_signal(&mut signal), peer.close());
         signaling?;
@@ -261,30 +239,25 @@ impl Daemon {
     }
 
     async fn negotiate(&self, signal: &mut Signal, peer: &mut Peer) -> Result<(), Error> {
-        let local = tokio::select! {
+        let offer = signal.recv_offer().await?;
+        let uu_rtc::Answer {
+            sdp,
+            mid,
+            index,
+            candidates,
+        } = tokio::select! {
             biased;
             result=signal.monitor()=>{result?;return Err(uu_signaling::Error::Released.into())}
-            local=peer.gather()=>local?,
+            answer=peer.answer(&offer)=>answer?,
         };
-        let description = uu_signaling::Description {
-            sdp: local.sdp,
-            certificate: local.certificate,
-        };
-        let remote = match self.role {
-            Role::Client => {
-                signal.send_description(description).await?;
-                signal.recv_description().await?
-            }
-            Role::Host => {
-                let remote = signal.recv_description().await?;
-                signal.send_description(description).await?;
-                remote
-            }
-        };
-        let remote = uu_rtc::Description {
-            sdp: remote.sdp,
-            certificate: remote.certificate,
-        };
+        signal
+            .send_answer(uu_signaling::Answer {
+                sdp,
+                mid,
+                index,
+                candidates,
+            })
+            .await?;
         let candidates = signal
             .take_candidates()
             .map(|incoming| (peer.candidate_sink(), incoming));
@@ -300,7 +273,7 @@ impl Daemon {
         tokio::select! {
             biased;
             result=signal.monitor()=>{result?;Err(uu_signaling::Error::Released.into())}
-            route=peer.connect(remote)=>{
+            route=peer.connect()=>{
                 let route=route?;
                 self.state.send_modify(|s|s.route(route));
                 Ok(())
@@ -309,20 +282,7 @@ impl Daemon {
         }
     }
 
-    async fn relay(&self, signal: &mut Signal, peer: &Peer) -> Result<(), Error> {
-        let mut listeners = Vec::new();
-        let mut addresses = Vec::new();
-        for m in &self.cfg.mapping {
-            let socket = TcpListener::bind(m.listen).await?;
-            addresses.push(socket.local_addr()?);
-            listeners.push((Arc::new(socket), m.service.clone()));
-        }
-        let services = self
-            .cfg
-            .services
-            .iter()
-            .map(|(name, s)| (name.clone(), s.target))
-            .collect();
+    async fn relay(&self, signal: &mut Signal, peer: &mut Peer) -> Result<(), Error> {
         let mut route = peer.route();
         let (to_peer, rx) = mpsc::channel(PIPE_SLOTS);
         let (tx, from_peer) = mpsc::channel(PIPE_SLOTS);
@@ -334,20 +294,17 @@ impl Daemon {
         };
         let stop = self.stop.child_token();
         let limits = self.cfg.limits();
-        let relay = async {
-            let stats = self.stats.clone();
-            match self.role {
-                Role::Client => {
-                    uu_mapping::client(listeners, pipe, limits, stats, stop.clone()).await
-                }
-                Role::Host => uu_mapping::host(services, pipe, limits, stats, stop.clone()).await,
-            }
-        };
+        let relay = uu_mapping::host(
+            pipe,
+            limits,
+            self.cfg.session.loopback_only,
+            self.stats.clone(),
+            stop.clone(),
+        );
         let transport = peer.drive(tx, rx, stop.clone());
         tokio::pin!(relay, transport);
         self.state.send_modify(|s| {
             s.session = "connected";
-            s.listeners = addresses;
             s.error = None;
         });
         eprintln!("session connected: {}", self.state.borrow().route);
@@ -369,7 +326,6 @@ impl Daemon {
                             self.state.send_modify(|s|{
                                 s.signaling="offline";
                                 s.session="draining";
-                                s.listeners.clear();
                             });
                             drain.as_mut().reset(tokio::time::Instant::now() + limits.stall_timeout);
                             quiesce.cancel();
@@ -425,8 +381,6 @@ mod tests {
             assert!(!Error::Mapping(kind.into()).terminal());
         }
         assert!(Error::Io(ErrorKind::AddrInUse.into()).terminal());
-        // Transient account API refusals (for example a target host that is
-        // still offline) must let the daemon retry with backoff.
         assert!(!Error::Identity(uu_identity::Error::Api(2002)).terminal());
     }
 }

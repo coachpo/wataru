@@ -5,18 +5,16 @@
 
 use super::{
     Error,
-    engine::{Authorization, Engine, MAX_MESSAGE},
+    engine::Engine,
     packet::{Kind, Packet},
     soac::{Route, room_departure},
 };
 use serde_json::{Value, json};
-use std::{collections::VecDeque, net::SocketAddr, path::Path, time::Duration};
+use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::time::{Instant, sleep_until, timeout};
-use tokio_tungstenite::tungstenite::Message;
-use uu_identity::{Role, Room};
+use uu_identity::Room;
 
 const INITIAL_ACK: u64 = 11;
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(12);
 const RENEW_IDLE: Duration = Duration::from_secs(900);
 const RETRY: Duration = Duration::from_secs(30);
 const REFRESH: Duration = Duration::from_secs(300);
@@ -38,11 +36,8 @@ impl Renewal {
         }
     }
 
-    pub async fn wait(renew: Option<&Self>) {
-        match renew {
-            Some(r) => sleep_until(r.next).await,
-            None => std::future::pending().await,
-        }
+    pub async fn wait(&self) {
+        sleep_until(self.next).await
     }
 
     pub async fn refresh(&mut self, engine: &mut Engine) -> Result<(), Error> {
@@ -83,8 +78,7 @@ pub(super) struct Direct {
     pub engine: Engine,
     pub route: Route,
     pub ice: Value,
-    pub renew: Option<Renewal>,
-    pub pending: VecDeque<Packet>,
+    pub renew: Renewal,
 }
 
 pub(super) async fn pair(
@@ -108,7 +102,7 @@ pub(super) async fn pair(
             return Err(Error::InvalidTicket);
         }
         let url = format!("{base}/socket.io/?transport=websocket&EIO=4");
-        let engine = match Engine::open(&url, Authorization::Room(&room.token), ca, limit).await {
+        let engine = match Engine::open(&url, &room.token, ca, limit).await {
             Ok(engine) => engine,
             Err(e) if e.disconnected() => {
                 last_error = e;
@@ -116,15 +110,9 @@ pub(super) async fn pair(
             }
             Err(e) => return Err(e),
         };
-        // Never re-send a control request to a second URL after it may have arrived.
-        return match room.role {
-            Role::Client => timeout(CONTROL_TIMEOUT, client(engine, &room))
-                .await
-                .map_err(|_| Error::Timeout)?,
-            Role::Host => timeout(RENEW_IDLE, host(engine, published))
-                .await
-                .map_err(|_| Error::Timeout)?,
-        };
+        return timeout(RENEW_IDLE, host(engine, published))
+            .await
+            .map_err(|_| Error::Timeout)?;
     }
     Err(last_error)
 }
@@ -147,57 +135,6 @@ fn configuration(data: &Value) -> Result<Value, Error> {
     Ok(json!({"iceServers":servers,"force_relay":policy}))
 }
 
-async fn client(mut engine: Engine, room: &Room) -> Result<Direct, Error> {
-    let control = uuid::Uuid::new_v4().to_string();
-    let streamer = json!({"control_id":control,"device_capability":{"display_info":[],"ice_id":"","video_codec_capability":[]}});
-    let header = json!({"app_control_id":control,"app_data":{"_placeholder":true,"num":0},"streamer_data":streamer.to_string()});
-    engine
-        .text(format!("451-{INITIAL_ACK}{}", json!(["control", header])))
-        .await?;
-    let mut bytes = vec![4];
-    bytes.extend(uu_wire::encode_connect_options(
-        room.controller_platform,
-        &room.device_id,
-        &room.client_version,
-    ));
-    engine.write(Message::binary(bytes)).await?;
-
-    let mut pending = VecDeque::new();
-    let mut total = 0;
-    loop {
-        let packet = engine.next_packet().await?;
-        match &packet.kind {
-            Kind::Ack(INITIAL_ACK) => {
-                packet.check()?;
-                if packet.data[0] != "success" {
-                    return Err(Error::Protocol);
-                }
-                let data = &packet.data[1];
-                let route = Route::new(Role::Client, data, Some(control))?;
-                let ice = configuration(data)?;
-                return Ok(Direct {
-                    engine,
-                    route,
-                    ice,
-                    renew: None,
-                    pending,
-                });
-            }
-            Kind::Event(name) if name == "expired" => return Err(Error::LoginRequired),
-            Kind::Event(name)
-                if matches!(name.as_str(), "soac" | "released" | "leave" | "left") =>
-            {
-                total += packet.size;
-                if pending.len() >= 64 || total > MAX_MESSAGE {
-                    return Err(Error::Protocol);
-                }
-                pending.push_back(packet);
-            }
-            _ => {}
-        }
-    }
-}
-
 // room_info may return the room itself instead of the tagged acknowledgement
 // used by control and refresh_reconnect_key. It grants no peer access.
 fn confirms_publication(data: &Value) -> bool {
@@ -216,7 +153,7 @@ async fn host(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Er
     loop {
         let message = tokio::select! {
             biased;
-            _=Renewal::wait(Some(&renew))=>{
+            _=renew.wait()=>{
                 renew.refresh(&mut engine).await?;
                 continue;
             }
@@ -247,14 +184,13 @@ async fn host(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Er
                 if !uu_wire::is_mapping_request(payload) {
                     continue;
                 }
-                let route = Route::new(Role::Host, header, None)?;
+                let route = Route::new(header)?;
                 let ice = configuration(header)?;
                 return Ok(Direct {
                     engine,
                     route,
                     ice,
-                    renew: Some(renew),
-                    pending: VecDeque::new(),
+                    renew,
                 });
             }
             Kind::Event(name) if name == "expired" => return Err(Error::LoginRequired),
@@ -271,6 +207,7 @@ async fn host(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Er
 mod tests {
     use super::*;
     use crate::packet::Decoder;
+    use tokio_tungstenite::tungstenite::Message;
 
     #[test]
     fn nested_ice_honors_mandatory_relay() {

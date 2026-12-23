@@ -1,10 +1,10 @@
-//! Process lifecycle shared by the client and the headless host.
+//! Linux port mapping host.
 mod account;
 mod config;
 mod runtime;
 mod status;
 
-use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+use clap::{Parser, ValueEnum};
 use config::Config;
 use serde_json::json;
 use std::{io, path::PathBuf, process::ExitCode, sync::Arc};
@@ -13,7 +13,7 @@ use tokio::{
     sync::watch,
 };
 use tokio_util::sync::CancellationToken;
-pub use uu_identity::Role;
+use uu_identity::{Direct, State};
 
 #[derive(Clone, ValueEnum)]
 enum Action {
@@ -21,26 +21,27 @@ enum Action {
     Run,
     /// Enroll or reauthorize this device. Direct login shows a QR on the TTY (SSH: -t).
     Login,
-    /// Read saved authorization, or inspect a specific instance with --config.
+    /// Read local authorization and current host status.
     Status,
     /// List bound or shared devices for the signed-in account.
     Devices,
     /// Validate local configuration without requesting a ticket.
     CheckConfig,
-    /// Print build and paired mapping protocol versions.
+    /// Print the host version.
     Version,
 }
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Data-only TCP mapping with direct QR sign-in or a local identity provider",
-    after_help = "With a fixed-issuer build, login, devices and status use the current user's role profile by default.\nUse [identity.direct] for built-in sign-in, or identity.provider for a Unix provider.\nThe source default is a loopback test application and needs a test configuration."
+    name = "uu-host",
+    about = "Headless TCP port mapping host for UU Remote",
+    after_help = "With no action, sign in if necessary and run in the foreground. For unattended use, run 'uu-host login' once, then 'uu-host run'.\nThe authorized viewer selects any TCP target reachable from this host. Source builds default to an isolated loopback test issuer."
 )]
 struct Cli {
     #[arg(value_enum)]
-    action: Action,
-    /// TOML for this role. Required for run, check-config and external providers.
+    action: Option<Action>,
+    /// Optional host settings. No configuration is needed in a release package.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 }
@@ -66,18 +67,30 @@ enum Error {
 }
 
 async fn start(
-    role: Role,
     config: Config,
-    account: account::Account,
+    account: Direct,
     path: PathBuf,
+    interactive: bool,
 ) -> Result<(), Error> {
     let mut quit = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let stop = CancellationToken::new();
+    account.prepare_state()?;
     let monitor = status::Monitor::bind(path)?;
-    let (writer, reader) = watch::channel(status::State::new(role));
+    let (writer, reader) = watch::channel(status::State::new());
     let stats = Arc::new(uu_mapping::Stats::default());
-    let daemon = runtime::Daemon::new(role, config, account, writer, stats.clone(), stop.clone())?;
+    if interactive && account.status()?.state != State::Authorized {
+        writer.send_modify(|s| {
+            s.session = "waiting_login";
+            s.identity = "login_required";
+        });
+        tokio::select! {
+            result=account::login(&account)=>{result?;}
+            result=monitor.serve(reader.clone(),stats.clone())=>return Ok(result?),
+            _=quit.recv()=>return Ok(()),
+        }
+    }
+    let daemon = runtime::Daemon::new(config, account, writer, stats.clone(), stop.clone())?;
     let service = daemon.serve();
     tokio::pin!(service);
     let status_result = tokio::select! {
@@ -91,32 +104,23 @@ async fn start(
     Ok(status_result?)
 }
 
-async fn main_for(role: Role, cli: Cli) -> Result<(), Error> {
-    if matches!(cli.action, Action::Version) {
-        println!("{} {}", env!("CARGO_PKG_VERSION"), uu_wire::PROTOCOL);
+async fn main_for(cli: Cli) -> Result<(), Error> {
+    if matches!(cli.action, Some(Action::Version)) {
+        println!("uu-host {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let route = matches!(cli.action, Action::Run | Action::CheckConfig);
-    let account = match cli.config.as_deref() {
-        Some(file) => {
-            let mut cfg = Config::load(file, route.then_some(role))?;
-            let account = cfg.take_account(role)?;
-            if matches!(cli.action, Action::Run) {
-                return start(role, cfg, account, status::path(file)).await;
-            }
-            account
+    let run = matches!(cli.action, None | Some(Action::Run | Action::CheckConfig));
+    let (config, account) = Config::load(cli.config.as_deref(), run)?;
+    let path = status::path(account.state_file());
+    let response = match cli.action {
+        None | Some(Action::Run) => {
+            return start(config, account, path, cli.action.is_none()).await;
         }
-        None if route => return Err(Error::Config("--config PATH is required for routing")),
-        None => Config::packaged_account(role)?,
-    };
-    let response = match (cli.action, cli.config.as_deref()) {
-        (Action::Login, _) => json!(account.login(role).await?),
-        (Action::Devices, _) => json!(account.devices().await?),
-        (Action::CheckConfig, _) => json!({"valid":true,"role":role}),
-        // Without an instance path we cannot infer that a service is stopped.
-        (Action::Status, None) => json!({"role":role,"identity":account.status().await?.state}),
-        (Action::Status, Some(file)) => match status::query(&status::path(file)).await {
-            Ok(value) if value["role"] == json!(role) => value,
+        Some(Action::Login) => json!(account::login(&account).await?),
+        Some(Action::Devices) => json!(account.devices().await?),
+        Some(Action::CheckConfig) => json!({"valid":true,"role":"host"}),
+        Some(Action::Status) => match status::query(&path).await {
+            Ok(value) if value["role"] == "host" => value,
             Ok(_) => return Err(Error::Config("status belongs to another role")),
             Err(error)
                 if matches!(
@@ -124,25 +128,19 @@ async fn main_for(role: Role, cli: Cli) -> Result<(), Error> {
                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                 ) =>
             {
-                json!({"role":role,"session":"stopped","identity":account.status().await?.state})
+                json!({"role":"host","session":"stopped","identity":account.status()?.state})
             }
             Err(error) => return Err(error.into()),
         },
-        (Action::Run | Action::Version, _) => unreachable!(),
+        Some(Action::Version) => unreachable!(),
     };
     println!("{response}");
     Ok(())
 }
 
-/// Run one CLI role. Identity authorization is exclusively an explicit login action.
-pub async fn run(role: Role) -> ExitCode {
-    let name = match role {
-        Role::Client => "uu-client",
-        Role::Host => "uu-host",
-    };
-    let args = Cli::command().name(name).get_matches();
-    let cli = Cli::from_arg_matches(&args).unwrap_or_else(|e| e.exit());
-    match main_for(role, cli).await {
+/// Run the Linux host CLI. An explicit run action never opens a terminal.
+pub async fn run() -> ExitCode {
+    match main_for(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

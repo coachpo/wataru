@@ -1,9 +1,0 @@
-[package]
-name = "uu-client"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-uu-runtime.workspace = true
-tokio.workspace = true

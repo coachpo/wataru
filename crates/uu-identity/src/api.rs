@@ -4,8 +4,7 @@
 mod card;
 
 use crate::{
-    Device, Error, LOGIN_EXPIRED, LOGIN_TIMEOUT, LoginEvent, MAX_REPLY, RPC_TIMEOUT, Role, Room,
-    Status,
+    Device, Error, LOGIN_EXPIRED, LOGIN_TIMEOUT, LoginEvent, MAX_REPLY, RPC_TIMEOUT, Room, Status,
     application::{Application, DirectConfig},
     enrollment,
     store::{Session, Store},
@@ -368,23 +367,26 @@ impl Direct {
         devices(&data)
     }
 
-    /// Hosts create a room; clients join one by opaque device ID. Keep the
-    /// returned lease under observation until the room is closed.
-    pub async fn room(
-        &self,
-        role: Role,
-        target: Option<&str>,
-    ) -> Result<(Room, LoginLease<'_>), Error> {
+    /// Path of this installation's account record, even before first login.
+    pub fn state_file(&self) -> &Path {
+        self.store.path()
+    }
+
+    /// Prepare a private directory for a headless daemon waiting for login.
+    pub fn prepare_state(&self) -> Result<(), Error> {
+        self.store.prepare()
+    }
+
+    /// Keep the returned login lease under observation until the room is closed.
+    pub async fn room(&self) -> Result<(Room, LoginLease<'_>), Error> {
         let session = self.store.authorized()?;
-        let (path, body) = match (role, target) {
-            (Role::Host, None) => ("/api/v1/room/create".into(), json!({})),
-            (Role::Client, Some(id)) if id != session.device_id => {
-                (join_path(id)?, json!({"force_join":false}))
-            }
-            _ => return Err(Error::InvalidRequest),
-        };
         let data = self
-            .account(&session, Method::POST, &path, Some(body))
+            .account(
+                &session,
+                Method::POST,
+                "/api/v1/room/create",
+                Some(json!({})),
+            )
             .await?;
         let token = data["token"]
             .as_str()
@@ -416,14 +418,9 @@ impl Direct {
         lease.check()?;
         Ok((
             Room {
-                role,
                 signaling_list,
                 token,
                 ws_connect_timeout_ms: data["ws_connect_timeout_ms"].as_u64().unwrap_or_default(),
-                client_id: session.client_id,
-                device_id: session.device_id,
-                controller_platform: self.api.app.controller_platform,
-                client_version: self.api.app.version.clone(),
             },
             lease,
         ))
@@ -454,22 +451,6 @@ fn devices(data: &Value) -> Result<Vec<Device>, Error> {
     } else {
         Err(Error::InvalidResponse)
     }
-}
-
-fn join_path(id: &str) -> Result<String, Error> {
-    if matches!(id, "" | "." | "..") {
-        return Err(Error::InvalidRequest);
-    }
-    let mut path = String::from("/api/v1/room/join/by_device/");
-    for b in id.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            path.push(b as char);
-        } else {
-            use std::fmt::Write;
-            write!(&mut path, "%{b:02X}").unwrap();
-        }
-    }
-    Ok(path)
 }
 
 #[cfg(test)]
@@ -604,19 +585,6 @@ mod tests {
         // Parsed independently from the embedded profile to avoid testing the
         // signer against its own input without a known service constant.
         "alWiSzXZTLu3WfFnw13uBru3"
-    }
-
-    #[test]
-    fn device_id_is_exactly_one_opaque_path_segment() {
-        for id in ["", ".", ".."] {
-            assert_eq!(join_path(id), Err(Error::InvalidRequest));
-        }
-        let path = join_path("a/b%?#猫").unwrap();
-        assert_eq!(path, "/api/v1/room/join/by_device/a%2Fb%25%3F%23%E7%8C%AB");
-        let mut url = Url::parse("https://issuer.invalid/").unwrap();
-        url.set_path(&path);
-        assert_eq!(url.path(), path);
-        assert!(url.query().is_none() && url.fragment().is_none());
     }
 
     #[test]

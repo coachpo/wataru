@@ -4,7 +4,6 @@
   "registration_path": "/api/v1/device/test/init",
   "app_id": "test.uu.transport",
   "platform": 91,
-  "controller_platform": 92,
   "version": "1.0.0",
   "version_code": "100",
   "channel": "test",

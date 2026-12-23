@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
-use uu_wire::{CHUNK, Kind, Reason};
+use uu_wire::{Reason, Reply};
 
 /// 未走完正常结束流程时，不能把数据前缀作为完整 TCP 流交付给本地应用。
 pub(crate) struct Socket {
@@ -22,7 +22,7 @@ pub(crate) struct Socket {
 
 impl Socket {
     pub fn new(stream: TcpStream) -> Self {
-        // 读侧停在 Ready 或 credit 上时，已有字节会令 peek 一直成功，即使后面来了 RST。
+        // 读侧停在 SYN_ACK 或输出队列 上时，已有字节会令 peek 一直成功，即使后面来了 RST。
         // 只等错误事件，不消耗早到数据，也不把合法的单向 FIN 当成连接取消。
         let stream = Arc::new(stream);
         let watch = stream.clone();
@@ -57,158 +57,79 @@ impl Drop for Socket {
     }
 }
 
-enum Source {
-    Reading,
-    Buffered(Bytes),
-    PendingFin,
-    AwaitingAck,
-    Completed,
-}
-
-#[derive(PartialEq, Eq)]
-enum Sink {
-    Writing,
-    FinReceived,
-    PendingAck,
-    Completed,
-}
-
 pub(crate) struct Relay {
     socket: Socket,
-    source: Source,
-    tx_window: u32,
-    tx_credit: u32,
-    sink: Sink,
-    rx_window: u32,
     buffer: VecDeque<u8>,
-    credit_due: u32,
+    outbound: Option<Bytes>,
     read_first: bool,
-    credit_first: bool,
+    pub viewer_fin: bool,
+    target_eof: bool,
+    pub deadline: Option<Instant>,
     stall: Duration,
-    waiting_credit: Option<Instant>,
-    waiting_write: Option<Instant>,
-    half_closed: Option<Instant>,
+    capacity: usize,
 }
 
 impl Relay {
-    pub fn new(socket: Socket, peer_window: u32, limits: crate::Limits) -> Self {
+    pub fn new(socket: Socket, limits: crate::Limits) -> Self {
         Self {
             socket,
-            source: Source::Reading,
-            tx_window: peer_window,
-            tx_credit: peer_window,
-            sink: Sink::Writing,
-            rx_window: limits.window,
             buffer: VecDeque::new(),
-            credit_due: 0,
+            outbound: None,
             read_first: true,
-            credit_first: true,
+            viewer_fin: false,
+            target_eof: false,
+            deadline: None,
             stall: limits.stall_timeout,
-            waiting_credit: None,
-            waiting_write: None,
-            half_closed: None,
+            capacity: limits.buffer_bytes,
         }
-    }
-
-    pub fn deadline(&self) -> Option<Instant> {
-        [self.waiting_credit, self.waiting_write, self.half_closed]
-            .into_iter()
-            .flatten()
-            .min()
     }
 
     pub fn draining(&self) -> bool {
-        self.half_closed.is_some()
+        self.viewer_fin || self.target_eof
     }
 
-    pub fn complete(&self) -> bool {
-        self.sink == Sink::Completed && matches!(self.source, Source::Completed)
-    }
-
-    fn note_progress(&mut self) {
-        // 单向结束后，尾部持续归还 credit 和确认 FIN 也属于对端进展。
-        // 单独的等待授信、阻塞写入期限仍然各自计时，不能由反向流量刷新。
-        if self.half_closed.is_some() {
-            self.half_closed = Some(Instant::now() + self.stall);
+    pub fn receive(&mut self, data: Bytes) -> Result<(), Reason> {
+        if self.draining() || data.is_empty() {
+            return Ok(());
         }
-    }
-
-    pub fn receive(&mut self, kind: Kind) -> Result<(), Reason> {
-        match kind {
-            Kind::Data(data) if self.sink == Sink::Writing => {
-                // 不使用逐帧队列：短读产生的许多小帧也只占字节窗口，而非逐帧分配。
-                let available = (self.rx_window - self.credit_due) as usize - self.buffer.len();
-                if data.is_empty() || data.len() > CHUNK || data.len() > available {
-                    return Err(Reason::Protocol);
-                }
-                if self.buffer.is_empty() {
-                    self.waiting_write = Some(Instant::now() + self.stall);
-                }
-                self.buffer.extend(data.as_ref());
-            }
-            Kind::Credit(n) if n != 0 && n <= self.tx_window - self.tx_credit => {
-                self.tx_credit += n;
-                let outstanding =
-                    self.tx_credit < self.tx_window || matches!(self.source, Source::AwaitingAck);
-                self.waiting_credit = outstanding.then(|| Instant::now() + self.stall);
-            }
-            Kind::Fin if self.sink == Sink::Writing => {
-                self.sink = Sink::FinReceived;
-                self.half_closed
-                    .get_or_insert_with(|| Instant::now() + self.stall);
-            }
-            Kind::FinAck
-                if matches!(self.source, Source::AwaitingAck)
-                    && self.tx_credit == self.tx_window =>
-            {
-                self.source = Source::Completed;
-                self.waiting_credit = None;
-            }
-            _ => return Err(Reason::Protocol),
+        if data.len() > self.capacity - self.buffer.len() {
+            return Err(Reason::Overflow);
         }
-        self.note_progress();
+        // A single incoming frame can exceed the preferred outbound chunk
+        // many times over. Don't build up a backlog on a writable target.
+        let mut written = 0;
+        if self.buffer.is_empty() {
+            match self.socket.stream.try_write(&data) {
+                Ok(n) if n == data.len() => return Ok(()),
+                Ok(0) => return Err(Reason::Io),
+                Ok(n) => written = n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Err(Reason::Io),
+            }
+            self.deadline = Some(Instant::now() + self.stall);
+        }
+        self.buffer.extend(&data[written..]);
         Ok(())
     }
 
+    pub fn finish(&mut self) {
+        // FIN closes both directions in this dialect. Flush already accepted
+        // bytes to the target, but send no more responses to the closed stream.
+        self.viewer_fin = true;
+        self.outbound = None;
+    }
+
     pub fn has_output(&self) -> bool {
-        self.credit_due != 0
-            || self.sink == Sink::PendingAck
-            || matches!(self.source, Source::Buffered(_) | Source::PendingFin)
+        self.outbound.is_some()
     }
 
-    /// 仅在管道成功预留槽位后调用。两个方向轮流发送，防止连续数据或连续授信饥饿。
-    pub fn take_output(&mut self) -> Option<Kind> {
-        let data_ready = matches!(self.source, Source::Buffered(_) | Source::PendingFin);
-        if self.credit_due != 0 && (self.credit_first || !data_ready) {
-            self.credit_first = false;
-            return Some(Kind::Credit(std::mem::take(&mut self.credit_due)));
-        }
-        if self.sink == Sink::PendingAck && self.credit_due == 0 {
-            self.sink = Sink::Completed;
-            return Some(Kind::FinAck);
-        }
-        let kind = match self.source {
-            Source::Buffered(ref mut data) => {
-                self.tx_credit -= data.len() as u32;
-                let data = std::mem::take(data);
-                self.source = Source::Reading;
-                Kind::Data(data)
-            }
-            Source::PendingFin => {
-                self.source = Source::AwaitingAck;
-                Kind::Fin
-            }
-            _ => return None,
-        };
-        // 继续发送不能证明对端已排空。仅对端归还额度或确认 FIN 能刷新该期限。
-        self.waiting_credit
-            .get_or_insert_with(|| Instant::now() + self.stall);
-        self.credit_first = true;
-        Some(kind)
+    pub fn take_output(&mut self) -> Option<Reply> {
+        self.outbound.take().map(Reply::Data)
     }
 
-    /// 一次只做一个方向的一次非阻塞操作，避免慢写挡住反向读或其他连接。
-    pub fn poll(&mut self, cx: &mut Context<'_>, scratch: &mut [u8]) -> Poll<Result<(), Reason>> {
+    /// True on normal close. Alternate directions and touch one chunk per
+    /// poll so a busy download cannot starve the same stream's upload.
+    pub fn poll(&mut self, cx: &mut Context<'_>, scratch: &mut [u8]) -> Poll<Result<bool, Reason>> {
         if self.socket.failed(cx) {
             return Poll::Ready(Err(Reason::Io));
         }
@@ -218,61 +139,102 @@ impl Relay {
             } else {
                 self.poll_write(cx)
             };
-            if let Poll::Ready(result) = progress {
+            if progress.is_ready() {
                 self.read_first = !reading;
-                self.note_progress();
-                return Poll::Ready(result);
+                return progress;
             }
         }
         Poll::Pending
     }
 
-    fn poll_read(&mut self, cx: &mut Context<'_>, scratch: &mut [u8]) -> Poll<Result<(), Reason>> {
-        if self.tx_credit == 0 || !matches!(self.source, Source::Reading) {
+    fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        scratch: &mut [u8],
+    ) -> Poll<Result<bool, Reason>> {
+        if self.draining() || self.outbound.is_some() {
             return Poll::Pending;
         }
-        let size = CHUNK.min(self.tx_credit as usize);
+        let stream = &self.socket.stream;
         loop {
-            ready!(self.socket.stream.poll_read_ready(cx)).map_err(|_| Reason::Io)?;
-            match self.socket.stream.try_read(&mut scratch[..size]) {
+            ready!(stream.poll_read_ready(cx)).map_err(|_| Reason::Io)?;
+            match stream.try_read(scratch) {
                 Ok(0) => {
-                    self.half_closed
-                        .get_or_insert_with(|| Instant::now() + self.stall);
-                    self.source = Source::PendingFin;
+                    // An EOF on the read half can race queued uploads. Drain
+                    // bytes already accepted before replying with FIN.
+                    self.target_eof = true;
                 }
-                Ok(n) => self.source = Source::Buffered(Bytes::copy_from_slice(&scratch[..n])),
+                Ok(n) => self.outbound = Some(Bytes::copy_from_slice(&scratch[..n])),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(_) => return Poll::Ready(Err(Reason::Io)),
             }
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(false));
         }
     }
 
-    fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Reason>> {
-        let writer = &self.socket.stream;
-        if !self.buffer.is_empty() {
-            let (front, _) = self.buffer.as_slices();
-            let n = loop {
-                ready!(writer.poll_write_ready(cx)).map_err(|_| Reason::Io)?;
-                match writer.try_write(&front[..front.len().min(CHUNK)]) {
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                    Ok(0) | Err(_) => return Poll::Ready(Err(Reason::Io)),
-                    Ok(n) => break n,
-                }
-            };
-            self.buffer.drain(..n);
-            self.credit_due += n as u32;
-            self.waiting_write = (!self.buffer.is_empty()).then(|| Instant::now() + self.stall);
-            return Poll::Ready(Ok(()));
-        }
-        if self.sink == Sink::FinReceived {
-            self.socket.shutdown = true;
-            SockRef::from(writer.as_ref())
+    fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, Reason>> {
+        let stream = &self.socket.stream;
+        if self.buffer.is_empty() {
+            if !self.draining() {
+                return Poll::Pending;
+            }
+            SockRef::from(stream.as_ref())
                 .shutdown(Shutdown::Write)
                 .map_err(|_| Reason::Io)?;
-            self.sink = Sink::PendingAck;
-            return Poll::Ready(Ok(()));
+            self.socket.shutdown = true;
+            return Poll::Ready(Ok(true));
         }
-        Poll::Pending
+        let (front, _) = self.buffer.as_slices();
+        let n = loop {
+            ready!(stream.poll_write_ready(cx)).map_err(|_| Reason::Io)?;
+            match stream.try_write(&front[..front.len().min(uu_wire::MAX_MESSAGE)]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Ok(0) | Err(_) => return Poll::Ready(Err(Reason::Io)),
+                Ok(n) => break n,
+            }
+        };
+        self.buffer.drain(..n);
+        self.deadline = (!self.buffer.is_empty()).then(|| Instant::now() + self.stall);
+        Poll::Ready(Ok(false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
+    use uu_wire::CHUNK;
+
+    #[tokio::test]
+    async fn target_eof_cannot_truncate_an_already_queued_upload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let mut target = listener.accept().await.unwrap().0;
+        target.shutdown().await.unwrap();
+        stream.readable().await.unwrap();
+        let mut relay = Relay::new(Socket::new(stream), crate::Limits::default());
+        let upload = Bytes::from(vec![37; CHUNK * 3 + 13]);
+        relay.buffer.extend(upload.as_ref());
+        let mut scratch = vec![0; CHUNK];
+        let mut actual = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                async { while !poll_fn(|cx| relay.poll(cx, &mut scratch)).await.unwrap() {} },
+                async {
+                    target.read_to_end(&mut actual).await.unwrap();
+                }
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(actual[..], upload[..]);
+        assert!(!relay.viewer_fin);
     }
 }

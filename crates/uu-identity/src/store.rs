@@ -113,15 +113,13 @@ impl Store {
     }
 
     fn in_user_dir(dir: &Path, profile: &str, binding: String) -> Result<Self, Error> {
-        let role = match profile {
-            "host" => "host",
-            "client" => "client",
-            _ => return Err(Error::InvalidConfig),
-        };
+        if profile != "host" {
+            return Err(Error::InvalidConfig);
+        }
         Ok(Self {
-            path: dir.join(format!("{role}.account.json")),
+            path: dir.join("host.account.json"),
             binding,
-            default_role: Some(role),
+            default_role: Some("host"),
         })
     }
 
@@ -249,12 +247,21 @@ impl Store {
         Ok(())
     }
 
-    pub fn begin(&self) -> Result<Enrollment<'_>, Error> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn prepare(&self) -> Result<(), Error> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(self.parent())
             .map_err(|_| Error::Storage)?;
+        self.check_directory()
+    }
+
+    pub fn begin(&self) -> Result<Enrollment<'_>, Error> {
+        self.prepare()?;
         let claim = self.try_claim(".login.lock")?.ok_or(Error::Busy)?;
         let mut session = match self.read()? {
             Some(session) => session,
@@ -340,20 +347,12 @@ mod tests {
         let root = dir.path().join("implicit");
         assert!(Store::in_user_dir(&root, "../other", "a".into()).is_err());
         let host = Store::in_user_dir(&root, "host", "a".into()).unwrap();
-        let client = Store::in_user_dir(&root, "client", "a".into()).unwrap();
+        assert!(Store::in_user_dir(&root, "client", "a".into()).is_err());
         assert_eq!(host.status().unwrap().state, State::LoginRequired);
         assert!(!root.exists());
         let first = host.begin().unwrap().default_name();
         assert!(first.starts_with("uu-host-"));
         assert_eq!(host.begin().unwrap().default_name(), first);
-        assert!(!client.path.exists());
-        assert!(
-            client
-                .begin()
-                .unwrap()
-                .default_name()
-                .starts_with("uu-client-")
-        );
         assert_eq!(root.metadata().unwrap().mode() & 0o077, 0);
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
@@ -365,7 +364,7 @@ mod tests {
         );
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(host.begin(), Err(Error::Storage)));
-        assert_eq!(client.status(), Err(Error::Storage));
+        assert_eq!(host.status(), Err(Error::Storage));
     }
 
     #[test]

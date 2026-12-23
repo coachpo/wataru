@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Bind each SOAC exchange to one authorized mapping session. The SDP
-//! certificate attribute carries the peer certificate for DTLS verification.
+//! One SOAC route per authorized port mapping request.
 
-use super::{Description, Error, Event, engine::Engine, packet::Packet};
+use super::{Answer, Error, Event, engine::Engine, packet::Packet};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use std::io::Read;
-use uu_identity::Role;
-
-const CERT: &str = "a=x-uu-transport-cert:";
 const MAX_SDP: usize = 1024 * 1024;
 
 fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
@@ -42,35 +38,24 @@ pub(super) fn room_departure(name: &str, header: &Value) -> bool {
 }
 
 pub(super) struct Route {
-    role: Role,
     peer: String,
     ice: String,
     app: String,
 }
 
 impl Route {
-    pub fn new(role: Role, data: &Value, requested: Option<String>) -> Result<Self, Error> {
+    pub fn new(data: &Value) -> Result<Self, Error> {
         let peer = id(field(data, "client_id").ok_or(Error::Protocol)?)?.to_owned();
         let ice = id(ice_id(data).ok_or(Error::Protocol)?)?.to_owned();
         let stated = field(data, "app_control_id").map(id).transpose()?;
-        let app = if let Some(app) = requested {
-            if stated.is_some_and(|value| value != app) {
-                return Err(Error::Protocol);
-            }
-            app
-        } else if let Some(app) = stated {
+        let app = if let Some(app) = stated {
             app.to_owned()
         } else {
             let streamer: Value =
                 serde_json::from_str(id(&data["streamer_data"])?).map_err(|_| Error::Protocol)?;
             id(&streamer["control_id"])?.to_owned()
         };
-        let route = Self {
-            role,
-            peer,
-            ice,
-            app,
-        };
+        let route = Self { peer, ice, app };
         if !route.matches(data, true) {
             return Err(Error::Protocol);
         }
@@ -102,13 +87,13 @@ impl Route {
         }
         let data = header.get("data").unwrap_or(header);
         let kind = id(&data["type"])?;
-        match (kind, self.role) {
-            ("offer", Role::Host) | ("answer", Role::Client) => {
-                let text = description(data, packet)?;
-                Ok(Some(Event::Description(unpack(&text)?)))
-            }
-            ("candidate", _) => {
+        match kind {
+            "offer" => Ok(Some(Event::Offer(description(data, packet)?))),
+            "candidate" => {
                 let raw = &data["candidate"];
+                if raw.is_null() {
+                    return Ok(None);
+                }
                 let value = raw
                     .as_str()
                     .or_else(|| raw["candidate"].as_str())
@@ -133,38 +118,23 @@ impl Route {
         engine.text(format!("42{message}")).await
     }
 
-    pub async fn send(&self, engine: &mut Engine, local: Description) -> Result<(), Error> {
-        if local.sdp.contains(CERT)
-            || local.certificate.is_empty()
-            || local.certificate.contains(['\n', '\r'])
-        {
+    pub async fn send(&self, engine: &mut Engine, local: &Answer) -> Result<(), Error> {
+        if local.sdp.len() > MAX_SDP {
             return Err(Error::Protocol);
         }
-        // Keep the signaling envelope free of nonstandard routing fields. Only
-        // peers with the same extension can authenticate the ephemeral leaf.
-        let mut sdp = local.sdp;
-        let start = sdp.find("\nm=application ").ok_or(Error::Protocol)? + 1;
-        sdp.insert_str(start, &format!("{CERT}{}\r\n", local.certificate));
-        if sdp.len() > MAX_SDP {
-            return Err(Error::Protocol);
-        }
-        let mut data = match self.role {
-            Role::Client => json!({"type":"offer","ice_network_type":3}),
-            Role::Host => json!({"type":"answer"}),
-        };
-        data["sdp"] = Value::String(sdp);
-        let candidates: Vec<_> = id(&data["sdp"])?
-            .lines()
-            .filter_map(|line| line.strip_prefix("a=candidate:").map(str::to_owned))
-            .collect();
-        self.emit(engine, data).await?;
-        for c in candidates {
-            let candidate =
-                json!({"candidate":format!("candidate:{c}"),"sdpMid":"data","sdpMLineIndex":0});
-            self.emit(engine, json!({"type":"candidate","candidate":candidate}))
-                .await?;
-        }
-        Ok(())
+        let data = json!({"type":"answer","sdp":local.sdp});
+        self.emit(engine, data).await
+    }
+
+    pub async fn candidate(
+        &self,
+        engine: &mut Engine,
+        local: &Answer,
+        line: String,
+    ) -> Result<(), Error> {
+        let candidate = json!({"candidate":format!("candidate:{line}"),"sdpMid":local.mid,"sdpMLineIndex":local.index});
+        self.emit(engine, json!({"type":"candidate","candidate":candidate}))
+            .await
     }
 }
 
@@ -194,23 +164,4 @@ fn description(data: &Value, packet: &Packet) -> Result<String, Error> {
         return Err(Error::Protocol);
     }
     Ok(output)
-}
-
-fn unpack(text: &str) -> Result<Description, Error> {
-    let mut sdp = String::new();
-    let mut certificate = None;
-    for line in text.split_inclusive('\n') {
-        if let Some(value) = line.strip_prefix(CERT) {
-            let der = value.trim_end_matches(['\r', '\n']);
-            if der.is_empty() || certificate.replace(der.to_string()).is_some() {
-                return Err(Error::Protocol);
-            }
-        } else {
-            sdp.push_str(line);
-        }
-    }
-    Ok(Description {
-        sdp,
-        certificate: certificate.ok_or(Error::Protocol)?,
-    })
 }

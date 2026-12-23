@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 flate2.workspace = true
-uuid.workspace = true
 uu-wire.workspace = true
 futures-util.workspace = true
 rustls.workspace = true

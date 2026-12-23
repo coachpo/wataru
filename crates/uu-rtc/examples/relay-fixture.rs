@@ -1,4 +1,4 @@
-//! 隔离测试专用：只在 IPv4 回环监听、分配中继；不属于 uu-client 或 uu-host。
+//! 隔离测试专用：只在 IPv4 回环监听、分配中继；不属于 uu-host。
 
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,

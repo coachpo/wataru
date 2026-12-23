@@ -9,7 +9,6 @@ uu-identity.workspace = true
 uu-signaling.workspace = true
 uu-mapping.workspace = true
 uu-rtc.workspace = true
-uu-wire.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

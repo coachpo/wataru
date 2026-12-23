@@ -2749,14 +2749,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
-name = "uu-client"
-version = "0.1.0"
-dependencies = [
- "tokio",
- "uu-runtime",
-]
-
-[[package]]
 name = "uu-host"
 version = "0.1.0"
 dependencies = [
@@ -2770,7 +2762,6 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
- "libc",
  "qrcode",
  "rcgen",
  "reqwest",
@@ -2804,7 +2795,6 @@ dependencies = [
 name = "uu-rtc"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "bytes",
  "dtls",
  "rcgen",
@@ -2842,7 +2832,6 @@ dependencies = [
  "uu-mapping",
  "uu-rtc",
  "uu-signaling",
- "uu-wire",
 ]
 
 [[package]]
@@ -2864,7 +2853,6 @@ dependencies = [
  "tokio-tungstenite",
  "uu-identity",
  "uu-wire",
- "uuid",
  "webpki-roots 1.0.12",
 ]
 

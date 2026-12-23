@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Per-room ICE policy. No global proxy or public fallback servers.
-use super::{Error, Network, Route, Side, session};
+use super::{Error, Network, Route, session};
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
 use std::{
@@ -28,7 +28,6 @@ pub(crate) struct Ice {
     pub network: Network,
     pub failed: Arc<Notify>,
     pub route: watch::Receiver<Route>,
-    gathered: Arc<Notify>,
     trickle: AtomicBool,
 }
 
@@ -44,7 +43,10 @@ impl CandidateSink {
         if !ice.trickle_enabled() {
             return Err(Error::Closed);
         }
-        ice.submit(&session::parse_candidate(line, ice.network)?)
+        if let Some(c) = session::parse_candidate(line, ice.network)? {
+            ice.submit(&c)?;
+        }
+        Ok(())
     }
 }
 
@@ -153,7 +155,7 @@ fn classify(a: CandidateType, b: CandidateType) -> Route {
 
 impl Ice {
     pub async fn new(
-        side: Side,
+        controlling: bool,
         network: Network,
         config: &Value,
         roots_pem: Option<&[u8]>,
@@ -165,7 +167,7 @@ impl Ice {
             urls,
             net,
             multicast_dns_mode: MulticastDnsMode::Disabled,
-            is_controlling: side == Side::Client,
+            is_controlling: controlling,
             network_types: vec![NetworkType::Udp4, NetworkType::Udp6],
             ..Default::default()
         };
@@ -179,14 +181,6 @@ impl Ice {
         }
         let agent = Agent::new(settings).await.map_err(|_| Error::Ice)?;
         agent.set_turn_tls_config(Some(tls));
-        let gathered = Arc::new(Notify::new());
-        let done = gathered.clone();
-        agent.on_candidate(Box::new(move |candidate| {
-            if candidate.is_none() {
-                done.notify_one();
-            }
-            Box::pin(async {})
-        }));
         let failed = Arc::new(Notify::new());
         let failure = failed.clone();
         agent.on_connection_state_change(Box::new(move |state| {
@@ -206,7 +200,6 @@ impl Ice {
             network,
             failed,
             route,
-            gathered,
             trickle: AtomicBool::new(false),
         })
     }
@@ -232,10 +225,24 @@ impl Ice {
             .map_err(|_| Error::Ice)
     }
 
-    pub async fn gather(&self) -> Result<(), Error> {
+    /// Start trickle immediately. Closing the queue indicates that the
+    /// gathering round finished, not that the connection was selected.
+    pub fn gather(&self) -> Result<tokio::sync::mpsc::Receiver<String>, Error> {
+        let (sender, rx) = tokio::sync::mpsc::channel(64);
+        let mut sender = Some(sender);
+        self.agent.on_candidate(Box::new(move |candidate| {
+            if candidate.is_none() {
+                sender.take();
+            }
+            let tx = sender.clone();
+            Box::pin(async move {
+                if let (Some(tx), Some(c)) = (tx, candidate) {
+                    let _ = tx.send(c.marshal()).await;
+                }
+            })
+        }));
         self.agent.gather_candidates().map_err(|_| Error::Ice)?;
-        self.gathered.notified().await;
-        Ok(())
+        Ok(rx)
     }
 
     pub fn selected(&self, pair: &CandidatePair) -> Result<Route, Error> {
@@ -277,44 +284,6 @@ mod tests {
             let (urls, relay_only) = configuration(&config, Network::Loopback).unwrap();
             assert!(relay_only);
             assert_eq!(urls.len(), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn repeated_signaling_and_sdp_candidates_form_one_remote_endpoint() {
-        let config = json!({"iceServers":[]});
-        let (mut client, mut host) = tokio::try_join!(
-            crate::Peer::new(Side::Client, Network::Loopback, &config, None),
-            crate::Peer::new(Side::Host, Network::Loopback, &config, None)
-        )
-        .unwrap();
-        let (offer, answer) = tokio::try_join!(client.gather(), host.gather()).unwrap();
-        let sink = client.candidate_sink();
-        let expected = host.ice.agent.get_local_candidates().await.unwrap();
-        let candidate = answer
-            .sdp
-            .lines()
-            .find_map(|line| line.strip_prefix("a=candidate:"))
-            .unwrap();
-        sink.add(candidate).unwrap();
-        sink.add(candidate).unwrap();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::try_join!(client.connect(answer), host.connect(offer))
-        })
-        .await;
-        let remote = client.ice.agent.get_remote_candidates_stats().await;
-        let (a, b) = tokio::join!(client.close(), host.close());
-        a.unwrap();
-        b.unwrap();
-        assert_eq!(outcome.unwrap().unwrap(), (Route::Direct, Route::Direct));
-        // A Mac may have multiple loopback aliases. Each endpoint advertised
-        // by the host, including the repeated one, must appear exactly once.
-        assert_eq!(remote.len(), expected.len());
-        for endpoint in expected {
-            let matches = remote
-                .iter()
-                .filter(|c| c.ip == endpoint.address() && c.port == endpoint.port());
-            assert_eq!(matches.count(), 1);
         }
     }
 

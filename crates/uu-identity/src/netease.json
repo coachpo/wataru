@@ -4,7 +4,6 @@
   "registration_path": "/api/v1/device/windows/init",
   "app_id": "com.netease.gameviewer",
   "platform": 1,
-  "controller_platform": 4,
   "version": "4.50.0.6652",
   "version_code": "6652",
   "channel": "gwqd",

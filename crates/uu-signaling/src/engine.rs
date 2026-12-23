@@ -1,5 +1,4 @@
-//! 两条信令路径共享的 WSS、Engine.IO 4 和默认命名空间。
-//! 握手、信任和失活期限不能因房间来源而改变。
+//! Room WSS, Engine.IO 4 and the Socket.IO default namespace.
 
 use super::{
     Error,
@@ -19,7 +18,7 @@ use tokio_tungstenite::{
     tungstenite::{
         Error as WsError, Message,
         client::IntoClientRequest,
-        http::header::{AUTHORIZATION, HeaderValue, SEC_WEBSOCKET_EXTENSIONS},
+        http::header::{HeaderValue, SEC_WEBSOCKET_EXTENSIONS},
         protocol::{WebSocketConfig, frame::coding::CloseCode},
     },
 };
@@ -28,17 +27,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(super) enum Authorization<'a> {
-    Provider(&'a str),
-    Room(&'a str),
-}
-
 pub(super) struct Engine {
     ws: Socket,
     ping_window: Duration,
     deadline: Instant,
-    // The local provider contract never accepts ack or binary envelopes.
-    room_decoder: Option<Decoder>,
+    room_decoder: Decoder,
 }
 
 #[derive(Deserialize)]
@@ -50,7 +43,7 @@ struct Open {
 
 fn transport_error(e: WsError) -> Error {
     match e {
-        WsError::Http(response) if response.status() == 401 => Error::LoginRequired,
+        WsError::Http(response) if response.status() == 401 => Error::RoomExpired,
         WsError::Http(response) if response.status() == 403 => Error::Denied,
         WsError::Tls(_) => Error::Tls,
         WsError::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => Error::Tls,
@@ -62,11 +55,7 @@ fn transport_error(e: WsError) -> Error {
     }
 }
 
-async fn socket(
-    url: &str,
-    auth: Authorization<'_>,
-    ca_file: Option<&Path>,
-) -> Result<Socket, Error> {
+async fn socket(url: &str, token: &str, ca_file: Option<&Path>) -> Result<Socket, Error> {
     let mut request = url
         .into_client_request()
         .map_err(|_| Error::InvalidTicket)?;
@@ -78,17 +67,12 @@ async fn socket(
     {
         return Err(Error::InvalidTicket);
     }
-    let mut header = match auth {
-        Authorization::Provider("") | Authorization::Room("") => return Err(Error::InvalidTicket),
-        Authorization::Provider(token) => HeaderValue::from_str(&format!("Bearer {token}")),
-        Authorization::Room(token) => HeaderValue::from_str(token),
+    if token.is_empty() {
+        return Err(Error::InvalidTicket);
     }
-    .map_err(|_| Error::InvalidTicket)?;
+    let mut header = HeaderValue::from_str(token).map_err(|_| Error::InvalidTicket)?;
     header.set_sensitive(true);
-    match auth {
-        Authorization::Provider(_) => request.headers_mut().insert(AUTHORIZATION, header),
-        Authorization::Room(_) => request.headers_mut().insert("X-NRD-AUTH", header),
-    };
+    request.headers_mut().insert("X-NRD-AUTH", header);
 
     let mut roots = RootCertStore::empty();
     if let Some(path) = ca_file {
@@ -132,12 +116,7 @@ async fn socket(
         Some(Connector::Rustls(Arc::new(tls))),
     )
     .await
-    .map_err(|error| match (transport_error(error), auth) {
-        // A rejected room ticket is not evidence that the underlying
-        // account authorization has expired.
-        (Error::LoginRequired, Authorization::Room(_)) => Error::RoomExpired,
-        (other, _) => other,
-    })?;
+    .map_err(transport_error)?;
     // tungstenite 验证状态码、Upgrade 和 Accept，但不处理未请求的扩展。
     if response.headers().contains_key(SEC_WEBSOCKET_EXTENSIONS) {
         return Err(Error::Protocol);
@@ -155,13 +134,12 @@ async fn read(ws: &mut Socket) -> Result<Message, Error> {
 impl Engine {
     pub(super) async fn open(
         url: &str,
-        auth: Authorization<'_>,
+        token: &str,
         ca_file: Option<&Path>,
         limit: Option<Duration>,
     ) -> Result<Self, Error> {
         timeout(limit.unwrap_or(IO_TIMEOUT), async {
-            let room_decoder = matches!(auth, Authorization::Room(_)).then(Decoder::default);
-            let mut ws = socket(url, auth, ca_file).await?;
+            let mut ws = socket(url, token, ca_file).await?;
             let Message::Text(open) = read(&mut ws).await? else {
                 return Err(Error::Protocol);
             };
@@ -176,7 +154,7 @@ impl Engine {
                 ws,
                 ping_window,
                 deadline: Instant::now() + ping_window,
-                room_decoder,
+                room_decoder: Decoder::default(),
             };
             engine.text("40".into()).await?;
             loop {
@@ -228,24 +206,11 @@ impl Engine {
             .map_err(|_| Error::Timeout)?
     }
 
-    pub(super) async fn next_packet(&mut self) -> Result<Packet, Error> {
-        loop {
-            let message = self.read().await?;
-            if let Some(packet) = self.handle(message).await? {
-                return Ok(packet);
-            }
-        }
-    }
-
     pub(super) async fn handle(&mut self, message: Message) -> Result<Option<Packet>, Error> {
         let text = match message {
             Message::Text(t) => t,
             binary @ Message::Binary(_) => {
-                return self
-                    .room_decoder
-                    .as_mut()
-                    .ok_or(Error::Protocol)?
-                    .push(binary);
+                return self.room_decoder.push(binary);
             }
             Message::Ping(_) => {
                 // tungstenite 已排队 WebSocket Pong。它不能刷新 Engine.IO 心跳期限。
@@ -281,17 +246,12 @@ impl Engine {
             return Err(Error::Released);
         }
         if let Some(reason) = text.strip_prefix("44") {
-            if self.room_decoder.is_some()
-                && serde_json::from_str::<Value>(reason).is_ok_and(|v| v["code"] == 1120)
-            {
+            if serde_json::from_str::<Value>(reason).is_ok_and(|v| v["code"] == 1120) {
                 return Err(Error::LoginRequired);
             }
             return Err(Error::Denied);
         }
-        match &mut self.room_decoder {
-            Some(decoder) => decoder.push(Message::Text(text)),
-            None => Packet::provider(&text).map(Some),
-        }
+        self.room_decoder.push(Message::Text(text))
     }
 
     pub(super) async fn close(&mut self) {

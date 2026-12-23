@@ -82,40 +82,51 @@ async fn through_nat(behavior: EndpointDependencyType, expected: Route) -> Resul
     // Both endpoints can try direct candidates first. No relay-only override.
     let offer = serde_json::json!({"iceServers":[stun,relay],"force_relay":false});
     let answer = serde_json::json!({"iceServers":[stun],"force_relay":false});
-    let mut client =
-        Peer::with_network(Side::Client, Network::System, &offer, None, Some(a)).await?;
-    let mut host = Peer::with_network(Side::Host, Network::System, &answer, None, Some(b)).await?;
+    let client = ice::Ice::new(true, Network::System, &offer, None, Some(a)).await?;
+    let host = ice::Ice::new(false, Network::System, &answer, None, Some(b)).await?;
     let outcome = timeout(Duration::from_secs(25), async {
-        let (a, b) = tokio::try_join!(client.gather(), host.gather())?;
-        for s in [&a.sdp, &b.sdp] {
+        let mut left = client.gather()?;
+        let mut right = host.gather()?;
+        while left.recv().await.is_some() {}
+        while right.recv().await.is_some() {}
+        for (src, dst) in [(&client, &host), (&host, &client)] {
+            let candidates = src.agent.get_local_candidates().await?;
+            use webrtc_ice::candidate::CandidateType;
             assert!(
-                s.contains(" typ srflx"),
-                "STUN did not discover a public address"
+                candidates
+                    .iter()
+                    .any(|c| c.candidate_type() == CandidateType::ServerReflexive)
             );
+            for c in candidates {
+                let remote = session::parse_candidate(&c.marshal(), Network::System)?.unwrap();
+                dst.submit(&remote)?;
+                dst.submit(&remote)?;
+            }
         }
-        assert!(a.sdp.contains(" typ relay"));
-        let routes = tokio::try_join!(client.connect(b), host.connect(a))?;
-        assert_eq!(routes, (expected, expected));
-        let (send, outgoing) = mpsc::channel(1);
-        let (reply, mut receive) = mpsc::channel(1);
-        let (rx_hold, rx) = mpsc::channel(1);
-        let (tx, tx_hold) = mpsc::channel(1);
-        let stop = CancellationToken::new();
-        let data = Frame {
-            id: 1,
-            kind: uu_wire::Kind::Data(bytes::Bytes::from_static(b"across NAT")),
-        };
-        send.send(data.clone()).await.unwrap();
-        tokio::select! {
-            result=client.drive(tx,outgoing,stop.clone())=>result?,
-            result=host.drive(reply,rx,stop)=>result?,
-            frame=receive.recv()=>{assert_eq!(frame,Some(data));return Ok::<_, Error>(())}
+        let (cu, cp) = client.agent.get_local_user_credentials().await;
+        let (hu, hp) = host.agent.get_local_user_credentials().await;
+        let (_a, rx1) = mpsc::channel(1);
+        let (_b, rx2) = mpsc::channel(1);
+        let (outgoing, incoming) = tokio::try_join!(
+            client.agent.dial(rx1, hu, hp),
+            host.agent.accept(rx2, cu, cp)
+        )?;
+        for endpoint in [&client, &host] {
+            let selected = endpoint
+                .agent
+                .get_selected_candidate_pair()
+                .ok_or(Error::NoRoute)?;
+            assert_eq!(endpoint.selected(&selected)?, expected);
         }
-        drop((rx_hold, tx_hold));
-        Err(Error::Closed)
+        let payload = b"across NAT";
+        outgoing.send(payload).await?;
+        let mut buffer = [0; 512];
+        let n = incoming.recv(&mut buffer).await?;
+        assert_eq!(&buffer[..n], payload);
+        Result::<()>::Ok(())
     })
     .await;
-    let (a, b) = tokio::join!(client.close(), host.close());
+    let (a, b) = tokio::join!(client.agent.close(), host.agent.close());
     turn.close().await?;
     wan.lock().await.stop().await?;
     a?;

@@ -1,0 +1,52 @@
+name: Check Linux host
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check and build the loopback host and test fixtures
+        run: |
+          mkdir -p "$RUNNER_TEMP/fixture/examples"
+          docker run --rm -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/fixture:/out" \
+            -e CARGO_TARGET_DIR=/build -e CARGO_PROFILE_DEV_DEBUG=0 \
+            rust:1.100.1-bookworm bash -ec '
+              rustup component add rustfmt clippy
+              cargo fetch --locked --target x86_64-unknown-linux-gnu
+              export CARGO_NET_OFFLINE=true
+              cargo fmt --all -- --check
+              cargo clippy --locked --workspace --all-targets -- -D warnings
+              cargo test --locked --workspace --all-targets
+              cargo build --locked --workspace --bins --examples
+              install /build/debug/uu-host /out/
+              install /build/debug/examples/{direct-fixture,relay-fixture} /out/examples/
+            '
+      - name: Verify direct and TURN transport with an independent WebRTC peer
+        run: |
+          # Chromium's sandbox needs user namespaces. Keep the rest of the
+          # Docker seccomp profile, run unprivileged and isolate the network.
+          curl -fsSL https://raw.githubusercontent.com/moby/profiles/8c7b0d245fcc96dcb12ded02e1c2a976933cda90/seccomp/default.json \
+            | jq '.syscalls += [{"names":["clone","setns","unshare"],"action":"SCMP_ACT_ALLOW"}]' \
+            > "$RUNNER_TEMP/chromium.json"
+          docker run --rm --init --network none --user pwuser --shm-size=512m \
+            --security-opt "seccomp=$RUNNER_TEMP/chromium.json" \
+            -v "$PWD/crates/uu-identity/assets:/crates/uu-identity/assets:ro" \
+            -v "$PWD/tests:/tests:ro" -v "$RUNNER_TEMP/fixture:/bin-test:ro" \
+            mcr.microsoft.com/playwright:v1.65.0-noble bash -ec '
+              for route in direct udp tcp tls; do
+                options=()
+                if [[ "$route" == direct ]]; then options+=(--retry-card); fi
+                python3 -IB /tests/acceptance.py /bin-test --route "$route" "${options[@]}" \
+                  --chromium /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell
+              done
+            '

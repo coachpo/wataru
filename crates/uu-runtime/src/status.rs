@@ -1,9 +1,7 @@
-use crate::Role;
 use serde::Serialize;
 use std::{
     fs::{self, File},
     io::{self, Write},
-    net::SocketAddr,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,26 +18,24 @@ use uu_rtc::Route;
 
 #[derive(Clone, Serialize)]
 pub struct State {
-    role: Role,
+    role: &'static str,
     pub generation: u64,
     pub identity: &'static str,
     pub signaling: &'static str,
     pub session: &'static str,
     pub route: &'static str,
-    pub listeners: Vec<SocketAddr>,
     pub error: Option<String>,
 }
 
 impl State {
-    pub fn new(role: Role) -> Self {
+    pub fn new() -> Self {
         Self {
-            role,
+            role: "host",
             generation: 0,
             identity: "unknown",
             signaling: "offline",
             session: "starting",
             route: "unknown",
-            listeners: vec![],
             error: None,
         }
     }
@@ -53,8 +49,8 @@ impl State {
     }
 }
 
-pub fn path(config: &Path) -> PathBuf {
-    let mut name = config.as_os_str().to_os_string();
+pub fn path(state_file: &Path) -> PathBuf {
+    let mut name = state_file.as_os_str().to_os_string();
     name.push(".status.sock");
     name.into()
 }

@@ -20,18 +20,6 @@ pub(super) struct Packet {
 }
 
 impl Packet {
-    pub fn provider(text: &str) -> Result<Self, Error> {
-        let (name, data): (String, Value) =
-            serde_json::from_str(text.strip_prefix("42").ok_or(Error::Protocol)?)
-                .map_err(|_| Error::Protocol)?;
-        Ok(Self {
-            kind: Kind::Event(name),
-            data,
-            attachments: Vec::new(),
-            size: text.len(),
-        })
-    }
-
     pub fn has_attachments(&self) -> bool {
         !self.attachments.is_empty()
     }
@@ -135,19 +123,6 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn provider_accepts_only_an_unacknowledged_name_and_single_body() {
-        assert!(Packet::provider(r#"42["paired",{"session":"test"}]"#).is_ok());
-        for bad in [
-            r#"4211["paired",{"session":"test"}]"#,
-            r#"451-["paired",{"session":"test"}]"#,
-            r#"42["paired",{"session":"test"},{}]"#,
-            r#"42["expired"]"#,
-        ] {
-            assert!(matches!(Packet::provider(bad), Err(Error::Protocol)));
-        }
-    }
-
     #[test]
     fn attachment_count_and_index_are_checked_per_packet() {
         let mut decoder = Decoder::default();

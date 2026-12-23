@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Bounded protobuf field decoding and envelope encoding for mapping frames.
+//! Bounded protobuf field inspection for tool negotiation, control and mapping.
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireValue<'a> {
     Varint(u64),
     Fixed64([u8; 8]),
@@ -53,8 +53,8 @@ pub fn decode_wire(input: &[u8]) -> Result<Vec<WireField<'_>>, WireError> {
     let mut offset = 0;
     let mut fields = Vec::new();
     while offset < input.len() {
-        // A mapping envelope has two fields and its nested frame at most five.
-        if fields.len() == 5 {
+        // ConnectOptions may also carry capabilities not needed by this tool.
+        if fields.len() == 128 {
             return Err(WireError::InvalidField);
         }
         let key = read_varint(input, &mut offset)?;
@@ -112,4 +112,16 @@ pub fn envelope(seq: u64, timestamp: u64, which: u32, payload: &[u8]) -> Vec<u8>
     }
     bytes(which, payload, &mut out);
     out
+}
+
+pub fn unique<'a>(
+    fields: &[WireField<'a>],
+    number: u32,
+) -> Result<Option<WireValue<'a>>, WireError> {
+    let mut matching = fields.iter().filter(|f| f.number == number);
+    let value = matching.next().map(|f| f.value);
+    if matching.next().is_some() {
+        return Err(WireError::InvalidField);
+    }
+    Ok(value)
 }

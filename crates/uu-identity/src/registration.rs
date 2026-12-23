@@ -5,7 +5,6 @@
 
 use crate::store::Session;
 use serde_json::{Value, json};
-#[cfg(target_os = "linux")]
 use std::fs;
 
 const MAX_FIELD: usize = 256;
@@ -20,12 +19,10 @@ fn limit(value: &str, fallback: &str) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn read_text(path: &str) -> String {
     fs::read_to_string(path).unwrap_or_default()
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn release_name(contents: &str) -> Option<String> {
     contents.lines().find_map(|line| {
         let value = line.strip_prefix("PRETTY_NAME=")?.trim();
@@ -39,7 +36,6 @@ fn release_name(contents: &str) -> Option<String> {
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn cpu_name_from(contents: &str) -> Option<String> {
     contents.lines().find_map(|line| {
         let (key, value) = line.split_once(':')?;
@@ -52,7 +48,6 @@ fn cpu_name_from(contents: &str) -> Option<String> {
     })
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn memory_from(contents: &str) -> u64 {
     contents
         .lines()
@@ -62,90 +57,22 @@ fn memory_from(contents: &str) -> u64 {
         .map_or(0, |kb| kb / 1024)
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn mac_from(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty() && value != "00:00:00:00:00:00")
         .then(|| value.to_uppercase().replace(':', "-"))
 }
 
-#[cfg(target_os = "linux")]
 fn os_name() -> String {
     let contents = read_text("/etc/os-release");
     release_name(&contents).unwrap_or_else(|| "Linux".into())
 }
 
-#[cfg(target_os = "macos")]
-fn sysctl_bytes(name: &'static [u8], limit_len: usize) -> Option<Vec<u8>> {
-    let mut len = 0usize;
-    // SAFETY: querying the size first passes a null output pointer; the second
-    // call writes at most `len` bytes into an owned buffer of that size.
-    let status = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr().cast(),
-            std::ptr::null_mut(),
-            &raw mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if status != 0 || len == 0 || len > limit_len {
-        return None;
-    }
-    let mut buffer = vec![0u8; len];
-    let status = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr().cast(),
-            buffer.as_mut_ptr().cast(),
-            &raw mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (status == 0).then(|| {
-        buffer.truncate(len);
-        buffer
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn sysctl_string(name: &'static [u8]) -> Option<String> {
-    let bytes = sysctl_bytes(name, 512)?;
-    let value = String::from_utf8_lossy(&bytes);
-    let value = limit(value.trim_end_matches('\0'), "");
-    (!value.is_empty()).then_some(value)
-}
-
-#[cfg(target_os = "macos")]
-fn os_name() -> String {
-    sysctl_string(b"kern.osproductversion\0")
-        .map(|version| format!("macOS {version}"))
-        .unwrap_or_else(|| "macOS".into())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn os_name() -> String {
-    limit(std::env::consts::OS, "Unknown")
-}
-
-#[cfg(target_os = "linux")]
 fn cpu_name() -> String {
     let contents = read_text("/proc/cpuinfo");
     cpu_name_from(&contents).unwrap_or_else(|| limit(std::env::consts::ARCH, "Unknown"))
 }
 
-#[cfg(target_os = "macos")]
-fn cpu_name() -> String {
-    sysctl_string(b"machdep.cpu.brand_string\0")
-        .unwrap_or_else(|| limit(std::env::consts::ARCH, "Unknown"))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn cpu_name() -> String {
-    limit(std::env::consts::ARCH, "Unknown")
-}
-
-#[cfg(target_os = "linux")]
 fn base_board() -> String {
     let vendor = limit(&read_text("/sys/class/dmi/id/board_vendor"), "");
     let name = limit(&read_text("/sys/class/dmi/id/board_name"), "");
@@ -157,17 +84,6 @@ fn base_board() -> String {
     limit(&combined, "Unknown")
 }
 
-#[cfg(target_os = "macos")]
-fn base_board() -> String {
-    sysctl_string(b"hw.model\0").unwrap_or_else(|| "Apple".into())
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn base_board() -> String {
-    "Unknown".into()
-}
-
-#[cfg(target_os = "linux")]
 fn video() -> Vec<String> {
     let mut entries = fs::read_dir("/sys/class/drm")
         .map(|dir| {
@@ -199,17 +115,6 @@ fn video() -> Vec<String> {
     out
 }
 
-#[cfg(target_os = "macos")]
-fn video() -> Vec<String> {
-    vec!["Apple".into()]
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn video() -> Vec<String> {
-    vec!["Unknown".into()]
-}
-
-#[cfg(target_os = "linux")]
 fn mac_address() -> String {
     let mut names = fs::read_dir("/sys/class/net")
         .map(|dir| {
@@ -226,27 +131,8 @@ fn mac_address() -> String {
         .unwrap_or_default()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn mac_address() -> String {
-    String::new()
-}
-
-#[cfg(target_os = "linux")]
 fn memory_mb() -> u64 {
     memory_from(&read_text("/proc/meminfo"))
-}
-
-#[cfg(target_os = "macos")]
-fn memory_mb() -> u64 {
-    sysctl_bytes(b"hw.memsize\0", 8)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(|bytes| u64::from_ne_bytes(bytes) / (1024 * 1024))
-        .unwrap_or(0)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn memory_mb() -> u64 {
-    0
 }
 
 pub(crate) fn details(session: &Session, name: String) -> Value {

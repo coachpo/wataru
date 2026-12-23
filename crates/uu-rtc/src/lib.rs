@@ -13,46 +13,25 @@ use dtls::{
     crypto::Certificate,
     extension::extension_use_srtp::SrtpProtectionProfile,
 };
-use rustls::RootCertStore;
+use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
-use uu_wire::{Frame, MAX_MESSAGE};
+use uu_wire::{Frame, Reply, Request};
 use webrtc_sctp::association::{Association, Config as SctpConfig};
 use webrtc_util::Conn;
 
 pub use ice::CandidateSink;
-pub use session::Description;
+pub use session::Answer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Network {
     /// Suppress non-loopback candidates and reject external ICE servers.
     Loopback,
     System,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Client,
-    Host,
-}
-impl Side {
-    fn remote(self) -> Self {
-        match self {
-            Self::Client => Self::Host,
-            Self::Host => Self::Client,
-        }
-    }
-
-    fn setup(self) -> &'static str {
-        match self {
-            Self::Client => "actpass",
-            Self::Host => "passive",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,7 +68,7 @@ pub enum Error {
 /// One generation, owned by exactly one runtime task. Always await close, including
 /// when a deadline cancels gathering, exchange or the association handshake.
 pub struct Peer {
-    side: Side,
+    offer: Option<session::Offer>,
     ice: Arc<ice::Ice>,
     certificate: Certificate,
     dtls: Option<Arc<DTLSConn>>,
@@ -99,29 +78,18 @@ pub struct Peer {
 
 impl Peer {
     pub async fn new(
-        side: Side,
         network: Network,
         config: &serde_json::Value,
         turn_ca: Option<&[u8]>,
-    ) -> Result<Self, Error> {
-        Self::with_network(side, network, config, turn_ca, None).await
-    }
-
-    async fn with_network(
-        side: Side,
-        network: Network,
-        config: &serde_json::Value,
-        turn_ca: Option<&[u8]>,
-        net: Option<Arc<webrtc_util::vnet::net::Net>>,
     ) -> Result<Self, Error> {
         let certificate = Certificate::generate_self_signed_with_alg(
             vec!["peer.uu-transport.invalid".to_owned()],
             &rcgen::PKCS_ECDSA_P256_SHA256,
         )
         .map_err(|_| Error::Dtls)?;
-        let ice = ice::Ice::new(side, network, config, turn_ca, net).await?;
+        let ice = ice::Ice::new(false, network, config, turn_ca, None).await?;
         Ok(Self {
-            side,
+            offer: None,
             ice: Arc::new(ice),
             certificate,
             dtls: None,
@@ -130,22 +98,15 @@ impl Peer {
         })
     }
 
-    pub async fn gather(&self) -> Result<Description, Error> {
-        self.ice.gather().await?;
+    /// Generate a matching data-only answer; peer authentication remains
+    /// bound to the fingerprint in this particular offer.
+    pub async fn answer(&mut self, sdp: &str) -> Result<Answer, Error> {
+        let offer = session::Offer::parse(sdp, self.ice.network)?;
+        let candidates = self.ice.gather()?;
         let (ufrag, pwd) = self.ice.agent.get_local_user_credentials().await;
-        let candidates = self
-            .ice
-            .agent
-            .get_local_candidates()
-            .await
-            .map_err(|_| Error::Ice)?;
-        Description::new(
-            self.side,
-            &self.certificate.certificate[0],
-            &ufrag,
-            &pwd,
-            candidates,
-        )
+        let answer = offer.answer(&self.certificate.certificate[0], &ufrag, &pwd, candidates);
+        self.offer = Some(offer);
+        Ok(answer)
     }
 
     pub fn route(&self) -> watch::Receiver<Route> {
@@ -159,89 +120,75 @@ impl Peer {
         self.ice.candidate_sink()
     }
 
-    pub async fn connect(&mut self, remote: Description) -> Result<Route, Error> {
-        let remote = remote.remote(self.side, self.ice.network)?;
+    pub async fn connect(&mut self) -> Result<Route, Error> {
+        let remote = self.offer.take().ok_or(Error::Description)?;
         if remote.candidates.is_empty() && !self.ice.trickle_enabled() {
             return Err(Error::NoRoute);
         }
-        let mut trust = RootCertStore::empty();
-        trust.add(remote.cert.clone()).map_err(|_| Error::Dtls)?;
         let agent = &self.ice.agent;
         for candidate in remote.candidates {
             self.ice.submit(&candidate)?;
         }
-        let client = self.side == Side::Client;
         let (_cancel, rx) = mpsc::channel(1);
-        let conn: Arc<dyn Conn + Send + Sync> = if client {
-            agent
-                .dial(rx, remote.ufrag, remote.password)
-                .await
-                .map_err(|_| Error::Ice)?
-        } else {
-            agent
-                .accept(rx, remote.ufrag, remote.password)
-                .await
-                .map_err(|_| Error::Ice)?
-        };
+        let conn: Arc<dyn Conn + Send + Sync> = agent
+            .accept(rx, remote.ufrag, remote.password)
+            .await
+            .map_err(|_| Error::Ice)?;
         let pair = agent.get_selected_candidate_pair().ok_or(Error::NoRoute)?;
         let route = self.ice.selected(&pair)?;
+        // WebRTC peers use self-signed certificates. Verify possession in
+        // DTLS, then bind the presented leaf to this room's authenticated SDP.
+        use SrtpProtectionProfile::*;
+        let expected = remote.fingerprint;
         let dtls_config = DtlsConfig {
             certificates: vec![self.certificate.clone()],
             extended_master_secret: ExtendedMasterSecretType::Require,
-            server_name: "peer.uu-transport.invalid".into(),
-            client_auth: ClientAuthType::RequireAndVerifyClientCert,
-            client_cas: trust.clone(),
-            roots_cas: trust,
+            client_auth: ClientAuthType::RequireAnyClientCert,
+            verify_peer_certificate: Some(Arc::new(move |chain, _| {
+                let leaf = chain.first().ok_or(dtls::Error::ErrInvalidCertificate)?;
+                if Sha256::digest(leaf)[..] != expected {
+                    return Err(dtls::Error::ErrInvalidCertificate);
+                }
+                Ok(())
+            })),
+            // libwebrtc can send use_srtp even for an application-only
+            // transport. Negotiate the DTLS extension; never create RTP tracks.
+            srtp_protection_profiles: vec![
+                Srtp_Aead_Aes_128_Gcm,
+                Srtp_Aead_Aes_256_Gcm,
+                Srtp_Aes128_Cm_Hmac_Sha1_80,
+            ],
             ..Default::default()
         };
         let dtls = Arc::new(
-            DTLSConn::new(conn, dtls_config, client, None)
+            DTLSConn::new(conn, dtls_config, false, None)
                 .await
                 .map_err(|_| Error::Dtls)?,
         );
         self.dtls = Some(dtls.clone());
-        // Trust only the precise ephemeral leaf carried by the authenticated
-        // signaling channel, not other certificates the same anchor could sign.
-        if dtls
-            .connection_state()
-            .await
-            .peer_certificates
-            .first()
-            .map(Vec::as_slice)
-            != Some(remote.cert.as_ref())
-            || dtls.selected_srtpprotection_profile() != SrtpProtectionProfile::Unsupported
-        {
-            return Err(Error::Dtls);
-        }
         let config = SctpConfig {
             net_conn: dtls,
-            max_message_size: MAX_MESSAGE as u32,
+            max_message_size: remote.send_limit as u32,
             max_receive_buffer_size: 4 * 1024 * 1024,
             mtu: 0,
             local_port: 5000,
-            remote_port: 5000,
+            remote_port: remote.port,
             name: "uu-transport".into(),
         };
-        let association = Arc::new(
-            if client {
-                Association::client(config).await
-            } else {
-                Association::server(config).await
-            }
-            .map_err(|_| Error::Sctp)?,
-        );
+        // Both WebRTC endpoints initiate SCTP independently of DTLS roles.
+        let association = Arc::new(Association::client(config).await.map_err(|_| Error::Sctp)?);
         self.association = Some(association.clone());
-        self.channels = Some(channel::Channels::open(&association, self.side).await?);
+        self.channels = Some(channel::Channels::open(association, remote.send_limit).await?);
         Ok(route)
     }
 
     pub async fn drive(
-        &self,
-        tx: mpsc::Sender<Frame>,
-        rx: mpsc::Receiver<Frame>,
+        &mut self,
+        tx: mpsc::Sender<Frame<Request>>,
+        rx: mpsc::Receiver<Frame<Reply>>,
         stop: CancellationToken,
     ) -> Result<(), Error> {
-        let channels = self.channels.as_ref().ok_or(Error::Closed)?;
+        let channels = self.channels.as_mut().ok_or(Error::Closed)?;
         tokio::select! {
             biased;
             _=stop.cancelled()=>Ok(()),

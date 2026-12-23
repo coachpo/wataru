@@ -1,186 +1,126 @@
-use bytes::Bytes;
 use serde_json::json;
-use std::time::Duration;
-use tokio::{sync::mpsc, time::timeout};
-use tokio_util::sync::CancellationToken;
-use uu_rtc::{Description, Error, Network, Peer, Route, Side};
-use uu_wire::{CHUNK, Frame, Kind};
+use uu_rtc::{Error, Network, Peer};
 
-async fn new(side: Side) -> Peer {
-    Peer::new(side, Network::Loopback, &json!({"iceServers":[]}), None)
+async fn new() -> Peer {
+    Peer::new(Network::Loopback, &json!({"iceServers":[]}), None)
         .await
         .unwrap()
 }
 
-#[tokio::test]
-async fn paired_data_only_peers_deliver_all_bytes_in_order_and_close() {
-    let (mut client, mut host) = tokio::join!(new(Side::Client), new(Side::Host));
-    let outcome = timeout(Duration::from_secs(30), async {
-        let (offer, answer) = tokio::try_join!(client.gather(), host.gather())?;
-        for description in [&offer, &answer] {
-            let m: Vec<_> = description
-                .sdp
-                .lines()
-                .filter(|l| l.starts_with("m="))
-                .collect();
-            assert_eq!(m, ["m=application 9 UDP/DTLS/SCTP webrtc-datachannel"]);
-            assert!(!description.sdp.contains("a=rtpmap"));
-            assert!(description.sdp.contains(" 127.0.0.1 "));
-        }
-        let (a, b) = tokio::try_join!(client.connect(answer), host.connect(offer))?;
-        assert_eq!((a, b), (Route::Direct, Route::Direct));
-        let stop = CancellationToken::new();
-        let (to_a, from_user_a) = mpsc::channel(2);
-        let (to_user_a, mut from_a) = mpsc::channel(2);
-        let (to_b, from_user_b) = mpsc::channel(2);
-        let (to_user_b, mut from_b) = mpsc::channel(2);
-        let send = async {
-            for id in 1..=192 {
-                let frame = Frame {
-                    id,
-                    kind: Kind::Data(Bytes::from(vec![id as u8; CHUNK])),
-                };
-                to_a.send(frame).await.unwrap();
-            }
-            Ok::<_, Error>(())
-        };
-        let echo = async {
-            for id in 1..=192 {
-                let msg = from_b.recv().await.unwrap();
-                assert_eq!(
-                    msg,
-                    Frame {
-                        id,
-                        kind: Kind::Data(Bytes::from(vec![id as u8; CHUNK]))
-                    }
-                );
-                to_b.send(msg).await.unwrap();
-            }
-            Ok::<_, Error>(())
-        };
-        let receive = async {
-            for id in 1..=192 {
-                let msg = from_a.recv().await.unwrap();
-                assert_eq!(
-                    msg,
-                    Frame {
-                        id,
-                        kind: Kind::Data(Bytes::from(vec![id as u8; CHUNK]))
-                    }
-                );
-            }
-            stop.cancel();
-            Ok::<_, Error>(())
-        };
-        tokio::try_join!(
-            client.drive(to_user_a, from_user_a, stop.clone()),
-            host.drive(to_user_b, from_user_b, stop.clone()),
-            send,
-            echo,
-            receive
-        )?;
-        Ok::<_, Error>(())
-    })
-    .await;
-    let (a, b) = tokio::join!(client.close(), host.close());
-    a.unwrap();
-    b.unwrap();
-    outcome.unwrap().unwrap();
+const FP: &str = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+
+fn offer() -> String {
+    format!(
+        "v=0\r\na=group:BUNDLE 0 1 2\r\na=ice-ufrag:viewer\r\na=ice-pwd:secret-for-this-offer-only\r\na=fingerprint:sha-256 {FP}\r\n\
+             m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=mid:1\r\n\
+             m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:2\r\na=setup:actpass\r\na=sctp-port:5000\r\n"
+    )
 }
 
 #[tokio::test]
-async fn rejects_media_and_unbound_certificate_before_dial() {
-    let (mut client, host) = tokio::join!(new(Side::Client), new(Side::Host));
-    let (local, mut remote) = tokio::try_join!(client.gather(), host.gather()).unwrap();
-    let original = remote.sdp.clone();
-    remote.sdp.push_str("m=video 9 RTP/AVP 96\r\n");
-    assert!(matches!(
-        client.connect(remote).await,
-        Err(Error::Description)
-    ));
-    assert!(matches!(
-        client
-            .connect(uu_rtc::Description {
-                sdp: original,
-                certificate: local.certificate
-            })
-            .await,
-        Err(Error::Description)
-    ));
-    client.close().await.unwrap();
+async fn negotiated_mid_and_only_data_active_even_with_media_offered() {
+    let mut host = new().await;
+    let answer = host.answer(&offer()).await.unwrap();
+    assert_eq!((answer.index, answer.mid.as_str()), (2, "2"));
+    let lines = answer.sdp.lines().collect::<Vec<_>>();
+    assert_eq!(
+        lines
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with("m="))
+            .collect::<Vec<_>>(),
+        [
+            "m=audio 0 UDP/TLS/RTP/SAVPF 111",
+            "m=video 0 UDP/TLS/RTP/SAVPF 96 97",
+            "m=application 9 UDP/DTLS/SCTP webrtc-datachannel"
+        ]
+    );
+    assert!(lines.contains(&"a=group:BUNDLE 2"));
+    assert!(lines.contains(&"a=setup:passive"));
+    assert!(lines.contains(&"a=max-message-size:262144"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("a=fingerprint:sha-256 ") && !l.ends_with(FP))
+    );
+    assert!(!answer.sdp.contains("x-uu-transport-cert"));
+    assert!(matches!(host.connect().await, Err(Error::NoRoute)));
     host.close().await.unwrap();
 }
 
-fn split_candidates(description: &mut Description) -> Vec<String> {
-    let mut candidates = Vec::new();
-    let original = std::mem::take(&mut description.sdp);
-    for line in original.lines() {
-        if let Some(value) = line.strip_prefix("a=candidate:") {
-            candidates.push(value.to_owned());
-        } else if line != "a=end-of-candidates" {
-            description.sdp.push_str(line);
-            description.sdp.push_str("\r\n");
-        }
+#[tokio::test]
+async fn require_one_application_with_unambiguous_dtls_binding() {
+    let mut host = new().await;
+    for sdp in [
+        offer().replace(FP, "00:01"),
+        offer().replace("a=fingerprint:", "a=unused:"),
+        offer().replace("m=application", "m=video"),
+        offer().replace("actpass", "passive"),
+        offer().replace("mid:2", "mid:0"),
+        format!("{}a=sctp-port:5001\r\n", offer()),
+        format!(
+            "{}m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:3\r\n",
+            offer()
+        ),
+    ] {
+        assert!(matches!(host.answer(&sdp).await, Err(Error::Description)));
     }
-    assert!(!candidates.is_empty());
-    candidates
+    host.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn incremental_candidates_connect_before_and_after_the_description_and_retire() {
-    let (mut client, mut host) = tokio::join!(new(Side::Client), new(Side::Host));
-    let (mut offer, mut answer) = tokio::try_join!(client.gather(), host.gather()).unwrap();
-    let to_host = split_candidates(&mut offer);
-    let to_client = split_candidates(&mut answer);
-    let client_sink = client.candidate_sink();
-    let host_sink = host.candidate_sink();
-    for line in &to_host {
-        host_sink.add(line).unwrap();
-    }
-    let outcome = timeout(Duration::from_secs(10), async {
-        let connecting = async { tokio::try_join!(client.connect(answer), host.connect(offer)) };
-        tokio::pin!(connecting);
-        // Poll both connects until pending, without imposing a scheduling delay.
-        tokio::select! {
-            biased;
-            result = &mut connecting => panic!("unexpected early result: {result:?}"),
-            () = std::future::ready(()) => {}
-        }
-        for line in &to_client {
-            client_sink.add(line)?;
-            client_sink.clone().add(line)?;
-        }
-        connecting.await
-    })
-    .await;
-    let (a, b) = tokio::join!(client.close(), host.close());
-    a.unwrap();
-    b.unwrap();
-    assert_eq!(outcome.unwrap().unwrap(), (Route::Direct, Route::Direct));
-    assert!(matches!(client_sink.add(&to_client[0]), Err(Error::Closed)));
-    assert!(matches!(host_sink.add(&to_host[0]), Err(Error::Closed)));
-}
-
-#[tokio::test]
-async fn only_trickle_peers_accept_deferred_candidates_and_never_relax_loopback_scope() {
-    let (mut client, host) = tokio::join!(new(Side::Client), new(Side::Host));
-    let mut answer = host.gather().await.unwrap();
-    split_candidates(&mut answer);
-    assert!(matches!(
-        client
-            .connect(Description {
-                sdp: answer.sdp.clone(),
-                certificate: answer.certificate.clone()
-            })
-            .await,
-        Err(Error::NoRoute)
-    ));
-    let sink = client.candidate_sink();
+async fn trickle_ignores_unsupported_candidates_and_enforces_scope() {
+    let mut host = new().await;
     let external = "1 1 udp 2122260223 192.0.2.1 40000 typ host";
+    assert!(matches!(
+        host.answer(&format!("{}a=candidate:{external}\r\n", offer()))
+            .await,
+        Err(Error::Policy)
+    ));
+    let mut answer = host.answer(&offer()).await.unwrap();
+    let line = answer.candidates.recv().await.unwrap();
+    assert!(!answer.sdp.contains("a=end-of-candidates"));
+    let sink = host.candidate_sink();
+    sink.add(&line).unwrap();
+    sink.clone().add(&line).unwrap();
+    sink.add("1 1 tcp 123 127.0.0.1 9 typ host tcptype active")
+        .unwrap();
+    sink.add("2 1 udp 123 browser.local 44567 typ host")
+        .unwrap();
     assert!(matches!(sink.add(external), Err(Error::Policy)));
-    assert!(matches!(sink.add("invalid"), Err(Error::Description)));
-    answer.sdp.push_str(&format!("a=candidate:{external}\r\n"));
-    assert!(matches!(client.connect(answer).await, Err(Error::Policy)));
-    client.close().await.unwrap();
+    assert!(sink.add("invalid").is_err());
+    host.close().await.unwrap();
+    assert!(matches!(sink.add(&line), Err(Error::Closed)));
+}
+
+#[tokio::test]
+async fn mac_tool_trickles_via_inactive_audio_bundle_tag() {
+    // All candidate events in the Mac mapping session address the BUNDLE
+    // tag, not the application MID. Only data is allowed to carry traffic.
+    let offer = offer().replace(
+        "a=mid:0\r\n",
+        "a=mid:0\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\na=recvonly\r\n",
+    );
+    let mut host = new().await;
+    let mut answer = host.answer(&offer).await.unwrap();
+    assert_eq!((answer.index, answer.mid.as_str()), (0, "0"));
+    assert!(answer.sdp.contains("a=group:BUNDLE 0 2\r\n"));
+    let sections = answer.sdp.split("\r\nm=").collect::<Vec<_>>();
+    assert_eq!(sections.len(), 4);
+    assert!(sections[1].starts_with("audio 9 UDP/TLS/RTP/SAVPF 111"));
+    assert!(sections[1].contains("a=inactive\r\n"));
+    assert!(sections[2].starts_with("video 0 "));
+    assert!(sections[3].starts_with("application 9 "));
+    assert!(!answer.sdp.contains("a=send") && !answer.sdp.contains("a=recv"));
+    assert!(!answer.sdp.contains("a=candidate:"));
+    assert!(
+        answer
+            .candidates
+            .recv()
+            .await
+            .unwrap()
+            .contains(" typ host")
+    );
     host.close().await.unwrap();
 }

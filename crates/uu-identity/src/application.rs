@@ -13,7 +13,7 @@ use std::{
 const DEFAULT_APPLICATION: &str = include_str!(env!("UU_BUNDLED_APPLICATION"));
 
 /// Per-installation settings. The default uses the packaged application and
-/// private, per-user state for the host or client profile.
+/// private, per-user state for the host profile.
 /// No Debug or Serialize: an explicit override may contain signing material.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,11 +35,6 @@ impl DirectConfig {
             *path = base.join(&*path);
         }
         Ok(())
-    }
-
-    /// Only the matching role can implicitly select a default device record.
-    pub fn uses_default_state(&self) -> bool {
-        self.state_file.is_none()
     }
 
     pub(crate) fn application(&self, local: bool) -> Result<(Application, Url), Error> {
@@ -101,7 +96,6 @@ pub(crate) struct Application {
     pub registration_path: String,
     pub app_id: String,
     pub platform: u32,
-    pub controller_platform: u32,
     pub version: String,
     pub version_code: String,
     pub channel: String,
@@ -148,7 +142,6 @@ impl Application {
             return Err(Error::InvalidConfig);
         }
         if self.platform == 0
-            || self.controller_platform == 0
             || !self.registration_path.starts_with("/api/v1/device/")
             || self.registration_path.split('/').skip(1).any(|s| {
                 s.is_empty()
@@ -194,7 +187,7 @@ mod tests {
     const NETEASE: &str = include_str!("netease.json");
 
     fn install() -> DirectConfig {
-        serde_json::from_value(json!({"device_name":"client","state_file":"account.json",
+        serde_json::from_value(json!({"device_name":"host","state_file":"account.json",
             "api_base":"https://127.0.0.1:51833"}))
         .unwrap()
     }
@@ -294,7 +287,7 @@ mod tests {
         assert_eq!(app.sign_key, "alWiSzXZTLu3WfFnw13uBru3");
         assert_eq!(app.registration_path, "/api/v1/device/windows/init");
         assert_eq!(app.app_id, "com.netease.gameviewer");
-        assert_eq!((app.platform, app.controller_platform), (1, 4));
+        assert_eq!(app.platform, 1);
         assert_eq!(
             (app.version.as_str(), app.version_code.as_str()),
             ("4.50.0.6652", "6652")
