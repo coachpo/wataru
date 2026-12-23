@@ -156,9 +156,16 @@ impl Daemon {
             s.session = "waiting_peer";
             s.signaling = "pairing";
         });
-        let result = self.paired(ticket, lease.as_ref()).await;
+        // Existing installations may never need to scan again. Retry missing
+        // cards alongside pairing, without delaying it or outliving this room.
+        let session = self.paired(ticket, lease.as_ref());
+        tokio::pin!(session);
+        let result = tokio::select! {
+            result=&mut session=>result,
+            _=self.provider.sync_host_card(self.role)=>session.await,
+        };
         if let (Err(Error::Signal(uu_signaling::Error::LoginRequired)), Some(lease)) =
-            (&result, lease)
+            (&result, lease.as_ref())
         {
             lease.expire()?;
         }

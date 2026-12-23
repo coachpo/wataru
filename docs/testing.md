@@ -46,6 +46,7 @@ bash tests/network-only.sh "$TARGET" "$BIN"
 ```bash
 set -euo pipefail
 python3 -IB tests/direct.py "$BIN" --default-only --decode-qr --trickle-only --tunnel simple-tunnel
+python3 -IB tests/direct.py "$BIN" --default-only --retry-card
 python3 -IB tests/direct.py "$BIN" --default-only --decode-qr --expire-gathering
 for mode in udp tcp tls; do
   python3 -IB tests/direct.py "$BIN" --mode "$mode" --decode-qr --tunnel simple-tunnel
@@ -55,6 +56,8 @@ done
 [direct.py](../tests/direct.py) 的 HTTPS 服务独立校验方法、路径、应用字段、签名、实际登记信息、确认顺序和账号请求，拒绝错误签名。配合[房间夹具](../crates/uu-signaling/examples/direct-fixture.rs)核对 WSS 房间授权、上线、控制附件及 SOAC 路由。不会启动 Unix 身份服务。主机首次建房返回纯文本 503，检查退避；设备在收到上线确认前后分别返回离线和在线。
 
 - `--default-only`：两端均不写 `sign_key`，不给 `UU_SIGN_KEY`。不加此参数时，另验证错误配置遭拒、环境覆盖和空环境值回退。无控制终端的登录必须在发 HTTPS 请求前失败，保存的账号不能含应用密钥。
+- 默认检查只有主机申请卡片上传令牌，文件请求不带账号凭据，上传内容与内置 PNG 逐字节相同，返回的地址由主机签名提交。成功后启动服务和重新建房不重复上传，`card_attempts=1`。
+- `--retry-card`：让首次卡片提交返回 503，建房后挂起补传响应，等映射完成 HTTP 和二进制交换后再放行。检查卡片最终发布成功且 `card_attempts=2`。
 - `--decode-qr`：将伪终端实际收到的 UTF-8 字符按上下两个模块还原为内存灰度图，用 ZBar 解码并逐字核对**本次随机挑战**，通过后才允许模拟确认。不加此选项只检查完整字符矩阵，不能声称独立解码。
 - `--trickle-only`：从 SDP 删除所有候选，主机在 offer 之前收到独立候选，客户端在 answer 后接收候选。必须实际完成数据交换。单独的 `--expire-gathering` 场景在两端发出 UDP 分配请求、都还在协商时撤销主机授权；不应等到建链超时才处理撤销。
 - 正常联调验证 HTTP 和二进制回声，在途离场后重新申请房间、核对旧业务没重放，再在有活动上传时通过独立 CLI 触发 1120，要求监听消失及活动、建链、排空流归零。Linux 的 `--tunnel` 加入两个 Node 进程；Mac 临时副本使用 `--native-loopback` 且不加 `--tunnel`。
@@ -205,14 +208,14 @@ python3 -IB tests/mac_linux.py "$MAC_EXPLICIT" "$LINUX_EXPLICIT" \
 
 离线脚本不访问真实 UU 服务。正式发行包内置[应用描述](../crates/uu-identity/src/netease.json)，真实设备登记、扫码授权、纯数据 SDP 与信令、实际 P2P 或中继路径及跨网络映射必须在用户明确确认并参与的专用测试中单独验收。开始前先确认：
 
-- 使用的 Mac 与 Linux 测试环境、专用 UU 账号、允许的网络范围、测试时段和是否需要清理账号内测试设备。
+- 使用的 Mac 与 Linux 测试环境、专用 UU 账号、允许的网络范围、测试时段和是否需要清理账号内测试设备。主机登录和运行可能更新测试设备的卡片背景，须事先确认允许该写入。
 - 不在日志、终端回显重定向、仓库、截图或验收报告里保存二维码内容、登录票据、账号令牌、密钥、完整 SDP/ICE 凭据或真实设备标识。
 - 只保存布尔状态、脱敏的实例/请求随机标识、会话代次、`route` 类别（`p2p`/`relay`）和经目标服务确认的请求记录。
 
 建议按以下顺序人工联调并逐项记录：
 
 1. Linux 无头主机（一次性容器或专用主机，非 root 用户、隔离 `HOME`/`XDG_STATE_HOME`、无显示环境）通过带 PTY 的 SSH 执行 `uu-host login`；用手机上的 UU 远程 App 扫码并确认，随后执行 `status` 确认 `authorized`，检查目录 0700、账号/锁文件 0600。
-2. 写入显式转发规则后，用独立于 SSH 会话的进程管理器启动 `uu-host run --config host.toml`。执行 `uu-host status --config host.toml`，确认 `signaling=online`、`session=waiting_peer`，退出 SSH 后确认进程仍在。
+2. 写入显式转发规则后，用独立于 SSH 会话的进程管理器启动 `uu-host run --config host.toml`。执行 `uu-host status --config host.toml`，确认 `signaling=online`、`session=waiting_peer`，退出 SSH 后确认进程仍在。刷新官方 UU 远程的设备列表，核对主机卡片上的「该设备仅支持端口映射」是否完整可读。记录客户端平台与版本，不以接口成功代替实际展示。
 3. macOS 客户端执行 `uu-client login` 和 `uu-client devices`，确认设备列表出现刚上线的主机且在线；把返回的主机设备 ID 写入客户端配置并启动客户端，确认进入 `connected` 和 `route`。
 4. 用 simple-tunnel 四进程接线验证端到端：Mac `127.0.0.1:18080` → `client.js` → 回环映射 → `uu-client` ⇄ UU 网络 ⇄ `uu-host` → `127.0.0.1:39821` → `server.js` → Linux 目标服务 `127.0.0.1:8080`，核对实际 HTTP 响应、随机请求标识及目标服务日志各一次。
 5. 业务请求前后都检查双端 `route`、会话代次、活跃流和收发字节数。分别记录自然直连和使用服务端下发的 TURN 选路。若另获准模拟直连受限，只在本次临时 Linux 网络命名空间限制直连检查，保持服务下发的 ICE 配置不变，测完撤销。不将单侧状态、端口猜测或本地 TURN 夹具作为真实中继证据。

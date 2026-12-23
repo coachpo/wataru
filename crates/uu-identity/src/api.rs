@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Account requests use the bundled application profile and this installation's own login.
+mod card;
+
 use crate::{
     Device, Error, LOGIN_EXPIRED, LOGIN_TIMEOUT, LoginEvent, MAX_REPLY, RPC_TIMEOUT, Role, Room,
     Status,
@@ -10,7 +12,7 @@ use crate::{
 };
 use hmac::{Hmac, Mac};
 use reqwest::{
-    Client, Method, Url,
+    Client, Method, RequestBuilder, StatusCode, Url,
     header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue},
 };
 use serde_json::{Value, json};
@@ -91,6 +93,33 @@ fn sensitive(s: &str) -> Result<HeaderValue, Error> {
     let mut v = HeaderValue::from_str(s).map_err(|_| Error::InvalidResponse)?;
     v.set_sensitive(true);
     Ok(v)
+}
+
+pub(crate) fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str, Error> {
+    data.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Error::InvalidResponse)
+}
+
+async fn json_response(request: RequestBuilder) -> Result<(StatusCode, Value), Error> {
+    let mut response = request.send().await.map_err(request_error)?;
+    let status = response.status();
+    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(Error::Unavailable);
+    }
+    if status.is_redirection() {
+        return Err(Error::Denied);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        if bytes.len() + chunk.len() > MAX_REPLY as usize {
+            return Err(Error::InvalidResponse);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let reply = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+    Ok((status, reply))
 }
 
 impl Api {
@@ -193,42 +222,33 @@ impl Api {
     async fn request(
         &self,
         method: Method,
-        path: &str,
+        target: &str,
         body: Option<Value>,
         session: &Session,
     ) -> Result<Value, Error> {
+        let (path, query) = match target.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (target, None),
+        };
         let mut url = self.origin.clone();
         url.set_path(path);
-        if url.path() != path {
+        url.set_query(query);
+        if url.path() != path || url.query() != query {
             return Err(Error::InvalidRequest);
         }
         let body = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
-        let headers = self.headers(&method, path, &body, session)?;
+        let headers = self.headers(&method, target, &body, session)?;
         let mut req = self.client.request(method, url).headers(headers).body(body);
         if path.starts_with("/api/v1/qrcode/") || path == "/api/v1/login/by_qrcode" {
             // The service long-polls the QR status and exchanges the confirmed
             // login on the same 60 s request window as the official clients.
             req = req.timeout(Duration::from_secs(60));
         }
-        let mut response = req.send().await.map_err(request_error)?;
-        let status = response.status();
-        if status.is_server_error() || status.as_u16() == 429 {
-            return Err(Error::Unavailable);
-        }
-        if status.is_redirection() {
-            return Err(Error::Denied);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-            if bytes.len() + chunk.len() > MAX_REPLY as usize {
-                return Err(Error::InvalidResponse);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let mut reply: Value =
-            serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)?;
+        let (status, mut reply) = json_response(req).await?;
         match reply["code"].as_i64() {
-            Some(0) if status == reqwest::StatusCode::OK && reply["data"].is_object() => {
+            // A wallpaper update acknowledges the write without returning an object.
+            Some(0) if status == StatusCode::OK && path == card::REPORT => Ok(Value::Null),
+            Some(0) if status == StatusCode::OK && reply["data"].is_object() => {
                 Ok(reply["data"].take())
             }
             Some(code) if code == i64::from(LOGIN_EXPIRED) => Err(Error::LoginRequired),
@@ -243,6 +263,7 @@ pub struct Direct {
     api: Api,
     store: Store,
     device_name: Option<String>,
+    loopback_only: bool,
 }
 
 /// Binds a room to the precise login used to request it. A late rejection
@@ -293,6 +314,7 @@ impl Direct {
             },
             store,
             device_name: config.device_name,
+            loopback_only,
         })
     }
 

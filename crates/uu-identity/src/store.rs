@@ -164,6 +164,21 @@ impl Store {
             .map_err(|_| Error::Storage)
     }
 
+    fn try_claim(&self, suffix: &str) -> Result<Option<File>, Error> {
+        let file = self.lock_file(suffix)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(_)) => Err(Error::Storage),
+        }
+    }
+
+    /// Keep publication independent of login and revocation. A daemon and
+    /// the CLI can observe a confirmed login at the same time.
+    pub fn claim_card(&self) -> Result<Option<File>, Error> {
+        self.try_claim(".card.sha256")
+    }
+
     fn writer(&self) -> Result<File, Error> {
         // No await while held. A short invalidation write must not discard
         // an already confirmed QR authorization in a different process.
@@ -240,11 +255,7 @@ impl Store {
             .mode(0o700)
             .create(self.parent())
             .map_err(|_| Error::Storage)?;
-        let claim = self.lock_file(".login.lock")?;
-        claim.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => Error::Busy,
-            std::fs::TryLockError::Error(_) => Error::Storage,
-        })?;
+        let claim = self.try_claim(".login.lock")?.ok_or(Error::Busy)?;
         let mut session = match self.read()? {
             Some(session) => session,
             None => {

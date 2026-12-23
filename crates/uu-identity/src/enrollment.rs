@@ -5,7 +5,7 @@
 
 use crate::{
     Error, LoginEvent, Status,
-    api::Api,
+    api::{Api, field},
     registration,
     store::{Session, Store},
 };
@@ -17,13 +17,6 @@ use std::time::Duration;
 
 const QR_EXPIRED: i64 = 1190;
 const REFRESH_DELAY: Duration = Duration::from_millis(350);
-
-fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str, Error> {
-    data.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or(Error::InvalidResponse)
-}
 
 // The service's authenticated login response grants access, never a locally
 // decoded claim. CSRF is needed by subsequent requests; exp can only shorten

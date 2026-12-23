@@ -23,6 +23,18 @@
 4. `devices` 仅返回绑定及共享设备的 ID 和在线状态。主机调用 `room` 创建房间，客户端按不透明设备 ID 加入，不强制抢占，也不向自己发起连接。成功得到 `Room` 和 `LoginLease`；房间**不含 ICE**，需等[控制协商](../uu-signaling/README.md)成功。房间响应兼容 `signaling_server` 或 `signaling_list`。
 5. 守护进程每秒检查本地授权是否仍为当前代。账号过期、服务端明确返回 1120 或信令报告账号失效时停止对应代次，不自动扫码。新授权落盘后恢复。单个 WSS 房间票据失效不是账号失效；重新请求房间，HTTP 暂时不可用、429/5xx 以及暂时性账号 API 拒绝按会话退避重试。
 
+### 主机设备卡片
+
+主机在登录授权落盘后以及建房成功后调用 [Direct::sync_host_card](src/api/card.rs)。等待同步锁和以下三步共用 15 秒期限：
+
+1. 向账号服务发送 `GET /api/v1/tool/fp/token?filetype=1`，签名包含查询串，正文为空。
+2. 检查文件服务声明的大小上限，向 `req_url` 直接 POST [内置 PNG](assets/port-mapping.png)。`Authorization` 只含文件令牌，不附带账号签名、Cookie 或 CSRF。文件服务不决定账号是否失效。
+3. 读取文件服务返回的顶层 `url`，以 `wallpaper_url` 字段签名提交到 `/api/v1/device/wallpaper`。上传和返回的 URL 都必须是 HTTPS 地址，并遵守回环限制。
+
+账号服务返回 HTTP 200、`code=0` 且本地仍为同一代授权时，才在账号文件旁的 `.card.sha256` 文件写入安装、设备、用户和图片的联合摘要。该文件兼作同步锁，不持有账号写锁等待网络，不保存文件令牌或图片地址。
+
+维护图片时在本 crate 目录编辑 [SVG](assets/port-mapping.svg)，使用 Noto Sans CJK SC Bold 和 `rsvg-convert assets/port-mapping.svg -o assets/port-mapping.png` 导出并检查缩略图。编译和运行不需要字体或绘图库。
+
 ## Provider 模式
 
 本地身份提供者负责设备登记、交互式授权、账号凭据保管、权限校验和房间票据签发。下列接口不是网易开放 API。

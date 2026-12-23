@@ -20,6 +20,8 @@ macOS                                        Linux
 
 两种身份模式不会自动切换。正式发行包内置[应用描述](crates/uu-identity/src/netease.json)，无需用户配置应用签名值或部署本地提供者。应用参数不代替个人扫码授权。
 
+Direct 模式下，`uu-host` 登录后会把[「该设备仅支持端口映射」提示图](crates/uu-identity/assets/port-mapping.png)设为设备列表的卡片背景。已有授权的主机下次建房时会补传，无需重新扫码。主机不采集屏幕，也不提供远程桌面。详见[设备卡片](docs/configuration.md#设备卡片)和[展示验收记录](docs/acceptance.md#设备卡片)。
+
 ## 支持平台
 
 | 角色 | 平台 | 发行包内路径 |
@@ -89,7 +91,7 @@ target/loopback/release/uu-host check-config --config examples/direct-host.toml
 
 ## 验证范围
 
-在同一台 Apple Silicon Mac 和 OrbStack Linux ARM64 容器之间，已用专用账号验证无配置扫码登录、设备上线和冷启动。simple-tunnel 四进程分别通过 UU 直连和房间下发的 TURN 中继完成了 HTTP 转发。中继测试仅在临时容器内限制直连。详见[真实联调](docs/acceptance.md#真实-uu-联调)与[离线契约](docs/acceptance.md#正式应用参数离线验证)。这些结果不覆盖跨运营商网络和其他客户端互操作。
+在同一台 Apple Silicon Mac 和 OrbStack Linux ARM64 容器之间，已用专用账号验证无配置扫码登录、设备上线和冷启动。simple-tunnel 四进程分别通过 UU 直连和房间下发的 TURN 中继完成了 HTTP 转发。中继测试仅在临时容器内限制直连。详见[真实联调](docs/acceptance.md#真实-uu-联调)与[离线契约](docs/acceptance.md#正式应用参数离线验证)。未验证跨运营商网络，也未验证其他客户端能否使用本项目的映射协议。
 
 ## 文档
 

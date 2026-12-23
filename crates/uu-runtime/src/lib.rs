@@ -110,7 +110,7 @@ async fn main_for(role: Role, cli: Cli) -> Result<(), Error> {
         None => Config::packaged_account(role)?,
     };
     let response = match (cli.action, cli.config.as_deref()) {
-        (Action::Login, _) => json!(account.login().await?),
+        (Action::Login, _) => json!(account.login(role).await?),
         (Action::Devices, _) => json!(account.devices().await?),
         (Action::CheckConfig, _) => json!({"valid":true,"role":role}),
         // Without an instance path we cannot infer that a service is stopped.

@@ -110,6 +110,29 @@ pub(crate) struct Application {
     pub user_agent: Option<String>,
 }
 
+/// The account origin and the file service it selects share the same
+/// transport and network restrictions, but never the same credentials.
+pub(crate) fn https_url(value: &str, local: bool) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    if url.scheme() != "https"
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    if local
+        && !url
+            .host_str()
+            .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback())
+    {
+        return None;
+    }
+    Some(url)
+}
+
 impl Application {
     fn origin(&self, base: Option<&str>, local: bool) -> Result<Url, Error> {
         // A loopback-only package cannot be repointed to an external issuer,
@@ -120,23 +143,8 @@ impl Application {
             (Issuer::Https(url), None) => url.as_str(),
             _ => return Err(Error::InvalidConfig),
         };
-        let url = Url::parse(endpoint).map_err(|_| Error::InvalidConfig)?;
-        if url.scheme() != "https"
-            || url.host().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.path() != "/"
-        {
-            return Err(Error::InvalidConfig);
-        }
-        if local
-            && !url
-                .host_str()
-                .and_then(|h| h.trim_matches(['[', ']']).parse::<IpAddr>().ok())
-                .is_some_and(|ip| ip.is_loopback())
-        {
+        let url = https_url(endpoint, local).ok_or(Error::InvalidConfig)?;
+        if url.query().is_some() || url.path() != "/" {
             return Err(Error::InvalidConfig);
         }
         if self.platform == 0

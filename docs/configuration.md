@@ -67,6 +67,14 @@ uu-client devices
 
 状态目录为绝对路径 `XDG_STATE_HOME` 下的 `uu-transport/`，未提供有效绝对路径时用 `~/.local/state/uu-transport/`。两者都不可用时拒绝操作，不回退到工作目录。目录由当前用户独占；程序创建时设为 0700，账号及锁文件为 0600。主机使用 `host.account.json`，客户端使用 `client.account.json`。重启服务和重新登录要使用相同系统用户及状态目录。授权过期后再次执行对应的 `login`。
 
+## 设备卡片
+
+Direct 模式下，`uu-host login` 保存授权后会尝试上传[固定提示图](../crates/uu-identity/assets/port-mapping.png)，将设备列表的卡片背景替换为「该设备仅支持端口映射」。这不会读取或修改系统壁纸，不采集桌面，也不需要配置图片路径。`uu-client`、Provider 模式和查询命令都不上传图片。
+
+已有授权的主机在 `run` 建房后会检查同步记录。保留账号文件旁的 `<账号文件名>.card.sha256`（默认 `host.account.json.card.sha256`）后，同一安装、设备、账号和图片在重扫、重启和重新配对时无需重复上传。仅复制授权文件时会补传一次。
+
+出现 `device card update failed` 时，下次登录或建房会再次尝试。单纯的上传失败不阻塞配对和转发；若账号服务明确返回 1120，则仍需重新登录。卡片的显示与刷新取决于官方客户端，不代表可以连接远程桌面。
+
 ## 双端映射示例
 
 以下示例适用于固定源构建。使用默认角色名和空的 `[identity.direct]` 表，让 `run` 复用不带配置执行 `login` 时保存的授权。示例直接映射 TCP，不包含 simple-tunnel 的内层认证。

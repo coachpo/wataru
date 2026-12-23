@@ -18,7 +18,7 @@ pub enum Grant {
 }
 
 impl Account {
-    pub async fn login(&self) -> Result<Status, Error> {
+    pub async fn login(&self, role: Role) -> Result<Status, Error> {
         match self {
             Self::Local(p) => Ok(p.login().await?),
             Self::Direct(client) => {
@@ -41,11 +41,32 @@ impl Account {
                     .and_then(|_| tty.flush())
                     .map_err(|_| uu_identity::Error::Cancelled)
                 };
-                tokio::select! {
-                    _=tokio::signal::ctrl_c()=>Err(uu_identity::Error::Cancelled.into()),
-                    response=client.login(&mut show)=>Ok(response?),
+                let status = tokio::select! {
+                    _=tokio::signal::ctrl_c()=>return Err(uu_identity::Error::Cancelled.into()),
+                    response=client.login(&mut show)=>response?,
+                };
+                if role == Role::Client {
+                    return Ok(status);
                 }
+                // Authorization is already durable. Interrupting the optional
+                // publication must not turn a confirmed scan into a failed login.
+                tokio::select! {
+                    _=tokio::signal::ctrl_c()=>{},
+                    _=self.sync_host_card(role)=>{},
+                }
+                if client.status()?.state != uu_identity::State::Authorized {
+                    return Err(uu_identity::Error::LoginRequired.into());
+                }
+                Ok(status)
             }
+        }
+    }
+
+    pub async fn sync_host_card(&self, role: Role) {
+        if let (Role::Host, Self::Direct(client)) = (role, self)
+            && let Err(error) = client.sync_host_card().await
+        {
+            eprintln!("device card update failed: {error}");
         }
     }
 

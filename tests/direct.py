@@ -31,6 +31,9 @@ from acceptance import (Binary, LO, Origin, Run, TIMEOUT, exchange, request,
                         require, serve, stop, wait_until)
 
 NETEASE_PROFILE = Path("crates/uu-identity/src/netease.json")
+CARD_TOKEN = "tool/fp/token?filetype=1"
+CARD_REPORT = "device/wallpaper"
+CARD_IMAGE = Path("crates/uu-identity/assets/port-mapping.png")
 
 
 def netease_profile():
@@ -76,6 +79,12 @@ class Accounts:
         self.tokens = {}
         self.errors = []
         self.expire = False
+        self.file_token = None
+        self.card_image = None
+        self.wallpaper = None
+        self.retry_card = False
+        self.upload_pending = threading.Event()
+        self.release_upload = threading.Event()
         self.confirm = threading.Event()
         self.decode_qr = decode_qr
         self.host_os = "linux" if sys.platform == "linux" else "macos"
@@ -110,7 +119,7 @@ class Accounts:
                     "wrong application identity")
         op = path.removeprefix("/api/v1/")
         require(path.startswith("/api/v1/"), "unknown API prefix")
-        require(method == ("GET" if op == "device/list" else "POST"), "wrong HTTP method")
+        require(method == ("GET" if op in ("device/list", CARD_TOKEN) else "POST"), "wrong HTTP method")
         install = (params["x-param-client-id"], params["x-param-system-id"])
         require(all(install), "missing installation identity")
         self.count[op] += 1
@@ -180,8 +189,22 @@ class Accounts:
         if op == "device/list":
             require(body is None, "device listing should have no body")
             online = any(self.base.glob("online-*"))
-            devices = [{"device_id": "host", "status": "CONNECTED" if online else "DISCONNECTED"}]
+            devices = [{"device_id": "host", "status": "CONNECTED" if online else "DISCONNECTED",
+                        "wallpaper_url": self.wallpaper}]
             return 200, 0, {"my_binded_devices": devices, "others_shared_devices": []}
+
+        if op == CARD_TOKEN:
+            require(role == "host" and not raw, "only the host may request a card upload")
+            self.file_token = secrets.token_hex(24)
+            return 200, 0, {"req_url": self.endpoint + "/upload?type=card",
+                            "token": self.file_token, "max_size": 1024 * 1024}
+        if op == CARD_REPORT:
+            require(role == "host" and self.card_image and body == {"wallpaper_url": self.image_url},
+                    "invalid device card report")
+            if self.retry_card and self.count[op] == 1:
+                return 503, None, None
+            self.wallpaper = body["wallpaper_url"]
+            return 200, 0, None
 
         if role == "host":
             require(op == "room/create" and body == {}, "host must create a room")
@@ -207,6 +230,21 @@ class Accounts:
             room["signaling_list"] = [self.ws]
         return 200, 0, room
 
+    def upload(self, method, headers, raw):
+        require(method == "POST" and headers["Content-Type"] == "image/png", "wrong file format")
+        require(self.file_token and headers.get_all("Authorization") == [self.file_token],
+                "expected a file token, not account authorization")
+        require(not any(k.lower().startswith("x-param-") or k.lower() in ("cookie", "x-csrf-token")
+                        for k in headers), "account information sent to file service")
+        require(raw.startswith(b"\x89PNG\r\n\x1a\n"), "not a raw PNG upload")
+        self.count["upload"] += 1
+        if self.retry_card and self.count["upload"] == 2:
+            self.upload_pending.set()
+            require(self.release_upload.wait(12), "device card prevented mapping")
+        self.card_image = raw
+        self.image_url = self.endpoint + "/files/" + secrets.token_hex(12) + ".png?size=full"
+        return {"url": self.image_url}
+
     def start(self, stack):
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -216,13 +254,17 @@ class Accounts:
                 self.count["requests"] += 1
                 raw = handler.rfile.read(int(handler.headers.get("Content-Length", 0)))
                 try:
-                    status, code, payload = self.handle(handler.command, handler.path,
-                                                        handler.headers, raw)
+                    if handler.path == "/upload?type=card":
+                        reply = self.upload(handler.command, handler.headers, raw)
+                        status = 200
+                    else:
+                        status, code, payload = self.handle(handler.command, handler.path,
+                                                            handler.headers, raw)
+                        reply = {"code": code, "msg": "offline", "data": payload}
                 except (AssertionError, KeyError, TypeError, ValueError) as err:
                     self.errors.append(str(err))
-                    status, code, payload = 400, 400, {}
-                body = (b"service unavailable" if status == 503 else
-                        json.dumps({"code": code, "msg": "offline", "data": payload}).encode())
+                    status, reply = 400, {"code": 400, "data": {}}
+                body = b"service unavailable" if status == 503 else json.dumps(reply).encode()
                 handler.send_response(status)
                 handler.send_header("Content-Type", "text/plain" if status == 503 else "application/json")
                 handler.send_header("Content-Length", str(len(body)))
@@ -232,6 +274,7 @@ class Accounts:
             do_POST = do_GET = answer
 
         server = stack.enter_context(http.server.ThreadingHTTPServer((LO, self.port), Handler))
+        self.endpoint = f"https://{LO}:{server.server_port}"
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         if self.issuer_fixture:
             tls.load_cert_chain(self.issuer_fixture / "server.pem", self.issuer_fixture / "key.pem")
@@ -242,7 +285,7 @@ class Accounts:
         thread.start()
         stack.callback(thread.join)
         stack.callback(server.shutdown)
-        return f"https://{LO}:{server.server_port}"
+        return self.endpoint
 
 
 def write_mapping_options(root, contract):
@@ -467,6 +510,7 @@ class DirectRun(Run):
         # Run.launch has consumed the readiness record; the HTTP verifier needs only the public URL.
         accounts = Accounts(self.base, (self.base / "wss.url").read_text(), packaged, decode_qr,
                             options.issuer_fixture, options.contract)
+        accounts.retry_card = options.retry_card
         if not default_only:
             accounts.client_key = secrets.token_hex(32)
         self.accounts = accounts
@@ -500,10 +544,16 @@ class DirectRun(Run):
                 require(self.bare_status(role) == {"role":role, "identity":"authorized"},
                         "standalone login and configured instance use different accounts")
             self.check_state(role, key)
+        notice = (Path(__file__).resolve().parent.parent / CARD_IMAGE).read_bytes()
+        require(accounts.count[CARD_TOKEN] == accounts.count["upload"] == accounts.count[CARD_REPORT] == 1
+                and accounts.card_image == notice and bool(accounts.wallpaper) != options.retry_card,
+                "host login did not publish the exact notice or client also published")
         require(self.cli("client","devices") == [{"id":"host", "online":False}],
                 "offline host advertised as online")
         self.host = self.start("host")
         self.online()
+        if options.retry_card:
+            require(accounts.upload_pending.wait(4), "failed report suppressed a retry")
         env = dict(os.environ) if default_only else dict(os.environ, UU_SIGN_KEY="")
         devices = subprocess.check_output(self.command("client","devices"), env=env, timeout=TIMEOUT)
         require(json.loads(devices) == [{"id":"host", "online":True}], "wrong devices")
@@ -515,6 +565,9 @@ class DirectRun(Run):
             self.node("client",token)
         path = request(origin, self.http_port)
         exchange(self.binary_port, 128*1024)
+        if options.retry_card:
+            accounts.release_upload.set()
+            wait_until(lambda: accounts.wallpaper, "host did not finish updating its device card")
         self.drain()
         for event in ("peer-host.answer","peer-client.offer","peer-host.candidate","peer-client.candidate"):
             require((self.base / event).exists(), "missing SOAC " + event)
@@ -559,6 +612,14 @@ class DirectRun(Run):
         require(self.client.returncode == 0 and self.host.returncode == 0, "unclean peer exit")
         require(self.cli("client","status")["identity"] == "expired", "expiry was not persistent")
         self.check_state("client")
+        attempts = 2 if options.retry_card else 1
+        require(accounts.count[CARD_TOKEN] == accounts.count["upload"] == accounts.count[CARD_REPORT] == attempts
+                and accounts.card_image == notice and accounts.wallpaper == accounts.image_url,
+                "missing or repeated card publication across sessions")
+        for record in [self.account_path("host"), self.account_path("client"), *map(Path, self.logs.values())]:
+            content = record.read_bytes()
+            require(accounts.file_token.encode() not in content and accounts.wallpaper.encode() not in content,
+                    "file token or image URL leaked")
         require(not accounts.errors and accounts.count["rejected"] == int(not default_only),
                 "HTTPS contract mismatches")
         require(not list(self.base.glob("*.status.*")), "status artifacts left behind")
@@ -570,7 +631,7 @@ class DirectRun(Run):
                 "default_only":default_only, "trickle_only":trickle_only,
                 "packaged_default":packaged, "configless_login":bool(accounts.issuer_fixture),
                 "no_tty_offline":True, "account_excludes_sign_key":True,
-                "host_online":True, "room_retry":True, "room_rejoined":True,
+                "host_online":True, "room_retry":True, "room_rejoined":True, "card_attempts":attempts,
                 "revocation_closed_listener":True, "revocation_closed_stream":True}
 
 
@@ -587,6 +648,8 @@ def main():
                         help="expect a test build with a fixed https://127.0.0.1:18443 issuer "
                              "and the selected contract's packaged signing value")
     parser.add_argument("--trickle-only", action="store_true")
+    parser.add_argument("--retry-card", action="store_true",
+                        help="fail the initial card report, then pause its retry during TCP forwarding")
     parser.add_argument("--expire-gathering", action="store_true",
                         help="revoke the host during a blocked synthetic relay allocation")
     parser.add_argument("--decode-qr", action="store_true",
@@ -598,7 +661,8 @@ def main():
         parser.error("--expect-packaged-default requires --default-only")
     if args.issuer_fixture and not args.expect_packaged_default:
         parser.error("--issuer-fixture requires --expect-packaged-default")
-    if args.expire_gathering and (args.mode != "direct" or args.tunnel or args.trickle_only or args.native_loopback):
+    if args.expire_gathering and (args.mode != "direct" or args.tunnel or args.trickle_only
+                                  or args.native_loopback or args.retry_card):
         parser.error("--expire-gathering requires isolated Linux without a tunnel or other routing options")
     if args.native_loopback:
         require(sys.platform == "darwin" and not args.tunnel, "Mac Rust-only loopback check")
