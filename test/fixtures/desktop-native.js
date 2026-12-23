@@ -45,13 +45,20 @@ async function main() {
   });
   const [{ port }] = await once(exit, 'message', { signal: AbortSignal.timeout(10_000) });
   const input = createInterface({ input: process.stdin });
-  input.on('line', (proxyPort) => {
+  input.on('line', (command) => {
     // 常规业务连接停在响应中，使原生端能用实时快照验证活动行、流量和切换后的回收。
+    const fixed = command.startsWith('fixed ');
+    const port = Number(fixed ? command.slice('fixed '.length) : command);
     const request = http.get({
-      host, port: Number(proxyPort), path: 'http://' + host + ':' + plain.address().port + '/business',
+      host, port, path: fixed ? '/business' : 'http://' + host + ':' + plain.address().port + '/business',
     }, (response) => {
       response.on('error', () => {});
-      response.once('data', () => mark('business'));
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (chunk) => {
+        body += chunk;
+        if (response.statusCode === 200 && body === 'through-the-tunnel') mark('business');
+      });
       response.on('close', () => mark('released'));
     });
     request.on('error', () => {});

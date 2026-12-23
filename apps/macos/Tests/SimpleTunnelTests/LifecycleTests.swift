@@ -7,6 +7,7 @@ private final class SimulatedControl: DesktopControlling {
     var current = ServiceSnapshot(state: .absent)
     var calls: [ControlRequest] = []
     var preflightError: DesktopError?
+    var acceptsFixed = true
     var failStart = false
     var failStop = false
     var onStart: (() async throws -> Void)?
@@ -20,7 +21,7 @@ private final class SimulatedControl: DesktopControlling {
         switch request.action {
         case .preflight:
             if let preflightError { throw preflightError }
-            return try #require(Validated() as? T)
+            return try #require(Validated(fixedTarget: acceptsFixed ? request.config?.fixedTarget : nil) as? T)
         case .snapshot:
             let snapshot = current
             try await onSnapshot?()
@@ -38,8 +39,9 @@ private final class SimulatedControl: DesktopControlling {
         case .probe:
             let probe = try #require(request.probe)
             let item = try #require(probe.cases.first)
+            let fixed = probe.mode == .fixed
             let success = ProbeProgress(probeID: probe.probeID, caseID: item.caseID, protocol: item.protocol,
-                                        stage: .response, outcome: .succeeded, httpStatus: 200)
+                                        stage: fixed ? .target : .response, outcome: .succeeded, httpStatus: fixed ? nil : 200)
             return try #require(ProbeResponse(probeID: probe.probeID, results: [success]) as? T)
         default:
             throw DesktopError.offline
@@ -292,6 +294,108 @@ struct LifecycleTests {
             #expect(model.snapshot.runID != old)
             #expect(model.record.configRevision == model.snapshot.configRevision)
             #expect(model.probe.passed == nil)
+        }
+    }
+
+    @Test func fixedTargetChangeRequiresExplicitSupportAndNewRevision() async throws {
+        try await withFixture { model, control in
+            model.start()
+            await model.operation?.value
+            let original = try #require(model.snapshot.instance)
+            var candidate = model.config
+            candidate.proxy.fixedTarget = "127.0.0.1:8080"
+            candidate.routes[0].transport = .uu
+            control.acceptsFixed = false
+            model.apply(candidate)
+            await model.operation?.value
+            #expect(model.formErrors["projectPath"] != nil)
+            #expect(model.confirmation == nil && !control.actions.contains(.stop))
+            #expect(model.snapshot.instance == original)
+            control.acceptsFixed = true
+            model.apply(candidate)
+            await model.operation?.value
+            #expect(model.confirmation?.detail.contains("127.0.0.1:8080") == true)
+            #expect(model.snapshot.instance == original)
+            try await confirm(model)
+            let started = try #require(model.snapshot.instance)
+            #expect(started.configRevision != original.configRevision)
+            #expect(model.copyValue(.address) == "127.0.0.1:57724")
+            for kind in CopyKind.allCases where kind != .address { #expect(model.copyValue(kind) == nil) }
+            #expect(model.serviceTitle.contains("TCP"))
+            #expect(model.uuForwardSummary?.contains("未检查") == true)
+            #expect(!control.actions.contains(.probe))
+            #expect(try model.store.load().current.proxy.fixedTarget == candidate.proxy.fixedTarget)
+            candidate.proxy.fixedTarget = "db.test:5432"
+            model.apply(candidate)
+            await model.operation?.value
+            #expect(model.confirmation?.detail.contains("127.0.0.1:8080 → db.test:5432") == true)
+            try await confirm(model)
+            #expect(model.snapshot.configRevision != started.configRevision)
+            model.selectRoute(candidate.routes[1])
+            await model.operation?.value
+            #expect(model.confirmation?.detail.contains("切换后，出口将连接 db.test:5432") == true)
+            model.confirmation = nil
+            candidate.proxy.fixedTarget = nil
+            model.apply(candidate)
+            await model.operation?.value
+            try await confirm(model)
+            #expect(model.copyValue(.socks) == "socks5h://127.0.0.1:57724")
+        }
+    }
+
+    @Test func fixedWizardNeverSendsOrSavesAHiddenHTTPDraft() async throws {
+        try await withFixture { model, control in
+            let config = model.config
+            model.wizard = WizardDraft(step: 3, runtime: config.runtime, endpoint: config.endpoints[0],
+                                       route: config.routes[0], proxy: .init(fixedTarget: "db.test:5432"),
+                                       probes: .init(connect: .init(url: "https://user:example@hidden.test/")))
+            model.showWizard = true
+            model.launchWizard(check: true)
+            await model.operation?.value
+            while model.probe.isRunning || model.isRefreshing { await Task.yield() }
+            #expect(model.wizardCheckIsCurrent && model.probe.passed == true)
+            #expect(control.calls.compactMap { $0.probe?.mode } == [.fixed])
+            #expect(!model.showProbeOptions)
+            #expect(!model.saveProbes(ProbeOptions(connect: .init(url: "https://other.test/"))))
+            let saved = try model.store.load()
+            #expect(saved.current.probes == config.probes)
+            #expect(saved.wizard?.probes.connect.url.isEmpty == true)
+            model.wizard.proxy.fixedTarget = "other.test:5432"
+            #expect(!model.wizardCheckIsCurrent)
+        }
+    }
+
+    @Test func fixedStatusSeparatesListenerTransportAndTarget() async throws {
+        try await withFixture { model, control in
+            var config = model.config
+            config.proxy.fixedTarget = "127.0.0.1:8080"
+            config.routes[0].transport = .uu
+            model.apply(config)
+            model.start()
+            await model.operation?.value
+            let instance = try #require(model.snapshot.instance)
+            for stage in [ProbeStage.target, .transport] {
+                model.probe.startFixed { request, _ in
+                    let result = ProbeProgress(probeID: request.probeID, caseID: "fixed", protocol: .tcp,
+                                               stage: stage, outcome: .failed, code: "ECONNREFUSED")
+                    return ProbeResponse(probeID: request.probeID, results: [result])
+                }
+                while model.probe.isRunning { await Task.yield() }
+                #expect(model.probe.passed == false)
+                #expect(model.snapshot.instance == instance)
+                #expect(model.serviceTitle.contains("已监听"))
+                let tls = stage == .target ? "出口 TLS 检查通过" : "出口 TLS 检查失败"
+                #expect(model.uuForwardSummary?.contains(tls) == true)
+            }
+            model.probe.startFixed { request, update in
+                update(ProbeProgress(probeID: request.probeID, caseID: "fixed", protocol: .tcp, stage: .target))
+                return ProbeResponse(probeID: request.probeID, results: [])
+            }
+            while model.probe.isRunning { await Task.yield() }
+            #expect(model.uuForwardSummary?.contains("出口 TLS 状态未知") == true)
+            model.probe.invalidate()
+            #expect(model.uuForwardSummary?.contains("未检查") == true)
+            #expect(!control.actions.contains(.probe))
         }
     }
 

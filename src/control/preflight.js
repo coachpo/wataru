@@ -1,7 +1,7 @@
 'use strict';
 
 const { X509Certificate } = require('node:crypto');
-const { conflicts } = require('./listener.js');
+const { conflicts } = require('../shared/listener.js');
 const { loadConfig } = require('../client/main.js');
 const { loadToken, loadClientTrust } = require('../shared/config.js');
 const { formatTarget } = require('../shared/address.js');
@@ -33,10 +33,10 @@ function checkIdentity({ tokenFile, caFile, serverName }) {
 }
 
 function preflight(config) {
-  const { listenHost, listenPort, dialHost, dialPort, tokenFile, caFile, serverName,
+  const { listenHost, listenPort, dialHost, dialPort, tokenFile, caFile, serverName, fixedTarget,
     connectTimeoutMs, heartbeatTimeoutMs, stallTimeoutMs, maxConnections } = config;
   if (conflicts({ address: listenHost, port: listenPort }, { host: dialHost, port: dialPort })) {
-    throw fieldError('dialPort', '转发端口与本地代理端口冲突。');
+    throw fieldError('dialPort', '转发端口与本地监听端口冲突。');
   }
   const args = [
     '--host', listenHost, '--port', String(listenPort),
@@ -46,6 +46,10 @@ function preflight(config) {
     '--stall-timeout', String(stallTimeoutMs), '--max-connections', String(maxConnections),
   ];
   if (caFile) args.push('--ca-file', caFile);
+  if (fixedTarget != null) {
+    if (typeof fixedTarget !== 'string' || !fixedTarget) throw fieldError('fixedTarget', '请填写固定 TCP 目标。');
+    args.push('--target', fixedTarget);
+  }
   try {
     checkCA(loadConfig(args).ca);
   } catch (error) {

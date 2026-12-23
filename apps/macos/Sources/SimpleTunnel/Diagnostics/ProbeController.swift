@@ -69,7 +69,7 @@ final class ProbeController {
         switch state {
         case .idle: "未检查"
         case .checking: isRetrying ? "正在自动复检" : "正在检查链路"
-        case .passed: "最近检查通过"
+        case .passed: request?.mode == .fixed ? "TCP 建链成功" : "最近检查通过"
         case .failed: "线路检查失败"
         case .cancelled: "已取消检查"
         case .stale: "需重新检查"
@@ -87,7 +87,7 @@ final class ProbeController {
         case .failed:
             return failure?.finding?.title
         case .unavailable:
-            return "无法确认完整结果，请刷新代理状态。"
+            return "无法确认完整结果，请刷新本地状态。"
         default:
             return nil
         }
@@ -123,7 +123,8 @@ final class ProbeController {
     var passedCount: Int { ordered.filter { $0.outcome == .succeeded }.count }
 
     var report: String {
-        let rows = request?.cases.map { results[$0.caseID]?.reportLine ?? "\($0.protocol.title) · 未执行" } ?? []
+        let missing = state == .unavailable ? "状态未知" : "未执行"
+        let rows = request?.cases.map { results[$0.caseID]?.reportLine ?? "\($0.protocol.title) · \(missing)" } ?? []
         return ([summary] + rows).joined(separator: "\n")
     }
 
@@ -131,6 +132,12 @@ final class ProbeController {
         guard !isRunning, let request = ProbeRequest(options) else { return }
         usedOptions = options
         begin(request, retry: nil, run: run)
+    }
+
+    func startFixed(run: @escaping ProbeRunner) {
+        guard !isRunning else { return }
+        usedOptions = nil
+        begin(.fixed, retry: nil, run: run)
     }
 
     func startAutomaticReview(run: @escaping ProbeRunner) {
@@ -193,7 +200,7 @@ final class ProbeController {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                state = error is CancellationError ? .cancelled : .unavailable
+                if error is CancellationError { state = .cancelled } else { unavailable() }
             }
             task = nil
         }
@@ -206,18 +213,25 @@ final class ProbeController {
         results[update.caseID] = update
     }
 
+    private func unavailable() {
+        // 只有完整检查中已结束的独立分项仍有参考价值。不能靠遗留进度推断出口 TLS 已通过。
+        results = request?.mode == .full ? results.filter { $0.value.outcome != nil } : [:]
+        state = .unavailable
+    }
+
     private func finish(_ response: ProbeResponse, for request: ProbeRequest) {
         // 分项进度不是最终结果。完整检查缺项或串单时不能以唯一通过的末项代替全量成功。
-        guard response.probeID == request.probeID else { state = .unavailable; return }
+        guard response.probeID == request.probeID else { unavailable(); return }
         for item in response.results { receive(item) }
         if response.results.contains(where: { $0.outcome == .cancelled }) {
             state = .cancelled
         } else if response.results.count != request.cases.count ||
             !zip(response.results, request.cases).allSatisfy({ result, item in
                 result.probeID == request.probeID && result.caseID == item.caseID &&
-                result.protocol == item.protocol && result.outcome != nil
+                result.protocol == item.protocol && result.outcome != nil &&
+                (request.mode != .fixed || result.outcome != .succeeded || result.stage == .target)
             }) {
-            state = .unavailable
+            unavailable()
         } else {
             results = Dictionary(uniqueKeysWithValues: response.results.map { ($0.caseID, $0) })
             state = passedCount == request.cases.count ? .passed : .failed

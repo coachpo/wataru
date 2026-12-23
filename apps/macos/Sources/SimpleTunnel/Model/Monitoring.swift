@@ -90,7 +90,7 @@ extension AppModel {
             if !initialRefresh && old.state == .listening &&
                 (value.state == .backoff || value.state == .absent ||
                  (old.supervisorID == value.supervisorID && old.runID != value.runID)) {
-                if value.state == .absent { issue = "后台代理已退出，请检查最近事件。" }
+                if value.state == .absent { issue = "后台\(config.proxy.entryName)已退出，请检查最近事件。" }
                 if config.preferences.notifyOnUnexpectedExit && notifiedSupervisor != old.supervisorID {
                     notifiedSupervisor = old.supervisorID
                     unexpectedExit()
@@ -161,7 +161,7 @@ extension AppModel {
         dirty = false
         formResetID += 1
         editor = nil
-        if formErrors["listenPort"] != nil || formErrors["listenHost"] != nil { repairProxy() }
+        if formErrors["listenPort"] != nil || formErrors["listenHost"] != nil || formErrors["fixedTarget"] != nil { repairProxy() }
         else if formErrors["caFile"] != nil || formErrors["tokenFile"] != nil { repairIdentity() }
         else { repairRoute() }
     }

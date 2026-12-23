@@ -25,7 +25,7 @@ private struct ProbeEditor: View {
         // 切回快速模式不能把未通过校验的完整检查字段写入配置。
         var options = original
         options.mode = draft.mode
-        for method in draft.methods { options[method] = draft[method] }
+        for method in draft.methods { options[keyPath: method.target] = draft[keyPath: method.target] }
         return options
     }
 
@@ -50,8 +50,8 @@ private struct ProbeEditor: View {
                       : "按顺序分别发送一次 GET，每项限时 75 秒。HTTP 正文不会加密。")
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    ForEach(draft.methods, id: \.self) { method in
-                        ProbeTargetFields(method: method, target: $draft[method])
+                    ForEach(draft.methods) { method in
+                        ProbeTargetFields(method: method.id, target: $draft[dynamicMember: method.target])
                     }
                     if model.probe.canReview && !changed {
                         Divider()

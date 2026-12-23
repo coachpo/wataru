@@ -73,11 +73,14 @@ extension View {
 }
 
 extension WizardDraft {
-    /// 检查目标留空表示只保存配置。填写后必须通过单项 HTTPS 检查的完整参数校验。
+    var hasCheckTarget: Bool { proxy.isFixed || !probes.connect.url.isEmpty }
+
+    /// 固定模式不使用代理检查选项。代理模式检查目标留空表示只保存配置。
     var routeErrors: [String: String] {
         let candidate = Configuration(proxy: proxy, endpoints: [endpoint])
         var result = candidate.errors(for: route)
         result.merge(proxy.errors, uniquingKeysWith: { first, _ in first })
+        if proxy.isFixed { return result }
         let target = probes.connect
         if !target.url.isEmpty { result["url"] = target.urlError(for: .connect) }
         result["expectedStatus"] = target.statusError

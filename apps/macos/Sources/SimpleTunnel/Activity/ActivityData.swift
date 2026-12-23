@@ -85,7 +85,7 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
         }
         if ["INFO", "WARN", "ERROR"].contains(level) { items.append(level) }
         if Self.exportableKinds.contains(kind) { items.append(kind) }
-        if let name = self.protocol, ["HTTP", "CONNECT", "SOCKS5"].contains(name) { items.append(name) }
+        if let name = self.protocol, ProbeProtocol(rawValue: name) != nil { items.append(name) }
         if let stage, ["LOCAL", "TCP/TLS", "AUTH", "OPEN/RESULT", "RESPONSE"].contains(stage) {
             items.append(stage)
         }
@@ -111,7 +111,7 @@ enum ActivityFormat {
         "ECONNREFUSED", "ETIMEDOUT", "ECONNRESET", "ENETUNREACH", "EHOSTUNREACH", "EADDRINUSE",
         "ENOTFOUND", "EAI_AGAIN", "EPIPE", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED",
         "ERR_TUNNEL_CERTIFICATE", "ERR_TUNNEL_ALPN", "ERR_TUNNEL_TLS_VERSION", "ERR_TUNNEL_AUTH",
-        "ERR_TARGET", "ERR_HTTP_STATUS", "ERR_BODY_MISMATCH", "ERR_INCOMPLETE_RESPONSE", "ABORT_ERR",
+        "ERR_SELF", "ERR_TARGET", "ERR_HTTP_STATUS", "ERR_BODY_MISMATCH", "ERR_INCOMPLETE_RESPONSE", "ABORT_ERR",
         "ERR_PROBE_CONFIG", "ERR_PROXY_RESPONSE", "ERR_PROBE", "ERR_PROXY_CONNECT",
         "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "CERT_NOT_YET_VALID", "SELF_SIGNED_CERT_IN_CHAIN",
         "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",

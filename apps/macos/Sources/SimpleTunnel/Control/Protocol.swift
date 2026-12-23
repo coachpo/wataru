@@ -62,8 +62,8 @@ struct DesktopError: LocalizedError, Decodable, Equatable, Sendable {
     var field: String?
     var errorDescription: String? { message }
 
-    static let offline = DesktopError(code: "ERR_OFFLINE", message: "无法确认代理状态，请检查运行环境并刷新。")
-    static let conflict = DesktopError(code: "ERR_CONFLICT", message: "代理状态已变化，请刷新后再试。")
+    static let offline = DesktopError(code: "ERR_OFFLINE", message: "无法确认本地服务状态，请检查运行环境并刷新。")
+    static let conflict = DesktopError(code: "ERR_CONFLICT", message: "本地服务状态已变化，请刷新后再试。")
 }
 
 struct ControlRequest: Encodable, Sendable {
@@ -81,7 +81,9 @@ struct ControlRequest: Encodable, Sendable {
 }
 
 struct RuntimeInfo: Decodable, Sendable { let version: String }
-struct Validated: Decodable, Sendable {}
+struct Validated: Decodable, Sendable {
+    var fixedTarget: String?
+}
 
 typealias ProgressHandler = @MainActor @Sendable (ProbeProgress) -> Void
 

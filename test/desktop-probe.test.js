@@ -7,6 +7,7 @@ const http = require('node:http');
 const https = require('node:https');
 const tls = require('node:tls');
 const { runProbe } = require('../src/control/probe.js');
+const { createProbeRegistry } = require('../src/control/client-probes.js');
 const { HOST, EXIT_NAME, createPath, listen } = require('./fixtures/path.js');
 const { CERT, KEY, CA, CA_FILE } = require('./fixtures/tls.js');
 const { startDesktopClient } = require('./fixtures/desktop-client.js');
@@ -157,6 +158,10 @@ test('桌面检查：单项期限覆盖本地协商，错误目标在拨号前�
     await assert.rejects(runProbe(options(proxy.port, url)), { code: 'ERR_PROBE_CONFIG' });
   }
   const invalid = options(proxy.port, 'https://example.test/');
+  const tcp = { mode: 'fixed', probeID: 'check', cases: [{ caseID: 'fixed', protocol: 'TCP' }] };
+  await assert.rejects(runProbe({ ...invalid, probe: tcp }), { code: 'ERR_PROBE_CONFIG' });
+  tcp.cases[0].url = 'https://example.test/';
+  await assert.rejects(runProbe({ ...invalid, fixed: true, probe: tcp }), { code: 'ERR_PROBE_CONFIG' });
   invalid.probe.mode = 'full';
   invalid.probe.cases.push(
     { caseID: 'socks', protocol: 'SOCKS5', url: 'https://example.test/' },
@@ -170,6 +175,56 @@ test('桌面检查：单项期限覆盖本地协商，错误目标在拨号前�
   assert.equal(result.outcome, 'failed');
   assert.equal(result.code, 'ETIMEDOUT');
   assert.equal(accepts, 1);
+});
+
+test('固定检查在 accept 登记前取消：迟到的连接不可交给业务', { timeout: 5000 }, async (t) => {
+  const registry = createProbeRegistry();
+  const controller = new AbortController();
+  const arrived = Promise.withResolvers();
+  const proxy = await listen((socket) => arrived.resolve(socket));
+  t.after(() => proxy.close());
+  const checking = runProbe({
+    host: HOST, port: proxy.port, fixed: true, signal: controller.signal,
+    probe: { mode: 'fixed', probeID: 'early', cases: [{ caseID: 'fixed', protocol: 'TCP' }] },
+    register: registry.register, onProgress() {},
+  });
+  // 先让 TCP 建连，但把入口接管推迟到撤销已送达且检查调用返回之后。
+  const pending = await arrived.promise;
+  const ended = once(pending, 'end');
+  pending.resume();
+  controller.abort();
+  assert.equal((await checking).results[0].outcome, 'cancelled');
+  await ended;
+  assert.equal(pending.bytesRead, 0);
+  registry.accept(pending);
+  assert.equal(pending.destroyed, true);
+});
+
+test('固定检查：真实出口只建立一次 TCP，目标读到无正文的正常 EOF 而非 RST', { timeout: 10000 }, async (t) => {
+  const closed = Promise.withResolvers();
+  let count = 0;
+  const target = await listen((socket) => {
+    count++;
+    socket.write('welcome');
+    socket.resume();
+    socket.once('end', () => socket.end());
+    socket.once('close', (hadError) => {
+      closed.resolve({ hadError, bytes: socket.bytesRead, ended: socket.readableEnded });
+    });
+  });
+  t.after(() => target.close());
+  const fixedTarget = `${HOST}:${target.port}`;
+  const route = await createPath('B', { allowTarget: fixedTarget });
+  t.after(() => route.close());
+  const { client, receive, sample } = await startDesktopClient(t, route.entry.port, {}, ['--target', fixedTarget]);
+  const probe = { mode: 'fixed', probeID: 'check', cases: [{ caseID: 'fixed', protocol: 'TCP' }] };
+  client.send({ type: 'probe', id: probe.probeID, probe });
+  const { data } = await receive('probeResult');
+  assert.equal(data.results[0].outcome, 'succeeded');
+  assert.deepEqual(await closed.promise, { hadError: false, bytes: 0, ended: true });
+  await route.drained();
+  assert.equal(count, 1);
+  assert.equal((await sample()).downBytes, 0);
 });
 
 test('桌面入口：分项关联 IPC 进度与事件，区分目标响应和入口生成的 502', { timeout: 15000 }, async (t) => {

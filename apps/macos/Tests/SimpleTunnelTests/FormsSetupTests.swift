@@ -52,6 +52,26 @@ struct FormsSetupTests {
         #expect(!draft.matchesCheck(request, snapshot: snapshot))
     }
 
+    @Test func fixedEntryDisregardsHTTPFieldsAndNeverPersistsMistypedCredentials() throws {
+        var draft = configuredDraft()
+        draft.probes.connect.url = "https://alice:example@test/"
+        draft.probes.connect.expectedStatus = "x"
+        draft.proxy.fixedTarget = "user:example@test:443"
+        #expect(draft.routeErrors["fixedTarget"] != nil)
+        #expect(draft.persistable.proxy.fixedTarget == "")
+        #expect(draft.persistable.probes.connect.url.isEmpty)
+        draft.proxy.fixedTarget = "127.0.0.1:8080"
+        #expect(draft.routeErrors.isEmpty)
+        #expect(draft.hasCheckTarget)
+        let snapshot = ServiceSnapshot(state: .listening, routeID: draft.route.id)
+        #expect(draft.matchesCheck(.fixed, snapshot: snapshot))
+        let quick = try #require(ProbeRequest(ProbeOptions(connect: .init(url: "https://test/"))))
+        #expect(!draft.matchesCheck(quick, snapshot: snapshot))
+        draft.proxy.fixedTarget = nil
+        #expect(!draft.matchesCheck(.fixed, snapshot: snapshot))
+        #expect(Set(draft.routeErrors.keys) == ["url", "expectedStatus"])
+    }
+
     @MainActor
     @Test func saveWithoutTargetDoesNotStartOrProbe() throws {
         let draft = configuredDraft()

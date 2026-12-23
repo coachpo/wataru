@@ -90,6 +90,53 @@ struct ProbeTests {
         #expect(probe.passed == false)
     }
 
+    @Test func fixedCheckSendsNoProxyOrHTTPOptionsAndStopsAtOpenResult() async throws {
+        let probe = ProbeController()
+        probe.startFixed { request, _ in
+            let data = try JSONEncoder().encode(request)
+            let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(json["mode"] as? String == "fixed")
+            let cases = try #require(json["cases"] as? [[String: String]])
+            #expect(cases == [["caseID": "fixed", "protocol": "TCP"]])
+            let result = ProbeProgress(probeID: request.probeID, caseID: "fixed", protocol: .tcp,
+                                       stage: .target, outcome: .succeeded)
+            return ProbeResponse(probeID: request.probeID, results: [result])
+        }
+        await waitForResult(probe)
+        #expect(probe.passed == true)
+        #expect(ProbeStage.steps(fixed: true) == [.local, .transport, .authentication, .target])
+        #expect(probe.status(at: .target) == .passed)
+        #expect(probe.status(at: .response) == .pending)
+        #expect(!probe.report.contains("HTTP"))
+        probe.startFixed { request, _ in
+            let wrong = ProbeProgress(probeID: request.probeID, caseID: "fixed", protocol: .tcp,
+                                       stage: .transport, outcome: .succeeded)
+            return ProbeResponse(probeID: request.probeID, results: [wrong])
+        }
+        await waitForResult(probe)
+        #expect(probe.passed == false)
+        #expect(probe.status(at: .transport) == .unknown)
+        #expect(!probe.report.contains("succeeded"))
+        probe.startFixed { request, update in
+            update(ProbeProgress(probeID: request.probeID, caseID: "fixed", protocol: .tcp, stage: .target))
+            throw DesktopError.offline
+        }
+        await waitForResult(probe)
+        #expect(probe.status(at: .transport) == .unknown)
+        #expect(probe.status(at: .target) == .unknown)
+    }
+
+    @Test func fixedFailureRepairsRouteOrEntryRatherThanProbeURL() {
+        let denied = ProbeProgress(probeID: "p", caseID: "fixed", protocol: .tcp,
+                                   stage: .target, outcome: .failed, resultByte: 2)
+        #expect(denied.finding?.repair == .proxy)
+        #expect(denied.reportLine.contains("RESULT 0x02"))
+        let loop = ProbeProgress(probeID: "p", caseID: "fixed", protocol: .tcp,
+                                 stage: .transport, outcome: .failed, code: "ERR_SELF")
+        #expect(loop.finding?.repair == .route)
+        #expect(loop.reportLine.contains("ERR_SELF"))
+    }
+
     @Test func certificateAttributionAndRedaction() throws {
         let request = try #require(ProbeRequest(quick))
         var failure = result(request, request.cases[0], error: .transport, code: "ERR_TLS_CERT_ALTNAME_INVALID")

@@ -66,9 +66,13 @@ extension AppModel {
         return authority(local, port)
     }
 
+    func copyValue(_ kind: CopyKind) -> String? {
+        guard let address, !config.proxy.isFixed || kind == .address else { return nil }
+        return kind.text(address: address, target: config.probes.connect)
+    }
+
     func copyProxy(_ kind: CopyKind) {
-        guard let address, let value = kind.text(address: address, target: config.probes.connect) else { return }
-        copy(value)
+        if let value = copyValue(kind) { copy(value) }
     }
 
     func copy(_ text: String) {

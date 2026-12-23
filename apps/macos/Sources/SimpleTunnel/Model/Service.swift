@@ -42,9 +42,10 @@ extension AppModel {
             stop()
         } else if owner.state == .listening {
             let count = snapshot.metrics.map { "当前有 \($0.activeCount) 条活跃隧道。\n" } ?? ""
-            confirm(Confirmation(symbol: "stop.fill", title: "停止本地代理？",
-                                 detail: count + "停止代理会关闭监听并中断当前连接。",
-                                 action: "停止代理", perform: stop))
+            let name = config.proxy.entryName
+            confirm(Confirmation(symbol: "stop.fill", title: "停止本地\(name)？",
+                                 detail: count + "停止\(name)会关闭监听并中断当前连接。",
+                                 action: "停止\(name)", perform: stop))
         }
     }
 
@@ -148,12 +149,13 @@ extension AppModel {
         let owner = snapshot.instance
         let unknown = owner == nil
         let retry = snapshot.restarting
+        let name = config.proxy.entryName
         confirm(Confirmation(
             symbol: "rectangle.portrait.and.arrow.right", title: "退出控制台？",
-            detail: unknown ? "无法确认本地代理状态。仅退出不会发送停止命令。" :
-                (retry ? "是否保留后台监管？" : "是否让本地代理继续在后台运行？"),
-            action: unknown ? "仅退出控制台" : (retry ? "仅退出控制台，保留后台监管" : "仅退出控制台，保持代理运行"),
-            alternative: unknown ? "重试" : "停止代理并退出",
+            detail: unknown ? "无法确认本地服务状态。仅退出不会发送停止命令。" :
+                (retry ? "是否保留后台监管？" : "是否让本地\(name)继续在后台运行？"),
+            action: unknown ? "仅退出控制台" : (retry ? "仅退出控制台，保留后台监管" : "仅退出控制台，保持\(name)运行"),
+            alternative: unknown ? "重试" : "停止\(name)并退出",
             alternativeAction: {
                 if unknown { self.refresh(); return }
                 guard owner == self.snapshot.instance else { self.issue = DesktopError.conflict.message; return }

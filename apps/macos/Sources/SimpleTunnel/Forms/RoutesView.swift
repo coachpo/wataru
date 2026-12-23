@@ -155,7 +155,7 @@ private struct RouteList: View {
                 if model.snapshot.state == .listening {
                     FieldNote("切换线路会中断当前连接。")
                 } else if model.snapshot.state == .absent {
-                    FieldNote("选定线路后，启动代理即可使用。")
+                    FieldNote("选定线路后，启动本地服务即可使用。")
                 }
             }
         }
@@ -219,7 +219,7 @@ private struct RouteList: View {
 
     private var proxyAddress: some View {
         VStack(alignment: .leading, spacing: 8) {
-            FormCaption("应用代理")
+            FormCaption(model.config.proxy.isFixed ? "TCP 映射" : "应用代理")
             GroupCard {
                 SettingRow(title: model.snapshot.state == .absent ? "配置地址，未监听" : "本地地址") {
                     HStack(spacing: 10) {
@@ -235,8 +235,8 @@ private struct RouteList: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(Palette.accent)
                         .disabled(model.address == nil)
-                        .help("复制应用代理地址")
-                        .accessibilityLabel("复制应用代理地址")
+                        .help("复制\(model.config.proxy.addressLabel)")
+                        .accessibilityLabel("复制\(model.config.proxy.addressLabel)")
                     }
                 }
             }

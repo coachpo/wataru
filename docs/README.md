@@ -7,6 +7,7 @@
 | 准备文件，确定证书身份并分发凭据 | [身份与凭据](identity.md) |
 | 配置 TCP 类型的 Cloudflare Tunnel | [Cloudflare Tunnel 部署](cloudflare.md) |
 | 通过 UU 远程或其他 TCP 映射接入 | [TCP 端口映射部署](port-mapping.md) |
+| 不配置应用代理，把本地 18080 固定转发到出口 8080 | [固定 TCP 映射](port-mapping.md#固定-tcp-映射) |
 | 在 Mac 上配置入口、操作菜单栏、诊断和恢复 | [macOS 控制台](macos.md) |
 | 核对原生界面与后台的接口、测试及验收 | [本地控制接口](desktop-control.md) · [验收记录](macos-acceptance.md) |
 | 查参数和默认值，管理进程、日志和故障，切换转发方式 | [运行手册](operations.md) |

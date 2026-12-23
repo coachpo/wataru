@@ -30,8 +30,7 @@ struct NativeIntegrationTests {
     }
 
     // 正常的 Swift 单测不启动本机服务；显式提供隔离源码副本及 Node 时才进行回环联调。
-    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
-    func wizardProbesBusinessSwitchAndReopen() async throws {
+    private func withFixture(_ check: (ConfigStore, RuntimeConfig, Endpoint, Ports, Pipe) async throws -> Void) async throws {
         let root = try #require(environment["SIMPLE_TUNNEL_FIXTURE_ROOT"])
         let node = try #require(environment["SIMPLE_TUNNEL_TEST_NODE"])
         let fs = FileManager.default
@@ -66,12 +65,71 @@ struct NativeIntegrationTests {
         try #require(fs.createFile(atPath: path("node"), contents: Data(wrapper.utf8), attributes: [.posixPermissions: 0o700]))
         let runtime = RuntimeConfig(nodePath: path("node"), projectPath: root)
         let fixtureID = Endpoint(name: "测试出口", serverName: "localhost", caFile: ca, tokenFile: path("client.token"))
+        try await check(ConfigStore(directory: directory), runtime, fixtureID, ports, input)
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func fixedWizardProbesOnlyTheConfiguredTargetAndCountsBusiness() async throws {
+        try await withFixture { store, runtime, endpoint, ports, input in
+            let target = "127.0.0.1:\(ports.plain)"
+            let proxy = ProxyConfig(listenPort: "0", fixedTarget: target)
+            let route = Route(name: "本地测试映射", endpointID: endpoint.id, transport: .uu, dialPort: String(ports.exit))
+            let draft = WizardDraft(step: 3, runtime: runtime, endpoint: endpoint, route: route, proxy: proxy)
+            _ = try store.save(ConfigRecord(current: Configuration(runtime: runtime), wizard: draft))
+            let model = AppModel(store: store)
+            await model.bootstrap()
+            model.launchWizard(check: true)
+            await model.operation?.value
+            try #require(model.issue == nil)
+            let port = try #require(model.snapshot.boundPort)
+            try await wait(for: "固定 TCP 建链") { !model.probe.isRunning && !model.isRefreshing }
+            try #require(model.wizardCheckIsCurrent && model.probe.passed == true)
+            #expect(model.probe.selectedResult?.protocol == .tcp)
+            #expect(model.probe.selectedResult?.stage == .target)
+            #expect(model.probe.selectedResult?.httpStatus == nil)
+            #expect(model.uuForwardSummary?.contains("出口 TLS 检查通过") == true)
+            #expect(model.copyValue(.address) == "127.0.0.1:\(port)")
+            #expect(model.copyValue(.http) == nil)
+            model.finishWizard()
+            await model.syncStatus()
+            #expect(model.snapshot.metrics?.activeCount == 0)
+            #expect(model.snapshot.metrics?.upBytes == 0)
+            #expect(model.snapshot.metrics?.downBytes == 0)
+
+            try input.fileHandleForWriting.write(contentsOf: Data("fixed \(port)\n".utf8))
+            try await wait(for: "固定目标响应") {
+                FileManager.default.fileExists(atPath: store.directory.appendingPathComponent("business").path)
+            }
+            let reopened = AppModel(store: store)
+            await reopened.bootstrap()
+            #expect(reopened.config.proxy.fixedTarget == target)
+            #expect(reopened.uuForwardSummary?.contains("出口 TLS 未检查") == true)
+            let active = try #require(reopened.snapshot.metrics)
+            #expect(active.activeCount == 1)
+            #expect(active.tunnels.first?.protocol == "TCP")
+            #expect(active.tunnels.first?.target == target)
+            #expect(active.upBytes > 0 && active.downBytes > 0)
+            reopened.requestStop()
+            try await confirm(reopened)
+            #expect(reopened.snapshot.state == .absent)
+        }
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func wizardProbesBusinessSwitchAndReopen() async throws {
+        try await withFixture(checkProxy)
+    }
+
+    private func checkProxy(store: ConfigStore, runtime: RuntimeConfig, fixtureID: Endpoint,
+                            ports: Ports, input: Pipe) async throws {
+        let fs = FileManager.default
+        let ca = fixtureID.caFile
+        func path(_ name: String) -> String { store.directory.appendingPathComponent(name).path }
         let proxy = ProxyConfig(listenPort: "0")
         let route = Route(name: "测试线路", endpointID: fixtureID.id, transport: .tcp, dialPort: String(ports.exit))
         let site = "https://127.0.0.1:\(ports.secure)"
         let quick = ProbeOptions(connect: ProbeTarget(url: site + "/ok", expectedText: "local-fixture"))
         let draft = WizardDraft(step: 3, runtime: runtime, endpoint: fixtureID, route: route, proxy: proxy, probes: quick)
-        let store = ConfigStore(directory: directory)
         _ = try store.save(ConfigRecord(current: Configuration(runtime: runtime), wizard: draft))
         let model = AppModel(store: store)
         await model.bootstrap()

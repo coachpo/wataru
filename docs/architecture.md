@@ -6,19 +6,19 @@
 
 ```text
 入口应用
-  │ SOCKS5、HTTP 或 CONNECT
+  │ 原始 TCP，或 SOCKS5、HTTP、CONNECT
   ▼
-client/main.js ── 按首字节交给 socks5.js 或 http-proxy.js
+client/main.js ── 固定入口交给 fixed-forward.js；代理按首字节分流
   │ client/open-tunnel.js 为一个目标建立隧道
   ▼
 tls-transport.js → handshake.js → framed-socket.js
   ║ TLS 1.3 内的 AUTH、地址、结果、数据、方向结束和心跳
   ║ 中间可以经过本地 TCP 转发器或端口映射
   ▼
-server/main.js ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
+server/main.js ── 目标检查 ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
 ```
 
-两种部署只改变两端之间的 TCP 通路。客户端在入口本机终止隧道 TLS，向应用交付解密后的目标字节。服务端在出口终止另一端 TLS，对应用提交的域名进行解析。每条隧道只承载一个目标。没有传输池、会话恢复或请求重放。
+两种部署只改变两端之间的 TCP 通路。客户端在入口本机终止隧道 TLS，向应用交付解密后的目标字节。服务端在出口终止另一端 TLS，解析目标域名。每条隧道只承载一个目标。外层映射即使共用设备会话，也要为每条隧道提供独立、有序、双向的字节流，保留背压、方向结束、尾部排空和错误传播。simple-tunnel 不池化隧道、不恢复旧流、不重放请求。
 
 ## 模块职责
 
@@ -30,11 +30,12 @@ server/main.js ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
 
 | 模块（相对 `src/`） | 行为边界 |
 | --- | --- |
-| [client/main.js](../src/client/main.js) | 本地监听、首字节分流 |
+| [client/main.js](../src/client/main.js) | 本地监听、入口模式选择、代理首字节分流 |
+| [client/fixed-forward.js](../src/client/fixed-forward.js) | 固定目标 TCP 建链和原始字节交接 |
 | [client/socks5.js](../src/client/socks5.js) | SOCKS5 协商、请求解析和连接接管 |
 | [client/http-proxy.js](../src/client/http-proxy.js) | 普通 HTTP 逐请求路由、调度、报文转发和 CONNECT 切换 |
 | [client/open-tunnel.js](../src/client/open-tunnel.js) | 客户端建链总期限、关闭取消和交接校验 |
-| [server/main.js](../src/server/main.js) | 出口接入、认证后读取目标、取消拨号、结果交付和转发 |
+| [server/main.js](../src/server/main.js) | 出口接入、认证后读取及限制目标、取消拨号、结果交付和转发 |
 | [server/dial.js](../src/server/dial.js) | 目标 TCP 拨号、超时与取消 |
 | [server/dns.js](../src/server/dns.js) | 系统解析调度、在途查询共享与缓存 |
 | [tunnel/tls-transport.js](../src/tunnel/tls-transport.js) | TLS 拨号、服务器工厂、证书身份与 ALPN 校验 |
@@ -44,6 +45,7 @@ server/main.js ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
 | [shared/config.js](../src/shared/config.js) | 运行时范围、两端公共配置、凭据编码、服务器证书和客户端信任 |
 | [shared/cli.js](../src/shared/cli.js) | 命令行选项与数值解析 |
 | [shared/address.js](../src/shared/address.js) | 主机与端口解析、地址格式化和回环判断 |
+| [shared/listener.js](../src/shared/listener.js) | 监听地址冲突判断、固定入口同端口拨号时过滤回指地址 |
 | [shared/socket-reader.js](../src/shared/socket-reader.js) | 握手期间按需读取字节，交还未消费数据 |
 | [shared/relay.js](../src/shared/relay.js) | 双向转发、TCP 排空和半关闭 |
 | [shared/service.js](../src/shared/service.js) | 监听、连接上限、就绪通知和进程退出 |
@@ -57,7 +59,7 @@ server/main.js ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
 
 1. 客户端连接配置的 TCP 地址。双方只交接 TLS 1.3、套件 `TLS_CHACHA20_POLY1305_SHA256`、ALPN `simple-tunnel/6` 的连接。TLS 握手完成前收到 FIN，服务端即结束该连接。通过校验后交付的 TLS 通道才允许独立关闭读写方向。
 2. 客户端验证证书链与预期 DNS 或 IP 身份，确认 ALPN 后才发 AUTH。服务器按版本和固定长度凭据进行校验，不使用 mTLS。
-3. 两端在 TLS 内交换下表字节。认证成功后进入帧流，服务器只在完整读到 OPEN 后解析域名和拨号。
+3. 两端在 TLS 内交换下表字节。认证成功后进入帧流，服务器只在完整读到 OPEN 且目标获准后解析域名和拨号。
 
 | 消息 | 字段顺序 |
 | --- | --- |
@@ -91,6 +93,8 @@ OPEN 和 RESULT 分别是两个方向 DATA 流的前缀，允许跨帧。OPEN �
 
 服务器向客户端交付一次单字节 RESULT。成功后剩余 DATA 是应用字节。客户端收到成功码还要确认本地连接和隧道都可交接。已经失败的上游不能报告成功，合法的单向结束仍可读取反向数据。
 
+出口设置 `--allow-target` 时先比较 OPEN 中的主机与端口，不匹配则返回 `0x02`，不提交 DNS 或拨号。匹配时使用出口配置的地址拨号。该限制适用于所有入口模式，无需额外的线上字段。匹配规则见[身份与授权](security.md#身份与授权)。
+
 | 结果 | SOCKS5 REP 对应语义 |
 | --- | --- |
 | `0x00` | 成功 |
@@ -107,6 +111,12 @@ OPEN 和 RESULT 分别是两个方向 DATA 流的前缀，允许跨帧。OPEN �
 - `finished()` 等待 TLS 实际关闭。自动销毁进入关闭等待时，仍须传播 TLS 错误、尾部错误、取消和超时。TLS 先正常关闭时，已接收的应用字节仍要交付。
 - `relay()` 让正常结束的源保留对端的排空机会。最后一块 TCP 数据写完才调用 `end()`，排空期限持续到实际 TCP 端点。失败时对尚可重置的普通 TCP 发送 RST。已请求写侧 shutdown 的 socket 和 TLSWrap 禁用 `resetAndDestroy()`。
 - 已建隧道分别定时发送心跳。发送不依赖另一方向有没有数据，控制写最多一条在途。仅对端送达的 TLS 应用字节刷新接收期限。主动停读时由 TCP 排空或 HTTP 请求期限约束，恢复读取时重新计时。双向 END 后停止心跳，TLS 关闭等待有独立期限。
+
+## 固定 TCP 入口
+
+指定 `--target` 后，监听端口只用于固定目标，每条本地 TCP 连接独立建链。接入时立即暂停本地读取并启动建链，不等首字节，允许目标先发送欢迎消息。交接后按序转发早到数据及 FIN，沿用双向 END 和排空流程。失败时关闭连接，不插入代理响应；即便传输 HTTP，也不会解析请求或切换目标。
+
+本地监听与实际拨号端点 `--server` 不能回指同一入口。固定模式在报告监听就绪前检查已知地址；同端口拨号时按实际 DNS 候选过滤自指地址，保留其余地址顺序，证书身份校验不变。此处比较的是转发器地址，不是出口的业务目标。
 
 ## 代理调度
 

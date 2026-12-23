@@ -21,7 +21,7 @@ function abortReason(signal) {
  * 建立证书链、主机身份与应用协议均验证通过的 TLS 连接。
  * signal 和 timeoutMs 仅约束 TCP / TLS 建连；成功后由调用方接管生命周期。
  */
-function dialTls({ host = 'localhost', port, ca, servername, timeoutMs = 15_000, signal }) {
+function dialTls({ host = 'localhost', port, lookup, ca, servername, timeoutMs = 15_000, signal }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(abortReason(signal));
@@ -77,6 +77,7 @@ function dialTls({ host = 'localhost', port, ca, servername, timeoutMs = 15_000,
       socket = tls.connect({
         host,
         port,
+        lookup,
         ca,
         // SNI 只发送 DNS 名；主机身份始终由标准检查器验证，IP 使用 IP SAN。
         servername: net.isIP(identity) ? undefined : identity,

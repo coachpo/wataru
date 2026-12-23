@@ -65,6 +65,7 @@ async function openTunnel(config, target, peer, tag, client) {
     raw = await dialTls({
       host: config.server.host,
       port: config.server.port,
+      lookup: config.serverLookup,
       ca: config.ca,
       servername: config.servername,
       timeoutMs: config.connectTimeoutMs,

@@ -4,8 +4,9 @@ import SwiftUI
 extension WizardDraft {
     /// 重新进入引导时，其他线路或不同检查预期的通过记录不能用于结束本次配置。
     func matchesCheck(_ request: ProbeRequest?, snapshot: ServiceSnapshot) -> Bool {
-        guard snapshot.state == .listening, snapshot.routeID == route.id, request?.mode == .quick,
-              let item = request?.cases.first else { return false }
+        guard snapshot.state == .listening, snapshot.routeID == route.id, let request else { return false }
+        if proxy.isFixed { return request.mode == .fixed }
+        guard request.mode == .quick, let item = request.cases.first else { return false }
         let target = probes.connect
         return item.url == target.url && item.expectedStatus == Int(target.expectedStatus)
             && (item.expectedText ?? "") == target.expectedText
@@ -24,9 +25,9 @@ struct SetupVerification: View {
 
     private var title: String {
         if model.busy { return "正在应用配置" }
-        if ready { return "代理已就绪" }
+        if ready { return draft.proxy.isFixed ? "TCP 建链成功" : "代理已就绪" }
         if failed { return "验证未通过" }
-        if current && model.probe.isRunning { return "正在验证代理" }
+        if current && model.probe.isRunning { return "正在验证\(draft.proxy.entryName)" }
         if current && model.probe.cancelled { return "验证已取消" }
         return "等待验证"
     }
@@ -65,10 +66,10 @@ struct SetupVerification: View {
             } else {
                 stage(.authentication, title: "出口认证")
             }
-            if current && [.failed, .checking, .cancelled].contains(model.probe.status(at: .target)) {
+            if draft.proxy.isFixed || (current && [.failed, .checking, .cancelled].contains(model.probe.status(at: .target))) {
                 stage(.target, title: "目标连接")
             }
-            stage(.response, title: "HTTPS 请求")
+            if !draft.proxy.isFixed { stage(.response, title: "HTTPS 请求") }
         }
         if ready, let address = model.address {
             proxy(address)
@@ -80,14 +81,15 @@ struct SetupVerification: View {
     }
 
     @ViewBuilder private var listener: some View {
+        let name = "本地\(draft.proxy.entryName)"
         switch model.snapshot.state {
-        case .listening: CheckRow("本地代理", .passed, "已监听")
-        case .starting: CheckRow("本地代理", .checking, "正在启动")
-        case .absent: CheckRow("本地代理", .pending, "未启动")
-        case .stopping: CheckRow("本地代理", .checking, "正在停止")
-        case .backoff: CheckRow("本地代理", .checking, "等待自动重启")
-        case .loading: CheckRow("本地代理", .checking, "正在读取状态")
-        case .unknown: CheckRow("本地代理", .unknown, "状态未知")
+        case .listening: CheckRow(name, .passed, "已监听")
+        case .starting: CheckRow(name, .checking, "正在启动")
+        case .absent: CheckRow(name, .pending, "未启动")
+        case .stopping: CheckRow(name, .checking, "正在停止")
+        case .backoff: CheckRow(name, .checking, "等待自动重启")
+        case .loading: CheckRow(name, .checking, "正在读取状态")
+        case .unknown: CheckRow(name, .unknown, "状态未知")
         }
     }
 
@@ -100,6 +102,7 @@ struct SetupVerification: View {
     private func value(_ status: ProbeStepStatus, stage: ProbeStage) -> String {
         switch status {
         case .passed:
+            if stage == .target, let target = draft.proxy.fixedTarget { return "\(target) · 已连接" }
             if stage == .response, let duration = model.probe.durationText,
                let host = URLComponents(string: draft.probes.connect.url)?.host {
                 return "\(host) · \(duration)"
@@ -116,7 +119,7 @@ struct SetupVerification: View {
     @ViewBuilder private func proxy(_ address: String) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text("应用代理地址").foregroundStyle(Palette.secondary)
+                Text(draft.proxy.addressLabel).foregroundStyle(Palette.secondary)
                 Text(address)
                     .font(.system(.title2, design: .monospaced, weight: .semibold))
                     .textSelection(.enabled)
@@ -128,7 +131,8 @@ struct SetupVerification: View {
         }
         .padding(16)
         .background(Palette.hint, in: .rect(cornerRadius: 12))
-        Text("在应用中选择 SOCKS5 或 HTTP，填入上方地址。")
+        Text(draft.proxy.isFixed ? "直接连接上方地址，无需设置代理。本次检查不验证应用响应。"
+                                 : "在应用中选择 SOCKS5 或 HTTP，填入上方地址。")
             .foregroundStyle(Palette.secondary)
     }
 

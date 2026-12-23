@@ -52,7 +52,7 @@ class DesktopSession {
       if (message.type === 'event') this.record(message.event);
       else if (message.type === 'startupError') {
         this.startupError = message.code;
-        this.record({ kind: 'service.failed', level: 'ERROR', code: message.code, message: '本地代理启动失败' });
+        this.record({ kind: 'service.failed', level: 'ERROR', code: message.code, message: '本地监听启动失败' });
       } else {
         this.pending.get(message.id)?.(message);
       }
@@ -82,14 +82,14 @@ class DesktopSession {
   listening({ boundAddress, boundFamily, port }) {
     this.state = 'listening';
     this.bound = { boundAddress, boundFamily, boundPort: port, listeningSince: new Date().toISOString() };
-    this.record({ kind: 'service.listening', message: '本地代理已启动' });
+    this.record({ kind: 'service.listening', message: '本地监听已启动' });
   }
 
   stopping() {
     this.state = 'stopping';
     this.bound = undefined;
     this.retryAt = undefined;
-    this.record({ kind: 'service.stopping', message: '正在停止本地代理' });
+    this.record({ kind: 'service.stopping', message: '正在停止本地监听' });
   }
 
   exited(code, signal) {
@@ -118,7 +118,7 @@ class DesktopSession {
 
   stopped() {
     this.state = 'absent';
-    this.record({ kind: 'service.stopped', message: '本地代理已停止' });
+    this.record({ kind: 'service.stopped', message: '本地监听已停止' });
     this.journal.flush();
     this.finishRequests();
   }
@@ -145,7 +145,7 @@ class DesktopSession {
         expected.routeID !== this.owner.routeID || expected.configRevision !== this.owner.configRevision ||
         (expected.runID ?? undefined) !== this.runID || expected.state !== this.state ||
         (this.state !== 'listening' && !(action === 'stop' && retrying))) {
-      return reply(socket, { error: { code: 'ERR_CONFLICT', message: '代理状态已变化，请刷新后再试' } });
+      return reply(socket, { error: { code: 'ERR_CONFLICT', message: '监听状态已变化，请刷新后再试' } });
     }
     if (action === 'stop') return stop(() => reply(socket, { data: absent(this.journal, cursor) }));
     if (action === 'probe') return this.forward(socket, { type: 'probe', probe });

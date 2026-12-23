@@ -151,6 +151,7 @@ async function forwarder(target, port) {
 /** 两种独立拓扑。A 有可单独中断的入口和出口转发器，B 只有独立映射端口。 */
 async function createPath(model, {
   heartbeat = 1200, clientHeartbeat = heartbeat, connect = 3000, max = 64, idle = 3000, cork,
+  target, allowTarget,
 } = {}) {
   assert.ok(MODELS.includes(model));
   const env = {
@@ -161,10 +162,12 @@ async function createPath(model, {
   const route = {
     model, hops: [],
     async startExit() {
-      route.exit = await startRole(serverArgs(route.exit?.port ?? 0), env);
+      route.exit = await startRole(serverArgs(route.exit?.port ?? 0,
+        allowTarget === undefined ? [] : ['--allow-target', allowTarget]), env);
     },
     async startClient(extra = [], overrides = {}) {
-      route.client = await startRole(clientArgs(route.entry.port, route.client?.port ?? 0, extra), {
+      const options = target === undefined ? extra : ['--target', target, ...extra];
+      route.client = await startRole(clientArgs(route.entry.port, route.client?.port ?? 0, options), {
         ...env, TUNNEL_HEARTBEAT_TIMEOUT_MS: String(clientHeartbeat), ...overrides,
       });
     },

@@ -37,6 +37,7 @@ extension Configuration {
         }
         change("监听地址", old.proxy.listenHost, proxy.listenHost)
         change("监听端口", old.proxy.listenPort, proxy.listenPort)
+        change("入口模式与目标", old.proxy.fixedTarget ?? "SOCKS5 / HTTP", proxy.fixedTarget ?? "SOCKS5 / HTTP")
         change("建链超时（秒）", old.limits.connectSeconds, limits.connectSeconds)
         change("心跳超时（秒）", old.limits.heartbeatSeconds, limits.heartbeatSeconds)
         change("无进展超时（秒）", old.limits.stallSeconds, limits.stallSeconds)
@@ -44,7 +45,7 @@ extension Configuration {
         if runtime.nodePath != old.runtime.nodePath { lines.append("更换 Node.js 可执行文件") }
         if runtime.projectPath != old.runtime.projectPath { lines.append("更换项目入口") }
         lines.append("重启会中断当前连接。")
-        if old.proxy != proxy || Int(proxy.listenPort) == 0 { lines.append("请在启动后核对应用代理地址。") }
+        if old.proxy != proxy || Int(proxy.listenPort) == 0 { lines.append("请在启动后核对\(proxy.addressLabel)。") }
         return lines.joined(separator: "\n")
     }
 }
@@ -111,7 +112,7 @@ extension AppModel {
                 if !live { next.configRevision = nil }
                 next.previous = candidate.restoring(next.previous)
                 guard persist(next) else { return }
-                if current.probes != candidate.probes || switching { probe.reset() }
+                if current.probes != candidate.probes || current.proxy != candidate.proxy || switching { probe.reset() }
                 notify("已保存")
             }
             complete()
@@ -127,9 +128,7 @@ extension AppModel {
         let expected = snapshot.instance
         let originalVersion = record.version
         serial(.validating) {
-            let _: Validated = try await self.control.send(
-                ControlRequest(action: .preflight, config: args), using: candidate.runtime
-            )
+            try await self.preflight(args, using: candidate.runtime)
             let proceed = {
                 guard self.canEdit, self.snapshot.instance == expected, self.record.version == originalVersion else {
                     self.issue = DesktopError.conflict.message
@@ -140,13 +139,16 @@ extension AppModel {
             if restart {
                 let target = candidate.selectedRoute.map(candidate.routeSummary) ?? ""
                 let origin = current.selectedRoute.map(current.routeSummary) ?? ""
-                let address = candidate.proxy == current.proxy && args.listenPort != 0
-                    ? "代理地址不变。" : "请核对新的代理地址。"
+                let address = args.listenPort != 0 ? "监听地址不变。" : "请核对新的\(candidate.proxy.addressLabel)。"
+                let fixed = candidate.proxy.fixedTarget.map { "切换后，出口将连接 \($0)。\n" } ?? ""
+                let prefix = switching ? "从：\(origin)\n到：\(target)\n" : ""
+                let change = switching && candidate.proxy == current.proxy
+                    ? "\(fixed)切换会中断现有连接。\(address)"
+                    : candidate.changeSummary(from: current, reload: reloadIdentity)
                 self.confirm(Confirmation(
                     symbol: switching ? "arrow.left.arrow.right" : "arrow.clockwise",
-                    title: switching ? "切换线路？" : "保存并重启代理？",
-                    detail: switching ? "从：\(origin)\n到：\(target)\n切换会中断现有连接。\(address)"
-                        : candidate.changeSummary(from: current, reload: reloadIdentity),
+                    title: switching ? "切换线路？" : "保存并重启\(candidate.proxy.entryName)？",
+                    detail: prefix + change,
                     action: switching ? "切换线路" : "保存并重启", perform: proceed
                 ))
             } else {
@@ -157,13 +159,22 @@ extension AppModel {
         }
     }
 
+    private func preflight(_ args: LaunchConfig, using runtime: RuntimeConfig) async throws {
+        let accepted: Validated = try await control.send(
+            ControlRequest(action: .preflight, config: args), using: runtime
+        )
+        // 旧版 desktop.js 会忽略未知字段并启动代理，固定映射绝不能静默退回代理模式。
+        guard accepted.fixedTarget == args.fixedTarget else {
+            throw DesktopError(code: "ERR_PROJECT", message: "当前项目未确认固定 TCP 目标，请选择支持固定映射的项目。",
+                               field: "projectPath")
+        }
+    }
+
     private func activate(_ candidate: Configuration, args: LaunchConfig, replacing owner: Instance?,
                           onSuccess: @escaping () -> Void) {
         serial(.validating, {
             // 确认弹窗可能停留很久；文件在此期间失效时不能先关掉可用的旧进程。
-            let _: Validated = try await self.control.send(
-                ControlRequest(action: .preflight, config: args), using: candidate.runtime
-            )
+            try await self.preflight(args, using: candidate.runtime)
             try await self.runCandidate(candidate, args: args, replacing: owner)
         }, success: onSuccess)
     }
@@ -174,7 +185,8 @@ extension AppModel {
         var next = record
         let change = PendingChange(supervisorID: owner?.supervisorID,
                                    phase: owner == nil ? .starting : .stopping, config: candidate,
-                                   wizardCheck: retryCheck ?? (showWizard && candidate.probes.connect.error(for: .connect) == nil))
+                                   wizardCheck: retryCheck ?? (showWizard && (candidate.proxy.isFixed ||
+                                       candidate.probes.connect.error(for: .connect) == nil)))
         next.pending = change
         guard persist(next) else { throw ConfigStoreError.write }
         if let owner {
@@ -214,9 +226,7 @@ extension AppModel {
         let perform = {
             guard self.recovery == .candidate, self.record.pending == change else { return }
             self.serial(.validating) {
-                let _: Validated = try await self.control.send(
-                    ControlRequest(action: .preflight, config: args), using: candidate.runtime
-                )
+                try await self.preflight(args, using: candidate.runtime)
                 try await self.runCandidate(candidate, args: args, replacing: nil, retryCheck: verify)
             } success: {
                 self.editor = nil
@@ -227,8 +237,9 @@ extension AppModel {
             }
         }
         if restore {
+            let mode = candidate.proxy.fixedTarget.map { "固定 TCP 目标：\($0)" } ?? "SOCKS5 / HTTP 代理"
             confirm(Confirmation(symbol: "arrow.counterclockwise", title: "恢复上次配置并启动？",
-                                 detail: "恢复最近成功监听的参数和文件引用，不还原外部文件。\n\(candidate.selectedRoute.map(candidate.routeSummary) ?? "")",
+                                 detail: "恢复最近成功监听的参数和文件引用，不还原外部文件。\n\(candidate.selectedRoute.map(candidate.routeSummary) ?? "")\n\(mode)",
                                  action: "恢复并启动", perform: perform))
         } else {
             perform()

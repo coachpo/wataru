@@ -8,6 +8,7 @@ enum ProbeProtocol: String, Codable, Sendable {
     case connect = "CONNECT"
     case socks = "SOCKS5"
     case http = "HTTP"
+    case tcp = "TCP"
 
     var title: String { self == .socks ? "SOCKS5h" : rawValue }
 }
@@ -54,26 +55,19 @@ struct ProbeOptions: Codable, Equatable, Sendable {
     var socks = ProbeTarget()
     var http = ProbeTarget()
 
-    var methods: [ProbeProtocol] { mode == .quick ? [.connect] : [.socks, .http, .connect] }
+    // 仅代理模式有可编辑的 HTTP 检查目标；固定入口只验证建链。
+    struct Method: Identifiable {
+        let id: ProbeProtocol
+        let target: WritableKeyPath<ProbeOptions, ProbeTarget>
+    }
 
-    subscript(method: ProbeProtocol) -> ProbeTarget {
-        get {
-            switch method {
-            case .connect: connect
-            case .socks: socks
-            case .http: http
-            }
-        }
-        set {
-            switch method {
-            case .connect: connect = newValue
-            case .socks: socks = newValue
-            case .http: http = newValue
-            }
-        }
+    var methods: [Method] {
+        let connect = Method(id: .connect, target: \.connect)
+        if mode == .quick { return [connect] }
+        return [Method(id: .socks, target: \.socks), Method(id: .http, target: \.http), connect]
     }
 
     var error: String? {
-        methods.lazy.compactMap { self[$0].error(for: $0) }.first
+        methods.lazy.compactMap { self[keyPath: $0.target].error(for: $0.id) }.first
     }
 }

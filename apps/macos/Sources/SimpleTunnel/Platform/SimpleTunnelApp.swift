@@ -203,7 +203,7 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
     private func postExit() {
         guard !model.notificationsDenied else { return }
         let content = UNMutableNotificationContent()
-        content.title = "本地代理异常退出"
+        content.title = "本地\(model.config.proxy.entryName)异常退出"
         content.body = "打开控制台查看当前状态与最近事件。"
         let request = UNNotificationRequest(identifier: "proxy-exit", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { [weak self] error in

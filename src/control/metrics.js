@@ -41,7 +41,7 @@ function createMetrics(publish, probes) {
       return {
         stage: (stage) => check.onStage({ stage }),
         failed: (stage, code, resultByte) => check.onStage({ stage, code, resultByte }),
-        handoff: () => check.onStage({ stage: 'RESPONSE' }),
+        handoff: () => check.onStage(protocol === 'TCP' ? { stage: 'OPEN/RESULT', connected: true } : { stage: 'RESPONSE' }),
         responseFailed: (code) => check.onStage({ stage: 'RESPONSE', code }),
       };
     }

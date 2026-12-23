@@ -51,7 +51,7 @@ struct RouteEditor: View {
                             TransportPicker(selection: $draft.transport)
                             ForwardFields(route: $draft, errors: errors)
                             if restart {
-                                FieldNote("应用更改将重启本地代理，并中断当前连接。", warning: true)
+                                FieldNote("应用更改将重启本地服务，并中断当前连接。", warning: true)
                             }
                         }
                     }
@@ -151,7 +151,7 @@ struct EndpointEditor: View {
                     model.apply(model.config, reloadIdentity: true) { model.editor = nil }
                 }
                 .disabled(!model.canEdit || draft != original)
-                .help("在原路径更换证书或凭据后，重新读取文件并重启代理")
+                .help("在原路径更换证书或凭据后，重新读取文件并重启本地服务")
             }
         } content: {
             VStack(spacing: 12) {

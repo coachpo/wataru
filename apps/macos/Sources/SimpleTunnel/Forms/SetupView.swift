@@ -9,7 +9,7 @@ enum SetupStep: Int, CaseIterable {
         case .environment: "准备环境"
         case .identity: "配置出口"
         case .route: "添加线路"
-        case .verification: "验证代理"
+        case .verification: "验证入口"
         }
     }
 }
@@ -25,7 +25,7 @@ struct SetupView: View {
 
     private var step: SetupStep { SetupStep(rawValue: model.wizard.step) ?? .environment }
     private var locked: Bool { model.busy || model.probe.isRunning }
-    private var hasTarget: Bool { !model.wizard.probes.connect.url.isEmpty }
+    private var hasTarget: Bool { model.wizard.hasCheckTarget }
     private var verified: Bool {
         model.probe.passed == true && model.wizardCheckIsCurrent
     }
@@ -228,6 +228,10 @@ struct SetupView: View {
             .keyboardShortcut(.defaultAction)
             .disabled(!canContinue)
         case .route:
+            if model.wizard.proxy.isFixed && model.snapshot.state == .absent {
+                Button("仅保存") { model.launchWizard(check: false) }
+                    .disabled(!canContinue)
+            }
             Button(hasTarget ? "启动并检查" : "保存，稍后检查", action: submit)
                 .buttonStyle(.borderedProminent)
                 .disabled(!canContinue)

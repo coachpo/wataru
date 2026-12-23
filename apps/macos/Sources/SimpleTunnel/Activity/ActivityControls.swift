@@ -38,7 +38,7 @@ struct ActivityTools: View {
                     .overlay { Circle().stroke(Palette.field) }
             }
             .buttonStyle(.plain)
-            .help(paused ? "恢复视图更新" : "暂停视图更新，不会停止代理")
+            .help(paused ? "恢复视图更新" : "暂停视图更新，不会停止本地服务")
             .accessibilityLabel(paused ? "恢复视图更新" : "暂停视图更新")
         }
     }

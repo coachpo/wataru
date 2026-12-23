@@ -51,6 +51,43 @@ struct ConfigurationTests {
         #expect(config.launchConfig == nil)
     }
 
+    @Test func fixedEntryLaunchConfigIsIndependentOfTransport() throws {
+        let legacy = Data(#"{"listenHost":"127.0.0.1","listenPort":"18080"}"#.utf8)
+        var config = configured()
+        config.proxy = try JSONDecoder().decode(ProxyConfig.self, from: legacy)
+        let proxy = try #require(config.launchConfig)
+        #expect(proxy.fixedTarget == nil)
+        for transport in Transport.allCases {
+            config.routes[0].transport = transport
+            // 同一个回环地址在出口和入口并不指向同一台机器。
+            config.proxy.fixedTarget = "127.0.0.1:18080"
+            let fixed = try #require(config.launchConfig)
+            #expect(fixed != proxy)
+            #expect(fixed.fixedTarget == "127.0.0.1:18080")
+            #expect(fixed.dialPort == proxy.dialPort)
+            #expect(fixed.serverName == proxy.serverName)
+            #expect(try JSONDecoder().decode(Configuration.self, from: JSONEncoder().encode(config)) == config)
+            config.proxy.fixedTarget = nil
+            #expect(config.launchConfig == proxy)
+        }
+    }
+
+    @Test func fixedTargetsRequireExplicitSupportedAuthority() {
+        var config = configured()
+        let unicodeHost = String(repeating: "端", count: 85)
+        for target in ["127.0.0.1:8080", "db.test:1", "[::1]:65535", "[2001:db8::f]:443", "\(unicodeHost):8080"] {
+            config.proxy.fixedTarget = target
+            #expect(config.launchConfig?.fixedTarget == target)
+        }
+        for target in ["", ":80", "test", "test:0", "test:001234", "test:65536", "test:+1", "test:１２",
+                       "https://head.test:443", "user:p@db:80", "foo:80:90", "a b:80", "a\0b:80", "foo:80/",
+                       "[db]:80", "::1:80", "[::1]", "[fe80::a%lo0]:80", "[::ffff:127.0.0.1]:80", "\(unicodeHost)x:80"] {
+            config.proxy.fixedTarget = target
+            #expect(config.errors["fixedTarget"] != nil, "误接受 \(target)")
+            #expect(config.launchConfig == nil)
+        }
+    }
+
     @Test func endpointSelectionIsNotBasedOnName() throws {
         var config = configured()
         let first = try #require(config.selectedRoute)

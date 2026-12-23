@@ -36,12 +36,13 @@ run_tunnel_check npm test
 | TLS 入口、拨号、证书、ALPN 与授权前副作用 | `node --test test/tls-transport.test.js test/tls-security.test.js` |
 | AUTH、控制帧、截断、背压与双向关闭 | `node --test test/tunnel.test.js` |
 | 建链、取消、目标交接与 DNS | `node --test test/client-tunnel.test.js test/server-cancel.test.js test/dns.test.js` |
+| 固定 TCP 入口、出口目标限制、自指、半关闭与映射恢复 | `node --test test/fixed-forward.test.js` |
 | HTTP 逐请求路由、并发顺序、停顿、提前响应和 CONNECT | `node --test test/http-proxy.test.js test/http-failure.test.js` |
 | 真实角色进程、代理协议和大流量 | `node --test test/e2e.test.js` |
 | 两种 TCP 通路的身份、故障、恢复、资源和慢读行为 | `node --test test/recovery.test.js` |
 | 后台启动、状态、退出、退避与重启 | `node --test test/supervision.test.js` |
 | 本地控制桥与实例交接 | `node --test test/desktop-control.test.js test/desktop-supervision.test.js` |
-| 主动检查、事件、流量与排空 | `node --test test/desktop-probe.test.js test/desktop-metrics.test.js` |
+| 代理及固定建链检查、事件、流量与排空 | `node --test test/desktop-probe.test.js test/desktop-metrics.test.js` |
 | 单文件语法 | `node --check client.js`、`bash -n bin/tunnel`、`bash -n tunnel.env.example` |
 
 ```bash

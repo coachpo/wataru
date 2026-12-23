@@ -53,11 +53,27 @@ extension Route {
 }
 
 extension ProxyConfig {
+    /// 目标由出口访问；不在 Mac 解析域名，也不拿它和 Mac 的监听地址判冲突。
+    private static func validTarget(_ value: String) -> Bool {
+        guard let separator = value.lastIndex(of: ":") else { return false }
+        let host = String(value[..<separator])
+        let port = String(value[value.index(after: separator)...])
+        guard port.utf8.count <= 5, decimal(port, in: 1...65535) != nil else { return false }
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            let ip = String(host.dropFirst().dropLast())
+            return ip.allSatisfy { $0 == ":" || $0.isHexDigit } && IPv6Address(ip) != nil
+        }
+        return !host.contains(":") && host.utf8.count <= 255 && !host.contains("\u{FEFF}") && validHost(host)
+    }
+
     var errors: [String: String] {
         var result: [String: String] = [:]
         if !validHost(listenHost) { result["listenHost"] = "请填写监听主机，不要包含协议或端口。" }
         if decimal(listenPort, in: 0...65535) == nil {
             result["listenPort"] = "监听端口必须为 0–65535 的整数。"
+        }
+        if let fixedTarget, !Self.validTarget(fixedTarget) {
+            result["fixedTarget"] = "请填写主机:端口或 [IPv6]:端口，端口为 1–65535。"
         }
         return result
     }
@@ -118,7 +134,7 @@ extension Configuration {
             result["endpointID"] = "请选择所属出口。"
         }
         if proxy.conflicts(with: route) {
-            result["dialPort"] = "转发端口与本地代理端口 \(proxy.listenPort) 冲突。"
+            result["dialPort"] = "转发端口与本地监听端口 \(proxy.listenPort) 冲突。"
         }
         return result
     }
@@ -149,7 +165,8 @@ extension Configuration {
             listenHost: proxy.listenHost, listenPort: local, dialHost: route.dialHost, dialPort: remote,
             serverName: endpoint.serverName, tokenFile: endpoint.tokenFile,
             caFile: endpoint.caFile.isEmpty ? nil : endpoint.caFile, connectTimeoutMs: connect,
-            heartbeatTimeoutMs: heartbeat, stallTimeoutMs: stall, maxConnections: count
+            heartbeatTimeoutMs: heartbeat, stallTimeoutMs: stall, maxConnections: count,
+            fixedTarget: proxy.fixedTarget
         )
     }
 }

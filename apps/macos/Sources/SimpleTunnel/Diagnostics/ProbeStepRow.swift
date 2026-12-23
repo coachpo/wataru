@@ -33,6 +33,7 @@ struct ProbeStepRow: View {
     let repair: (ProbeRepair) -> Void
 
     private var isOpen: Bool { expanded == stage }
+    private var isLast: Bool { stage == (model.config.proxy.isFixed ? .target : .response) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -60,7 +61,7 @@ struct ProbeStepRow: View {
             .accessibilityValue(isOpen ? "已展开" : "已收起")
             .accessibilityHint("显示或隐藏检查详情")
             if isOpen { detail }
-            Divider().padding(.leading, stage == .response ? 0 : 48)
+            Divider().padding(.leading, isLast ? 0 : 48)
         }
     }
 
@@ -85,7 +86,7 @@ struct ProbeStepRow: View {
         ZStack {
             VStack(spacing: 0) {
                 Rectangle().fill(stage == .local ? .clear : lineColor)
-                Rectangle().fill(stage == .response ? .clear : lineColor)
+                Rectangle().fill(isLast ? .clear : lineColor)
             }
             .frame(width: 2)
             ProbeStatusIcon(status: status)
@@ -119,10 +120,10 @@ struct ProbeStepRow: View {
             case .authentication:
                 Text("出口身份验证通过后才发送客户端凭据。")
             case .target:
-                if let item { Text("目标：\(item.url)") }
+                if let target = model.config.proxy.fixedTarget ?? item?.url { Text("目标：\(target)") }
             case .response:
-                if let item {
-                    Text("预期 HTTP 状态码：\(item.expectedStatus)")
+                if let item, let expected = item.expectedStatus {
+                    Text("预期 HTTP 状态码：\(expected)")
                     if item.expectedText != nil { Text("同时验证正文片段。") }
                 }
                 if let httpStatus = result?.httpStatus { Text("实际 HTTP 状态码：\(httpStatus)") }

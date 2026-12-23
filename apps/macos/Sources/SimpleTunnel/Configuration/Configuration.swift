@@ -42,6 +42,12 @@ struct RuntimeConfig: Codable, Equatable, Sendable {
 struct ProxyConfig: Codable, Equatable, Sendable {
     var listenHost = "127.0.0.1"
     var listenPort = "57724"
+    // nil 表示协议代理；空字符串仅表示用户选了固定映射但尚未填完目标。
+    var fixedTarget: String?
+
+    var isFixed: Bool { fixedTarget != nil }
+    var entryName: String { isFixed ? "TCP 映射" : "代理" }
+    var addressLabel: String { isFixed ? "本地映射地址" : "应用代理地址" }
 }
 
 struct Limits: Codable, Equatable, Sendable {
@@ -140,10 +146,11 @@ struct WizardDraft: Codable, Equatable, Sendable {
 
     /// “稍后配置”允许保存尚未通过表单校验的草稿，但不能把误填的 URL 凭据写入磁盘。
     var persistable: WizardDraft {
-        guard let url = URLComponents(string: probes.connect.url),
-              url.user != nil || url.password != nil else { return self }
         var copy = self
-        copy.probes.connect.url = ""
+        if let url = URLComponents(string: probes.connect.url), url.user != nil || url.password != nil {
+            copy.probes.connect.url = ""
+        }
+        if proxy.fixedTarget?.contains("@") == true { copy.proxy.fixedTarget = "" }
         return copy
     }
 }
@@ -161,4 +168,5 @@ struct LaunchConfig: Codable, Equatable, Sendable {
     var heartbeatTimeoutMs: Int
     var stallTimeoutMs: Int
     var maxConnections: Int
+    var fixedTarget: String?
 }

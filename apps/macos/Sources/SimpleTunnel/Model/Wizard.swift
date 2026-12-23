@@ -18,7 +18,7 @@ extension WizardDraft {
             guard let after else { return nil }
             draft.endpoint = after
         }
-        if draft.step == 4 && draft.probes.connect.url.isEmpty { draft.step = 3 }
+        if draft.step == 4 && !draft.hasCheckTarget { draft.step = 3 }
         return draft
     }
 }
@@ -73,8 +73,10 @@ extension AppModel {
         var candidate = config
         candidate.runtime = wizard.runtime
         candidate.proxy = wizard.proxy
-        candidate.probes = wizard.probes
-        candidate.probes.mode = .quick
+        if !wizard.proxy.isFixed {
+            candidate.probes = wizard.probes
+            candidate.probes.mode = .quick
+        }
         candidate.upsert(wizard.endpoint)
         candidate.upsert(wizard.route)
         candidate.selectedRouteID = wizard.route.id
@@ -96,7 +98,7 @@ extension AppModel {
     func matchesDraft(_ candidate: Configuration) -> Bool {
         candidate.runtime == wizard.runtime && candidate.proxy == wizard.proxy &&
             candidate.selectedRoute == wizard.route && candidate.selectedEndpoint == wizard.endpoint &&
-            candidate.probes.connect == wizard.probes.connect
+            (wizard.proxy.isFixed || candidate.probes.connect == wizard.probes.connect)
     }
 
     var wizardCheckIsCurrent: Bool {

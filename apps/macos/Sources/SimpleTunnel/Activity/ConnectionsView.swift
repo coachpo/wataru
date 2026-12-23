@@ -32,7 +32,7 @@ struct ConnectionsView: View {
                 HStack {
                     Picker("协议", selection: $filter.method) {
                         Text("全部 \(frame.metrics?.activeCount.description ?? "—")").tag("")
-                        ForEach(["SOCKS5", "HTTP", "CONNECT"], id: \.self) { Text($0).tag($0) }
+                        ForEach(["SOCKS5", "HTTP", "CONNECT", "TCP"], id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)

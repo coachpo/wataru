@@ -178,6 +178,40 @@ struct TextSetting: View {
     }
 }
 
+struct EntryModeFields: View {
+    @Binding var proxy: ProxyConfig
+    let errors: [String: String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GroupCard {
+                SettingRow(title: "入口模式", icon: "arrow.left.arrow.right") {
+                    Picker("入口模式", selection: Binding(
+                        get: { proxy.isFixed },
+                        set: { fixed in
+                            if proxy.isFixed != fixed { proxy.fixedTarget = fixed ? "" : nil }
+                        }
+                    )) {
+                        Text("SOCKS5 / HTTP 代理").tag(false)
+                        Text("固定 TCP 映射").tag(true)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.large)
+                }
+                if let target = Binding($proxy.fixedTarget) {
+                    Divider().padding(.horizontal, 12)
+                    TextSetting("固定目标", field: "fixedTarget", value: target,
+                                placeholder: "127.0.0.1:8080", errors: errors, icon: "scope")
+                }
+            }
+            if proxy.isFixed {
+                FieldNote("所有线路都由出口连接此目标。127.0.0.1 指出口本机。检查只建立 TCP 连接，不发送业务数据。")
+            }
+        }
+    }
+}
+
 struct ProxyFields: View {
     @Binding var proxy: ProxyConfig
     let errors: [String: String]
@@ -192,12 +226,12 @@ struct ProxyFields: View {
                             icon: "server.rack", inputWidth: 200)
             }
             if proxy.isLoopback || proxy.errors["listenHost"] != nil {
-                FieldNote("本地代理无需认证，建议仅监听本机地址。")
+                FieldNote("本地入口无需认证，建议仅监听本机地址。")
             } else {
-                FieldNote("代理无认证，可能被其他设备使用。", warning: true)
+                FieldNote("本地入口无认证，可能被其他设备使用。", warning: true)
             }
             if Int(proxy.listenPort) == 0 {
-                FieldNote("端口将在启动时自动分配，重启后请更新应用的代理地址。")
+                FieldNote("端口将在启动时自动分配，重启后请更新\(proxy.addressLabel)。")
             }
         }
     }

@@ -14,7 +14,7 @@ struct SettingsView: View {
                     }
                 )) {
                     Text("通用").tag(SettingsTab.general)
-                    Text("代理").tag(SettingsTab.proxy)
+                    Text("入口").tag(SettingsTab.proxy)
                     Text("高级").tag(SettingsTab.advanced)
                 }
                 .labelsHidden()
@@ -46,9 +46,9 @@ private struct GeneralSettings: View {
                     GroupCard {
                         option("登录时打开控制台", icon: "person", key: \.launchAtLogin)
                         Divider().padding(.horizontal, 12)
-                        option("打开控制台时启动代理", icon: "play.circle", key: \.startOnOpen)
+                        option("打开控制台时启动本地服务", icon: "play.circle", key: \.startOnOpen)
                         Divider().padding(.horizontal, 12)
-                        option("退出控制台后保持代理运行", icon: "power", key: \.keepRunningOnQuit)
+                        option("退出控制台后保持本地服务运行", icon: "power", key: \.keepRunningOnQuit)
                             .help("设置退出确认的首选项，仍会在退出前询问。")
                     }
                     if model.loginNeedsApproval {
@@ -78,7 +78,7 @@ private struct GeneralSettings: View {
                 VStack(alignment: .leading, spacing: 8) {
                     FormCaption("通知")
                     GroupCard {
-                        option("代理异常停止时通知我", icon: "bell", key: \.notifyOnUnexpectedExit)
+                        option("本地服务异常停止时通知我", icon: "bell", key: \.notifyOnUnexpectedExit)
                     }
                     if model.notificationsDenied {
                         approval("通知未获授权，异常仍会在应用内显示。", action: model.openNotificationSettings)
@@ -159,7 +159,9 @@ private struct ProxySettings: View {
             FormScroll(field: errors.keys.sorted().first) {
                 VStack(alignment: .leading, spacing: 24) {
                     VStack(alignment: .leading, spacing: 8) {
-                        FormCaption("本地代理")
+                        FormCaption("本地入口")
+                        EntryModeFields(proxy: $draft, errors: errors)
+                            .disabled(model.busy)
                         ProxyFields(proxy: $draft, errors: errors)
                             .disabled(model.busy)
                     }
@@ -179,23 +181,29 @@ private struct ProxySettings: View {
         VStack(alignment: .leading, spacing: 8) {
             FormCaption(model.snapshot.state == .absent ? "应用配置 · 未监听" : "应用配置")
             GroupCard {
-                copyRow("SOCKS5", kind: .socks)
-                Divider().padding(.horizontal, 12)
-                copyRow("HTTP / HTTPS", kind: .http)
-                Divider().padding(.horizontal, 12)
-                SettingRow(title: "终端环境变量", icon: "terminal") {
-                    HStack {
-                        Spacer()
-                        Button("复制命令") { model.copyProxy(.environment) }
-                            .disabled(model.address == nil)
-                            .controlSize(.large)
+                if model.config.proxy.isFixed {
+                    copyRow("本地映射地址", kind: .address)
+                } else {
+                    copyRow("SOCKS5", kind: .socks)
+                    Divider().padding(.horizontal, 12)
+                    copyRow("HTTP / HTTPS", kind: .http)
+                    Divider().padding(.horizontal, 12)
+                    SettingRow(title: "终端环境变量", icon: "terminal") {
+                        HStack {
+                            Spacer()
+                            Button("复制命令") { model.copyProxy(.environment) }
+                                .disabled(model.address == nil)
+                                .controlSize(.large)
+                        }
                     }
                 }
             }
             if draft != model.config.proxy {
-                FieldNote("此处只显示当前生效的配置。应用更改后，请同步更新应用代理。")
+                FieldNote("此处只显示已保存的配置。应用更改后，请同步更新应用的连接设置。")
             } else if model.address == nil {
-                FieldNote("代理地址尚未确定，监听后即可复制。")
+                FieldNote("监听地址尚未确定，启动后即可复制。")
+            } else if draft.isFixed {
+                FieldNote("应用直接连接本地映射地址，无需设置代理。")
             } else {
                 FieldNote("开启代理后，仍需在应用中填写代理地址。")
             }
@@ -203,7 +211,7 @@ private struct ProxySettings: View {
     }
 
     private func copyRow(_ title: String, kind: CopyKind) -> some View {
-        let url = model.address.flatMap { kind.text(address: $0, target: model.config.probes.connect) } ?? "—"
+        let url = model.copyValue(kind) ?? "—"
         return SettingRow(title: title) {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
@@ -218,8 +226,8 @@ private struct ProxySettings: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(Palette.accent)
                 .disabled(model.address == nil)
-                .help("复制 \(title) 代理地址")
-                .accessibilityLabel("复制 \(title) 代理地址")
+                .help("复制 \(title)")
+                .accessibilityLabel("复制 \(title)")
             }
         }
     }

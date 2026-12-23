@@ -113,7 +113,7 @@ async function command({ stateDir, action, expected, probe, signal, onProgress, 
   if (signal?.aborted) throw cancelled();
   const pidFile = path.join(stateDir, 'client.pid');
   const missing = () => {
-    if (action !== 'snapshot') throw failure('ERR_CONFLICT', '代理已停止，请刷新后再试');
+    if (action !== 'snapshot') throw failure('ERR_CONFLICT', '监听已停止，请刷新后再试');
     return absent(new Journal(stateDir), cursor);
   };
   let pid;

@@ -180,8 +180,8 @@ private struct ConsoleFeedback: View {
 
     private var message: String {
         switch model.recovery {
-        case .writeBack: return "代理已运行，未能写回配置。请重试保存，无需再次启动。"
-        case .previousRunning: return "原代理仍在运行，新配置尚未应用。"
+        case .writeBack: return "本地服务已运行，未能写回配置。请重试保存，无需再次启动。"
+        case .previousRunning: return "原服务仍在运行，新配置尚未应用。"
         case .candidate: return model.issue ?? "上次启动未完成，已保留候选配置。"
         case nil: return model.notice ?? model.issue ?? "请重新载入本机配置。"
         }

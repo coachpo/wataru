@@ -22,7 +22,7 @@ function probeEvent(data) {
 function probeSummary({ probeID, mode, cases }, results, cancelled) {
   const totalCount = cases.length;
   const passedCount = results.filter((item) => item.outcome === 'succeeded').length;
-  const title = mode === 'full' ? '完整检查' : '快速检查';
+  const title = mode === 'fixed' ? '固定目标建链检查' : mode === 'full' ? '完整检查' : '快速检查';
   const outcome = cancelled ? 'cancelled' : passedCount === totalCount ? 'succeeded' : 'failed';
   const { level, label } = {
     cancelled: { level: 'WARN', label: '已取消' },
@@ -67,7 +67,7 @@ function createDesktopClient() {
     if (process.connected) process.send(packet, () => {});
   };
 
-  function listening({ address, port }) {
+  function listening({ address, port }, target) {
     const host = address === '0.0.0.0' ? '127.0.0.1' : address === '::' ? '::1' : address;
     process.on('message', async ({ type, id, probe }) => {
       if (type === 'sample') return send({ type: 'metrics', id, metrics: metrics.sample() });
@@ -81,7 +81,7 @@ function createDesktopClient() {
       };
       try {
         const data = await runProbe({
-          probe, host, port, signal: controller.signal, onProgress, register: probes.register,
+          probe, host, port, fixed: !!target, signal: controller.signal, onProgress, register: probes.register,
         });
         // 终态与检查应答一起交付，不因普通事件背压而丢掉整次检查的结论。
         send({ type: 'event', event: probeSummary(probe, data.results, controller.signal.aborted) });
@@ -98,9 +98,7 @@ function createDesktopClient() {
   return {
     metrics,
     listening,
-    accept(client) {
-      if (active.size) probes.accept(client);
-    },
+    accept: probes.accept,
     dropped(count) {
       publish({ source: 'client', level: 'WARN', kind: 'client.dropped', stage: 'LOCAL', message: '连接数已达上限', count });
     },

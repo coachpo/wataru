@@ -20,7 +20,8 @@ async function run(request, stateDir, signal, onProgress) {
       return {};
     case 'preflight':
       preflight(config);
-      return {};
+      // 固定入口的调用方据此确认所选项目支持该模式，不能误启动旧版代理。
+      return { fixedTarget: config.fixedTarget };
     case 'start': {
       const args = preflight(config);
       const snapshot = await launch({ stateDir, routeID, configRevision, requestID, args, signal });
@@ -92,8 +93,8 @@ function main() {
     } catch (error) {
       const outcome = error.unknown ? 'unknown' : controller.signal.aborted ? 'cancelled' : 'failed';
       const code = error.code || 'ERR_CONTROL';
-      const problem = code === 'EADDRINUSE' ? { message: '监听端口已被占用，请修改本地代理端口。', field: 'listenPort' }
-        : code === 'ERR_SELF' ? { message: '转发地址指向本地代理，请修改转发端口。', field: 'dialPort' }
+      const problem = code === 'EADDRINUSE' ? { message: '端口已被占用，请修改本地监听端口。', field: 'listenPort' }
+        : code === 'ERR_SELF' ? { message: '转发地址指向本地监听，请修改转发端口。', field: 'dialPort' }
           : { message: error.message, field: error.field };
       send({ requestID, outcome, error: { code, ...problem } });
     } finally {

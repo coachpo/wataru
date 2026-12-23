@@ -14,11 +14,20 @@ function failure(code) {
   return Object.assign(new Error(code), { code });
 }
 
-function checkCases({ mode, cases, probeID }) {
-  const required = mode === 'full' ? ['SOCKS5', 'HTTP', 'CONNECT'] : ['CONNECT'];
+function checkCases({ mode, cases, probeID }, fixed) {
   const invalid = () => failure('ERR_PROBE_CONFIG');
-  if (typeof probeID !== 'string' || !probeID || !['quick', 'full'].includes(mode) || !Array.isArray(cases) ||
-      cases.length !== required.length || !required.every((p) => cases.some((c) => c?.protocol === p))) {
+  if (typeof probeID !== 'string' || !probeID || !Array.isArray(cases)) throw invalid();
+  // 模式由正在监听的入口决定，绝不能向固定 TCP 服务误发 HTTP 或 SOCKS 协商字节。
+  if (fixed) {
+    const [item] = cases;
+    if (mode !== 'fixed' || cases.length !== 1 || item?.protocol !== 'TCP' ||
+        typeof item.caseID !== 'string' || !item.caseID || item.url != null ||
+        item.expectedStatus != null || item.expectedText != null) throw invalid();
+    return [{ caseID: item.caseID, protocol: item.protocol }];
+  }
+  const required = mode === 'full' ? ['SOCKS5', 'HTTP', 'CONNECT'] : ['CONNECT'];
+  if (!['quick', 'full'].includes(mode) || cases.length !== required.length ||
+      !required.every((p) => cases.some((c) => c?.protocol === p))) {
     throw invalid();
   }
   const ids = new Set();
@@ -108,58 +117,82 @@ async function runCase({ host, port, register, onProgress, probe, signal: parent
   let gatewayFailure;
   let httpStatus;
   let socket;
+  let paired = false;
   let unregister;
   const deadline = new AbortController();
-  const timeout = setTimeout(() => deadline.abort(), probe.deadlineMs ?? 75_000);
+  const budgetMs = probe.deadlineMs ?? 75_000;
+  const timeout = setTimeout(() => deadline.abort(), budgetMs);
   const signal = parent ? AbortSignal.any([parent, deadline.signal]) : deadline.signal;
+  const fixed = protocol === 'TCP' ? Promise.withResolvers() : null;
   const close = () => socket?.destroy(failure(parent?.aborted ? 'ABORT_ERR' : 'ETIMEDOUT'));
-  signal.addEventListener('abort', close, { once: true });
 
   function onStage(event) {
     if (gatewayFailure || signal.aborted) return;
     stage = event.stage;
-    if (event.code || event.resultByte) gatewayFailure = event;
-    else onProgress({ ...id, stage });
+    if (event.code || event.resultByte) {
+      gatewayFailure = event;
+      fixed?.resolve();
+    } else if (event.connected) {
+      fixed.resolve();
+    } else onProgress({ ...id, stage });
   }
 
   let code;
   try {
     onProgress({ ...id, stage });
     signal.throwIfAborted();
-    socket = net.connect({ host, port });
+    // host 来自 server.address()（通配地址转回环）。预绑定使第一刻就能按四元组识别检查。
+    socket = new net.Socket({ handle: new net.BoundSocket({ host }) });
     socket.on('error', () => {});
-    await once(socket, 'connect', { signal });
-    unregister = await register(socket, { ...id, onStage, signal });
+    const accepted = register(socket, { ...id, host, port, onStage, signal });
+    const connected = once(socket, 'connect', { signal });
+    const disconnected = once(socket, 'close', { signal }).then(() => { throw failure('ECONNRESET'); });
+    socket.connect({ host, port });
+    [unregister] = await Promise.race([Promise.all([accepted, connected]), disconnected]);
+    paired = true;
     signal.throwIfAborted();
-    const hostname = target.hostname.replace(/^\[|\]$/g, '');
-    if (protocol !== 'HTTP') {
-      await negotiate(socket, protocol, hostname, Number(target.port || (target.protocol === 'https:' ? 443 : 80)));
+    signal.addEventListener('abort', close, { once: true });
+    if (fixed) {
+      // 只等本次连接的 OPEN/RESULT 成功交接，不写入、不等待任何应用数据。
+      await Promise.race([fixed.promise, disconnected]);
+    } else {
+      const hostname = target.hostname.replace(/^\[|\]$/g, '');
+      if (protocol !== 'HTTP') {
+        await negotiate(socket, protocol, hostname, Number(target.port || (target.protocol === 'https:' ? 443 : 80)));
+        signal.throwIfAborted();
+      }
+      if (target.protocol === 'https:') {
+        // 只在本次代理 socket 内协商目标 TLS，既不借用出口 CA，也不在本机解析目标。
+        socket = tls.connect({
+          socket, host: hostname, servername: net.isIP(hostname) ? undefined : hostname,
+          rejectUnauthorized: true,
+          checkServerIdentity: (_, cert) => tls.checkServerIdentity(hostname, cert),
+        });
+        socket.on('error', () => {});
+        await once(socket, 'secureConnect', { signal });
+      }
       signal.throwIfAborted();
+      const response = await getResponse(socket, item, signal);
+      httpStatus = response.statusCode;
+      if (!await matches(response, expectedText)) code = 'ERR_BODY_MISMATCH';
+      if (httpStatus !== expectedStatus) code = 'ERR_HTTP_STATUS';
+      // 本机代理自行返回的 502/504 即使与预期状态相同，也不是目标站点的有效响应。
+      if (stage !== 'RESPONSE') code = 'ERR_PROXY_RESPONSE';
     }
-    if (target.protocol === 'https:') {
-      // 只在本次代理 socket 内协商目标 TLS，既不借用出口 CA，也不在本机解析目标。
-      socket = tls.connect({
-        socket, host: hostname, servername: net.isIP(hostname) ? undefined : hostname,
-        rejectUnauthorized: true,
-        checkServerIdentity: (_, cert) => tls.checkServerIdentity(hostname, cert),
-      });
-      socket.on('error', () => {});
-      await once(socket, 'secureConnect', { signal });
-    }
-    signal.throwIfAborted();
-    const response = await getResponse(socket, item, signal);
-    httpStatus = response.statusCode;
-    if (!await matches(response, expectedText)) code = 'ERR_BODY_MISMATCH';
-    if (httpStatus !== expectedStatus) code = 'ERR_HTTP_STATUS';
-    // 代理自身的 502/504 即使与预期状态相同，也不是目标站点的有效响应。
-    if (stage !== 'RESPONSE') code = 'ERR_PROXY_RESPONSE';
   } catch (error) {
     code = error.code || 'ERR_PROBE';
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener('abort', close);
-    socket?.destroy();
-    unregister?.();
+    if (fixed && !code && !gatewayFailure && !signal.aborted) {
+      unregister(Math.max(1, budgetMs - (performance.now() - started)));
+    } else {
+      // 排队中的 TCP 连接在本端 close 后仍可能被 accept。此前取消只发 FIN，保持四元组
+      // 登记到接入方看到取消并销毁它，否则迟到的检查会被固定入口当成业务发起拨号。
+      if (!paired && signal.aborted) socket?.end();
+      else socket?.destroy();
+      unregister?.();
+    }
   }
   if (gatewayFailure) {
     httpStatus = undefined;
@@ -178,7 +211,7 @@ async function runCase({ host, port, register, onProgress, probe, signal: parent
 /** 每项新建一条独立本机连接。取消后不再启动剩余检查，未执行项不生成结果。 */
 async function runProbe(options) {
   const results = [];
-  for (const item of checkCases(options.probe)) {
+  for (const item of checkCases(options.probe, options.fixed)) {
     if (options.signal?.aborted) break;
     const result = await runCase(options, item);
     results.push(result);

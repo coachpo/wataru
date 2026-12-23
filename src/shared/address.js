@@ -65,8 +65,27 @@ function parseAuthority(authority, defaultPort) {
   return { host, port, text: authority };
 }
 
+/** 固定目标必须能完整编码进 OPEN；空配置不是恢复动态代理或解除出口限制的方式。 */
+function parseFixedTarget(value, flag) {
+  if (value === undefined) return;
+  const target = parseAuthority(value, null);
+  if (!target || /[\0\[\]]/.test(target.host) || Buffer.byteLength(target.host) > 255 ||
+      (value.startsWith('[') && (!net.isIPv6(target.host) || /[.%]/.test(target.host)))) {
+    throw Object.assign(new Error(`${flag} 需要主机:端口或 [IPv6]:端口`), { field: 'fixedTarget' });
+  }
+  return target;
+}
+
+/** 不查 DNS：比较 IPv6 地址本身或同名主机；不把解析到同一 IP 的别名视为相同。 */
+function canonicalHost(host) {
+  if (net.isIPv6(host) && !host.includes('%')) {
+    return new net.SocketAddress({ address: host, family: 'ipv6' }).address;
+  }
+  return host.toLowerCase();
+}
+
 function isLoopbackHost(host) {
   return host === '127.0.0.1' || host === '::1' || host === 'localhost';
 }
 
-module.exports = { ipv6ToString, formatTarget, parseAuthority, isLoopbackHost };
+module.exports = { ipv6ToString, formatTarget, parseAuthority, parseFixedTarget, canonicalHost, isLoopbackHost };

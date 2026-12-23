@@ -22,8 +22,10 @@
 #   TUNNEL_SERVER              实际拨号地址，转发时填入口本地转发端口，默认 127.0.0.1:<server 端口>
 #   TUNNEL_SERVER_PORT         服务器监听端口，默认 57723
 #   TUNNEL_SERVER_HOST         服务器监听地址，默认 127.0.0.1
-#   TUNNEL_LOCAL_PORT          本地代理端口，默认 57724
-#   TUNNEL_LOCAL_HOST          本地代理监听地址，默认 127.0.0.1
+#   TUNNEL_LOCAL_PORT          本地监听端口，默认 57724
+#   TUNNEL_LOCAL_HOST          本地监听地址，默认 127.0.0.1
+#   TUNNEL_TARGET              client 固定 TCP 目标，主机:端口；不设置时为 SOCKS5/HTTP 代理
+#   TUNNEL_ALLOW_TARGET        server 仅允许此目标，主机:端口；不设置时不限
 #   TUNNEL_DNS_TTL             服务器 DNS 缓存秒数（可选）
 #   TUNNEL_CONNECT_TIMEOUT_MS  连接超时毫秒（可选）
 #   TUNNEL_HEARTBEAT_TIMEOUT_MS  已建隧道存活超时毫秒（可选）
@@ -86,10 +88,12 @@ build_args() {
     [ -n "${TUNNEL_TLS_CERT_FILE:-}" ] && ARGS+=(--cert-file "$TUNNEL_TLS_CERT_FILE")
     [ -n "${TUNNEL_TLS_KEY_FILE:-}" ] && ARGS+=(--key-file "$TUNNEL_TLS_KEY_FILE")
     [ -n "${TUNNEL_DNS_TTL:-}" ] && ARGS+=(--dns-ttl "$TUNNEL_DNS_TTL")
+    [ -n "${TUNNEL_ALLOW_TARGET:-}" ] && ARGS+=(--allow-target "$TUNNEL_ALLOW_TARGET")
   else
     ARGS+=(--host "$LOCAL_HOST" --port "$LOCAL_PORT" --server "${TUNNEL_SERVER:-127.0.0.1:$SERVER_PORT}")
     [ -n "${TUNNEL_TLS_CA_FILE:-}" ] && ARGS+=(--ca-file "$TUNNEL_TLS_CA_FILE")
     [ -n "${TUNNEL_TLS_SERVER_NAME:-}" ] && ARGS+=(--server-name "$TUNNEL_TLS_SERVER_NAME")
+    [ -n "${TUNNEL_TARGET:-}" ] && ARGS+=(--target "$TUNNEL_TARGET")
   fi
   [ -n "${TUNNEL_CONNECT_TIMEOUT_MS:-}" ] && ARGS+=(--connect-timeout "$TUNNEL_CONNECT_TIMEOUT_MS")
   [ -n "${TUNNEL_MAX_CONNECTIONS:-}" ] && ARGS+=(--max-connections "$TUNNEL_MAX_CONNECTIONS")
@@ -147,10 +151,14 @@ hint() {
   if [ -n "${TUNNEL_TOKEN_FILE:-}" ]; then
     info "已用客户端凭据文件 ${TUNNEL_TOKEN_FILE} 启动；客户端必须信任服务器证书。"
   fi
-  info "本机代理用法:"
-  info "  curl --socks5-hostname '$host:$LOCAL_PORT' https://example.com"
-  info "  curl -x 'http://$host:$LOCAL_PORT' https://example.com"
-  info "  export https_proxy='socks5h://$host:$LOCAL_PORT' http_proxy='http://$host:$LOCAL_PORT'"
+  if [ -n "${TUNNEL_TARGET:-}" ]; then
+    info "固定 TCP 映射: $host:$LOCAL_PORT → $TUNNEL_TARGET（应用直接连接本机端口，无需配置代理）"
+  else
+    info "本机代理用法:"
+    info "  curl --socks5-hostname '$host:$LOCAL_PORT' https://example.com"
+    info "  curl -x 'http://$host:$LOCAL_PORT' https://example.com"
+    info "  export https_proxy='socks5h://$host:$LOCAL_PORT' http_proxy='http://$host:$LOCAL_PORT'"
+  fi
   info ""
   info "常用: bin/tunnel status | logs | down"
 }

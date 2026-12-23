@@ -52,6 +52,108 @@ function probeRequest() {
   };
 }
 
+function fixedProbe(id = 'fixed') {
+  return {
+    type: 'probe', id,
+    probe: { probeID: id, mode: 'fixed', deadlineMs: 3000, cases: [{ caseID: 'fixed', protocol: 'TCP' }] },
+  };
+}
+
+test('固定建链检查：只等映射的真实目标应答，不发送应用字节或计量目标欢迎语', { timeout: 10000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const { client, sample, receive, events, progress } = await startDesktopClient(t, exit.port, {},
+    ['--target', `${TARGET.host}:${TARGET.port}`]);
+  for (const [status, outcome] of [[STATUS.OK, 'succeeded'], [STATUS.NOT_ALLOWED, 'failed']]) {
+    const id = 'fixed-' + status;
+    client.send(fixedProbe(id));
+    const peer = await exit.next();
+    const closed = new Promise((resolve) => peer.once('close', resolve));
+    const ended = new Promise((resolve) => {
+      peer.once('end', () => resolve(true));
+      peer.once('close', () => resolve(false));
+    });
+    let bytes = 0;
+    peer.on('data', (data) => { bytes += data.length; });
+    if (status === STATUS.OK) peer.write(Buffer.concat([Buffer.from([status]), Buffer.from('welcome')]));
+    else peer.end(Buffer.from([status]));
+    const { data, error } = await receive('probeResult');
+    assert.equal(error, undefined);
+    const [result] = data.results;
+    assert.equal(result.outcome, outcome);
+    assert.equal(result.protocol, 'TCP');
+    assert.equal(result.stage, 'OPEN/RESULT');
+    assert.equal(result.code, status ? 'ERR_TARGET' : undefined);
+    assert.equal(result.resultByte, status || undefined);
+    assert.equal(result.httpStatus, undefined);
+    const stages = progress.filter((e) => e.probeID === id && !e.outcome);
+    assert.deepEqual(stages.map((s) => s.stage), ['LOCAL', 'TCP/TLS', 'AUTH', 'OPEN/RESULT']);
+    const summaries = events.filter((e) => e.probeID === id && e.kind === 'probe.summary');
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].outcome, outcome);
+    if (status === STATUS.OK) {
+      assert.equal(await ended, true, '接通后检查应该正常发送 END 而非截断 TLS');
+      peer.end();
+    }
+    await closed;
+    if (status === STATUS.OK) assert.equal(peer.errored, null);
+    assert.equal(bytes, 0);
+    assert.equal(events.some((e) => e.kind.startsWith('tunnel.')), false);
+    const metrics = await sample();
+    assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [0, 0, 0]);
+  }
+});
+
+test('固定建链检查：接通后不阻塞结果，但只在原始期限内后台排空', { timeout: 5000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const { client, sample, receive } = await startDesktopClient(t, exit.port, {},
+    ['--target', `${TARGET.host}:${TARGET.port}`, '--max-connections', '1']);
+  const request = fixedProbe();
+  request.probe.deadlineMs = 1000;
+  client.send(request);
+  const peer = await exit.next();
+  const closed = new Promise((resolve) => peer.once('close', resolve));
+  // 对端读完检查的 END 后故意不回 END，模拟不退出的目标。
+  peer.resume();
+  peer.write(Buffer.from([STATUS.OK]));
+  const { data } = await receive('probeResult');
+  assert.equal(data.results[0].outcome, 'succeeded');
+  assert.equal(peer.destroyed, false);
+  await closed;
+  assert.equal(peer.readableEnded, true);
+  assert.equal((await sample()).activeCount, 0);
+});
+
+test('固定入口：检查与真实业务并发，取消、接入满员不会结束或误算业务', { timeout: 10000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const { client, sample, receive, events, port } = await startDesktopClient(t, exit.port, {},
+    ['--target', `${TARGET.host}:${TARGET.port}`, '--max-connections', '2']);
+  client.send(fixedProbe('cancel'));
+  const checked = await exit.next();
+  const closed = new Promise((resolve) => checked.once('close', resolve));
+  const app = await application(port);
+  t.after(() => app.socket.destroy());
+  const transfer = await exit.next();
+  transfer.write(Buffer.from([STATUS.OK, 0x41]));
+  assert.deepEqual(await app.reader.read(1), Buffer.from('A'));
+  client.send(fixedProbe('full'));
+  const { data: { results: [rejected] } } = await receive('probeResult');
+  assert.equal(rejected.probeID, 'full');
+  assert.equal(rejected.outcome, 'failed');
+  assert.equal(rejected.stage, 'LOCAL');
+  assert.notEqual(rejected.code, 'ETIMEDOUT');
+  client.send({ type: 'cancelProbe', id: 'cancel' });
+  const { data: { results: [cancelled] } } = await receive('probeResult');
+  assert.equal(cancelled.probeID, 'cancel');
+  assert.equal(cancelled.outcome, 'cancelled');
+  await closed;
+  app.socket.write('B');
+  assert.deepEqual(await transfer.readExactly(1), Buffer.from('B'));
+  const metrics = await sample();
+  assert.equal(metrics.tunnels[0].protocol, 'TCP');
+  assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [1, 1, 1]);
+  assert.deepEqual(events.filter((e) => e.kind.startsWith('tunnel.')).map((e) => e.kind), ['tunnel.opened']);
+});
+
 test('桌面 CONNECT 计数含乐观发送和同帧早到的业务数据，半关闭仍占一行，心跳与握手不计', { timeout: 10000 }, async (t) => {
   const exit = await controlledExit(t);
   const { port, sample, receive } = await startDesktopClient(t, exit.port);

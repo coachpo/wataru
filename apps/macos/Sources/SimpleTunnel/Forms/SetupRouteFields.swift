@@ -16,6 +16,28 @@ struct SetupRouteFields: View {
         SetupHeading(title: "添加第一条线路", subtitle: "选择这台 Mac 连接\(draft.endpoint.name)的方式。")
         TransportPicker(selection: $draft.route.transport)
         ForwardFields(route: $draft.route, errors: errors, includeName: true)
+        EntryModeFields(proxy: $draft.proxy, errors: errors)
+        if !draft.proxy.isFixed { checkFields }
+        HStack(spacing: 8) {
+            Text(draft.proxy.addressLabel)
+            Text(configuredAddress)
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(configuredAddress)
+            Button(editProxy ? "收起" : "修改…") { editProxy.toggle() }
+                .buttonStyle(.link)
+                .accessibilityLabel(editProxy ? "收起监听设置" : "修改监听地址")
+        }
+        .foregroundStyle(Palette.secondary)
+        if editProxy || errors["listenHost"] != nil || errors["listenPort"] != nil {
+            ProxyFields(proxy: $draft.proxy, errors: errors)
+        } else if !draft.proxy.isLoopback {
+            FieldNote("本地入口无认证，可能被其他设备使用。", warning: true)
+        }
+    }
+
+    private var checkFields: some View {
         GroupCard {
             HStack(spacing: 0) {
                 TextSetting("检查目标", field: "url", value: $draft.probes.connect.url,
@@ -33,23 +55,6 @@ struct SetupRouteFields: View {
                 TextSetting("预期正文片段", field: "expectedText", value: $draft.probes.connect.expectedText,
                             placeholder: "可选", errors: errors)
             }
-        }
-        HStack(spacing: 8) {
-            Text("应用代理地址")
-            Text(configuredAddress)
-                .monospacedDigit()
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(configuredAddress)
-            Button(editProxy ? "收起" : "修改…") { editProxy.toggle() }
-                .buttonStyle(.link)
-                .accessibilityLabel(editProxy ? "收起代理设置" : "修改应用代理地址")
-        }
-        .foregroundStyle(Palette.secondary)
-        if editProxy || !draft.proxy.errors.isEmpty {
-            ProxyFields(proxy: $draft.proxy, errors: errors)
-        } else if !draft.proxy.isLoopback {
-            FieldNote("代理无认证，可能被其他设备使用。", warning: true)
         }
     }
 }

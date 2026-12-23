@@ -10,7 +10,7 @@ const os = require('node:os');
 const fs = require('node:fs');
 const { TOKEN_TEXT, CA_FILE, childEnv, clientArgs } = require('./fixtures/tls.js');
 const { command, launch } = require('../src/control/supervisor.js');
-const { conflicts } = require('../src/control/listener.js');
+const { conflicts } = require('../src/shared/listener.js');
 
 function fixture(t) {
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunnel control-'));
@@ -31,7 +31,7 @@ function fixture(t) {
 async function bridge(t, stateDir) {
   const child = spawn(process.execPath, [path.resolve('desktop.js'), '--state-dir', stateDir], {
     cwd: stateDir,
-    env: childEnv({ TUNNEL_PORT: 'invalid', TUNNEL_TOKEN_FILE: 'unknown', TUNNEL_TLS_CA_FILE: 'unknown' }),
+    env: childEnv({ TUNNEL_PORT: 'invalid', TUNNEL_TOKEN_FILE: 'unknown', TUNNEL_TLS_CA_FILE: 'unknown', TUNNEL_TARGET: 'bad' }),
     stdio: ['pipe', 'pipe', 'inherit'],
   });
   const reader = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -93,6 +93,28 @@ test('桌面适配：退出控制台后监听不受影响，新会话按原实�
   assert.equal(data.metrics.activeCount, 0);
   assert.equal((await second.send('stop', { expected: { ...data, runID: 'stale' } })).error.code, 'ERR_CONFLICT');
   assert.equal((await second.send('stop', { expected: data })).data.state, 'absent');
+});
+
+test('桌面固定 TCP：预检明确回执目标，启动沿用同一配置，不接受代理检查', { timeout: 10000 }, async (t) => {
+  const { config, stateDir } = fixture(t);
+  const { send } = await bridge(t, stateDir);
+  assert.deepEqual((await send('preflight', { config })).data, {});
+  for (const fixedTarget of ['', 'bad', 'localhost:0', '1:2:3', '[::1]:65536', 1234]) {
+    const reply = await send('preflight', { config: { ...config, fixedTarget } });
+    assert.equal(reply.outcome, 'failed');
+    assert.equal(reply.error.field, 'fixedTarget');
+  }
+  config.fixedTarget = '[::1]:8080';
+  const valid = await send('preflight', { config });
+  assert.deepEqual(valid.data, { fixedTarget: config.fixedTarget });
+  const { data: expected } = await send('start', { routeID: 'route', configRevision: 'version', config });
+  assert.equal(expected.state, 'listening');
+  const probe = {
+    mode: 'quick', probeID: 'old', cases: [{ caseID: 'connect', protocol: 'CONNECT', url: 'https://example.test/' }],
+  };
+  const result = await send('probe', { expected, probe });
+  assert.equal(result.error.code, 'ERR_PROBE_CONFIG');
+  assert.equal((await send('stop', { expected })).data.state, 'absent');
 });
 
 test('桌面监听：只拒绝已确认的同一端点，实际监听复核先于就绪发布', async (t) => {

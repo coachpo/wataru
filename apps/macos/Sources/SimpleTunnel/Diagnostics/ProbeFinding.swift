@@ -5,7 +5,7 @@ enum ProbeRepair {
 
     var title: String {
         switch self {
-        case .proxy: "修改代理设置"
+        case .proxy: "修改入口设置"
         case .identity: "修改出口身份"
         case .route: "编辑线路"
         case .target: "检查选项"
@@ -32,11 +32,14 @@ extension ProbeProgress {
         switch stage {
         case .local:
             if code == "ERR_PROBE_CONFIG" {
+                if self.protocol == .tcp { return ProbeFinding("检查参数无效", "请核对固定目标和当前运行模式。", .proxy) }
                 return ProbeFinding("检查参数无效", "请核对检查网址和预期状态。", .target)
             }
-            return ProbeFinding("本地代理不可达", "请刷新本地状态并核对监听地址。", .proxy)
+            return ProbeFinding("本地入口不可达", "请刷新本地状态并核对监听地址。", .proxy)
         case .transport:
             switch code {
+            case "ERR_SELF":
+                return ProbeFinding("转发地址指向本地入口", "请将线路改为出口 TLS 服务或其独立映射端口。", .route)
             case "ECONNREFUSED":
                 return ProbeFinding("转发端口拒绝连接", "请确认线路地址及转发工具是否正在运行。", .route)
             case "ERR_TLS_CERT_ALTNAME_INVALID":
@@ -58,14 +61,16 @@ extension ProbeProgress {
             }
             return ProbeFinding(code == "ETIMEDOUT" ? "认证超时" : "认证未完成", "请核对两端日志和网络连接。")
         case .target:
+            let edit: ProbeRepair = self.protocol == .tcp ? .proxy : .target
             switch resultByte {
+            case 2: return ProbeFinding("出口不允许访问该目标", "请核对出口允许的目标地址与端口。", edit)
             case 3: return ProbeFinding("目标网络不可达", "请检查出口的网络连接。")
             // EHOSTUNREACH 和多种解析错误共用同一结果字节，不能给出更具体的诊断。
-            case 4: return ProbeFinding("目标主机不可达", "检查出口的域名解析或网络连接。", .target)
-            case 5: return ProbeFinding("目标拒绝连接", "请检查目标地址和服务端口。", .target)
-            case 6: return ProbeFinding("出口连接目标超时", "请检查出口的网络和目标服务。", .target)
+            case 4: return ProbeFinding("目标主机不可达", "检查出口的域名解析或网络连接。", edit)
+            case 5: return ProbeFinding("目标拒绝连接", "请检查目标地址和服务端口。", edit)
+            case 6: return ProbeFinding("出口连接目标超时", "请检查出口的网络和目标服务。", edit)
             default:
-                return ProbeFinding(code == "ETIMEDOUT" ? "等待目标结果超时" : "未能接通目标", "请核对目标及出口日志。", .target)
+                return ProbeFinding(code == "ETIMEDOUT" ? "等待目标结果超时" : "未能接通目标", "请核对目标及出口日志。", edit)
             }
         case .response:
             switch code {

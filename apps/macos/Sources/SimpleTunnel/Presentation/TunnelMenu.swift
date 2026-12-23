@@ -83,7 +83,12 @@ struct TunnelMenu: View {
             }
             Divider()
             VStack(spacing: 0) {
-                copyMenu
+                if model.config.proxy.isFixed {
+                    command("复制本地映射地址", "doc.on.doc") { model.copyProxy(.address) }
+                        .disabled(model.address == nil)
+                } else {
+                    copyMenu
+                }
                 command("打开控制台", "terminal", "⌘O") { open(nil) }
                 command("设置…", "gearshape", "⌘,") { open(.settings) }
                 Divider().padding(.vertical, 6)
@@ -137,7 +142,7 @@ struct TunnelMenu: View {
             if model.snapshot.state == .absent { menu.addItem(.sectionHeader(title: "配置地址，未监听")) }
             for kind in CopyKind.allCases {
                 if kind == .environment { menu.addItem(.separator()) }
-                let preview = model.address.flatMap { kind.text(address: $0, target: model.config.probes.connect) }
+                let preview = model.copyValue(kind)
                 menu.addAction(kind.title, kind.symbol, subtitle: kind == .environment || kind == .curl ? nil : preview,
                                enabled: preview != nil) { model.copyProxy(kind) }
             }
@@ -147,7 +152,7 @@ struct TunnelMenu: View {
         .disabled(model.address == nil)
     }
 
-    private func command(_ title: String, _ symbol: String, _ shortcut: String, action: @escaping () -> Void) -> some View {
+    private func command(_ title: String, _ symbol: String, _ shortcut: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             menuRow(title, symbol, shortcut: shortcut)
         }

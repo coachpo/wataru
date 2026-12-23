@@ -10,13 +10,14 @@ extension AppModel {
     }
 
     var serviceTitle: String {
-        switch visibleState {
-        case .absent: "本地代理未启动"
-        case .starting: phase == .cancelling ? "正在取消启动" : snapshot.restarting ? "正在重新启动" : "正在启动本地代理"
-        case .listening: "本地代理运行中"
-        case .stopping: "正在停止本地代理"
+        let name = "本地\(config.proxy.entryName)"
+        return switch visibleState {
+        case .absent: "\(name)未启动"
+        case .starting: phase == .cancelling ? "正在取消启动" : snapshot.restarting ? "正在重新启动" : "正在启动\(name)"
+        case .listening: config.proxy.isFixed ? "本地 TCP 入口已监听" : "\(name)运行中"
+        case .stopping: "正在停止\(name)"
         case .backoff: "等待自动重启"
-        case .unknown: "无法确认代理状态"
+        case .unknown: "无法确认本地服务状态"
         case .loading: "正在读取状态"
         }
     }
@@ -25,6 +26,20 @@ extension AppModel {
         let proxy = config.proxy
         guard let port = Int(proxy.listenPort), port > 0 else { return "自动分配端口" }
         return authority(proxy.listenHost, port)
+    }
+
+    /// 线路类型只说明配置来源。使用上一轮检查的分段回执，不额外连接映射端口。
+    var uuForwardSummary: String? {
+        guard let route = config.selectedRoute, route.transport == .uu else { return nil }
+        let tls = switch probe.status(at: .transport) {
+        case .pending: "出口 TLS 未检查"
+        case .checking: "正在检查出口 TLS"
+        case .passed: "出口 TLS 检查通过"
+        case .failed: "出口 TLS 检查失败"
+        case .cancelled: "出口 TLS 检查已取消"
+        case .unknown: "出口 TLS 状态未知"
+        }
+        return "UU 转发 \(route.dialAddress) · \(tls)"
     }
 
     var canStart: Bool {
@@ -51,7 +66,7 @@ struct ServiceHeader: View {
                 Spacer(minLength: 4)
                 switch model.visibleState {
                 case .listening, .absent:
-                    Toggle("本地代理", isOn: Binding(
+                    Toggle("本地\(model.config.proxy.entryName)", isOn: Binding(
                         get: { model.visibleState == .listening },
                         set: { enabled in
                             if enabled { model.start() } else { model.requestStop() }
@@ -69,7 +84,7 @@ struct ServiceHeader: View {
                 }
             }
             if model.visibleState == .backoff {
-                Text("本地代理异常退出，当前连接已中断。")
+                Text("本地服务异常退出，当前连接已中断。")
                     .foregroundStyle(Palette.secondary)
             } else if model.visibleState == .listening, let address = model.address {
                 HStack(spacing: 8) {
@@ -80,9 +95,9 @@ struct ServiceHeader: View {
                         Image(systemName: "doc.on.doc").frame(width: 28, height: 28)
                     }
                     .buttonStyle(.plain)
-                    .help("复制应用代理地址")
-                    .accessibilityLabel("复制应用代理地址")
-                    if !compact {
+                    .help("复制\(model.config.proxy.addressLabel)")
+                    .accessibilityLabel("复制\(model.config.proxy.addressLabel)")
+                    if !compact && !model.config.proxy.isFixed {
                         Divider().frame(height: 16)
                         Text("SOCKS5 / HTTP").foregroundStyle(Palette.secondary)
                     }
@@ -91,6 +106,18 @@ struct ServiceHeader: View {
                 Text("配置地址  \(model.fixedAddress)")
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1).truncationMode(.middle)
+            }
+            if let target = model.config.proxy.fixedTarget {
+                Text("固定目标  \(target)")
+                    .foregroundStyle(Palette.secondary)
+                    .lineLimit(1).truncationMode(.middle).help(target)
+            }
+            if let summary = model.uuForwardSummary {
+                Text(summary)
+                    .font(.callout)
+                    .foregroundStyle(Palette.secondary)
+                    .lineLimit(2).truncationMode(.middle)
+                    .help("\(summary)\n此处不读取 UU 进程或网络路径状态。")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -162,7 +189,7 @@ struct CheckSummary: View {
             }
             .buttonStyle(.plain).help("查看诊断详情")
         case .absent:
-            Label(model.canStart ? "启动代理后即可检查链路" : "请先完成线路与代理配置", systemImage: "info.circle")
+            Label(model.canStart ? "启动\(model.config.proxy.entryName)后即可检查链路" : "请先完成线路与入口配置", systemImage: "info.circle")
                 .foregroundStyle(Palette.secondary)
         case .starting, .stopping, .loading:
             VStack(alignment: .leading, spacing: 6) {
@@ -197,7 +224,7 @@ struct CheckSummary: View {
         switch model.visibleState {
         case .absent:
             if model.canStart {
-                Button(action: model.start) { actionText("启动代理") }
+                Button(action: model.start) { actionText("启动\(model.config.proxy.entryName)") }
                     .buttonStyle(.borderedProminent)
             } else {
                 Button {

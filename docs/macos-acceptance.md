@@ -2,7 +2,30 @@
 
 [使用说明](macos.md) · [本地接口](desktop-control.md) · [复验方法](../CONTRIBUTING.md#原生控制台)
 
-本轮基于 `dc21310c` 的工作树。设计包的 `Index.md`、`States.md`、`Contracts.md` 分别定义画面编号、状态编号、C1–C6。以下记录区分自动化、实机操作、离屏实绘和未执行项。运行不依赖设计包路径、截图或示例数据。
+## 固定 TCP 入口验收
+
+基于 `ad665fc` 工作树，2026-12-23。运行环境和测试身份均与真实用户状态隔离。
+
+| 验证 | 结果与边界 |
+| --- | --- |
+| OrbStack 一次性容器、无外网、Node 24.24.0：`npm test` | 246 项通过，0 失败、0 跳过。新增入口、出口限制、同端口自指、取消、检查与排空行为。 |
+| Node 24.22.1 和 26.12.1：`node --test test/fixed-forward.test.js test/desktop-{control,metrics,probe}.test.js` | 两个受支持系列的最低版本各 36 项通过，覆盖检查源端口预登记。 |
+| Apple Silicon、macOS 26.7.3、Swift 6.3.3：`bin/test-macos` | 8 组、63 项通过。含配置和探测状态、旧代理、固定 TCP 端到端原生回环、目标 HTTP 响应标记、流量统计及重开。 |
+| 源码副本：`bin/build-macos`、`codesign --verify --strict`、`plutil -lint` | 本地 Release 应用构建、临时签名及 Info.plist 通过。未注册登录项、未安装，未进行本轮交互式 UI 复验。 |
+
+测试使用 [Swift 回环联调](../apps/macos/Tests/SimpleTunnelTests/NativeIntegrationTests.swift) 和 [Node 夹具](../test/fixtures/desktop-native.js)。其中 `.uu` 表示外部 TCP 映射类型，不代表实际网易会话。固定目标检查只到 OPEN/RESULT；真正的 HTTP 应用响应由独立业务请求验证。
+
+### Mac 到 Linux 四进程联调
+
+2026-12-23，在临时源码副本与独立状态下运行 Apple Silicon Mac 的 client.js 和 uu-client，以及无外网 OrbStack Linux ARM64 容器中的 uu-host 和 server.js。两端 Node v24.24.0，仅用合成身份与公开 TLS 测试材料。独立工程 uu-transport 的 `tests/mac_linux.py --tunnel` 模式通过，详见该工程 `docs/acceptance.md` 和 `docs/evidence/macos-linux-four.json`。本项不依赖 SwiftUI，不代表真实 UU 网络互通。
+
+- Mac `127.0.0.1:18080` → 本轮 Rust 中间端口 `53423` → 隔离 TURN/TLS → Linux `127.0.0.1:39821` → `127.0.0.1:8080`。故障前后 HTTP 200 均来自实例 `982df5a0a9098de26edc2fca54cf6f98`，两次随机请求各只到达一次。
+- 在响应尚差一个字节时暂停容器内测试中继，在途请求被复位。中断期间 18080 仍接受连接，但新请求失败且未到达 Linux 目标。恢复后约 3.693 秒收到新的实际响应，无旧请求重放。
+- 两端连接上限设为 1，四个进程 PID 不变，Rust 会话代次均为 1 → 2。两端流表排空，四个进程的文件描述符回到原值；退出后重新绑定四个端口成功，临时状态和容器均已清理。
+
+## 原始控制台验收
+
+以下记录基于 `dc21310c` 的工作树。设计包的 `Index.md`、`States.md`、`Contracts.md` 分别定义画面编号、状态编号、C1–C6。以下记录区分自动化、实机操作、离屏实绘和未执行项。运行不依赖设计包路径、截图或示例数据。
 
 ## 实测范围
 

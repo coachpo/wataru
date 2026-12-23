@@ -22,12 +22,14 @@ struct DiagnosticsView: View {
                 .buttonBorderShape(.circle)
                 .controlSize(.large)
                 .help("仅刷新本地状态")
-            Button("检查选项", systemImage: "ellipsis") { model.showProbeOptions = true }
-                .labelStyle(.iconOnly)
-                .buttonBorderShape(.circle)
-                .controlSize(.large)
-                .disabled(probe.isRunning)
-                .help("检查选项")
+            if !model.config.proxy.isFixed {
+                Button("检查选项", systemImage: "ellipsis") { model.showProbeOptions = true }
+                    .labelStyle(.iconOnly)
+                    .buttonBorderShape(.circle)
+                    .controlSize(.large)
+                    .disabled(probe.isRunning)
+                    .help("检查选项")
+            }
         } content: {
             GeometryReader { bounds in
                 let compact = bounds.size.height < 500
@@ -78,6 +80,8 @@ struct DiagnosticsView: View {
                     Button("自动复检…") { model.showProbeOptions = true }.disabled(!model.canProbe)
                 } else if let action = finding?.repair {
                     Button(action.title) { repair(action) }
+                } else if model.config.proxy.isFixed {
+                    Button("修改入口设置") { model.repairProxy() }
                 } else if probe.request == nil {
                     Button("检查选项") { model.showProbeOptions = true }
                 }
@@ -94,7 +98,7 @@ struct DiagnosticsView: View {
     }
 
     private func suggestion(for finding: ProbeFinding?) -> String {
-        if probe.isRunning { return probe.detail ?? "正在等待本地代理。" }
+        if probe.isRunning { return probe.detail ?? "正在等待本地入口。" }
         if probe.selectedResult?.stage == .transport, probe.selectedResult?.code == "ECONNREFUSED",
            let route = model.config.selectedRoute {
             return "无法连接 \(route.dialAddress)，请核对转发地址和线路状态。"
@@ -105,6 +109,11 @@ struct DiagnosticsView: View {
         }
         if let detail = probe.detail { return detail }
         if probe.cancelled { return "检查已结束，未停止本地服务。" }
+        if model.config.proxy.isFixed {
+            if probe.passed == true { return "出口已接通固定目标。未发送业务数据，未验证应用响应。" }
+            if !model.canProbe { return "请先启动本地 TCP 映射。" }
+            return "只检查隧道认证和固定目标的 TCP 连接，不发送业务数据。"
+        }
         if probe.passed == true { return "本次请求收到预期响应。" }
         if !model.canProbe { return "请先确认本地代理已启动并正在监听。" }
         return model.config.probes.error == nil ? "开始检查以验证当前线路。" : "请先在检查选项中指定目标网址。"
@@ -113,7 +122,7 @@ struct DiagnosticsView: View {
     private func routeBar(compact: Bool) -> some View {
         let route = model.config.selectedRoute
         let symbol = route?.transport == .cloudflare ? "cloud" : route?.transport == .uu ? "link" : "network"
-        let target = probe.selectedItem?.url ?? model.config.probes.connect.url
+        let target = model.config.proxy.fixedTarget ?? probe.selectedItem?.url ?? model.config.probes.connect.url
         return HStack(spacing: 12) {
             Image(systemName: symbol).font(.title2).foregroundStyle(Palette.accent)
             Text(route?.name ?? "未选择线路")
@@ -171,7 +180,7 @@ struct DiagnosticsView: View {
             }
             .padding(.bottom, 10)
             Divider()
-            ForEach(ProbeStage.allCases, id: \.self) { stage in
+            ForEach(ProbeStage.steps(fixed: model.config.proxy.isFixed), id: \.self) { stage in
                 ProbeStepRow(stage: stage, compact: compact, status: probe.status(at: stage), result: probe.selectedResult,
                              item: probe.selectedItem, expanded: $expandedStage, repair: repair)
             }

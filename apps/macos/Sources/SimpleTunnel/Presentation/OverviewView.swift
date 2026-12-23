@@ -11,7 +11,9 @@ struct OverviewView: View {
                 .disabled(model.isRefreshing)
             Menu {
                 Button("管理线路…") { model.navigate(.routes) }
-                Button("检查选项…") { model.showProbeOptions = true }
+                if !model.config.proxy.isFixed {
+                    Button("检查选项…") { model.showProbeOptions = true }
+                }
                 Button("打开日志") { model.navigate(.logs) }
             } label: {
                 Image(systemName: "ellipsis")
@@ -30,7 +32,7 @@ struct OverviewView: View {
                         }
                         if model.config.selectedRoute == nil {
                             ContentUnavailableView("尚未选择线路", systemImage: "arrow.triangle.branch",
-                                                   description: Text("配置出口和线路后，即可启动本地代理。"))
+                                                   description: Text("配置出口和线路后，即可启动本地入口。"))
                             CheckSummary()
                         } else {
                             path(narrow: geo.size.width < 540)
@@ -146,13 +148,13 @@ private struct TunnelPath: View {
         let layout = vertical ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) :
             AnyLayout(HStackLayout(spacing: 0))
         layout {
-            node(.laptop, "本机代理", 112, 0)
+            node(.laptop, "本机\(model.config.proxy.entryName)", 112, 0)
             connector(1)
             node(transport.artwork, transport == .tcp ? "TCP" : transport.title, 100, 1)
             connector(2)
             node(.mini, model.config.selectedEndpoint?.name ?? "出口", 106, 2)
             connector(3)
-            node(.globe, "目标网站", 70, 3)
+            node(.globe, model.config.proxy.isFixed ? "目标服务" : "目标网站", 70, 3)
         }
         .frame(maxWidth: .infinity)
     }

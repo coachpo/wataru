@@ -79,7 +79,7 @@ struct ForwardFields: View {
     private var hint: String {
         switch route.transport {
         case .cloudflare: "请先启动 cloudflared，再填写它在本机监听的地址和端口。"
-        case .uu: "请先在 UU 远程中建立端口映射，再填写映射提供的本地地址和端口。"
+        case .uu: "请先运行 uu-client 或在 UU 远程中建立映射。这里填写映射到出口 TLS 服务的本地地址和端口。"
         case .tcp: "填写 TCP 转发地址和端口；直连时填写出口服务的地址和端口。"
         }
     }
