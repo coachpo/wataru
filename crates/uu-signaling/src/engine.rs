@@ -103,6 +103,17 @@ async fn socket(
         }
     } else {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+        ] {
+            if let Ok(bytes) = tokio::fs::read(path).await {
+                for cert in rustls_pemfile::certs(&mut &bytes[..]).flatten() {
+                    let _ = roots.add(cert);
+                }
+            }
+        }
     }
     let tls = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),

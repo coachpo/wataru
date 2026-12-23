@@ -79,9 +79,8 @@ fn parse(text: &str, prefix: &str) -> Result<(String, Value)> {
     Ok((id.into(), serde_json::from_str(&packet[id.len()..])?))
 }
 
-async fn ack(ws: &mut Socket, id: &str, payload: &Value) -> Result<()> {
+async fn ack(ws: &mut Socket, id: &str, message: Value) -> Result<()> {
     id.parse::<u64>()?;
-    let message = json!(["success", payload]);
     ws.send(Message::text(format!("43{id}{message}"))).await?;
     Ok(())
 }
@@ -92,7 +91,7 @@ async fn publish(socket: &mut Socket) -> Result<()> {
     if body[0] != "room_info" {
         return Err("expected host online event".into());
     }
-    ack(socket, &id, &json!({})).await
+    ack(socket, &id, json!([{"room_id":"fixture","publisher":{}}])).await
 }
 
 async fn pair(
@@ -100,6 +99,7 @@ async fn pair(
     client: &mut Socket,
     mut ice: Value,
     ice_id: &str,
+    expected_options: &[u8],
 ) -> Result<String> {
     let packet = client.next().await.ok_or("missing control event")??;
     let (id, body) = parse(packet.to_text()?, "451-")?;
@@ -119,16 +119,16 @@ async fn pair(
         return Err("wrong control request".into());
     }
     let attachment = client.next().await.ok_or("missing control attachment")??;
-    // Independent wire sample: mapping, test platform 92, device client, version 1.0.0.
-    // No production serializer is used to calculate the expected fields.
-    let expected = b"\x04\x08\x09\x40\x5c\x4a\x06client\x50\x01\x62\x051.0.0";
-    if !matches!(&attachment, Message::Binary(b) if b.as_ref() == expected) {
+    // Independent wire sample from the harness (loopback: mapping, test
+    // platform 92, device client, version 1.0.0). No production serializer is
+    // used to calculate the expected fields.
+    if !matches!(&attachment, Message::Binary(b) if b.as_ref() == expected_options) {
         return Err("wrong port mapping options".into());
     }
     ice["app_control_id"] = json!(control);
     ice["ice_id"] = json!(ice_id);
     ice["client_id"] = json!("peer-host");
-    ack(client, &id, &ice).await?;
+    ack(client, &id, json!(["success", ice])).await?;
     ice["client_id"] = json!("peer-client");
     ice["app_data"] = body[1]["app_data"].clone();
     ice["streamer_data"] = body[1]["streamer_data"].clone();
@@ -172,7 +172,12 @@ impl Pair<'_> {
         }
         let (id, mut body) = parse(text, "42")?;
         if from_host && body[0] == "refresh_reconnect_key" {
-            return ack(source, &id, &json!({"reconnect_key":"offline-refresh"})).await;
+            return ack(
+                source,
+                &id,
+                json!(["success", {"reconnect_key":"offline-refresh"}]),
+            )
+            .await;
         }
         let (sender, recipient, description) = if from_host {
             ("peer-host", "peer-client", "answer")
@@ -275,6 +280,13 @@ async fn main() -> Result<()> {
     let url = format!("wss://{}", listener.local_addr()?);
     fs::write(root.join("wss.url"), &url)?;
     println!("{}", json!({"ready":true, "url":url}));
+    let expected_options = match fs::read(root.join("mapping-options.bin")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            b"\x04\x08\x09\x40\x5c\x4a\x06client\x50\x01\x62\x051.0.0".to_vec()
+        }
+        Err(error) => return Err(error.into()),
+    };
     let limit = Duration::from_secs(60);
     let mut previous = None;
     for generation in 1..=2 {
@@ -284,7 +296,17 @@ async fn main() -> Result<()> {
         let mut client =
             timeout(limit, connect(&listener, &tls, root.join("client.grant"))).await??;
         let ice_id = format!("fixture-{generation}");
-        let control = timeout(limit, pair(&mut host, &mut client, ice.clone(), &ice_id)).await??;
+        let control = timeout(
+            limit,
+            pair(
+                &mut host,
+                &mut client,
+                ice.clone(),
+                &ice_id,
+                &expected_options,
+            ),
+        )
+        .await??;
         if let Some((old, _)) = previous.take()
             && control == old
         {

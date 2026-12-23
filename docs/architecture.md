@@ -14,7 +14,7 @@ flowchart LR
     P["可选 Unix Provider"] -.带 ICE 的 Ticket.-> W
     W -.角色控制、ICE、SOAC.-> D
     W -.角色控制、ICE、SOAC.-> H
-    A1 -.真实接入未验证.-> U["网易服务"]
+    A1 -->|正式构建的固定签发源| U["网易 UU 服务"]
 ```
 
 | crate | 职责与接口 |

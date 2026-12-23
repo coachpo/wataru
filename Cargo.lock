@@ -2770,6 +2770,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
+ "libc",
  "qrcode",
  "rcgen",
  "reqwest",

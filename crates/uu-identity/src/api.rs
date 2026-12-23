@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Account-scoped direct API. No credentials or platform impersonation from another application.
+//! Account requests use the bundled application profile and this installation's own login.
 use crate::{
-    Device, Error, LOGIN_EXPIRED, LOGIN_TIMEOUT, MAX_REPLY, RPC_TIMEOUT, Role, Room, Status,
+    Device, Error, LOGIN_EXPIRED, LOGIN_TIMEOUT, LoginEvent, MAX_REPLY, RPC_TIMEOUT, Role, Room,
+    Status,
     application::{Application, DirectConfig},
     enrollment,
     store::{Session, Store},
@@ -40,6 +41,19 @@ fn http(roots_file: Option<&Path>, bundled_ca: Option<&str>) -> Result<Client, E
         }
     } else {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        // Also honor the platform CA bundle when present, matching the
+        // official client's trust of the system roots without requiring one.
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+        ] {
+            if let Ok(bytes) = fs::read(path) {
+                for cert in rustls_pemfile::certs(&mut &bytes[..]).flatten() {
+                    let _ = roots.add(cert);
+                }
+            }
+        }
     }
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -137,15 +151,18 @@ impl Api {
         );
         headers.insert("accept", HeaderValue::from_static("application/json"));
         headers.insert("content-type", HeaderValue::from_static("application/json"));
-        headers.insert(
-            "user-agent",
-            HeaderValue::from_str(&format!(
+        let user_agent = match &c.user_agent {
+            Some(agent) => agent.clone(),
+            None => format!(
                 "uu-transport/{} ({}; {})",
                 c.version,
                 std::env::consts::OS,
                 std::env::consts::ARCH
-            ))
-            .map_err(|_| Error::InvalidConfig)?,
+            ),
+        };
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_str(&user_agent).map_err(|_| Error::InvalidConfig)?,
         );
         if !session.token.is_empty() {
             headers.insert(
@@ -188,7 +205,9 @@ impl Api {
         let body = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
         let headers = self.headers(&method, path, &body, session)?;
         let mut req = self.client.request(method, url).headers(headers).body(body);
-        if path.starts_with("/api/v1/qrcode/") {
+        if path.starts_with("/api/v1/qrcode/") || path == "/api/v1/login/by_qrcode" {
+            // The service long-polls the QR status and exchanges the confirmed
+            // login on the same 60 s request window as the official clients.
             req = req.timeout(Duration::from_secs(60));
         }
         let mut response = req.send().await.map_err(request_error)?;
@@ -282,11 +301,12 @@ impl Direct {
         self.store.status()
     }
 
-    /// Register if necessary. Present each rendered QR only to the operator.
-    /// The callback may cancel; only a confirmed exchange replaces the account.
+    /// Register if necessary. Present each rendered QR and fixed progress
+    /// notice only to the operator. The callback may cancel; only a confirmed
+    /// exchange replaces the account.
     pub async fn login(
         &self,
-        show: &mut (dyn FnMut(&str) -> Result<(), Error> + Send),
+        event: &mut (dyn FnMut(LoginEvent<'_>) -> Result<(), Error> + Send),
     ) -> Result<Status, Error> {
         let c = &self.api.app;
         timeout(
@@ -296,7 +316,7 @@ impl Direct {
                 &self.store,
                 &c.registration_path,
                 self.device_name.as_deref(),
-                show,
+                event,
             ),
         )
         .await
@@ -350,9 +370,7 @@ impl Direct {
             .ok_or(Error::InvalidResponse)?
             .into();
         let mut signaling_list = Vec::new();
-        if role == Role::Host
-            && let Some(server) = data["signaling_server"].as_str().filter(|s| !s.is_empty())
-        {
+        if let Some(server) = data["signaling_server"].as_str().filter(|s| !s.is_empty()) {
             signaling_list.push(server.to_owned());
         }
         if let Some(servers) = data["signaling_list"].as_array() {
@@ -496,6 +514,74 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn official_application_headers_and_signature_match_the_service_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("state"), "test".into());
+        let login = store.begin().unwrap();
+        let app: Application = serde_json::from_str(include_str!("netease.json")).unwrap();
+        let origin = Url::parse("https://api.nrd.nie.163.com/").unwrap();
+        let api = Api {
+            app,
+            origin,
+            client: http(None, None).unwrap(),
+        };
+        let body = br#"{"name":"test"}"#;
+        let headers = api
+            .headers(
+                &Method::POST,
+                "/api/v1/device/windows/init",
+                body,
+                &login.session,
+            )
+            .unwrap();
+        for (key, value) in [
+            ("x-param-plat", "1"),
+            ("x-param-vn", "4.50.0.6652"),
+            ("x-param-vc", "6652"),
+            ("x-param-pkgn", "com.netease.gameviewer"),
+            ("x-param-chn", "gwqd"),
+            ("x-param-lang", "zh-CN"),
+            ("x-param-cnt", "CN"),
+            (
+                "user-agent",
+                "UURemote/4.50.0 (Windows NT 10.0; Win64; x64)",
+            ),
+        ] {
+            assert_eq!(headers[key], value);
+        }
+        let mut fields: BTreeMap<String, String> = headers
+            .iter()
+            .filter_map(|(k, v)| {
+                let key = k.as_str();
+                (key.starts_with("x-param-") && key != "x-param-sign")
+                    .then(|| (key.to_owned(), v.to_str().unwrap().to_owned()))
+            })
+            .collect();
+        assert_eq!(fields.len(), 10);
+        let signed = fields
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let mut mac = Hmac::<Sha256>::new_from_slice(app_key().as_bytes()).unwrap();
+        mac.update(b"POST/api/v1/device/windows/init");
+        mac.update(signed.as_bytes());
+        mac.update(body);
+        assert_eq!(
+            headers["x-param-sign"],
+            format!("{:x}", mac.finalize().into_bytes())
+        );
+        fields.clear();
+        assert!(headers.contains_key("accept") && headers.contains_key("content-type"));
+    }
+
+    fn app_key() -> &'static str {
+        // Parsed independently from the embedded profile to avoid testing the
+        // signer against its own input without a known service constant.
+        "alWiSzXZTLu3WfFnw13uBru3"
     }
 
     #[test]

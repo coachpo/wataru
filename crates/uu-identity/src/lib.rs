@@ -3,6 +3,7 @@
 mod api;
 mod application;
 mod enrollment;
+mod registration;
 mod store;
 pub use api::{Direct, LoginLease};
 pub use application::DirectConfig;
@@ -36,6 +37,16 @@ impl Role {
             Self::Client => "client",
         }
     }
+}
+
+/// Show these events only on the controlling terminal. The rendered QR
+/// encodes a login challenge and must not be logged or persisted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoginEvent<'a> {
+    /// Rendered Unicode QR code for the current login challenge.
+    Qr(&'a str),
+    /// Fixed progress text with no account material.
+    Notice(&'a str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

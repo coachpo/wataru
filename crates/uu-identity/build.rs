@@ -1,5 +1,7 @@
 // A distributor can bind its application profile to the binary. Only the
-// input path (not the JSON or key) is passed through Cargo directives.
+// input path (not the JSON or key) is passed through Cargo directives. Source
+// builds default to the loopback test profile; release distribution builds
+// point UU_TRANSPORT_APPLICATION at src/netease.json.
 use std::{env, path::PathBuf};
 
 fn main() {

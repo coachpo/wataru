@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import secrets
 import socket
 import socketserver
@@ -29,17 +30,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from acceptance import (Binary, LO, Origin, Run, TIMEOUT, exchange, request,
                         require, serve, stop, wait_until)
 
+NETEASE_PROFILE = Path("crates/uu-identity/src/netease.json")
+
+
+def netease_profile():
+    return json.loads((Path(__file__).resolve().parent.parent / NETEASE_PROFILE).read_text())
+
 
 class Accounts:
     """Independent HTTPS verifier for the closed set of test devices and operations."""
 
-    def __init__(self, base, ws, packaged, decode_qr, issuer_fixture=None):
+    def __init__(self, base, ws, packaged, decode_qr, issuer_fixture=None, contract="loopback"):
         self.base = base
         self.ws = ws
         self.issuer_fixture = issuer_fixture
         self.port = 18443 if packaged else 0
-        self.key = ("uu-transport-packaged-fixture-v1" if packaged
-                    else "uu-transport-loopback-fixture-v1")
+        self.contract = contract
+        if contract == "netease":
+            profile = netease_profile()
+            key = profile["sign_key"]
+            self.registration_path = profile["registration_path"]
+            self.meta = {
+                "plat": str(profile["platform"]),
+                "vn": profile["version"],
+                "vc": str(profile["version_code"]),
+                "pkgn": profile["app_id"],
+                "chn": profile["channel"],
+                "lang": profile["language"],
+                "cnt": profile["country"],
+            }
+            self.fixed_user_agent = profile["user_agent"]
+        else:
+            key = "uu-transport-loopback-fixture-v1"
+            self.registration_path = "/api/v1/device/test/init"
+            self.meta = {"plat": "91", "pkgn": "test.uu.transport", "chn": "test",
+                         "vn": "1.0.0", "vc": "100", "lang": "zh-CN", "cnt": "CN"}
+            self.fixed_user_agent = None
+        self.registration_op = self.registration_path.removeprefix("/api/v1/")
+        self.key = ("uu-transport-packaged-fixture-v1"
+                    if packaged and contract == "loopback" else key)
         self.client_key = self.key
         self.count = collections.Counter()
         self.installs = {}
@@ -49,7 +78,8 @@ class Accounts:
         self.expire = False
         self.confirm = threading.Event()
         self.decode_qr = decode_qr
-        self.client_os = "linux" if sys.platform == "linux" else "macos"
+        self.host_os = "linux" if sys.platform == "linux" else "macos"
+        self.client_os = self.host_os
 
     def handle(self, method, path, headers, raw):
         params = {name.lower(): value for name, value in headers.items()
@@ -57,7 +87,7 @@ class Accounts:
         signed = "&".join(f"{key}={value}" for key, value in sorted(params.items()))
         body = json.loads(raw) if raw else None
         role = params.get("x-param-device-id") or (body or {}).get("name")
-        if self.issuer_fixture and path.endswith("/device/test/init"):
+        if self.issuer_fixture and path == self.registration_path:
             # Default labels are based solely on the installation, never an
             # SSH username, hostname, hardware UUID or MAC address.
             names = {f"uu-{r}-{body['client_id'][:8]}":r for r in ("host","client")}
@@ -68,28 +98,44 @@ class Accounts:
         if not hmac.compare_digest(expected, headers.get("x-param-sign", "")):
             self.count["rejected"] += 1
             return 403, 403, {}
-        for name, value in {"plat": "91", "pkgn": "test.uu.transport", "chn": "test",
-                            "vn": "1.0.0", "vc": "100", "lang": "zh-CN", "cnt": "CN"}.items():
+        for name, value in self.meta.items():
             require(params["x-param-" + name] == value, "wrong application metadata: " + name)
         require(abs(time.time() - int(params["x-param-ts"])) < 60, "stale timestamp")
-        os_name = self.client_os if role == "client" else ("linux" if sys.platform == "linux" else "macos")
-        require(headers["User-Agent"].startswith("uu-transport/1.0.0 (" + os_name + "; "),
-                "wrong application identity")
+        os_name = self.client_os if role == "client" else self.host_os
+        if self.fixed_user_agent is not None:
+            require(headers["User-Agent"] == self.fixed_user_agent,
+                    "wrong application identity")
+        else:
+            require(headers["User-Agent"].startswith("uu-transport/1.0.0 (" + os_name + "; "),
+                    "wrong application identity")
         op = path.removeprefix("/api/v1/")
         require(path.startswith("/api/v1/"), "unknown API prefix")
         require(method == ("GET" if op == "device/list" else "POST"), "wrong HTTP method")
         install = (params["x-param-client-id"], params["x-param-system-id"])
         require(all(install), "missing installation identity")
         self.count[op] += 1
-        if op == "device/test/init":
-            require(set(body) == {"name","client_id","system_id","machine_guid","os","cpu"},
-                    "unexpected device information")
+        if op == self.registration_op:
+            fields = {"name","client_id","system_id","machine_guid","os","base_board",
+                      "cpu","video","mac","memory","screen"}
+            require(set(body) == fields, "unexpected device information")
             require(role in ("host", "client") and role not in self.installs, "duplicate registration")
             require("x-param-device-id" not in params, "device already registered")
             require(install == (body["client_id"], body["system_id"]) and body["machine_guid"],
                     "device registration mismatch")
-            require(body["os"] == os_name and body["cpu"] in ("x86_64", "aarch64"),
+            for name in ("name", "os", "base_board", "cpu", "screen"):
+                require(isinstance(body[name], str) and body[name].strip(),
+                        "missing registration field: " + name)
+            os_value = body["os"].lower()
+            require(("linux" in os_value) if os_name == "linux" else ("mac" in os_value),
                     "registration platform mismatch")
+            require(isinstance(body["video"], list) and body["video"] and
+                    all(isinstance(v, str) and v.strip() for v in body["video"]),
+                    "invalid registration video inventory")
+            require(isinstance(body["mac"], str), "invalid registration MAC")
+            require(isinstance(body["memory"], int) and not isinstance(body["memory"], bool)
+                    and body["memory"] >= 0, "invalid registration memory")
+            require(re.fullmatch(r"[0-9]+x[0-9]+", body["screen"]) is not None,
+                    "invalid registration screen")
             self.installs[role] = install
             return 200, 0, {"device_id": role}
         role = params["x-param-device-id"]
@@ -116,7 +162,10 @@ class Accounts:
             challenge, state = self.challenges.pop(role)
             require(body == challenge and state == 4, "login before confirmation")
             csrf = secrets.token_hex(16)
-            claims = json.dumps({"csrf": csrf, "exp": int(time.time()) + 600}).encode()
+            payload = {"csrf": csrf}
+            if self.contract == "loopback":
+                payload["exp"] = int(time.time()) + 600
+            claims = json.dumps(payload).encode()
             token = "offline." + base64.urlsafe_b64encode(claims).decode().rstrip("=") + ".test"
             self.tokens[role] = (token, csrf)
             return 200, 0, {"token": token, "user_id": "test-user"}
@@ -150,8 +199,13 @@ class Accounts:
         # No ICE in either grant. The signaling fixture sends it only after control.
         grant = secrets.token_hex(24)
         (self.base / (role + ".grant")).write_text(grant)
-        return 200, 0, {"token": grant, "signaling_server": self.ws, "signaling_list": [self.ws],
-                        "ws_connect_timeout_ms": 5000}
+        # Always sending both would hide a client that requires one particular field.
+        room = {"token": grant, "ws_connect_timeout_ms": 5000}
+        if self.contract == "loopback" or role == "host":
+            room["signaling_server"] = self.ws
+        if self.contract == "loopback" or role == "client":
+            room["signaling_list"] = [self.ws]
+        return 200, 0, room
 
     def start(self, stack):
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -189,6 +243,19 @@ class Accounts:
         stack.callback(thread.join)
         stack.callback(server.shutdown)
         return f"https://{LO}:{server.server_port}"
+
+
+def write_mapping_options(root, contract):
+    """Write the independent expected ConnectOptions bytes for the fixture."""
+    if contract != "netease":
+        return
+    profile = netease_profile()
+    device = b"client"
+    version = profile["version"].encode()
+    attachment = (b"\x04\x08\x09\x40" + bytes([profile["controller_platform"]])
+                  + b"\x4a" + bytes([len(device)]) + device
+                  + b"\x50\x01\x62" + bytes([len(version)]) + version)
+    (root / "mapping-options.bin").write_bytes(attachment)
 
 
 def decode_terminal_qr(rows, expected):
@@ -382,6 +449,7 @@ class DirectRun(Run):
         packaged, decode_qr = options.expect_packaged_default, options.decode_qr
         if trickle_only:
             (self.base / "trickle-only").touch()
+        write_mapping_options(self.base, options.contract)
         args = [self.bin / "examples/direct-fixture", self.base]
         if options.expire_gathering:
             blocked = self.stack.enter_context(socket.socket(socket.AF_INET,socket.SOCK_DGRAM))
@@ -398,7 +466,7 @@ class DirectRun(Run):
         self.coordinator = self.launch("fixture", args, b'"ready":true')
         # Run.launch has consumed the readiness record; the HTTP verifier needs only the public URL.
         accounts = Accounts(self.base, (self.base / "wss.url").read_text(), packaged, decode_qr,
-                            options.issuer_fixture)
+                            options.issuer_fixture, options.contract)
         if not default_only:
             accounts.client_key = secrets.token_hex(32)
         self.accounts = accounts
@@ -465,7 +533,7 @@ class DirectRun(Run):
                 "old application traffic replayed after room departure")
         require(accounts.count["room/create"] == 3 and accounts.count["room/join/by_device/host"] == 2,
                 "no fresh grants after room departure")
-        require(accounts.count["device/test/init"] == 2 and accounts.count["login/by_qrcode"] == 2,
+        require(accounts.count[accounts.registration_op] == 2 and accounts.count["login/by_qrcode"] == 2,
                 "unexpected account or registration count")
         # A separate CLI command invalidates the account while run is still connected.
         with self.interrupted():
@@ -494,7 +562,8 @@ class DirectRun(Run):
         require(not accounts.errors and accounts.count["rejected"] == int(not default_only),
                 "HTTPS contract mismatches")
         require(not list(self.base.glob("*.status.*")), "status artifacts left behind")
-        return {"passed":True, "path":self.mode, "four_process":bool(self.tunnel), "request":path,
+        return {"passed":True, "path":self.mode, "route":self.route, "contract":accounts.contract,
+                "four_process":bool(self.tunnel), "request":path,
                 "recovered":second, "origin":origin.instance, "port":self.http_port,
                 "origin_port":origin.server_port, "qr_decoded":decode_qr,
                 "registered":len(accounts.installs), "reauthorization_required":True,
@@ -515,13 +584,15 @@ def main():
     parser.add_argument("--issuer-fixture", type=Path,
                         help="synthetic HTTPS server directory for a build with bundled test root")
     parser.add_argument("--expect-packaged-default", action="store_true",
-                        help="expect the synthetic uu-transport-packaged-fixture-v1 signing key "
-                             "and https://127.0.0.1:18443 issuer in the test build")
+                        help="expect a test build with a fixed https://127.0.0.1:18443 issuer "
+                             "and the selected contract's packaged signing value")
     parser.add_argument("--trickle-only", action="store_true")
     parser.add_argument("--expire-gathering", action="store_true",
                         help="revoke the host during a blocked synthetic relay allocation")
     parser.add_argument("--decode-qr", action="store_true",
                         help="require zbarimg to decode each complete terminal QR before confirmation")
+    parser.add_argument("--contract", choices=["loopback", "netease"], default="loopback",
+                        help="expected application contract in the built binary")
     args = parser.parse_args()
     if args.expect_packaged_default and not args.default_only:
         parser.error("--expect-packaged-default requires --default-only")

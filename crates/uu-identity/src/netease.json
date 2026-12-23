@@ -1,0 +1,14 @@
+{
+  "issuer": {"https": "https://api.nrd.nie.163.com"},
+  "sign_key": "alWiSzXZTLu3WfFnw13uBru3",
+  "registration_path": "/api/v1/device/windows/init",
+  "app_id": "com.netease.gameviewer",
+  "platform": 1,
+  "controller_platform": 4,
+  "version": "4.50.0.6652",
+  "version_code": "6652",
+  "channel": "gwqd",
+  "language": "zh-CN",
+  "country": "CN",
+  "user_agent": "UURemote/4.50.0 (Windows NT 10.0; Win64; x64)"
+}

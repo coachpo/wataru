@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::{io::Write, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
+    sync::oneshot,
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -38,7 +39,7 @@ fn ticket(role: Role, endpoint: String) -> Room {
 
 async fn scripted<F, Fut>(role: Role, status: StatusCode, serve: F) -> Result<Signal, Error>
 where
-    F: FnOnce(Ws) -> Fut + Send + 'static,
+    F: FnOnce(Ws, oneshot::Receiver<()>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let dir = tempfile::tempdir().unwrap();
@@ -59,6 +60,7 @@ where
     let acceptor = TlsAcceptor::from(Arc::new(cfg));
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let room = ticket(role, format!("wss://{}/", tcp.local_addr().unwrap()));
+    let (publish, published) = oneshot::channel();
     let server = async move {
         let (conn, _) = tcp.accept().await.unwrap();
         let tls = acceptor.accept(conn).await.unwrap();
@@ -88,10 +90,13 @@ where
         .unwrap();
         assert_eq!(next(&mut ws).await, Message::text("40"));
         ws.send(Message::text("40")).await.unwrap();
-        serve(ws).await;
+        serve(ws, published).await;
     };
     let (result, ()) = timeout(Duration::from_secs(8), async {
-        tokio::join!(Signal::connect_room(room, Some(&ca), true, || {}), server)
+        let notify = || {
+            let _ = publish.send(());
+        };
+        tokio::join!(Signal::connect_room(room, Some(&ca), true, notify), server)
     })
     .await
     .unwrap();
@@ -130,8 +135,43 @@ async fn invite(ws: &mut Ws, app: &str, payload: Vec<u8>) {
 }
 
 #[tokio::test]
+async fn room_info_publishes_only_on_the_matching_ack_and_still_waits_for_control() {
+    for ack in [
+        r#"4311[{"room_id":"test-room","publisher":{}}]"#,
+        r#"4311["success",{}]"#,
+    ] {
+        let result = scripted(
+            Role::Host,
+            StatusCode::OK,
+            move |mut ws, mut published| async move {
+                assert_eq!(next(&mut ws).await, Message::text(r#"4211["room_info"]"#));
+                send(&mut ws, r#"4312[{"room_id":"other","publisher":{}}]"#).await;
+                send(&mut ws, r#"4311[{}]"#).await;
+                send(&mut ws, r#"4311[{"room_id":"","publisher":{}}]"#).await;
+                send(&mut ws, r#"4311[{"room_id":"room"}]"#).await;
+                send(&mut ws, r#"4311[{"room_id":"room","publisher":false}]"#).await;
+                // Pongs prove all preceding packets were processed, without a timing assumption.
+                send(&mut ws, "2before").await;
+                assert_eq!(next(&mut ws).await, Message::text("3before"));
+                assert!(matches!(
+                    published.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                send(&mut ws, ack).await;
+                send(&mut ws, "2after").await;
+                assert_eq!(next(&mut ws).await, Message::text("3after"));
+                published.try_recv().unwrap();
+                send(&mut ws, r#"42["expired",{}]"#).await;
+            },
+        )
+        .await;
+        assert_eq!(result.err(), Some(Error::LoginRequired));
+    }
+}
+
+#[tokio::test]
 async fn host_waits_for_explicit_mapping_and_checks_every_route_identity() {
-    let mut s = scripted(Role::Host, StatusCode::OK, |mut ws| async move {
+    let mut s = scripted(Role::Host, StatusCode::OK, |mut ws, _| async move {
         assert_eq!(next(&mut ws).await, Message::text(r#"4211["room_info"]"#));
         send(&mut ws, r#"4311["success",{}]"#).await;
         send(&mut ws, r#"42["be-controlled",{"ice_id":"plain"}]"#).await;
@@ -185,7 +225,7 @@ async fn no_or_bad_attachment_does_not_authorize_a_mapping() {
         (r#"42["left",{}]"#, Error::Disconnected),
         (r#"42["leave",{"iceId":""}]"#, Error::Disconnected),
     ] {
-        let result = scripted(Role::Host, StatusCode::OK, move |mut ws| async move {
+        let result = scripted(Role::Host, StatusCode::OK, move |mut ws, _| async move {
             next(&mut ws).await;
             send(&mut ws, event).await;
         })
@@ -196,7 +236,7 @@ async fn no_or_bad_attachment_does_not_authorize_a_mapping() {
 
 #[tokio::test]
 async fn binary_sdp_candidate_before_ack_and_terminal_release() {
-    let mut signal = scripted(Role::Client, StatusCode::OK, |mut ws| async move {
+    let mut signal = scripted(Role::Client, StatusCode::OK, |mut ws, _| async move {
         let control = control(&mut ws).await;
         let early = json!(["soac",{"client_id":"host","data":{"ice_id":ICE,"app_control_id":control,
             "type":"candidate","candidate":{"candidate":"candidate:first"}}}]);
@@ -226,7 +266,7 @@ async fn binary_sdp_candidate_before_ack_and_terminal_release() {
 
 #[tokio::test]
 async fn room_expiry_remains_observable_if_setup_closes_before_monitoring() {
-    let mut signal = scripted(Role::Host, StatusCode::OK, |mut ws| async move {
+    let mut signal = scripted(Role::Host, StatusCode::OK, |mut ws, _| async move {
         next(&mut ws).await;
         invite(&mut ws, "one", vec![8, 9]).await;
         send(&mut ws, r#"42["expired",{}]"#).await;
@@ -246,7 +286,7 @@ async fn control_denials_and_room_expiry_are_distinct() {
         r#"44{"code":1120}"#,
         r#"4311["fail",{"code":1120}]"#,
     ] {
-        let result = scripted(Role::Host, StatusCode::OK, move |mut ws| async move {
+        let result = scripted(Role::Host, StatusCode::OK, move |mut ws, _| async move {
             next(&mut ws).await;
             send(&mut ws, event).await;
         })
@@ -254,7 +294,7 @@ async fn control_denials_and_room_expiry_are_distinct() {
         assert_eq!(result.err(), Some(Error::LoginRequired));
     }
     for (code, expected) in [(1120, Error::LoginRequired), (900005, Error::Denied)] {
-        let result = scripted(Role::Client, StatusCode::OK, move |mut ws| async move {
+        let result = scripted(Role::Client, StatusCode::OK, move |mut ws, _| async move {
             control(&mut ws).await;
             send(
                 &mut ws,
@@ -268,7 +308,7 @@ async fn control_denials_and_room_expiry_are_distinct() {
         .await;
         assert_eq!(result.err(), Some(expected));
     }
-    let result = scripted(Role::Host, StatusCode::UNAUTHORIZED, |_| async {
+    let result = scripted(Role::Host, StatusCode::UNAUTHORIZED, |_, _| async {
         panic!("upgrade not rejected")
     })
     .await;

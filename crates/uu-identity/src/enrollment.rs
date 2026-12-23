@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Explicit device enrollment and QR authorization. No display, hardware
-//! enumeration, guest accounts or background sign-in.
+//! Explicit device enrollment and QR authorization. Only an unregistered
+//! installation needs the hardware summary. No display or background sign-in.
 
 use crate::{
-    Error, Status,
+    Error, LoginEvent, Status,
     api::Api,
+    registration,
     store::{Session, Store},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -13,6 +14,9 @@ use qrcode::{QrCode, render::unicode::Dense1x2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
+
+const QR_EXPIRED: i64 = 1190;
+const REFRESH_DELAY: Duration = Duration::from_millis(350);
 
 fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str, Error> {
     data.get(key)
@@ -23,7 +27,8 @@ fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str, Error> {
 
 // The service's authenticated login response grants access, never a locally
 // decoded claim. CSRF is needed by subsequent requests; exp can only shorten
-// the cached lifetime. A server rejection always wins over a future exp.
+// the cached lifetime when the token carries one. A server rejection always
+// wins over a future exp.
 #[derive(Deserialize)]
 struct Claims {
     csrf: String,
@@ -35,11 +40,17 @@ fn claims(token: &str) -> Result<Claims, Error> {
     let data = URL_SAFE_NO_PAD
         .decode(payload.trim_end_matches('='))
         .map_err(|_| Error::InvalidResponse)?;
-    let claims: Claims = serde_json::from_slice(&data).map_err(|_| Error::InvalidResponse)?;
-    if claims.csrf.trim().is_empty() {
-        return Err(Error::InvalidResponse);
-    }
-    Ok(claims)
+    let value: Value = serde_json::from_slice(&data).map_err(|_| Error::InvalidResponse)?;
+    let csrf = value
+        .get("csrf")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Error::InvalidResponse)?
+        .to_owned();
+    // Access tokens observed from the service carry no expiry claim; if one is
+    // present, only a numeric seconds value shortens the local lifetime.
+    let exp = value.get("exp").and_then(Value::as_u64);
+    Ok(Claims { csrf, exp })
 }
 
 struct Challenge<'a> {
@@ -84,28 +95,36 @@ fn next(reply: &Value) -> Result<Next, Error> {
     match reply.get("status").and_then(Value::as_i64) {
         Some(1) => Ok(Next::Poll(1)),
         Some(2) => Ok(Next::Poll(2)),
-        Some(0) => Ok(Next::Renew(Duration::from_millis(350))),
+        Some(0) => Ok(Next::Renew(REFRESH_DELAY)),
         Some(3) => Ok(Next::Renew(Duration::ZERO)),
         Some(4) => Ok(Next::Confirm),
         _ => Err(Error::InvalidResponse),
     }
 }
 
-/// Show only a rendered QR to the invoking user. Cancelled or failed scans
-/// keep the registered installation but do not replace the previous account.
+fn notice(
+    event: &mut (dyn FnMut(LoginEvent<'_>) -> Result<(), Error> + Send),
+    text: &'static str,
+) -> Result<(), Error> {
+    event(LoginEvent::Notice(text))
+}
+
+/// Show only a rendered QR and fixed progress notices to the invoking user.
+/// Cancelled or failed scans keep the registered installation but do not
+/// replace the previous account.
 pub(crate) async fn login(
     api: &Api,
     store: &Store,
     registration_path: &str,
     device_name: Option<&str>,
-    show: &mut (dyn FnMut(&str) -> Result<(), Error> + Send),
+    event: &mut (dyn FnMut(LoginEvent<'_>) -> Result<(), Error> + Send),
 ) -> Result<Status, Error> {
     flow(
         async |path, body, session| api.post(path, body, session).await,
         store,
         registration_path,
         device_name,
-        show,
+        event,
     )
     .await
 }
@@ -115,19 +134,15 @@ async fn flow(
     store: &Store,
     registration_path: &str,
     device_name: Option<&str>,
-    show: &mut (dyn FnMut(&str) -> Result<(), Error> + Send),
+    event: &mut (dyn FnMut(LoginEvent<'_>) -> Result<(), Error> + Send),
 ) -> Result<Status, Error> {
     let mut attempt = store.begin()?;
     if attempt.session.device_id.is_empty() {
+        let name = device_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| attempt.default_name());
+        let details = registration::details(&attempt.session, name);
         let session = &attempt.session;
-        let details = json!({
-            "name":device_name.map(str::to_owned).unwrap_or_else(||attempt.default_name()),
-            "client_id":session.client_id,
-            "system_id":session.system_id,
-            "machine_guid":session.machine_guid,
-            "os":std::env::consts::OS,
-            "cpu":std::env::consts::ARCH,
-        });
         let result = post(registration_path, Some(details), session).await?;
         attempt.registered(field(&result, "device_id")?.to_owned())?;
     }
@@ -136,20 +151,52 @@ async fn flow(
     loop {
         let data = post("/api/v1/qrcode/gen/login", None, session).await?;
         let qr = Challenge::parse(&data)?;
-        show(&qr.render()?)?;
+        let rendered = qr.render()?;
+        event(LoginEvent::Qr(&rendered))?;
         let mut status = 1;
-        loop {
+        let mut regenerate = false;
+        while !regenerate {
             let query = json!({
                 "token":qr.ticket, "qrcode_jump_url":qr.url, "login_status":status
             });
-            let reply = post("/api/v1/qrcode/login/status", Some(query), session).await?;
+            let reply = match post("/api/v1/qrcode/login/status", Some(query), session).await {
+                Ok(reply) => reply,
+                Err(Error::Api(QR_EXPIRED)) => {
+                    notice(event, "QR code expired; generating a new one")?;
+                    regenerate = true;
+                    continue;
+                }
+                // The long poll times out or a transient service failure says
+                // nothing about scan confirmation or expiry. The official
+                // client refreshes the challenge instead of signing in or
+                // failing the active login attempt.
+                Err(Error::Timeout) | Err(Error::Unavailable) => {
+                    notice(event, "QR status check interrupted; refreshing the QR code")?;
+                    tokio::time::sleep(REFRESH_DELAY).await;
+                    regenerate = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             match next(&reply)? {
-                Next::Poll(new) => status = new,
+                Next::Poll(new) => {
+                    if new == 2 && status != 2 {
+                        notice(event, "Scanned. Confirm on your phone.")?;
+                    } else if new == 1 && status != 1 {
+                        notice(event, "Waiting for scan...")?;
+                    }
+                    status = new;
+                }
                 Next::Renew(delay) => {
-                    tokio::time::sleep(delay).await;
-                    break;
+                    if delay.is_zero() {
+                        notice(event, "QR code expired; generating a new one")?;
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
+                    regenerate = true;
                 }
                 Next::Confirm => {
+                    notice(event, "Confirmed. Completing sign-in...")?;
                     let body = json!({"token":qr.ticket,"qrcode_jump_url":qr.url});
                     let result = post("/api/v1/login/by_qrcode", Some(body), session).await?;
                     let user = field(&result, "user_id")?;
@@ -165,6 +212,14 @@ async fn flow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn terminal_event(event: LoginEvent<'_>, shown: &mut Vec<String>) -> Result<(), Error> {
+        match event {
+            LoginEvent::Qr(qr) => shown.push(qr.to_owned()),
+            LoginEvent::Notice(_) => {}
+        }
+        Ok(())
+    }
 
     #[test]
     fn only_a_confirmed_state_finishes_the_exchange() {
@@ -213,9 +268,18 @@ mod tests {
         assert_eq!(parsed.csrf, "claim");
         assert_eq!(parsed.exp, Some(123));
         assert_eq!(claims(&wrap(json!({"csrf":"claim"}))).unwrap().exp, None);
+        // The service token currently has no exp; a malformed optional value
+        // must not block a valid csrf grant.
+        assert_eq!(
+            claims(&wrap(json!({"csrf":"claim","exp":"unknown"})))
+                .unwrap()
+                .exp,
+            None
+        );
         for bad in [
             "invalid".into(),
             wrap(json!({"csrf":""})),
+            wrap(json!({"csrf":"  "})),
             wrap(json!({"exp":1})),
         ] {
             assert!(matches!(claims(&bad), Err(Error::InvalidResponse)));
@@ -265,7 +329,7 @@ mod tests {
             &store,
             "/enroll",
             None,
-            &mut |_| panic!("no challenge was issued"),
+            &mut |_| Ok(()),
         )
         .await;
         assert_eq!(retry, Err(Error::Timeout));
@@ -278,25 +342,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("account.json"), "synthetic".into());
         let mut calls = vec![];
-        let result = flow(async |path, body, session| {
-            calls.push(path.to_owned());
-            match path {
-                "/enroll" => {
-                    let device = body.unwrap();
-                    assert_eq!(device["os"], std::env::consts::OS);
-                    assert_eq!(device["cpu"], std::env::consts::ARCH);
-                    assert_eq!(device["client_id"], session.client_id);
-                    assert!(device.get("screen").is_none());
-                    Ok(json!({"device_id":"test-device"}))
+        let result = flow(
+            async |path, body, session| {
+                calls.push(path.to_owned());
+                match path {
+                    "/enroll" => {
+                        let device = body.unwrap();
+                        let fields = device.as_object().unwrap();
+                        assert_eq!(fields.len(), 11);
+                        assert!(device["os"].as_str().is_some_and(|s| !s.is_empty()));
+                        assert!(device["base_board"].as_str().is_some_and(|s| !s.is_empty()));
+                        assert!(device["cpu"].as_str().is_some_and(|s| !s.is_empty()));
+                        assert!(device["video"].as_array().is_some_and(|v| !v.is_empty()));
+                        assert!(device["mac"].is_string());
+                        assert!(device["memory"].is_u64());
+                        assert_eq!(device["screen"], "1920x1080");
+                        assert_eq!(device["client_id"], session.client_id);
+                        assert_eq!(device["system_id"], session.system_id);
+                        assert_eq!(device["machine_guid"], session.machine_guid);
+                        Ok(json!({"device_id":"test-device"}))
+                    }
+                    "/api/v1/qrcode/gen/login" => {
+                        assert_eq!(session.device_id, "test-device");
+                        assert!(body.is_none());
+                        Ok(json!({
+                            "qrcode_jump_url":"https://example.invalid/fixture",
+                            "status_query_ticket":"poll"
+                        }))
+                    }
+                    _ => panic!("must not poll or exchange a cancelled QR"),
                 }
-                "/api/v1/qrcode/gen/login" => {
-                    assert_eq!(session.device_id, "test-device");
-                    assert!(body.is_none());
-                    Ok(json!({"qrcode_jump_url":"https://example.invalid/fixture", "status_query_ticket":"poll"}))
-                }
-                _ => panic!("must not poll or exchange a cancelled QR"),
-            }
-        }, &store, "/enroll", Some("test"), &mut |_| Err(Error::Cancelled)).await;
+            },
+            &store,
+            "/enroll",
+            Some("test"),
+            &mut |event| match event {
+                LoginEvent::Qr(_) => Err(Error::Cancelled),
+                LoginEvent::Notice(_) => Ok(()),
+            },
+        )
+        .await;
         assert_eq!(result, Err(Error::Cancelled));
         assert_eq!(calls, ["/enroll", "/api/v1/qrcode/gen/login"]);
         assert_eq!(store.status().unwrap().state, crate::State::LoginRequired);
@@ -313,27 +398,50 @@ mod tests {
             .confirm("u1".into(), "old".into(), "claim".into(), None)
             .unwrap();
         let mut polls = 0;
-        let result = flow(async |path, body, session| {
-            assert!(session.token.is_empty() && session.csrf.is_empty() && session.user_id.is_empty());
-            assert_eq!(session.device_id, "existing");
-            match path {
-                "/api/v1/qrcode/gen/login" => Ok(json!({"qrcode_jump_url":"https://example.invalid/fixture","status_query_ticket":"poll","token":"other"})),
-                "/api/v1/qrcode/login/status" => {
-                    polls += 1;
-                    let body = body.unwrap();
-                    assert_eq!(body["token"],"poll");
-                    assert_eq!(body["login_status"],polls);
-                    match polls {
-                        1=>Ok(json!({"status":2})),
-                        2=>Err(Error::Timeout),
-                        _=>panic!("a timeout is not QR expiry"),
+        let mut generations = 0;
+        let result = flow(
+            async |path, body, session| {
+                assert!(
+                    session.token.is_empty()
+                        && session.csrf.is_empty()
+                        && session.user_id.is_empty()
+                );
+                assert_eq!(session.device_id, "existing");
+                match path {
+                    "/api/v1/qrcode/gen/login" => {
+                        generations += 1;
+                        if generations > 1 {
+                            return Err(Error::Timeout);
+                        }
+                        Ok(json!({
+                            "qrcode_jump_url":"https://example.invalid/fixture",
+                            "status_query_ticket":"poll",
+                            "token":"other"
+                        }))
                     }
+                    "/api/v1/qrcode/login/status" => {
+                        polls += 1;
+                        let body = body.unwrap();
+                        assert_eq!(body["token"], "poll");
+                        assert_eq!(body["login_status"], polls);
+                        match polls {
+                            1 => Ok(json!({"status":2})),
+                            2 => Err(Error::Timeout),
+                            _ => panic!("a timeout is not QR expiry"),
+                        }
+                    }
+                    _ => panic!("must not register again or complete an unconfirmed login"),
                 }
-                _=>panic!("must not register again or complete an unconfirmed login"),
-            }
-        }, &store, "/enroll", Some("test"), &mut |_|Ok(())).await;
+            },
+            &store,
+            "/enroll",
+            Some("test"),
+            &mut |_| Ok(()),
+        )
+        .await;
         assert_eq!(result, Err(Error::Timeout));
         assert_eq!(polls, 2);
+        assert_eq!(generations, 2);
         assert_eq!(store.authorized().unwrap().user_id, "u1");
     }
 
@@ -378,10 +486,7 @@ mod tests {
             &store,
             "/enroll",
             Some("test"),
-            &mut |qr| {
-                shown.push(qr.to_owned());
-                Ok(())
-            },
+            &mut |event| terminal_event(event, &mut shown),
         )
         .await
         .unwrap();
@@ -389,5 +494,53 @@ mod tests {
         assert_ne!(shown[0], shown[1]);
         assert_eq!(result.state, crate::State::Authorized);
         assert_eq!(store.authorized().unwrap().csrf, "confirmed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_or_interrupted_status_poll_regenerates_without_exchanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("account.json"), "synthetic".into());
+        let mut generation = 0;
+        let mut status_calls = 0;
+        let mut notices = vec![];
+        let result = flow(
+            async |path, _body, _| match path {
+                "/enroll" => Ok(json!({"device_id":"test-device"})),
+                "/api/v1/qrcode/gen/login" => {
+                    generation += 1;
+                    if generation >= 2 {
+                        return Err(Error::Timeout);
+                    }
+                    Ok(json!({
+                        "qrcode_jump_url":"https://example.invalid/expired",
+                        "status_query_ticket":"ticket"
+                    }))
+                }
+                "/api/v1/qrcode/login/status" => {
+                    status_calls += 1;
+                    if status_calls == 1 {
+                        Err(Error::Api(QR_EXPIRED))
+                    } else {
+                        panic!("must not keep polling an expired challenge")
+                    }
+                }
+                _ => panic!("must not exchange an unconfirmed ticket"),
+            },
+            &store,
+            "/enroll",
+            Some("test"),
+            &mut |event| {
+                if let LoginEvent::Notice(text) = event {
+                    notices.push(text.to_owned());
+                }
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(result, Err(Error::Timeout));
+        assert_eq!(generation, 2);
+        assert_eq!(status_calls, 1);
+        assert!(notices.iter().any(|n| n.contains("expired")));
+        assert_eq!(store.status().unwrap().state, crate::State::LoginRequired);
     }
 }

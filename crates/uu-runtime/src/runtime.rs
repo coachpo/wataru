@@ -31,7 +31,6 @@ impl Error {
                         | uu_identity::Error::InvalidConfig
                         | uu_identity::Error::Storage
                         | uu_identity::Error::MissingKey
-                        | uu_identity::Error::Api(_)
                 )
                 | Self::Signal(
                     uu_signaling::Error::Denied
@@ -419,5 +418,8 @@ mod tests {
             assert!(!Error::Mapping(kind.into()).terminal());
         }
         assert!(Error::Io(ErrorKind::AddrInUse.into()).terminal());
+        // Transient account API refusals (for example a target host that is
+        // still offline) must let the daemon retry with backoff.
+        assert!(!Error::Identity(uu_identity::Error::Api(2002)).terminal());
     }
 }

@@ -107,6 +107,7 @@ pub(crate) struct Application {
     pub channel: String,
     pub language: String,
     pub country: String,
+    pub user_agent: Option<String>,
 }
 
 impl Application {
@@ -166,6 +167,13 @@ impl Application {
                 return Err(Error::InvalidConfig);
             }
         }
+        if let Some(agent) = &self.user_agent
+            && (agent.is_empty()
+                || agent.len() > 256
+                || !agent.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+        {
+            return Err(Error::InvalidConfig);
+        }
         Ok(url)
     }
 }
@@ -175,6 +183,7 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     const TEST: &str = include_str!("loopback.json");
+    const NETEASE: &str = include_str!("netease.json");
 
     fn install() -> DirectConfig {
         serde_json::from_value(json!({"device_name":"client","state_file":"account.json",
@@ -255,6 +264,46 @@ mod tests {
             config.prepare(&profile.to_string(), None, false),
             Err(Error::InvalidConfig)
         ));
+    }
+
+    #[test]
+    fn official_application_matches_netease_service_contract() {
+        let mut config = DirectConfig {
+            api_base: Some("https://127.0.0.1:18443".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            config.prepare(NETEASE, None, true),
+            Err(Error::InvalidConfig)
+        ));
+        assert!(matches!(
+            config.prepare(NETEASE, None, false),
+            Err(Error::InvalidConfig)
+        ));
+        config.api_base = None;
+        let (app, origin) = config.prepare(NETEASE, None, false).unwrap();
+        assert_eq!(origin.as_str(), "https://api.nrd.nie.163.com/");
+        assert_eq!(app.sign_key, "alWiSzXZTLu3WfFnw13uBru3");
+        assert_eq!(app.registration_path, "/api/v1/device/windows/init");
+        assert_eq!(app.app_id, "com.netease.gameviewer");
+        assert_eq!((app.platform, app.controller_platform), (1, 4));
+        assert_eq!(
+            (app.version.as_str(), app.version_code.as_str()),
+            ("4.50.0.6652", "6652")
+        );
+        assert_eq!(
+            (
+                app.channel.as_str(),
+                app.language.as_str(),
+                app.country.as_str()
+            ),
+            ("gwqd", "zh-CN", "CN")
+        );
+        assert_eq!(
+            app.user_agent.as_deref(),
+            Some("UURemote/4.50.0 (Windows NT 10.0; Win64; x64)")
+        );
+        assert!(app.api_ca_pem.is_none());
     }
 
     #[test]

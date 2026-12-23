@@ -198,6 +198,15 @@ async fn client(mut engine: Engine, room: &Room) -> Result<Direct, Error> {
     }
 }
 
+// room_info may return the room itself instead of the tagged acknowledgement
+// used by control and refresh_reconnect_key. It grants no peer access.
+fn confirms_publication(data: &Value) -> bool {
+    let first = &data[0];
+    first == "success"
+        || (first["room_id"].as_str().is_some_and(|id| !id.is_empty())
+            && first["publisher"].is_object())
+}
+
 async fn host(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Error> {
     engine
         .text(format!("42{INITIAL_ACK}[\"room_info\"]"))
@@ -220,7 +229,7 @@ async fn host(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Er
             Kind::Ack(id) => {
                 renew.ack(*id, &packet)?;
                 if *id == INITIAL_ACK
-                    && packet.data[0] == "success"
+                    && confirms_publication(&packet.data)
                     && let Some(published) = notify.take()
                 {
                     published();

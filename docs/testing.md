@@ -1,6 +1,8 @@
-# 离线复验
+# 离线复验与真实 UU 联调
 
-这些检查只使用工作区源码副本、项目的公开 TLS 测试材料、合成身份和可丢弃状态。**不访问 UU，不需要账号，不修改网络设置。** 测试从工作区副本根执行。Linux 使用一次性容器；有 OrbStack 时指定 `docker --context orbstack`。将 HOME、CARGO_HOME、CARGO_TARGET_DIR、TUNNEL_ENV、TUNNEL_STATE_DIR 分别指向容器内的临时路径，不挂载真实用户目录。原生 Mac 检查需单独获准。
+除末节[真实 UU](#真实-uu)外，以下检查只使用工作区源码副本、项目的公开 TLS 测试材料、合成身份和可丢弃状态。**离线检查不访问 UU，不需要账号，不修改网络设置。** 测试从工作区副本根执行。Linux 使用一次性容器；有 OrbStack 时指定 `docker --context orbstack`。将 HOME、CARGO_HOME、CARGO_TARGET_DIR、TUNNEL_ENV、TUNNEL_STATE_DIR 分别指向容器内的临时路径，不挂载真实用户目录。原生 Mac 检查需单独获准。
+
+源码未指定构建输入时嵌入回环测试应用。离线账号测试只用源码默认包或[正式参数派生的回环包](#正式应用参数离线契约检查)。**不要对 `dist/` 运行登录夹具**：正式构建使用 `UU_TRANSPORT_APPLICATION="$PWD/crates/uu-identity/src/netease.json"`，固定指向外部服务。`--contract netease` 只选择夹具的断言，不能重定向二进制的服务地址。
 
 ## 环境和源码
 
@@ -15,6 +17,7 @@
 ```bash
 set -euo pipefail
 export CARGO_NET_OFFLINE=true
+unset UU_TRANSPORT_APPLICATION UU_SIGN_KEY
 cargo fmt --all -- --check
 cargo check --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -86,9 +89,56 @@ python3 -IB tests/direct.py "$BIN" --default-only --expect-packaged-default --is
 
 `--issuer-fixture` 仅供 Python 签发端定位合成证书和私钥，**不传给待测程序**。两端执行不带 `--config` 的 `login`、`devices` 和本地 `status`，主机和客户端的默认记录不能串用。`run` 仍需 TOML 指定路由，但不写应用信息、账号 API 信任文件、签名值、设备名或状态文件。确认输出 `configless_login=true`。只用 `--expect-packaged-default` 时，测试通过配置指定测试 CA 和状态路径。它能验证固定源与默认签名值，不能验证无配置首登。
 
+### 正式应用参数离线契约检查
+
+先按[独立验证打包默认值](#独立验证打包默认值)中的 OpenSSL 命令准备临时 `issuer` 目录、`server.pem` 和 `key.pem`。在临时源码副本中从[正式应用描述](../crates/uu-identity/src/netease.json)另生成两份构建输入。不要改动源文件，夹具还要用它独立核对元数据、默认签名值和控制附件。下例要求 `CARGO_TARGET_DIR` 为临时卷中的绝对路径。
+
+```bash
+set -euo pipefail
+profiles=$(mktemp -d "$CARGO_TARGET_DIR/profiles.XXXXXXXX")
+python3 -IB - "$profiles" "$issuer/server.pem" <<'PY'
+import json, sys
+from pathlib import Path
+out, cert = map(Path, sys.argv[1:])
+app = json.loads(Path("crates/uu-identity/src/netease.json").read_text())
+(out / "explicit.json").write_text(json.dumps(dict(app, issuer="loopback")))
+fixed = dict(app, issuer={"https": "https://127.0.0.1:18443"}, api_ca_pem=cert.read_text())
+(out / "fixed.json").write_text(json.dumps(fixed))
+PY
+for kind in explicit fixed; do
+  UU_TRANSPORT_APPLICATION="$profiles/$kind.json" cargo build --locked --offline \
+    --workspace --release --bins --examples --target-dir "$profiles/$kind"
+  unlink "$profiles/$kind.json"
+done
+EXPLICIT="$profiles/explicit/release"
+FIXED="$profiles/fixed/release"
+```
+
+Linux 隔离容器：第一条验证包内默认值，第二条另验错误签名、环境覆盖和空环境值回退。固定源两轮都要求 `configless_login=true` 和 `qr_decoded=true`。
+
+```bash
+python3 -IB tests/direct.py "$EXPLICIT" --contract netease --default-only --trickle-only --decode-qr --tunnel simple-tunnel
+python3 -IB tests/direct.py "$EXPLICIT" --contract netease --mode tls --decode-qr --tunnel simple-tunnel
+python3 -IB tests/direct.py "$EXPLICIT" --contract netease --default-only --decode-qr --expire-gathering
+for mode in direct tls; do
+  python3 -IB tests/direct.py "$FIXED" --contract netease --default-only --expect-packaged-default \
+    --issuer-fixture "$issuer" --decode-qr --trickle-only --mode "$mode" --tunnel simple-tunnel
+done
+```
+
+获准的 macOS 原生副本使用本机编译的 `EXPLICIT` 和 `FIXED`。这里不启动 Node；不加 `--decode-qr` 时只核对字符矩阵。
+
+```bash
+python3 -IB tests/direct.py "$EXPLICIT" --native-loopback --contract netease --default-only --trickle-only
+python3 -IB tests/direct.py "$FIXED" --native-loopback --contract netease --default-only --trickle-only \
+  --expect-packaged-default --issuer-fixture "$issuer"
+```
+
+这组夹具发放不含 `exp` 的合成授权，主机建房只返回 `signaling_server`，客户端加入只返回 `signaling_list`，避免两个字段互相掩盖解析缺陷。两端必须实际完成信令和转发。输出的 `route` 是双端验证过的隔离选路，不是网易网络上的直连或中继。
+
 ### Linux SSH 首登与无终端冷启动
 
-[headless.py](../tests/headless.py) 必须分两次在**不同**的 Docker 容器执行。均为 `--rm --init --network none`，不发布端口，不挂载真实用户目录，不需要特权容器。使用相同测试包、只含源码副本的测试目录、独立的 HTTPS/WSS 服务和一个临时卷。用绝对路径 `STATE` 指向卷内尚不存在的子目录。两次容器之间仅通过此目录交接合成设备授权和模拟签发端的独立记录。两步应在测试令牌 600 秒的有效期内完成。
+[headless.py](../tests/headless.py) 必须分两次在**不同**的 Docker 容器执行。均为 `--rm --init --network none`，不发布端口，不挂载真实用户目录，不需要特权容器。使用相同测试包、只含源码副本的测试目录、独立的 HTTPS/WSS 服务和一个临时卷。用绝对路径 `STATE` 指向卷内尚不存在的子目录。两次容器之间仅通过此目录交接合成设备授权和模拟签发端的独立记录。默认回环契约的测试令牌有效期为 600 秒；正式参数派生契约不含 `exp`。
 
 1. 首个测试容器准备 OpenSSH 客户端与服务程序、专用非 root 用户 `uu-qr-test`（家目录 `/home/uu-qr-test`）、sshd 权限分离用户和 `/run/sshd`。均只在临时容器内准备，不启动系统 SSH 服务。确认 `sshd`、`ssh`、`ssh-keygen`、`zbarimg` 在 PATH。执行：
 
@@ -106,7 +156,7 @@ python3 -IB tests/direct.py "$BIN" --default-only --expect-packaged-default --is
 
    主机只带动态加载器、libgcc_s、libc、libm 运行；根目录无终端、图形库或系统服务。确认冷启动零登记、零扫码，客户端看到设备在线；传输中撤销主机授权，另一个 CLI 经本地 PTY 重新扫码，原守护进程恢复。检查 HTTP 请求顺序、二进制接入次数、主机 fd、两侧流数量、状态文件和端口回收。这里是跨容器复制合成授权后在新的 chroot 中启动，不是同一 UID 的原地重启或物理断电实验。
 
-验证上面生成的无配置测试包时，使用该包的 `BIN`，在两次容器中都保留临时签发端的同一测试目录，并在**两条命令末尾**加 `--expect-packaged-default --issuer-fixture "$issuer"`。两步都应输出 `configless_login=true`。普通回环构建不加这两个参数。完成后销毁临时卷，包括临时测试证书、私钥和合成授权。
+验证无配置测试包时，使用该包的 `BIN`，在两个容器中提供同一临时签发端目录，并在**两条命令末尾**加 `--expect-packaged-default --issuer-fixture "$issuer"`。正式参数派生包使用 `BIN="$FIXED"`，两步还要加 `--contract netease`。两步都应输出 `configless_login=true`。`headless.py` 不使用 `--default-only`。普通源码回环构建不加上述选项。完成后销毁临时卷，包括临时测试证书、私钥和合成授权。
 
 ## Provider 模式回归
 
@@ -132,6 +182,10 @@ python3 -IB tests/mac_linux.py "$MAC_BIN" "$LINUX_BIN"
 # 仅在明确获准在 Mac 运行隔离 Node 客户端时执行。SIMPLE_TUNNEL 为项目源码目录。
 python3 -IB tests/mac_linux.py "$MAC_BIN" "$LINUX_BIN" --tunnel "$SIMPLE_TUNNEL"
 python3 -IB tests/mac_linux.py "$MAC_BIN" "$LINUX_BIN" --tunnel "$SIMPLE_TUNNEL" --direct-account
+
+# 正式参数专项：改用两端上述 EXPLICIT 回环构建，不能用 FIXED 或 dist。
+python3 -IB tests/mac_linux.py "$MAC_EXPLICIT" "$LINUX_EXPLICIT" \
+  --tunnel "$SIMPLE_TUNNEL" --direct-account --contract netease
 ```
 
 [跨平台夹具](../tests/mac_linux.py)只将合成身份接口、回环 WSS 和本地 TURN/TLS 的测试端点经容器标准流连接，控制消息用于发起故障及核对状态，不代转业务请求。Linux 的 8080 只在容器回环可见。不加 `--tunnel` 时，Mac 入口由 uu-client 直接监听，Linux uu-host 直连 8080，只验证 Rust 双端。
@@ -149,4 +203,20 @@ python3 -IB tests/mac_linux.py "$MAC_BIN" "$LINUX_BIN" --tunnel "$SIMPLE_TUNNEL"
 
 ## 真实 UU
 
-上述脚本都不会验证真实 UU。只有在具备合法适配契约、接入授权、专用沙箱和相应测试许可后，才可单独验证设备登记、无桌面上线、授权配对、跨网直连和实际中继、连接恢复。应保存不含身份材料的代次、路由类别和目标响应标识；不能以 loopback、合成票据或外部 TCP 映射的成功代替。
+离线脚本不访问真实 UU 服务。正式发行包内置[应用描述](../crates/uu-identity/src/netease.json)，真实设备登记、扫码授权、纯数据 SDP 与信令、实际 P2P 或中继路径及跨网络映射必须在用户明确确认并参与的专用测试中单独验收。开始前先确认：
+
+- 使用的 Mac 与 Linux 测试环境、专用 UU 账号、允许的网络范围、测试时段和是否需要清理账号内测试设备。
+- 不在日志、终端回显重定向、仓库、截图或验收报告里保存二维码内容、登录票据、账号令牌、密钥、完整 SDP/ICE 凭据或真实设备标识。
+- 只保存布尔状态、脱敏的实例/请求随机标识、会话代次、`route` 类别（`p2p`/`relay`）和经目标服务确认的请求记录。
+
+建议按以下顺序人工联调并逐项记录：
+
+1. Linux 无头主机（一次性容器或专用主机，非 root 用户、隔离 `HOME`/`XDG_STATE_HOME`、无显示环境）通过带 PTY 的 SSH 执行 `uu-host login`；用手机上的 UU 远程 App 扫码并确认，随后执行 `status` 确认 `authorized`，检查目录 0700、账号/锁文件 0600。
+2. 写入显式转发规则后，用独立于 SSH 会话的进程管理器启动 `uu-host run --config host.toml`。执行 `uu-host status --config host.toml`，确认 `signaling=online`、`session=waiting_peer`，退出 SSH 后确认进程仍在。
+3. macOS 客户端执行 `uu-client login` 和 `uu-client devices`，确认设备列表出现刚上线的主机且在线；把返回的主机设备 ID 写入客户端配置并启动客户端，确认进入 `connected` 和 `route`。
+4. 用 simple-tunnel 四进程接线验证端到端：Mac `127.0.0.1:18080` → `client.js` → 回环映射 → `uu-client` ⇄ UU 网络 ⇄ `uu-host` → `127.0.0.1:39821` → `server.js` → Linux 目标服务 `127.0.0.1:8080`，核对实际 HTTP 响应、随机请求标识及目标服务日志各一次。
+5. 业务请求前后都检查双端 `route`、会话代次、活跃流和收发字节数。分别记录自然直连和使用服务端下发的 TURN 选路。若另获准模拟直连受限，只在本次临时 Linux 网络命名空间限制直连检查，保持服务下发的 ICE 配置不变，测完撤销。不将单侧状态、端口猜测或本地 TURN 夹具作为真实中继证据。
+6. 重启两端进程及容器冷启动，确认使用已持久化授权直接上线，不重复登记或扫码。正常重扫、服务端撤销和删除设备是不同操作。只有实际观测到 1120 才能将此错误码记为通过；收到 `expired` 时单独记录。获准撤销后应检查旧会话停止、原设备重新扫码恢复、旧请求不重放。没有单独退出入口时，不默认删除或解绑设备。
+7. 结束时仅清理本次创建的容器、临时状态和临时测试文件；在验收记录中区分已通过、未完成、未验证和外部受阻的项目。
+
+真实联调不得读取或复用其他应用的账号状态、真实用户密钥或其他机器的配置。为内层 TLS 及出口认证单独生成一次性测试材料，不用仓库中的公开测试私钥。结果按[真实联调记录](acceptance.md#真实-uu-联调)与离线验收分开归档。

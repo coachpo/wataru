@@ -1,6 +1,6 @@
 """Mac Rust client to Linux Rust host, with no external network, routes or ports.
 
-Arguments: MAC_BIN LINUX_BIN [--tunnel SIMPLE_TUNNEL [--direct-account]].
+Arguments: MAC_BIN LINUX_BIN [--tunnel SIMPLE_TUNNEL [--direct-account [--contract CONTRACT]]].
 The optional mode runs the Mac Node client and Linux Node server from copies.
 Only the synthetic identity, WebSocket and TURN/TLS fixtures cross the isolated
 test boundary over docker exec pipes. Neither the application port nor the target
@@ -58,7 +58,7 @@ def direct_identity(role, endpoint):
             f'api_ca="ca.pem"\ndevice_name="{role}"\nstate_file="{role}.account.json"\n')
 
 
-def guest(tunnel, direct_account):
+def guest(tunnel, direct_account, contract):
     # The guest receives no host configuration or credentials.
     require({n for _, n in socket.if_nameindex()} == {"lo"}, "use --network none")
     instance = secrets.token_hex(16)
@@ -108,6 +108,10 @@ def guest(tunnel, direct_account):
 
         turn = spawn("/lab/relay-fixture", root, "tls")
         port = int(read_line(turn.stdout)["address"].split(":")[-1])
+        if direct_account:
+            sys.path.insert(0, "/lab/tests")
+            import direct
+            direct.write_mapping_options(root, contract)
         coordinator = spawn("/lab/direct-fixture" if direct_account else "/lab/uu-fixture",
                             root, root / "ice.json")
         info = read_line(coordinator.stdout)
@@ -115,8 +119,7 @@ def guest(tunnel, direct_account):
         accounts = None
         ports = {}
         if direct_account:
-            import direct
-            accounts = direct.Accounts(root,info["url"],False,False)
+            accounts = direct.Accounts(root,info["url"],False,False,contract=contract)
             accounts.client_os = "macos"
             endpoint = accounts.start(stack)
             ports = dict(https=urlparse(endpoint).port, wss=urlparse(info["url"]).port)
@@ -144,7 +147,7 @@ def guest(tunnel, direct_account):
         if tunnel:
             four_process.guest_control(turn, rust, node, config, seen, ended, accounts)
             if accounts:
-                require(not accounts.errors and accounts.count["device/test/init"] == 2
+                require(not accounts.errors and accounts.count[accounts.registration_op] == 2
                         and accounts.count["login/by_qrcode"] == 2
                         and accounts.count["room/create"] >= 3
                         and accounts.count["room/join/by_device/host"] >= 2,
@@ -202,7 +205,7 @@ def endpoint(which):
         copy(s.fileno(),1)
 
 
-def native(mac, linux, tunnel, direct_account):
+def native(mac, linux, tunnel, direct_account, contract):
     name = "uu-pair-" + secrets.token_hex(6)
     # Finish the guest (including its finally/SIGCONT) before joining docker
     # exec readers. A lost control reply must not leave them blocked on TURN.
@@ -223,13 +226,18 @@ def native(mac, linux, tunnel, direct_account):
             four_process.stage(tunnel, root, lab)
         if direct_account:
             import direct
+            (lab / "tests").mkdir()
             for f in ["direct.py", "acceptance.py"]:
-                shutil.copy2(Path(__file__).with_name(f), lab / f)
+                shutil.copy2(Path(__file__).with_name(f), lab / "tests" / f)
+            if contract == "netease":
+                profile = direct.NETEASE_PROFILE
+                (lab / profile).parent.mkdir(parents=True)
+                shutil.copy2(Path(__file__).resolve().parent.parent / profile, lab / profile)
         command = ["python3","-IB","/lab/check.py"]
         mode = "guest-direct" if direct_account else "guest-tunnel" if tunnel else "guest"
         proc = subprocess.Popen(DOCKER + ["run","--pull=never","--init","--rm","--network","none","-i",
             "--name",name,"-v",str(lab)+":/lab:ro","-e","HOME=/tmp/user","-e","TUNNEL_ENV=/tmp/unused",
-            "-e","TUNNEL_STATE_DIR=/tmp/state","node:24-bookworm",*command,mode],
+            "-e","TUNNEL_STATE_DIR=/tmp/state","node:24-bookworm",*command,mode,contract],
             stdin=subprocess.PIPE,stdout=subprocess.PIPE)
         def finish():
             with contextlib.suppress(BrokenPipeError):
@@ -356,6 +364,8 @@ def native(mac, linux, tunnel, direct_account):
     require(not left.strip(), "guest container not removed")
     report.update(client="macOS:18080", host="Linux:8080", relay="local TURN/TLS",
                   four_process=bool(tunnel), direct_account=direct_account, passed=True)
+    if direct_account:
+        report["contract"] = contract
     print(json.dumps(report))
 
 
@@ -366,15 +376,22 @@ if __name__=="__main__":
         parser.add_argument("linux", type=Path)
         parser.add_argument("--tunnel", type=Path)
         parser.add_argument("--direct-account", action="store_true")
+        parser.add_argument("--contract", choices=["loopback", "netease"],
+                            help="expected direct-account metadata in the two loopback builds")
         args = parser.parse_args()
         if args.direct_account and not args.tunnel:
             parser.error("--direct-account requires --tunnel")
-        native(args.mac.resolve(), args.linux.resolve(), args.tunnel, args.direct_account)
-    elif sys.platform=="linux" and len(sys.argv)==2 and Path("/lab/check.py").is_file():
-        mode = sys.argv[1]
-        if mode in ("guest","guest-tunnel","guest-direct"):
-            guest(mode != "guest", mode == "guest-direct")
+        if args.contract and not args.direct_account:
+            parser.error("--contract requires --direct-account")
+        native(args.mac.resolve(), args.linux.resolve(), args.tunnel, args.direct_account,
+               args.contract or "loopback")
+    elif sys.platform=="linux" and Path("/lab/check.py").is_file():
+        if len(sys.argv) == 3 and sys.argv[1] in ("guest","guest-tunnel","guest-direct"):
+            mode, contract = sys.argv[1:]
+            guest(mode != "guest", mode == "guest-direct", contract)
+        elif len(sys.argv) == 2:
+            endpoint(sys.argv[1])
         else:
-            endpoint(mode)
+            raise SystemExit(__doc__)
     else:
         raise SystemExit(__doc__)

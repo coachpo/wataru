@@ -4,7 +4,7 @@ use crate::{Error, Role};
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use uu_identity::{Device, Direct, Provider, Room, Status, Ticket};
+use uu_identity::{Device, Direct, LoginEvent, Provider, Room, Status, Ticket};
 use uu_signaling::Signal;
 
 pub enum Account {
@@ -31,10 +31,15 @@ impl Account {
                 if !tty.is_terminal() {
                     return Err(uu_identity::Error::Cancelled.into());
                 }
-                let mut show = |qr: &str| {
-                    writeln!(tty, "Scan with UU Remote and confirm on your device:\n{qr}")
-                        .and_then(|_| tty.flush())
-                        .map_err(|_| uu_identity::Error::Cancelled)
+                let mut show = |event: LoginEvent<'_>| {
+                    match event {
+                        LoginEvent::Qr(qr) => {
+                            writeln!(tty, "Scan with UU Remote and confirm on your device:\n{qr}")
+                        }
+                        LoginEvent::Notice(message) => writeln!(tty, "{message}"),
+                    }
+                    .and_then(|_| tty.flush())
+                    .map_err(|_| uu_identity::Error::Cancelled)
                 };
                 tokio::select! {
                     _=tokio::signal::ctrl_c()=>Err(uu_identity::Error::Cancelled.into()),

@@ -121,6 +121,17 @@ fn tls_config(roots_pem: Option<&[u8]>) -> Result<Arc<ClientConfig>, Error> {
         }
     } else {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        for path in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem",
+        ] {
+            if let Ok(bytes) = std::fs::read(path) {
+                for cert in rustls_pemfile::certs(&mut BufReader::new(&bytes[..])).flatten() {
+                    let _ = roots.add(cert);
+                }
+            }
+        }
     }
     let config = ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),

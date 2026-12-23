@@ -1,13 +1,13 @@
 # 数据会话信令
 
-信令有两个入口，均接收 [uu-identity](../uu-identity/README.md) 提供的一次性授权，不直接处理账号或登录凭据。两条路径共用 WSS、[Engine.IO 4](https://socket.io/docs/v4/engine-io-protocol/) 心跳和 Socket.IO 默认命名空间，**不混用票据、事件格式或认证头**。仅接受 `wss://`，校验服务器名称和证书链，不跟随重定向。默认使用 WebPKI 根证书；指定 PEM 时只信任该文件中的证书。
+信令有两个入口，均接收 [uu-identity](../uu-identity/README.md) 提供的一次性授权，不直接处理账号或登录凭据。两条路径共用 WSS、[Engine.IO 4](https://socket.io/docs/v4/engine-io-protocol/) 心跳和 Socket.IO 默认命名空间，**不混用票据、事件格式或认证头**。仅接受 `wss://`，校验服务器名称和证书链，不跟随重定向。默认使用 WebPKI 根证书和可读的系统 CA 文件；指定 PEM 时只信任该文件中的证书。
 
 ## Direct 模式：`Signal::connect_room`
 
-[房间协商](src/room.rs)将一对设备绑定到本次端口映射请求。房间上线只表示主机可以等待客户端；双方必须完成工具协商才能取得 ICE 配置并交换端点描述。当前验证仅使用隔离服务，不代表网易服务接受这些请求。
+[房间协商](src/room.rs)将一对设备绑定到本次端口映射请求。房间上线只表示主机可以等待客户端；双方必须完成工具协商才能取得 ICE 配置并交换端点描述。真实服务与隔离测试的验证范围见[验收记录](../../docs/acceptance.md)。
 
 1. 用 `Room.signaling_list` 中的地址接入 `/socket.io/?transport=websocket&EIO=4`，仅以 `X-NRD-AUTH` 发送房间票据。握手使用房间指定的毫秒期限，未指定时为 15 秒。仅在进入房间前的断链或超时才尝试下一个地址，不跨地址重放控制请求。隔离模式要求候选 WSS 使用回环 IP 和显式端口。
-2. 主机发送 `room_info` 并等待 `be-controlled`。在等待期间收到成功的房间 ACK 时，调用一次 `published`，使运行层可报告在线但未配对。普通文本通知、非端口映射工具及单独的 SDP 都不会建立配对。主机在等待和配对期间按 30 秒间隔请求 `refresh_reconnect_key`，确认有效的更新后间隔变为 300 秒。密钥不持久化；等候配对 900 秒无结果返回超时，由运行层重新申请房间。
+2. 主机发送 `room_info` 并等待 `be-controlled`。匹配该请求的 ACK 可直接返回含非空 `room_id` 和 `publisher` 对象的房间信息，也可使用 `success` 标签。确认后只调用一次 `published`，表示在线但未配对。房间确认、普通文本通知、非端口映射工具及单独的 SDP 都不会建立配对。主机在等待和配对期间按 30 秒间隔请求 `refresh_reconnect_key`，确认有效的更新后间隔变为 300 秒。密钥不持久化；等候配对 900 秒无结果返回超时，由运行层重新申请房间。
 3. 客户端发送 `control`，附带本次 `app_control_id` 和 [uu-wire](../uu-wire/) 编码的端口映射工具请求。12 秒内须收到匹配的成功 ACK。两端从本次事件取得对端标识、ICE 事务和 `iceServers` / `force_relay`，不沿用历史配置。内外层配置矛盾时拒绝建链。
 4. `soac` 路由核对本次 ICE 标识及所有声明的对端、控制标识。客户端发送 offer，主机发送 answer；双方完成本地候选收集后发送完整 SDP 并逐条发布候选事件。支持接收明文 SDP、Base64 或二进制附件形式的 gzip SDP。会话级私有属性 `a=x-uu-transport-cert:` 携带公开的 DER 证书（Base64），**要求两端支持且信令服务保留该属性**。信令不替代 [RTC 层](../uu-rtc/) 对纯数据 SDP、指纹和实际 DTLS 证书的校验。
 5. `Signal::ice()` 返回本次会话的配置；`take_candidates()` 只能取一次，协商时应并行消费已去除 `candidate:` 前缀的增量候选。ACK 前的早到事件有界缓存；单个 Socket.IO 包含附件总计不超过 2 MiB，解压后的 SDP 不超过 1 MiB。不得记录票据、候选、ICE 配置、SDP 或完整报文。

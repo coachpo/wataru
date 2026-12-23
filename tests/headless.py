@@ -22,7 +22,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from acceptance import LO, Origin, TIMEOUT, request, require, serve, stop, wait_until
-from direct import Accounts, DirectRun, TrackedBinary, login, observe_terminal
+from direct import Accounts, DirectRun, TrackedBinary, login, observe_terminal, write_mapping_options
 
 
 def ssh_login(suite, accounts):
@@ -126,7 +126,7 @@ ForceCommand umask 000; {command} > {home}/result
 def enroll(suite, accounts, state):
     state.mkdir()
     ssh_login(suite, accounts)
-    require(not accounts.errors and accounts.count["device/test/init"] == 1
+    require(not accounts.errors and accounts.count[accounts.registration_op] == 1
             and accounts.count["login/by_qrcode"] == 1, "unexpected enrollment")
     shutil.copy2(suite.account_path("host"), state / "host.json")
     # Keep the mock server's independent database out of the endpoint's root.
@@ -179,7 +179,7 @@ def resume(suite, accounts, state, origin, binary):
     proc = Path("/proc") / str(suite.host.pid)
     require((proc / "root").resolve() == suite.base and (proc / "stat").read_text().split()[6] == "0",
             "host is not detached inside its minimal root")
-    require(accounts.count["device/test/init"] == accounts.count["qrcode/gen/login"] == 0,
+    require(accounts.count[accounts.registration_op] == accounts.count["qrcode/gen/login"] == 0,
             "noninteractive boot attempted a fresh registration or login")
     login(suite.command("client","login"), accounts)
     require(suite.cli("client","devices") == [{"id":"host", "online":True}], "host not listed")
@@ -214,7 +214,7 @@ def resume(suite, accounts, state, origin, binary):
     wait_until(lambda: descriptors() <= before, "file descriptors retained across re-login")
     after = descriptors()
     require(origin.requests == [first, second] and len(binary.requests) == 1, "business data replayed")
-    require(not accounts.errors and accounts.count["device/test/init"] == 1
+    require(not accounts.errors and accounts.count[accounts.registration_op] == 1
             and accounts.count["login/by_qrcode"] == 2, "unexpected enrollment on recovery")
     suite.check_state("host")
     for p in (client,server,suite.client,suite.host):
@@ -240,6 +240,7 @@ def main():
     parser.add_argument("--tunnel",type=Path,required=True)
     parser.add_argument("--expect-packaged-default",action="store_true")
     parser.add_argument("--issuer-fixture",type=Path)
+    parser.add_argument("--contract",choices=["loopback","netease"],default="loopback")
     args = parser.parse_args()
     if args.issuer_fixture and not args.expect_packaged_default:
         parser.error("--issuer-fixture requires --expect-packaged-default")
@@ -256,9 +257,10 @@ def main():
         os.environ.update(HOME=name, TUNNEL_STATE_DIR=name + "/state", TUNNEL_ENV=name + "/unused")
         root = Path(name)
         suite = DirectRun(root,args.binaries,"direct",stack,args.tunnel.resolve())
+        write_mapping_options(root,args.contract)
         suite.launch("fixture", [suite.bin / "examples/direct-fixture",root], b'"ready":true')
         accounts = Accounts(root,(root / "wss.url").read_text(),args.expect_packaged_default,True,
-                            args.issuer_fixture)
+                            args.issuer_fixture,args.contract)
         accounts.port = 18443
         suite.accounts = accounts
         endpoint = accounts.start(stack)
