@@ -1,0 +1,7 @@
+[identity]
+profile = "host"
+provider = "provider.sock"
+
+# 只交给本机 simple-tunnel 的 TLS 监听，业务目标由认证后的出口选择。
+[services.simple-tunnel]
+target = "127.0.0.1:39821"

@@ -1,0 +1,22 @@
+[package]
+name = "uu-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+uu-identity.workspace = true
+uu-signaling.workspace = true
+uu-mapping.workspace = true
+uu-rtc.workspace = true
+uu-wire.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

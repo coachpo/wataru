@@ -1,0 +1,6 @@
+/target/
+/dist/
+*.sock
+*.status.lock
+*.log
+.DS_Store

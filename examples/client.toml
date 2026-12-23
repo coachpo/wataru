@@ -1,0 +1,11 @@
+# provider 是本机已授权身份提供者的 Unix socket；相对路径以本配置目录为准。
+[identity]
+profile = "client"
+provider = "provider.sock"
+
+[session]
+device = "linux-host"
+
+[[mapping]]
+listen = "127.0.0.1:40512"
+service = "simple-tunnel"

@@ -1,0 +1,16 @@
+[package]
+name = "uu-mapping"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+uu-wire.workspace = true
+bytes.workspace = true
+serde.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
