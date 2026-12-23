@@ -19,7 +19,11 @@
 
 2026-12-23，在临时源码副本与独立状态下运行 Apple Silicon Mac 的 client.js 和 uu-client，以及无外网 OrbStack Linux ARM64 容器中的 uu-host 和 server.js。两端 Node v24.24.0，仅用合成身份与公开 TLS 测试材料。独立工程 uu-transport 的 `tests/mac_linux.py --tunnel` 模式通过，详见该工程 `docs/acceptance.md` 和 `docs/evidence/macos-linux-four.json`。本项不依赖 SwiftUI，不代表真实 UU 网络互通。
 
-- Mac `127.0.0.1:18080` → 本轮 Rust 中间端口 `53423` → 隔离 TURN/TLS → Linux `127.0.0.1:39821` → `127.0.0.1:8080`。故障前后 HTTP 200 均来自实例 `982df5a0a9098de26edc2fca54cf6f98`，两次随机请求各只到达一次。
+同日追加 `tests/mac_linux.py --tunnel … --direct-account`，两端 Rust 在独立终端使用合成 HTTPS 账户，不启动身份提供者。Mac 的 18080 从 Linux 的 8080 取得实例 `8328aab79274e57878b5083e708f6227` 的 HTTP 200；暂停隔离 TURN/TLS 后，在途响应明确中断，离线新请求未到达 Linux。恢复后新请求成功，四进程 PID 不变，文件描述符计数前后均为 15、14、19、13。原提供者模式亦复验通过。逐请求记录见 uu-transport 的 `docs/evidence/macos-linux-direct.json` 和 `docs/evidence/macos-linux-provider.json`。
+
+以下为首次提供者模式的记录，与上述账号模式是独立运行：
+
+- Mac `127.0.0.1:18080` → 原 Rust 中间端口 `53423` → 隔离 TURN/TLS → Linux `127.0.0.1:39821` → `127.0.0.1:8080`。故障前后 HTTP 200 均来自实例 `982df5a0a9098de26edc2fca54cf6f98`，两次随机请求各只到达一次。
 - 在响应尚差一个字节时暂停容器内测试中继，在途请求被复位。中断期间 18080 仍接受连接，但新请求失败且未到达 Linux 目标。恢复后约 3.693 秒收到新的实际响应，无旧请求重放。
 - 两端连接上限设为 1，四个进程 PID 不变，Rust 会话代次均为 1 → 2。两端流表排空，四个进程的文件描述符回到原值；退出后重新绑定四个端口成功，临时状态和容器均已清理。
 
