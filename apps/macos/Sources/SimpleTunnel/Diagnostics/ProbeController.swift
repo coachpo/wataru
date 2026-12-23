@@ -1,0 +1,226 @@
+import Foundation
+import Observation
+
+typealias ProbeRunner = @MainActor (ProbeRequest, @escaping ProgressHandler) async throws -> ProbeResponse
+
+enum ProbeStepStatus {
+    case pending, checking, passed, failed, cancelled, unknown
+}
+
+@Observable @MainActor
+final class ProbeController {
+    private enum State {
+        case idle, checking, passed, failed, cancelled, stale, unavailable
+    }
+
+    private var state: State = .idle
+    private(set) var request: ProbeRequest?
+    private(set) var results: [String: ProbeProgress] = [:]
+    private(set) var retryAttempt: Int?
+    private(set) var remainingSeconds = 0
+    private var pinnedID: String?
+
+    @ObservationIgnored private var task: Task<Void, Never>?
+    private let tick: @Sendable () async throws -> Void
+    private var usedOptions: ProbeOptions?
+
+    init(tick: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(1)) }) {
+        self.tick = tick
+    }
+
+    var isRunning: Bool { state == .checking }
+    var isRetrying: Bool { isRunning && retryAttempt != nil }
+    var cancelled: Bool { state == .cancelled }
+    var passed: Bool? {
+        switch state {
+        case .failed, .unavailable: false
+        case .passed: true
+        default: nil
+        }
+    }
+
+    var failure: ProbeProgress? {
+        guard state == .failed else { return nil }
+        return ordered.first { $0.outcome == .failed }
+    }
+
+    var canReview: Bool {
+        request?.mode == .quick && failure?.stage == .transport && failure?.retryable == true && retryAttempt == nil
+    }
+
+    var failureStage: String? { failure?.stage.rawValue }
+    var repair: ProbeRepair? { failure?.finding?.repair }
+    var currentStage: String? { current?.stage.rawValue }
+    var timeText: String? { ordered.last?.timeText }
+    var durationText: String? {
+        let durations = ordered.compactMap(\.elapsedMs)
+        return durations.isEmpty || isRunning ? nil : "\(durations.reduce(0, +)) ms"
+    }
+
+    private var ordered: [ProbeProgress] {
+        request?.cases.compactMap { results[$0.caseID] } ?? []
+    }
+
+    private var current: ProbeProgress? {
+        isRunning ? ordered.first { $0.outcome == nil } : nil
+    }
+
+    var summary: String {
+        switch state {
+        case .idle: "未检查"
+        case .checking: isRetrying ? "正在自动复检" : "正在检查链路"
+        case .passed: "最近检查通过"
+        case .failed: "线路检查失败"
+        case .cancelled: "已取消检查"
+        case .stale: "需重新检查"
+        case .unavailable: "检查结果不可用"
+        }
+    }
+
+    var detail: String? {
+        switch state {
+        case .checking:
+            let stage = remainingSeconds > 0 ? "\(remainingSeconds) 秒后检查" : current?.stage.title ?? "正在准备"
+            if let retryAttempt { return "第 \(retryAttempt) 次 · \(stage)" }
+            if let current { return "\(current.protocol.title) · \(stage)" }
+            return stage
+        case .failed:
+            return failure?.finding?.title
+        case .unavailable:
+            return "无法确认完整结果，请刷新代理状态。"
+        default:
+            return nil
+        }
+    }
+
+    // 跟随正在检查的分项；用户手动选择后，后续分项回执不再改变选择。
+    var selectedID: String? {
+        get { pinnedID ?? failure?.caseID ?? current?.caseID ?? request?.cases.first?.id }
+        set { pinnedID = newValue }
+    }
+
+    var selectedItem: ProbeRequest.Item? {
+        request?.cases.first { $0.caseID == selectedID }
+    }
+
+    var selectedResult: ProbeProgress? { selectedItem.flatMap { results[$0.caseID] } }
+
+    func status(at stage: ProbeStage) -> ProbeStepStatus {
+        guard let result = selectedResult else {
+            return state == .unavailable ? .unknown : .pending
+        }
+        if result.stage != stage {
+            return ProbeStage.allCases.prefix(while: { $0 != result.stage }).contains(stage) ? .passed : .pending
+        }
+        switch result.outcome {
+        case .succeeded: return .passed
+        case .failed: return .failed
+        case .cancelled: return .cancelled
+        case nil: return cancelled ? .cancelled : isRunning ? .checking : .unknown
+        }
+    }
+
+    var passedCount: Int { ordered.filter { $0.outcome == .succeeded }.count }
+
+    var report: String {
+        let rows = request?.cases.map { results[$0.caseID]?.reportLine ?? "\($0.protocol.title) · 未执行" } ?? []
+        return ([summary] + rows).joined(separator: "\n")
+    }
+
+    func start(options: ProbeOptions, run: @escaping ProbeRunner) {
+        guard !isRunning, let request = ProbeRequest(options) else { return }
+        usedOptions = options
+        begin(request, retry: nil, run: run)
+    }
+
+    func startAutomaticReview(run: @escaping ProbeRunner) {
+        guard canReview, let options = usedOptions, let request = ProbeRequest(options) else { return }
+        begin(request, retry: 1, run: run)
+    }
+
+    func cancel() {
+        guard isRunning else { return }
+        task?.cancel()
+        task = nil
+        if let current { results[current.caseID]?.outcome = .cancelled }
+        state = .cancelled
+        remainingSeconds = 0
+    }
+
+    /// 配置、运行实例或网络环境变化时，由共享状态源使所有旧回执失效。
+    func reset() {
+        cancel()
+        state = .idle
+        request = nil
+        usedOptions = nil
+        results.removeAll()
+        selectedID = nil
+        retryAttempt = nil
+    }
+
+    func invalidate() {
+        guard request != nil else { return }
+        reset()
+        state = .stale
+    }
+
+    private static let delays = [2, 5, 10]
+
+    private func begin(_ request: ProbeRequest, retry: Int?, run: @escaping ProbeRunner) {
+        self.request = request
+        state = .checking
+        selectedID = nil
+        results.removeAll()
+        retryAttempt = retry
+        remainingSeconds = retry.map { Self.delays[$0 - 1] } ?? 0
+        task = Task {
+            do {
+                while remainingSeconds > 0 {
+                    try await tick()
+                    try Task.checkCancellation()
+                    remainingSeconds -= 1
+                }
+                try Task.checkCancellation()
+                let response = try await run(request) { [weak self] update in
+                    self?.receive(update)
+                }
+                try Task.checkCancellation()
+                finish(response, for: request)
+                if let retry, retry < Self.delays.count, failure?.retryable == true, failure?.stage == .transport,
+                   let usedOptions, let next = ProbeRequest(usedOptions) {
+                    begin(next, retry: retry + 1, run: run)
+                    return
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                state = error is CancellationError ? .cancelled : .unavailable
+            }
+            task = nil
+        }
+    }
+
+    private func receive(_ update: ProbeProgress) {
+        guard isRunning, let request, update.probeID == request.probeID,
+              request.cases.contains(where: { $0.id == update.caseID && $0.protocol == update.protocol }),
+              results[update.caseID]?.outcome == nil else { return }
+        results[update.caseID] = update
+    }
+
+    private func finish(_ response: ProbeResponse, for request: ProbeRequest) {
+        // 分项进度不是最终结果。完整检查缺项或串单时不能以唯一通过的末项代替全量成功。
+        guard response.probeID == request.probeID else { state = .unavailable; return }
+        for item in response.results { receive(item) }
+        if response.results.contains(where: { $0.outcome == .cancelled }) {
+            state = .cancelled
+        } else if response.results.count != request.cases.count ||
+            !zip(response.results, request.cases).allSatisfy({ result, item in
+                result.probeID == request.probeID && result.caseID == item.caseID &&
+                result.protocol == item.protocol && result.outcome != nil
+            }) {
+            state = .unavailable
+        } else {
+            results = Dictionary(uniqueKeysWithValues: response.results.map { ($0.caseID, $0) })
+            state = passedCount == request.cases.count ? .passed : .failed
+        }
+    }
+}

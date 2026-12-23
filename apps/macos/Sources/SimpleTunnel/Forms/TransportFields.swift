@@ -1,0 +1,104 @@
+import SwiftUI
+
+struct TransportMark: View {
+    let kind: Transport
+    var compact = false
+
+    var body: some View {
+        switch kind {
+        case .cloudflare:
+            TunnelArt(.cloud, width: 64, height: 39)
+        case .uu:
+            TunnelArt(.links, width: compact ? 48 : 60, height: compact ? 46 : 56)
+        case .tcp:
+            TunnelArt(.ethernet, width: compact ? 44 : 54, height: compact ? 44 : 54)
+        }
+    }
+}
+
+struct TransportPicker: View {
+    @Binding var selection: Transport
+    @FocusState private var focus: Transport?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ForEach(Transport.allCases, id: \.self) { item in
+                let selected = item == selection
+                Button {
+                    selection = item
+                } label: {
+                    VStack(spacing: 6) {
+                        TransportMark(kind: item)
+                            .frame(height: 56)
+                            .accessibilityHidden(true)
+                        Text(item.title).font(.body.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(selected ? Palette.select : Palette.group, in: .rect(cornerRadius: 12))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12)
+                            .strokeBorder(selected ? Palette.accent : Palette.field, lineWidth: selected ? 2 : 1)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if selected {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Palette.accent)
+                                .padding(8)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .focused($focus, equals: item)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .onMoveCommand { direction in
+                    guard direction == .left || direction == .right,
+                          let current = Transport.allCases.firstIndex(of: item) else { return }
+                    let next = current + (direction == .left ? -1 : 1)
+                    guard Transport.allCases.indices.contains(next) else { return }
+                    selection = Transport.allCases[next]
+                    focus = selection
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: selection)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("转发方式")
+    }
+}
+
+struct ForwardFields: View {
+    @Binding var route: Route
+    let errors: [String: String]
+    var includeName = false
+
+    private var hint: String {
+        switch route.transport {
+        case .cloudflare: "请先启动 cloudflared，再填写它在本机监听的地址和端口。"
+        case .uu: "请先在 UU 远程中建立端口映射，再填写映射提供的本地地址和端口。"
+        case .tcp: "填写 TCP 转发地址和端口；直连时填写出口服务的地址和端口。"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GroupCard {
+                if includeName {
+                    TextSetting("线路名称", field: "name", value: $route.name,
+                                placeholder: "输入线路名称", errors: errors)
+                    Divider().padding(.horizontal, 12)
+                }
+                TextSetting("转发地址", field: "dialHost", value: $route.dialHost,
+                            placeholder: "输入主机名或 IP 地址", errors: errors)
+                Divider().padding(.horizontal, 12)
+                TextSetting("转发端口", field: "dialPort", value: $route.dialPort,
+                            placeholder: "输入端口", errors: errors)
+            }
+            FieldNote(hint)
+        }
+    }
+}

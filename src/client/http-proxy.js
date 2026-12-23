@@ -6,7 +6,7 @@ const { DEFAULT_STALL_TIMEOUT_MS } = require('../shared/config.js');
 const { log } = require('../shared/log.js');
 const { endSoon, writeTo, relay, rejectSocket } = require('../shared/relay.js');
 const { STATUS } = require('../tunnel/protocol.js');
-const { openTunnel, tunnelFailure } = require('./open-tunnel.js');
+const { openTunnel, claimTunnel } = require('./open-tunnel.js');
 
 const HTTP_HEAD_MAX_BYTES = 16 * 1024;
 const MAX_ACTIVE_REQUESTS = 4;
@@ -110,22 +110,20 @@ function createHttpProxy(config) {
     try {
       target = parseTarget(request);
     } catch {
+      config.metrics?.reject(request.socket, 'HTTP', 'ERR_HTTP_TARGET');
       failResponse(response, 400);
       return;
     }
     const client = request.socket;
     const peer = `${client.remoteAddress}:${client.remotePort}`;
     entry.route = `${peer} → ${formatTarget(target)}`;
-    const { tunnel, error } = await openTunnel(config, target, peer, 'HTTP', client);
-    if (tunnel === undefined) {
-      failResponse(response, gatewayStatus(error));
+    const result = await openTunnel(config, target, peer, 'HTTP', client);
+    const tunnel = claimTunnel(result, client, response);
+    if (!tunnel) {
+      if (!client.destroyed && !response.destroyed) failResponse(response, gatewayStatus(result.error));
       return;
     }
-    if (client.destroyed || response.destroyed || tunnelFailure(tunnel)) {
-      tunnel.destroy();
-      if (!client.destroyed && !response.destroyed) failResponse(response, 502);
-      return;
-    }
+    entry.trace = result.trace;
     const headers = forwardHeaders(request.headers);
     headers.host = target.authority;
     let outgoing;
@@ -155,8 +153,9 @@ function createHttpProxy(config) {
       tunnel.destroy();
       if (response.writableEnded && !client.destroyed && !request.destroyed) request.resume();
     };
-    const fail = () => {
+    const fail = (code = 'ERR_INCOMPLETE_RESPONSE') => {
       if (entry.released) return;
+      entry.trace?.responseFailed(code);
       failResponse(response, 502);
       entry.release();
     };
@@ -166,7 +165,7 @@ function createHttpProxy(config) {
       if (!entry.released) tunnel.on('data', progress);
     });
     outgoing.on('drain', progress);
-    outgoing.once('error', fail);
+    outgoing.once('error', () => fail());
     outgoing.once('response', (upstream) => sendResponse(entry, upstream, fail));
     request.once('end', () => {
       if (!entry.released) outgoing.addTrailers(request.trailers);
@@ -177,7 +176,7 @@ function createHttpProxy(config) {
 
   function sendResponse(entry, upstream, fail) {
     const { response } = entry;
-    upstream.once('error', fail);
+    upstream.once('error', () => fail());
     upstream.once('aborted', fail);
     try {
       response.writeHead(upstream.statusCode, forwardHeaders(upstream.headers));
@@ -191,7 +190,7 @@ function createHttpProxy(config) {
       if (entry.released) return;
       const ready = response.write(chunk, (err) => {
         if (entry.released) return;
-        if (err) return fail();
+        if (err) return fail('ABORT_ERR');
         entry.progress();
         if (!ready) {
           entry.blocked = false;
@@ -242,6 +241,7 @@ function createHttpProxy(config) {
         return;
       }
       log(`失败 [HTTP] ${entry.route}: 请求无进展（${idleMs}ms）`);
+      entry.trace?.responseFailed('ETIMEDOUT');
       if (response.headersSent) onAbort();
       else {
         failResponse(response, 504);
@@ -255,6 +255,8 @@ function createHttpProxy(config) {
     };
     entry.finish = () => {
       if (!session.active.delete(entry)) return;
+      // 请求方可能直接断开（含 HTTP 解析器已摘除的场景）。提前完整响应后排空上传不算取消。
+      if (!entry.released && !response.writableFinished) entry.trace?.responseFailed('ABORT_ERR');
       clearTimeout(timer);
       timer = null;
       request.off('data', entry.progress);
@@ -272,6 +274,7 @@ function createHttpProxy(config) {
     response.once('close', onResponseClose);
     forward(entry).catch((err) => {
       log(`失败 [HTTP]: ${err.message}`);
+      entry.trace?.responseFailed('ERR_INCOMPLETE_RESPONSE');
       failResponse(response, 502);
       entry.release?.();
     });
@@ -317,14 +320,15 @@ function createHttpProxy(config) {
     try {
       target = parseTarget(request);
     } catch {
+      config.metrics?.reject(client, 'CONNECT', 'ERR_HTTP_TARGET');
       endSoon(client, 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
       return;
     }
     const peer = `${client.remoteAddress}:${client.remotePort}`;
-    const { tunnel, error } = await openTunnel(config, target, peer, 'CONNECT', client);
-    if (tunnel === undefined || client.destroyed || tunnelFailure(tunnel)) {
-      tunnel?.destroy();
-      const status = gatewayStatus(error);
+    const result = await openTunnel(config, target, peer, 'CONNECT', client);
+    const tunnel = claimTunnel(result, client);
+    if (!tunnel) {
+      const status = gatewayStatus(result.error);
       endSoon(client, `HTTP/1.1 ${status} ${status === 504 ? 'Gateway Timeout' : 'Bad Gateway'}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       return;
     }
@@ -356,6 +360,7 @@ function createHttpProxy(config) {
     advance(client, session);
   });
   server.on('clientError', (err, client) => {
+    config.metrics?.reject(client, 'HTTP', err.code ?? 'ERR_HTTP_REQUEST');
     log(`拒绝 [HTTP]: ${err.message}`);
     const session = sessions.get(client);
     if (session?.active.size) {

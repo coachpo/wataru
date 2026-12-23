@@ -4,7 +4,7 @@ const { ipv6ToString, formatTarget } = require('../shared/address.js');
 const { log } = require('../shared/log.js');
 const { writeTo, endSoon, relay } = require('../shared/relay.js');
 const { STATUS } = require('../tunnel/protocol.js');
-const { openTunnel, tunnelFailure } = require('./open-tunnel.js');
+const { openTunnel, claimTunnel } = require('./open-tunnel.js');
 
 // SOCKS5（RFC 1928）
 const SOCKS_VERSION = 0x05;
@@ -82,15 +82,10 @@ async function connectThroughTunnel(client, reader, request, config, peer) {
   const initial = reader.release();
   for (let i = initial.length - 1; i >= 0; i--) client.unshift(initial[i]);
   const target = formatTarget(request);
-  const { tunnel, error } = await openTunnel(config, request, peer, 'SOCKS5', client);
-  if (tunnel === undefined) {
-    endSoon(client, encodeReply(error));
-    return;
-  }
-  // openTunnel 解析 Promise 后，到接管前仍可能有关闭或错误。
-  if (client.destroyed || tunnelFailure(tunnel)) {
-    tunnel.destroy();
-    if (!client.destroyed) endSoon(client, encodeReply(REP.GENERAL_FAILURE));
+  const result = await openTunnel(config, request, peer, 'SOCKS5', client);
+  const tunnel = claimTunnel(result, client);
+  if (!tunnel) {
+    if (!client.destroyed) endSoon(client, encodeReply(result.error ?? REP.GENERAL_FAILURE));
     return;
   }
 
@@ -105,17 +100,20 @@ async function acceptSocks(client, reader, config, peer) {
     request = await negotiate(client, reader);
   } catch (err) {
     const status = err instanceof SocksError ? err.status : REP.GENERAL_FAILURE;
+    config.metrics?.reject(client, 'SOCKS5', 'ERR_SOCKS_REQUEST');
     log(`拒绝 [SOCKS5] ${peer}: ${err.message}`);
     endSoon(client, encodeReply(status));
     return;
   }
 
   if (request === null) {
+    config.metrics?.reject(client, 'SOCKS5', 'ERR_SOCKS_METHOD');
     log(`拒绝 [SOCKS5] ${peer}: 客户端不支持"无认证"方式`);
     return;
   }
 
   if (request.command !== CMD_CONNECT) {
+    config.metrics?.reject(client, 'SOCKS5', 'ERR_SOCKS_COMMAND');
     log(`拒绝 [SOCKS5] ${peer}: 命令 0x${request.command.toString(16)} 不支持（仅支持 CONNECT）`);
     endSoon(client, encodeReply(REP.COMMAND_NOT_SUPPORTED));
     return;

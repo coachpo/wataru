@@ -1,0 +1,199 @@
+import SwiftUI
+
+struct OverviewView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        ConsolePage("概览") {
+            Button("刷新状态", systemImage: "arrow.clockwise") { model.refresh() }
+                .labelStyle(.iconOnly)
+                .help("刷新本地状态，不检查线路")
+                .disabled(model.isRefreshing)
+            Menu {
+                Button("管理线路…") { model.navigate(.routes) }
+                Button("检查选项…") { model.showProbeOptions = true }
+                Button("打开日志") { model.navigate(.logs) }
+            } label: {
+                Image(systemName: "ellipsis")
+            }
+            .menuIndicator(.hidden)
+            .help("更多操作")
+            .accessibilityLabel("更多操作")
+        } content: {
+            GeometryReader { geo in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        ServiceHeader()
+                        if model.record.wizard != nil && model.config.selectedRoute != nil {
+                            Button("继续配置…", action: model.continueSetup)
+                                .disabled(model.busy || model.recovery != nil)
+                        }
+                        if model.config.selectedRoute == nil {
+                            ContentUnavailableView("尚未选择线路", systemImage: "arrow.triangle.branch",
+                                                   description: Text("配置出口和线路后，即可启动本地代理。"))
+                            CheckSummary()
+                        } else {
+                            path(narrow: geo.size.width < 540)
+                        }
+                        statistics(narrow: geo.size.width < 420)
+                        Divider()
+                        recentEvents
+                    }
+                    .padding(2)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+        }
+    }
+
+    private func path(narrow: Bool) -> some View {
+        let warning = model.probe.passed == false || model.visibleState == .backoff
+        return VStack(spacing: 0) {
+            TunnelPath(vertical: narrow)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 16)
+            Divider()
+            CheckSummary(compact: narrow)
+                .padding(12)
+                .background(warning ? Palette.caution : .clear)
+        }
+        .background(Palette.hint, in: .rect(cornerRadius: 12))
+        .clipShape(.rect(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.stroke).allowsHitTesting(false)
+        }
+    }
+
+    private func statistics(narrow: Bool) -> some View {
+        let metrics = model.snapshot.metrics
+        let layout = narrow ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 20))
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("运行概况").font(.title3.bold())
+                if model.visibleState == .listening && metrics == nil {
+                    Text("指标不可用").foregroundStyle(Palette.secondary)
+                }
+            }
+            layout {
+                stat("活跃隧道", "link", metrics.map { String($0.activeCount) })
+                Divider()
+                stat("本次上传", "square.and.arrow.up", metrics.map { ActivityFormat.bytes($0.upBytes) })
+                Divider()
+                stat("本次下载", "square.and.arrow.down", metrics.map { ActivityFormat.bytes($0.downBytes) })
+            }
+        }
+    }
+
+    private func stat(_ label: String, _ symbol: String, _ value: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label { Text(label).foregroundStyle(Palette.secondary) }
+                icon: { Image(systemName: symbol).foregroundStyle(Palette.accent) }
+            Text(value ?? "—")
+                .font(.system(size: 26, weight: .semibold)).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var recentEvents: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("最近事件").font(.title3.bold()).padding(.bottom, 6)
+            if model.activity.recent.isEmpty {
+                Text("暂无记录").foregroundStyle(Palette.secondary)
+            }
+            ForEach(model.activity.recent.prefix(2)) { event in
+                Button {
+                    model.activity.showLog(event)
+                    model.navigate(.logs)
+                } label: {
+                    HStack(spacing: 12) {
+                        Text(event.localTime).monospacedDigit().foregroundStyle(Palette.secondary)
+                        let success = event.kind == "service.listening" || event.kind == "probe.succeeded"
+                        Image(systemName: event.level == "ERROR" ? "xmark.circle" :
+                              event.level == "WARN" ? "exclamationmark.triangle" : success ? "checkmark.circle" : "info.circle")
+                            .foregroundStyle(event.level == "ERROR" ? Palette.failure :
+                                             event.level == "WARN" ? Palette.warning : success ? Palette.positive : Palette.accent)
+                        Text(event.displayMessage).lineLimit(1)
+                        Spacer()
+                    }
+                    .frame(minHeight: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Divider()
+            }
+        }
+    }
+}
+
+private struct TunnelPath: View {
+    @Environment(AppModel.self) private var model
+    let vertical: Bool
+
+    private var stageIndex: Int {
+        guard model.visibleState == .listening else { return -1 }
+        if model.probe.passed == true { return 3 }
+        switch model.probe.currentStage ?? model.probe.failureStage {
+        case "RESPONSE": return 3
+        case "OPEN/RESULT", "AUTH": return 2
+        default: return 0
+        }
+    }
+
+    var body: some View {
+        let transport = model.config.selectedRoute?.transport ?? .tcp
+        let layout = vertical ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) :
+            AnyLayout(HStackLayout(spacing: 0))
+        layout {
+            node(.laptop, "本机代理", 112, 0)
+            connector(1)
+            node(transport.artwork, transport == .tcp ? "TCP" : transport.title, 100, 1)
+            connector(2)
+            node(.mini, model.config.selectedEndpoint?.name ?? "出口", 106, 2)
+            connector(3)
+            node(.globe, "目标网站", 70, 3)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func node(_ art: Artwork, _ title: String, _ width: CGFloat, _ index: Int) -> some View {
+        let layout = vertical ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 6))
+        return layout {
+            TunnelArt(art, width: vertical ? 56 : width, height: vertical ? 34 : 72)
+                .saturation(index <= stageIndex || (index == 0 && model.visibleState == .starting) ? 1 : 0)
+                .opacity(index <= stageIndex ? 1 : 0.6)
+                .frame(width: vertical ? 64 : nil, height: vertical ? 40 : 80)
+            Text(title)
+                .fontWeight(.semibold)
+                .lineLimit(1).truncationMode(.middle).help(title)
+        }
+        .frame(width: vertical ? nil : 112, alignment: vertical ? .leading : .center)
+    }
+
+    private func connector(_ number: Int) -> some View {
+        let failed = (number == 1 && model.probe.failureStage == "TCP/TLS" &&
+                      model.probe.failure?.code == "ECONNREFUSED") ||
+            (number == 3 && model.probe.failureStage == "OPEN/RESULT")
+        let passed = number <= stageIndex
+        return ZStack {
+            GeometryReader { geo in
+                Path { path in
+                    path.move(to: vertical ? CGPoint(x: geo.size.width / 2, y: 0) : CGPoint(x: 0, y: geo.size.height / 2))
+                    path.addLine(to: vertical ? CGPoint(x: geo.size.width / 2, y: geo.size.height) :
+                                    CGPoint(x: geo.size.width, y: geo.size.height / 2))
+                }
+                .stroke(style: StrokeStyle(lineWidth: 1.25, dash: [4, 4]))
+            }
+            if failed || passed || (model.probe.isRetrying && number == 1) {
+                Image(systemName: failed ? "xmark.circle" : passed ? "chevron.right" : "arrow.triangle.2.circlepath")
+                    .rotationEffect(.degrees(vertical && passed ? 90 : 0))
+                    .padding(3).background(Palette.hint)
+            }
+        }
+        .foregroundStyle(failed ? Palette.failure : passed ? Palette.accent : Palette.secondary)
+        .frame(width: vertical ? 64 : nil, height: vertical ? 20 : 24)
+        .padding(.bottom, vertical ? 0 : 24)
+        .accessibilityHidden(true)
+    }
+}

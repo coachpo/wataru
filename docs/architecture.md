@@ -24,6 +24,8 @@ server/main.js ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
 
 根目录的 [client.js](../client.js) 和 [server.js](../server.js) 分别启动对应的 `main.js`。[daemon.js](../daemon.js) 和 [bin/tunnel](../bin/tunnel) 负责进程监管、就绪控制和启动配置，不处理业务字节。
 
+[macOS 控制台](../apps/macos/Package.swift) 通过 [desktop.js](../desktop.js) 和 [src/control/](../src/control/) 连接入口端的本地监管。控制请求、探测标识和指标不写入线上协议，普通客户端不启动桌面采样。[本地接口与数据口径](desktop-control.md)单独说明。
+
 `src/client/` 和 `src/server/` 互不引用，共用 `src/tunnel/` 中的隧道协议和 `src/shared/` 中的基础模块。隧道层可以依赖基础模块，基础模块不依赖隧道层或任一端。
 
 | 模块（相对 `src/`） | 行为边界 |

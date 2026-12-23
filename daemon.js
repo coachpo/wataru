@@ -7,6 +7,8 @@ const net = require('node:net');
 const path = require('node:path');
 const { log: writeLog, fail } = require('./src/shared/log.js');
 const { parseTimeout } = require('./src/shared/cli.js');
+const { readPid, clearStale, controlAddress, connectControl } = require('./src/control/channel.js');
+const { DesktopSession } = require('./src/control/session.js');
 
 const DEFAULT_ENTRY = path.join(__dirname, 'server.js');
 const ROLE_ENTRIES = new Set([DEFAULT_ENTRY, path.join(__dirname, 'client.js')]);
@@ -108,45 +110,25 @@ function parseArgs(argv) {
   return config;
 }
 
-function readPid(pidFile) {
-  let text;
-  try {
-    text = fs.readFileSync(pidFile, 'utf8').trim();
-  } catch (err) {
-    if (err.code === 'ENOENT') return null;
-    throw err;
-  }
-  if (!/^[1-9]\d*$/.test(text)) throw new Error(`pid 文件内容无效: ${pidFile}`);
-  return Number(text);
-}
-
-function clearStale(pidFile, pid) {
-  // 连接控制通道期间可能已有另一个启动者写入了新的 PID。
-  if (readPid(pidFile) !== pid) throw new Error('监管状态已变化，请重新查询');
-  if (process.platform !== 'win32') {
-    const address = path.join(path.dirname(pidFile), socketName(pid));
-    if (fs.lstatSync(address, { throwIfNoEntry: false })?.isSocket()) fs.unlinkSync(address);
-  }
-  fs.unlinkSync(pidFile);
-}
-
-function socketName(pid) {
-  return `.simple-tunnel-${pid}.sock`;
-}
-
-/** 用同目录的相对地址，避免 macOS 长路径被 Unix socket 的 sun_path 截断。 */
-function controlAddress(config, pid) {
-  if (process.platform === 'win32') return `\\\\.\\pipe\\simple-tunnel-${pid}`;
-  process.chdir(path.dirname(config.pidFile));
-  return `./${socketName(pid)}`;
-}
-
 function readMessage(socket, receive) {
   let body = '';
-  socket.setTimeout(SHUTDOWN_GRACE_MS + 3000, () => socket.destroy(new Error('监管通信超时')));
+  const timeout = () => socket.destroy(new Error('监管通信超时'));
+  socket.setTimeout(SHUTDOWN_GRACE_MS + 3000, timeout);
   socket.setEncoding('utf8');
-  socket.on('data', (text) => { body += text; });
-  socket.once('end', () => receive(body));
+  const done = () => {
+    socket.off('data', read);
+    socket.off('end', done);
+    socket.setTimeout(0);
+    socket.off('timeout', timeout);
+    receive(body);
+  };
+  const read = (text) => {
+    body += text;
+    // 命令行以 FIN 结束请求；桌面请求用换行分帧，保留 FIN 表示诊断调用方取消。
+    if (body.endsWith('\n')) done();
+  };
+  socket.on('data', read);
+  socket.once('end', done);
 }
 
 // PID 只用于定位。停止请求只由核对过入口和 pid 文件的 daemon 接收，不能向复用 PID 的进程发信号。
@@ -154,29 +136,24 @@ function command(config, action) {
   return JSON.stringify([config.pidFile, config.entry, action]);
 }
 
-async function control(config, pid, action) {
-  const cwd = process.cwd();
-  try {
-    return await new Promise((resolve, reject) => {
-      const socket = net.connect(controlAddress(config, pid));
-      let connected = false;
-      socket.once('connect', () => {
-        connected = true;
-        socket.end(command(config, action));
-      });
-      socket.on('error', (err) => {
-        // PID 可被复用。只有明确不存在监听者才视为失效，超时和权限错误要交给调用方。
-        if (!connected && (err.code === 'ENOENT' || err.code === 'ECONNREFUSED')) resolve(null);
-        else reject(new Error(`无法联系守护进程 pid=${pid}: ${err.message}`));
-      });
-      readMessage(socket, (body) => {
-        if (!/^[01] /.test(body)) reject(new Error('守护进程应答无效'));
-        else resolve({ code: Number(body[0]), text: body.slice(2) });
-      });
+function control(config, pid, action) {
+  return new Promise((resolve, reject) => {
+    const socket = connectControl(config.pidFile, pid);
+    let connected = false;
+    socket.once('connect', () => {
+      connected = true;
+      socket.end(command(config, action));
     });
-  } finally {
-    process.chdir(cwd);
-  }
+    socket.on('error', (err) => {
+      // PID 可被复用。只有明确不存在监听者才视为失效，超时和权限错误要交给调用方。
+      if (!connected && (err.code === 'ENOENT' || err.code === 'ECONNREFUSED')) resolve(null);
+      else reject(new Error(`无法联系守护进程 pid=${pid}: ${err.message}`));
+    });
+    readMessage(socket, (body) => {
+      if (!/^[01] /.test(body)) reject(new Error('守护进程应答无效'));
+      else resolve({ code: Number(body[0]), text: body.slice(2) });
+    });
+  });
 }
 
 function detachSelf(config, argv) {
@@ -201,10 +178,12 @@ function detachSelf(config, argv) {
   });
 }
 
-function supervise(config) {
+function supervise(config, desktop) {
   const cwd = process.cwd();
-  const address = controlAddress(config, process.pid);
+  if (process.platform !== 'win32') process.chdir(path.dirname(config.pidFile));
+  const address = controlAddress(process.pid);
   const role = ROLE_ENTRIES.has(fs.realpathSync(config.entry));
+  let session;
   let startingDetached = config.action === '--detach';
   let child;
   let ready;
@@ -218,14 +197,20 @@ function supervise(config) {
     return `${state} pid=${process.pid}${child?.pid ? ` child=${child.pid}` : ''}`;
   };
 
+  function stop(reply) {
+    stopReply = reply;
+    shutdown('SIGTERM');
+  }
+
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     socket.on('error', () => socket.destroy());
     readMessage(socket, (body) => {
       if (body === command(config, '--status')) {
         socket.end(`${ready ? 0 : 1} ${status()}`);
       } else if (body === command(config, '--stop') && !stopping) {
-        stopReply = socket;
-        shutdown('SIGTERM');
+        stop(() => socket.end('0 已停止'));
+      } else if (session && body.endsWith('\n')) {
+        session.receive(socket, body, stop);
       } else {
         socket.end('1 监管请求与当前入口或状态不符');
       }
@@ -233,37 +218,59 @@ function supervise(config) {
   });
   const cleanUp = () => {
     server.close();
-    if (startingDetached && process.connected) process.disconnect();
+    session?.stopped();
     try {
       if (fs.readFileSync(config.pidFile, 'utf8').trim() === String(process.pid)) fs.unlinkSync(config.pidFile);
     } catch (err) {
       if (err.code !== 'ENOENT') log(`无法清理 pid 文件: ${err.message}`);
     }
-    stopReply?.end('0 已停止');
+    stopReply?.();
+    if (startingDetached && process.connected) {
+      if (session) {
+        process.send({ error: { code: session.startupError || 'ERR_STARTUP', unknown: !session.startupError } }, () => {});
+      }
+      process.disconnect();
+    }
   };
 
   function start() {
     const startedAt = performance.now();
     const worker = spawn(process.execPath, [config.entry, ...config.proxyArgs], {
       cwd,
-      env: role ? { ...process.env, SIMPLE_TUNNEL_SUPERVISED: '1' } : process.env,
+      env: role ? {
+        ...process.env, SIMPLE_TUNNEL_SUPERVISED: '1',
+        SIMPLE_TUNNEL_DESKTOP: session ? '1' : undefined,
+      } : process.env,
       stdio: role ? ['ignore', 'inherit', 'inherit', 'ipc'] : ['ignore', 'inherit', 'inherit'],
     });
     child = worker;
+    session?.started(worker);
     // 不回显可能包含误传凭据的 argv。
     log(`拉起 ${path.basename(config.entry)} pid=${worker.pid}`);
-    const started = (message) => {
-      if (stopping) return;
-      ready = message;
+    const started = (text, message, metrics) => {
+      if (stopping || child !== worker) return;
+      if (session && startingDetached && !metrics) return shutdown('SIGTERM');
+      session?.listening(message);
+      ready = text;
       if (startingDetached) {
         startingDetached = false;
-        process.send({ status: status() });
+        if (session) {
+          process.send({ data: session.snapshot(undefined, metrics) }, (err) => {
+            if (err) shutdown('SIGTERM');
+            if (process.connected) process.disconnect();
+          });
+        } else {
+          process.send({ status: status() });
+        }
       }
     };
     if (role) {
-      worker.on('message', ({ type, host, port }) => {
-        if (type !== 'listening') return;
-        started(`运行中 监听 ${net.isIPv6(host) ? `[${host}]` : host}:${port}`);
+      worker.on('message', (message) => {
+        if (message.type !== 'listening' || stopping || child !== worker) return;
+        const { host, port } = message;
+        const text = `运行中 监听 ${net.isIPv6(host) ? `[${host}]` : host}:${port}`;
+        if (session && startingDetached) session.claim((metrics) => started(text, message, metrics));
+        else started(text, message);
       });
     } else {
       worker.once('spawn', () => started('子进程已启动'));
@@ -273,6 +280,7 @@ function supervise(config) {
     worker.once('close', (code, signal) => {
       child = undefined;
       ready = undefined;
+      session?.exited(code, signal);
       const lifetimeMs = performance.now() - startedAt;
       log(`子进程退出（code=${code} signal=${signal} 存活 ${(lifetimeMs / 1000).toFixed(1)}s）`);
       if (stopping || startingDetached) {
@@ -283,6 +291,7 @@ function supervise(config) {
       backoffSteps = lifetimeMs < FAST_EXIT_MS ? Math.min(backoffSteps + 1, MAX_BACKOFF_STEPS) : 0;
       const delay = Math.min(config.restartDelayMs * 2 ** backoffSteps, config.maxDelayMs);
       log(`${delay}ms 后拉起（累计第 ${++restarts} 次重启）`);
+      session?.retry(delay, restarts);
       restart = setTimeout(start, delay);
     });
   }
@@ -290,6 +299,7 @@ function supervise(config) {
   function shutdown(signal) {
     if (stopping) return;
     stopping = true;
+    session?.stopping();
     ready = undefined;
     clearTimeout(restart);
     if (!child) return cleanUp();
@@ -318,14 +328,15 @@ function supervise(config) {
     }
     process.on('SIGINT', () => shutdown('SIGINT'));
     process.on('SIGTERM', () => shutdown('SIGTERM'));
+    if (desktop) session = new DesktopSession(config, desktop);
+    if (startingDetached && !process.connected) return cleanUp();
     if (startingDetached) process.once('disconnect', () => { if (startingDetached && child) shutdown('SIGTERM'); });
     log(`守护启动 pid=${process.pid}，监控 ${config.entry}（pid 文件 ${config.pidFile}）`);
     start();
   });
 }
 
-async function main() {
-  const argv = process.argv.slice(2);
+async function main(argv = process.argv.slice(2), desktop) {
   const config = parseArgs(argv);
   if (config.help) return process.stdout.write(HELP);
   const pid = readPid(config.pidFile);
@@ -341,7 +352,9 @@ async function main() {
   if (!fs.existsSync(config.entry)) throw new Error(`找不到要守护的脚本: ${config.entry}`);
   // 后台进程保留原始参数，通过 IPC 确认启动；“--”后的 --detach 仍属于被监管脚本。
   if (config.action === '--detach' && !process.channel) return detachSelf(config, argv);
-  supervise(config);
+  supervise(config, desktop);
 }
 
 if (require.main === module) main().catch((err) => fail(err.message));
+
+module.exports = { main, STARTUP_TIMEOUT_MS };

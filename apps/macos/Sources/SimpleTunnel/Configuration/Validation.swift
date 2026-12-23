@@ -1,0 +1,155 @@
+import Foundation
+import Network
+
+private func decimal(_ text: String, in range: ClosedRange<Int>) -> Int? {
+    guard text.utf8.allSatisfy({ (48...57).contains($0) }),
+          let value = Int(text), range.contains(value) else { return nil }
+    return value
+}
+
+private func validHost(_ value: String) -> Bool {
+    guard !value.isEmpty,
+          !value.contains(where: { $0.isWhitespace || $0.isNewline || "/@?#\\[]\0".contains($0) }) else {
+        return false
+    }
+    return !value.contains(":") || IPv6Address(value) != nil
+}
+
+extension RuntimeConfig {
+    var errors: [String: String] {
+        var result: [String: String] = [:]
+        if !nodePath.hasPrefix("/") { result["nodePath"] = "请选择 Node.js 可执行文件。" }
+        if !projectPath.hasPrefix("/") { result["projectPath"] = "请选择项目目录。" }
+        return result
+    }
+}
+
+extension Endpoint {
+    var errors: [String: String] {
+        var result: [String: String] = [:]
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result["name"] = "请填写出口名称。"
+        }
+        if !validHost(serverName) { result["serverName"] = "请填写出口证书中的 DNS 名称或 IP 地址。" }
+        if !tokenFile.hasPrefix("/") { result["tokenFile"] = "请选择客户端凭据文件。" }
+        if !caFile.isEmpty && !caFile.hasPrefix("/") { result["caFile"] = "请选择信任证书文件。" }
+        return result
+    }
+}
+
+extension Route {
+    var errors: [String: String] {
+        var result: [String: String] = [:]
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result["name"] = "请填写线路名称。"
+        }
+        if endpointID.isEmpty { result["endpointID"] = "请选择所属出口。" }
+        if !validHost(dialHost) { result["dialHost"] = "请填写转发主机，不要包含协议或端口。" }
+        if decimal(dialPort, in: 1...65535) == nil {
+            result["dialPort"] = "转发端口必须为 1–65535 的整数。"
+        }
+        return result
+    }
+}
+
+extension ProxyConfig {
+    var errors: [String: String] {
+        var result: [String: String] = [:]
+        if !validHost(listenHost) { result["listenHost"] = "请填写监听主机，不要包含协议或端口。" }
+        if decimal(listenPort, in: 0...65535) == nil {
+            result["listenPort"] = "监听端口必须为 0–65535 的整数。"
+        }
+        return result
+    }
+
+    var isLoopback: Bool {
+        listenHost.lowercased() == "localhost" || IPv4Address(listenHost)?.isLoopback == true
+            || IPv6Address(listenHost)?.isLoopback == true
+    }
+
+    /// 表单不进行网络查询。动态端口、别名等在获得实际监听地址后另行核对。
+    func conflicts(with route: Route) -> Bool {
+        guard let port = decimal(listenPort, in: 1...65535),
+              port == decimal(route.dialPort, in: 1...65535) else { return false }
+        if listenHost.lowercased() == route.dialHost.lowercased() { return true }
+        if let source = IPv6Address(listenHost), let target = IPv6Address(route.dialHost) {
+            return source == target || (source == .any && target.isLoopback)
+        }
+        return listenHost == "0.0.0.0" && IPv4Address(route.dialHost)?.isLoopback == true
+    }
+}
+
+extension Limits {
+    // 用十进制整数换算，不能把 1.001 秒经二进制浮点再截断为 1000 毫秒。
+    static func milliseconds(_ seconds: String) -> Int? {
+        let parts = seconds.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = parts.first, let whole = decimal(String(first), in: 0...2_147_483) else {
+            return nil
+        }
+        var result = whole * 1_000
+        if parts.count == 2 {
+            let fraction = parts[1]
+            guard (1...3).contains(fraction.count),
+                  let digits = decimal((fraction + "00").prefix(3).description, in: 0...999) else { return nil }
+            result += digits
+        }
+        return (1...2_147_483_647).contains(result) ? result : nil
+    }
+
+    var errors: [String: String] {
+        var result: [String: String] = [:]
+        for (field, seconds) in [
+            ("connectSeconds", connectSeconds), ("heartbeatSeconds", heartbeatSeconds),
+            ("stallSeconds", stallSeconds)
+        ] where Self.milliseconds(seconds) == nil {
+            result[field] = "请输入 0.001–2147483.647 秒，最多三位小数。"
+        }
+        if decimal(maxConnections, in: 0...9_007_199_254_740_991) == nil {
+            result["maxConnections"] = "请输入 0–9007199254740991 的整数，0 表示不限。"
+        }
+        return result
+    }
+}
+
+extension Configuration {
+    func errors(for route: Route) -> [String: String] {
+        var result = route.errors
+        if !endpoints.contains(where: { $0.id == route.endpointID }) {
+            result["endpointID"] = "请选择所属出口。"
+        }
+        if proxy.conflicts(with: route) {
+            result["dialPort"] = "转发端口与本地代理端口 \(proxy.listenPort) 冲突。"
+        }
+        return result
+    }
+
+    var errors: [String: String] {
+        var result = runtime.errors
+        result.merge(proxy.errors, uniquingKeysWith: { first, _ in first })
+        result.merge(limits.errors, uniquingKeysWith: { first, _ in first })
+        guard let route = selectedRoute else {
+            result["selectedRouteID"] = "请先选择线路。"
+            return result
+        }
+        result.merge(errors(for: route), uniquingKeysWith: { first, _ in first })
+        if let endpoint = selectedEndpoint {
+            result.merge(endpoint.errors, uniquingKeysWith: { first, _ in first })
+        }
+        return result
+    }
+
+    var launchConfig: LaunchConfig? {
+        guard errors.isEmpty, let endpoint = selectedEndpoint, let route = selectedRoute,
+              let local = Int(proxy.listenPort), let remote = Int(route.dialPort),
+              let connect = Limits.milliseconds(limits.connectSeconds),
+              let heartbeat = Limits.milliseconds(limits.heartbeatSeconds),
+              let stall = Limits.milliseconds(limits.stallSeconds),
+              let count = Int(limits.maxConnections) else { return nil }
+        return LaunchConfig(
+            listenHost: proxy.listenHost, listenPort: local, dialHost: route.dialHost, dialPort: remote,
+            serverName: endpoint.serverName, tokenFile: endpoint.tokenFile,
+            caFile: endpoint.caFile.isEmpty ? nil : endpoint.caFile, connectTimeoutMs: connect,
+            heartbeatTimeoutMs: heartbeat, stallTimeoutMs: stall, maxConnections: count
+        )
+    }
+}

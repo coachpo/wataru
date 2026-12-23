@@ -5,7 +5,7 @@ const { KEEPALIVE_INITIAL_DELAY_MS } = require('./config.js');
 const { log, fail, DROP_LOG_INTERVAL_MS } = require('./log.js');
 
 /** 达到连接上限后被拒的连接按窗口聚合记一行，避免洪峰刷爆日志。 */
-function attachDropLog(server, maxConnections = server.maxConnections) {
+function attachDropLog(server, maxConnections = server.maxConnections, onDrop) {
   let dropped = 0;
   let timer = null;
   server.on('drop', () => {
@@ -13,6 +13,7 @@ function attachDropLog(server, maxConnections = server.maxConnections) {
     if (timer !== null) return;
     timer = setTimeout(() => {
       log(`连接数已达上限 ${maxConnections}，${dropped} 个新连接被拒绝`);
+      onDrop?.(dropped);
       dropped = 0;
       timer = null;
     }, DROP_LOG_INTERVAL_MS);
@@ -24,7 +25,7 @@ function attachDropLog(server, maxConnections = server.maxConnections) {
  * 两端共用的监听与生命周期管理：连接上限、被拒日志聚合、启动期/运行期错误分级、信号退出。
  * 每个连接的常驻 error 监听和 ``serve`` 的异常兜底也在这里，两端行为保持一致。
  */
-function startService({ host, port, maxConnections, serve, onListening, serverFactory }) {
+function startService({ host, port, maxConnections, serve, onListening, serverFactory, onDrop, onStartupError = fail }) {
   const connections = new Set();
   const track = (client) => {
     if (connections.has(client)) return;
@@ -60,22 +61,29 @@ function startService({ host, port, maxConnections, serve, onListening, serverFa
 
   // Node 的 0 会拒绝全部连接，CLI 配置为 0 时保留未设置的状态。
   if (maxConnections > 0) server.maxConnections = maxConnections;
-  attachDropLog(server, maxConnections);
+  attachDropLog(server, maxConnections, onDrop);
 
   let listening = false; // 已成功监听；用于区分启动期与运行期错误
 
   server.on('listening', () => {
     listening = true;
     const address = server.address();
-    onListening(address.port);
-    if (process.connected) process.send({ type: 'listening', host, port: address.port });
+    try {
+      onListening(address.port, address);
+    } catch (err) {
+      server.close();
+      onStartupError(err.message, err.code);
+      return;
+    }
+    if (process.connected) {
+      process.send({ type: 'listening', host, port: address.port, boundAddress: address.address, boundFamily: address.family });
+    }
   });
 
   // 启动失败交给监管者处理。运行中的单次 accept 错误不能中断其他会话。
   server.on('error', (err) => {
     if (!listening) {
-      if (err.code === 'EADDRINUSE') fail(`端口 ${port} 已被占用`);
-      else fail(err.message);
+      onStartupError(err.code === 'EADDRINUSE' ? `端口 ${port} 已被占用` : err.message, err.code);
       return;
     }
     log(`监听错误 ${err.code || err.message}（已忽略，继续服务）`);

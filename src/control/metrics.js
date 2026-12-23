@@ -1,0 +1,106 @@
+'use strict';
+
+const { randomUUID } = require('node:crypto');
+const { formatTarget } = require('../shared/address.js');
+const { STATUS, STATUS_LABEL } = require('../tunnel/protocol.js');
+
+function phase(tunnel) {
+  if (tunnel.destroyed || (tunnel.receivedEnd && tunnel.writableEnded)) return 'draining';
+  if (tunnel.receivedEnd || tunnel.writableEnded) return 'halfClosed';
+  return 'forwarding';
+}
+
+function targetError(status) {
+  return status === STATUS.HOST_UNREACHABLE ? '目标主机不可达' : STATUS_LABEL[status] ?? '目标连接失败';
+}
+
+/** 汇总一轮客户端进程内的业务流。采样间已经关闭的短连接也计入累计量。 */
+function createMetrics(publish, probes) {
+  const active = new Map();
+  let closedUp = 0;
+  let closedDown = 0;
+  let seq = 0;
+
+  function sample() {
+    const now = performance.now();
+    const tunnels = [];
+    let upBytes = closedUp;
+    let downBytes = closedDown;
+    for (const { tunnel, row, opened, traffic } of active.values()) {
+      upBytes += traffic.upBytes;
+      downBytes += traffic.downBytes;
+      tunnels.push({ ...row, ...traffic, elapsedMs: Math.round(now - opened), phase: phase(tunnel) });
+    }
+    return { seq: ++seq, sampleTimeMs: Math.floor(now), upBytes, downBytes, activeCount: tunnels.length, tunnels };
+  }
+
+  function begin(client, target, protocol) {
+    const check = probes.get(client);
+    if (check) {
+      // 本机检查只推进自己的进度，不占业务统计或从应用的同名目标推断结果。
+      return {
+        stage: (stage) => check.onStage({ stage }),
+        failed: (stage, code, resultByte) => check.onStage({ stage, code, resultByte }),
+        handoff: () => check.onStage({ stage: 'RESPONSE' }),
+        responseFailed: (code) => check.onStage({ stage: 'RESPONSE', code }),
+      };
+    }
+
+    const start = performance.now();
+    const tunnelID = randomUUID();
+    const meta = { source: 'client', protocol, tunnelID, target: formatTarget(target) };
+    let responseError;
+    const failed = (stage, code, resultByte) => {
+      publish({
+        ...meta, stage, code, resultByte, level: 'ERROR', kind: 'tunnel.failed',
+        message: resultByte ? targetError(resultByte) : '隧道建立失败',
+        elapsedMs: Math.round(performance.now() - start),
+      });
+    };
+    const handoff = (tunnel) => {
+      const opened = performance.now();
+      const row = {
+        tunnelID, protocol, host: target.host, port: target.port,
+        openedAt: new Date().toISOString(), openMs: Math.round(opened - start),
+      };
+      const traffic = tunnel.measureTraffic();
+      active.set(tunnelID, { tunnel, row, opened, traffic });
+      publish({ ...meta, level: 'INFO', kind: 'tunnel.opened', message: '隧道已建立', elapsedMs: row.openMs });
+      const finish = () => {
+        active.delete(tunnelID);
+        closedUp += traffic.upBytes;
+        closedDown += traffic.downBytes;
+        // HTTP 已向应用返回网关错误时，release() 可能只做普通 destroy，仍需保留原因。
+        const event = responseError ?? (tunnel.errored
+          ? { level: 'ERROR', kind: 'tunnel.interrupted', message: '隧道中断', stage: 'RESPONSE', code: tunnel.errored.code }
+          : { level: 'INFO', kind: 'tunnel.closed', message: '隧道已关闭' });
+        publish({ ...meta, ...event, elapsedMs: Math.round(performance.now() - opened) });
+      };
+      tunnel.once('close', () => {
+        // HTTP 解析器也在同一个 close 事件里判定正文是否完整，等它报告 aborted 再发布终态。
+        if (protocol === 'HTTP') queueMicrotask(finish);
+        else finish();
+      });
+    };
+    const responseFailed = (code) => {
+      // 失败后关闭本地 socket 也会触发取消，不能覆盖最初的超时或源站失败。
+      if (responseError) return;
+      responseError = {
+        level: 'WARN', kind: 'tunnel.interrupted', stage: 'RESPONSE', code,
+        message: code === 'ETIMEDOUT' ? '请求无进展' : code === 'ABORT_ERR' ? '应用已取消请求' : '响应中断',
+      };
+      if (!active.has(tunnelID)) publish({ ...meta, ...responseError, kind: 'http.failed' });
+    };
+    return { failed, handoff, responseFailed };
+  }
+
+  function reject(client, protocol, code) {
+    const check = probes.get(client);
+    if (check) check.onStage({ stage: 'LOCAL', code });
+    else publish({ source: 'client', level: 'WARN', kind: 'client.rejected', stage: 'LOCAL', protocol, code, message: '本地代理请求被拒绝' });
+  }
+
+  return { sample, begin, reject };
+}
+
+module.exports = { createMetrics, targetError };

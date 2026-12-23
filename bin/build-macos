@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# 在项目内生成个人使用的 macOS 应用。Node 与项目入口仍由用户独立选择。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+project="$PWD/apps/macos"
+app="$project/.build/Simple Tunnel.app"
+version=$(plutil -extract version raw package.json)
+
+swift build --package-path "$project" -c release
+products=$(swift build --package-path "$project" -c release --show-bin-path)
+work=$(mktemp -d "$project/.build/assemble.XXXXXXXX")
+trap 'rm -r -- "$work"' EXIT
+
+icons="$work/AppIcon.iconset"
+contents="$work/Simple Tunnel.app/Contents"
+mkdir -p "$icons" "$contents/MacOS" "$contents/Resources"
+cp "$project/Info.plist" "$contents/"
+plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
+plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+cp "$products/SimpleTunnel" "$contents/MacOS/"
+cp -R "$products/SimpleTunnel_SimpleTunnel.bundle" "$contents/Resources/"
+
+for pt in 16 32 128 256 512; do
+  for scale in 1 2; do
+    suffix=""
+    if [ "$scale" -eq 2 ]; then suffix="@2x"; fi
+    px=$((pt * scale))
+    sips -z "$px" "$px" "$project/Sources/SimpleTunnel/Resources/AppIcon.png" \
+      --out "$icons/icon_${pt}x${pt}${suffix}.png" >/dev/null
+  done
+done
+iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
+codesign --sign - --timestamp=none "$work/Simple Tunnel.app"
+if [ -e "$app" ]; then
+  # 仅替换本脚本生成的同一应用，不覆盖其他目标或用户放入的文件。
+  [ ! -L "$app" ] && [ -f "$app/Contents/Info.plist" ] &&
+    [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = local.simple-tunnel.console ] ||
+    { echo "构建位置已被占用: $app" >&2; exit 1; }
+  mv "$app" "$work/previous.app"
+fi
+mv "$work/Simple Tunnel.app" "$app"
+printf '已构建：%s\n' "$app"

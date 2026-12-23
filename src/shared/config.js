@@ -60,7 +60,9 @@ function loadServerIdentity(args) {
 function loadClientTrust(args, server) {
   const caFile = args.caFile ?? process.env.TUNNEL_TLS_CA_FILE;
   const identity = args.servername ?? process.env.TUNNEL_TLS_SERVER_NAME ?? server.host;
-  if (!identity || /[\s\x00/@?#\\]/.test(identity)) throw new Error('TLS 服务器身份名称不合法');
+  if (!identity || /[\s\x00/@?#\\]/.test(identity)) {
+    throw Object.assign(new Error('TLS 服务器身份名称不合法'), { field: 'serverName' });
+  }
   // IP 使用 IP SAN 校验，不把 IP 字面量作为 SNI；DNS 身份显式用于 SNI 与 hostname 校验。
   return { ca: caFile ? fs.readFileSync(caFile) : undefined, servername: identity };
 }

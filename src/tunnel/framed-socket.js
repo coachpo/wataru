@@ -47,6 +47,7 @@ class FramedSocket extends Duplex {
     this.readEnded = false;
     this.rawPaused = false;
     this.failure = null;
+    this.traffic = null;
     this.cancelWrite = null;
     this.cancelFinal = null;
     this.destroyCallback = null;
@@ -272,11 +273,18 @@ class FramedSocket extends Duplex {
     this.raw.resume();
   }
 
+  /** 由入口交接业务时启用。精确读取的 RESULT 不经过 pump，同批早到的业务数据才计入。 */
+  measureTraffic() {
+    this.traffic = { upBytes: 0, downBytes: 0 };
+    return this.traffic;
+  }
+
   pump() {
     if (!this.flowStarted || this.readEnded) return;
     while (this.plainChunks.length > 0) {
       const chunk = this.plainChunks.shift();
       this.plainLength -= chunk.length;
+      if (this.traffic) this.traffic.downBytes += chunk.length;
       if (!this.push(chunk)) {
         this.pauseRaw();
         return;
@@ -327,7 +335,10 @@ class FramedSocket extends Duplex {
           const end = Math.min(offset + MAX_PAYLOAD_LENGTH, payload.length);
           const frame = this.encodeFrame(FRAME_DATA, payload.subarray(offset, end));
           offset = end;
-          if (!this.raw.write(frame)) {
+          // false 也表示本帧已被接收；排队但未交给 TLS 的后续帧不能提前计数。
+          const ready = this.raw.write(frame);
+          if (this.traffic) this.traffic.upBytes += frame.length - FRAME_HEADER_LENGTH;
+          if (!ready) {
             if (!completed) this.raw.once('drain', writeRemainingFrames);
             return;
           }

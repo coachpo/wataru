@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# 仅用于明确允许在 Mac 上运行的原生测试。所有运行文件来自本次创建的源码副本。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+node_bin=$(command -v node)
+developer=$(xcode-select -p)
+work=$(mktemp -d /private/tmp/simple-tunnel-tests.XXXXXXXX)
+trap 'rm -r -- "$work"' EXIT
+mkdir "$work/project" "$work/user" "$work/tmp"
+COPYFILE_DISABLE=1 tar -cf - apps/macos/{Package.swift,Sources,Tests} \
+  client.js server.js daemon.js desktop.js src/*/*.js test/fixtures/*.js test/fixtures/tls-*.pem |
+  tar -xf - -C "$work/project"
+
+args=(--package-path "$work/project/apps/macos" --scratch-path "$work/build"
+  --cache-path "$work/cache" --config-path "$work/config" --security-path "$work/security"
+  --disable-xctest --enable-swift-testing)
+if [ "$developer" = /Library/Developer/CommandLineTools ]; then
+  # 独立 Command Line Tools 的 Testing.framework 不在 SDK 的默认搜索路径里。
+  frameworks="$developer/Library/Developer/Frameworks"
+  args+=(-Xswiftc "-F$frameworks" -Xswiftc -plugin-path -Xswiftc "$developer/usr/lib/swift/host/plugins/testing"
+    -Xlinker "-F$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
+    -Xlinker -rpath -Xlinker "$developer/Library/Developer/usr/lib")
+fi
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 \
+  HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" \
+  CLANG_MODULE_CACHE_PATH="$work/cache/modules" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
+  SIMPLE_TUNNEL_FIXTURE_ROOT="$work/project" SIMPLE_TUNNEL_TEST_NODE="$node_bin" \
+  swift test "${args[@]}" "$@"

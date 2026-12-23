@@ -1,0 +1,319 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        ConsolePage("设置") {
+            VStack(spacing: 22) {
+                Picker("设置分类", selection: Binding(
+                    get: { model.settingsTab },
+                    set: { tab in
+                        guard tab != model.settingsTab else { return }
+                        model.guardChanges { model.settingsTab = tab }
+                    }
+                )) {
+                    Text("通用").tag(SettingsTab.general)
+                    Text("代理").tag(SettingsTab.proxy)
+                    Text("高级").tag(SettingsTab.advanced)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.large)
+                .frame(maxWidth: 360)
+                .disabled(model.busy)
+                switch model.settingsTab {
+                case .general:
+                    GeneralSettings()
+                case .proxy:
+                    ProxySettings(model.config.proxy)
+                case .advanced:
+                    AdvancedSettings(model.config)
+                }
+            }
+        }
+    }
+}
+
+private struct GeneralSettings: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 8) {
+                    FormCaption("启动与退出")
+                    GroupCard {
+                        option("登录时打开控制台", icon: "person", key: \.launchAtLogin)
+                        Divider().padding(.horizontal, 12)
+                        option("打开控制台时启动代理", icon: "play.circle", key: \.startOnOpen)
+                        Divider().padding(.horizontal, 12)
+                        option("退出控制台后保持代理运行", icon: "power", key: \.keepRunningOnQuit)
+                            .help("设置退出确认的首选项，仍会在退出前询问。")
+                    }
+                    if model.loginNeedsApproval {
+                        approval("请在系统设置中允许登录时启动。", action: model.openLoginSettings)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    FormCaption("外观")
+                    GroupCard {
+                        HStack(spacing: 10) {
+                            icon("display")
+                            Text("显示模式")
+                            Spacer()
+                            Picker("显示模式", selection: binding(\.appearance)) {
+                                ForEach(Appearance.allCases, id: \.self) { Text($0.title).tag($0) }
+                            }
+                            .labelsHidden()
+                            .controlSize(.large)
+                            .fixedSize()
+                        }
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 48)
+                        Divider().padding(.horizontal, 12)
+                        option("在菜单栏显示图标", icon: "menubar.rectangle", key: \.showMenuBar)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    FormCaption("通知")
+                    GroupCard {
+                        option("代理异常停止时通知我", icon: "bell", key: \.notifyOnUnexpectedExit)
+                    }
+                    if model.notificationsDenied {
+                        approval("通知未获授权，异常仍会在应用内显示。", action: model.openNotificationSettings)
+                    }
+                }
+            }
+            .font(.body)
+            .disabled(model.busy)
+        }
+    }
+
+    private func binding<Value>(_ key: WritableKeyPath<Preferences, Value>) -> Binding<Value> {
+        Binding {
+            model.config.preferences[keyPath: key]
+        } set: { value in
+            var preferences = model.config.preferences
+            preferences[keyPath: key] = value
+            model.updatePreferences(preferences)
+        }
+    }
+
+    private func icon(_ symbol: String) -> some View {
+        Image(systemName: symbol)
+            .foregroundStyle(Palette.accent)
+            .font(.title3)
+            .frame(width: 20)
+            .accessibilityHidden(true)
+    }
+
+    private func option(_ title: String, icon symbol: String,
+                        key: WritableKeyPath<Preferences, Bool>) -> some View {
+        HStack(spacing: 10) {
+            icon(symbol)
+            Text(title)
+            Spacer()
+            Toggle(title, isOn: binding(key))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(.green)
+                .accessibilityLabel(title)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .frame(minHeight: 48)
+    }
+
+    private func approval(_ message: String, action: @escaping () -> Void) -> some View {
+        HStack {
+            FieldNote(message, warning: true)
+            Spacer(minLength: 4)
+            Button("打开系统设置", action: action).buttonStyle(.link)
+        }
+    }
+}
+
+private struct ProxySettings: View {
+    @Environment(AppModel.self) private var model
+    @State private var draft: ProxyConfig
+
+    init(_ proxy: ProxyConfig) {
+        _draft = State(initialValue: proxy)
+    }
+
+    private var errors: [String: String] {
+        var result = draft.errors
+        if let route = model.config.selectedRoute, draft.conflicts(with: route) {
+            result["listenPort"] = "此端口与已选线路的转发端口冲突。"
+        }
+        return result.merging(model.formErrors) { _, reported in reported }
+    }
+
+    private var canSave: Bool {
+        draft != model.config.proxy && model.canEdit && errors.isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            FormScroll(field: errors.keys.sorted().first) {
+                VStack(alignment: .leading, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        FormCaption("本地代理")
+                        ProxyFields(proxy: $draft, errors: errors)
+                            .disabled(model.busy)
+                    }
+                    proxyInfo
+                }
+                .onSubmit { if canSave && model.snapshot.state == .absent { save() } }
+            }
+            FormFooter(saveTitle: "应用更改", canSave: canSave, action: save) { Spacer() }
+        }
+        .onChange(of: draft) {
+            model.dirty = draft != model.config.proxy
+            model.formErrors = [:]
+        }
+    }
+
+    private var proxyInfo: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            FormCaption(model.snapshot.state == .absent ? "应用配置 · 未监听" : "应用配置")
+            GroupCard {
+                copyRow("SOCKS5", kind: .socks)
+                Divider().padding(.horizontal, 12)
+                copyRow("HTTP / HTTPS", kind: .http)
+                Divider().padding(.horizontal, 12)
+                SettingRow(title: "终端环境变量", icon: "terminal") {
+                    HStack {
+                        Spacer()
+                        Button("复制命令") { model.copyProxy(.environment) }
+                            .disabled(model.address == nil)
+                            .controlSize(.large)
+                    }
+                }
+            }
+            if draft != model.config.proxy {
+                FieldNote("此处只显示当前生效的配置。应用更改后，请同步更新应用代理。")
+            } else if model.address == nil {
+                FieldNote("代理地址尚未确定，监听后即可复制。")
+            } else {
+                FieldNote("开启代理后，仍需在应用中填写代理地址。")
+            }
+        }
+    }
+
+    private func copyRow(_ title: String, kind: CopyKind) -> some View {
+        let url = model.address.flatMap { kind.text(address: $0, target: model.config.probes.connect) } ?? "—"
+        return SettingRow(title: title) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Text(url)
+                    .font(.system(.body, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(url)
+                Button { model.copyProxy(kind) } label: {
+                    Image(systemName: "doc.on.doc").frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Palette.accent)
+                .disabled(model.address == nil)
+                .help("复制 \(title) 代理地址")
+                .accessibilityLabel("复制 \(title) 代理地址")
+            }
+        }
+    }
+
+    private func save() {
+        var config = model.config
+        config.proxy = draft
+        model.apply(config)
+    }
+}
+
+private struct AdvancedSettings: View {
+    @Environment(AppModel.self) private var model
+    @State private var runtime: RuntimeConfig
+    @State private var limits: Limits
+    @State private var check = FileCheck()
+    @State private var revision = 0
+
+    init(_ config: Configuration) {
+        _runtime = State(initialValue: config.runtime)
+        _limits = State(initialValue: config.limits)
+    }
+
+    private var changed: Bool {
+        runtime != model.config.runtime || limits != model.config.limits
+    }
+
+    private var errors: [String: String] {
+        runtime.errors
+            .merging(limits.errors) { _, current in current }
+            .merging(check.errors) { _, checked in checked }
+            .merging(model.formErrors) { _, reported in reported }
+    }
+
+    private var canSave: Bool {
+        changed && model.canEdit && errors.isEmpty && check.ready(runtime: runtime, revision: revision)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            FormScroll(field: errors.keys.sorted().first) {
+                VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        FormCaption("运行环境")
+                        RuntimeFields(runtime: $runtime, version: nil, checking: check.checking, errors: errors) {
+                            model.formErrors = [:]
+                            revision += 1
+                        }
+                    }
+                    connectionSettings
+                }
+                .disabled(model.busy)
+                .onSubmit { if canSave && model.snapshot.state == .absent { save() } }
+            }
+            FormFooter(saveTitle: "应用更改", canSave: canSave, action: save) {
+                Button("恢复默认值") { limits = Limits() }
+                    .disabled(model.busy || limits == Limits())
+                Spacer()
+            }
+        }
+        .checkFiles(runtime: runtime, revision: revision, state: $check)
+        .onChange(of: runtime) { draftChanged() }
+        .onChange(of: limits) { draftChanged() }
+    }
+
+    private var connectionSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            FormCaption("连接参数")
+            GroupCard {
+                TextSetting("建链超时", field: "connectSeconds", value: $limits.connectSeconds,
+                            errors: errors, icon: "clock", unit: "秒", inputWidth: 98)
+                Divider().padding(.horizontal, 12)
+                TextSetting("心跳超时", field: "heartbeatSeconds", value: $limits.heartbeatSeconds,
+                            errors: errors, icon: "waveform.path.ecg", unit: "秒", inputWidth: 98)
+                Divider().padding(.horizontal, 12)
+                TextSetting("无进展超时", field: "stallSeconds", value: $limits.stallSeconds,
+                            errors: errors, icon: "hourglass", unit: "秒", inputWidth: 98)
+                Divider().padding(.horizontal, 12)
+                TextSetting("连接上限", field: "maxConnections", value: $limits.maxConnections,
+                            errors: errors, icon: "square.stack", unit: "条", inputWidth: 98)
+            }
+            FieldNote("连接上限设为 0 表示不限制。")
+        }
+    }
+
+    private func draftChanged() {
+        model.formErrors = [:]
+        model.dirty = changed
+    }
+
+    private func save() {
+        var config = model.config
+        config.runtime = runtime
+        config.limits = limits
+        model.apply(config)
+    }
+}

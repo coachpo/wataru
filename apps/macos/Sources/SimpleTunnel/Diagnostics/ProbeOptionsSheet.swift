@@ -1,0 +1,135 @@
+import SwiftUI
+
+struct ProbeOptionsSheet: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        ProbeEditor(options: model.config.probes)
+    }
+}
+
+private struct ProbeEditor: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: ProbeOptions
+    @State private var confirmDiscard = false
+    @State private var saveFailed = false
+    @State private var original: ProbeOptions
+
+    init(options: ProbeOptions) {
+        _draft = State(initialValue: options)
+        _original = State(initialValue: options)
+    }
+
+    private var candidate: ProbeOptions {
+        // 切回快速模式不能把未通过校验的完整检查字段写入配置。
+        var options = original
+        options.mode = draft.mode
+        for method in draft.methods { options[method] = draft[method] }
+        return options
+    }
+
+    private var changed: Bool { candidate != original }
+    private var conflicted: Bool { model.config.probes != original }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("检查选项").font(.title2.bold())
+                Spacer()
+                Picker("模式", selection: $draft.mode) {
+                    Text("快速").tag(ProbeMode.quick)
+                    Text("完整").tag(ProbeMode.full)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: 156)
+            }
+            FieldNote(draft.mode == .quick
+                      ? "通过 CONNECT 请求指定的 HTTPS 网址。每次限时 75 秒。"
+                      : "按顺序分别发送一次 GET，每项限时 75 秒。HTTP 正文不会加密。")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(draft.methods, id: \.self) { method in
+                        ProbeTargetFields(method: method, target: $draft[method])
+                    }
+                    if model.probe.canReview && !changed {
+                        Divider()
+                        FieldNote("仅当前临时故障：2、5、10 秒后依次复检，最多 3 次。不会重放业务请求。")
+                        Button("自动复检本次") {
+                            guard model.canProbe, !conflicted else { return }
+                            dismiss()
+                            model.probe.startAutomaticReview(run: model.performProbe)
+                        }
+                        .disabled(!model.canProbe || conflicted)
+                    }
+                }
+                .padding(3)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            if conflicted || saveFailed {
+                Text(conflicted ? "检查配置已变化，请关闭后重新打开。" : "保存失败，请检查配置并重试。")
+                    .foregroundStyle(Palette.failure)
+            }
+            Divider()
+            HStack {
+                Button("取消") {
+                    if draft != original { confirmDiscard = true } else { dismiss() }
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("保存") { submit(start: false) }
+                    .disabled(!model.canEdit || !changed || conflicted || draft.error != nil)
+                Button("开始检查") { submit(start: true) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.canProbe || conflicted || draft.error != nil || model.probe.isRunning)
+            }
+            .controlSize(.large)
+        }
+        .padding(20)
+        .frame(width: 480, height: 520)
+        .background(Palette.canvas)
+        .interactiveDismissDisabled(draft != original)
+        .confirmationDialog("放弃对检查选项的更改？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃更改", role: .destructive) { dismiss() }
+        }
+        .onChange(of: draft) { saveFailed = false }
+    }
+
+    private func submit(start: Bool) {
+        guard !conflicted, draft.error == nil else { return }
+        if changed && !model.saveProbes(candidate) {
+            saveFailed = true
+            return
+        }
+        dismiss()
+        if start { model.runCheck() }
+    }
+}
+
+private struct ProbeTargetFields: View {
+    let method: ProbeProtocol
+    @Binding var target: ProbeTarget
+
+    var body: some View {
+        let urlKey = "\(method.rawValue).url"
+        let statusKey = "\(method.rawValue).status"
+        VStack(alignment: .leading, spacing: 8) {
+            FormCaption(method.title)
+            GroupCard {
+                VStack(spacing: 0) {
+                    TextSetting("检查目标", field: urlKey, value: $target.url,
+                                placeholder: method == .http ? "http://…" : "https://…",
+                                errors: target.urlError(for: method).map { [urlKey: $0] } ?? [:])
+                    Divider().padding(.horizontal, 12)
+                    TextSetting("预期状态码", field: statusKey, value: $target.expectedStatus,
+                                placeholder: "200", errors: target.statusError.map { [statusKey: $0] } ?? [:])
+                    Divider().padding(.horizontal, 12)
+                    TextSetting("预期正文片段", field: "\(method.rawValue).content", value: $target.expectedText,
+                                placeholder: "可选，按 UTF-8 匹配", errors: [:])
+                }
+            }
+        }
+    }
+}

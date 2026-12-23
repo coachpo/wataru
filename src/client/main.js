@@ -81,6 +81,7 @@ async function serve(client, config, acceptHttp) {
   client.setNoDelay(true);
   client.setTimeout(HANDSHAKE_TIMEOUT_MS, () => {
     log(`拒绝 ${peer}: 握手超时（${HANDSHAKE_TIMEOUT_MS}ms）`);
+    config.metrics?.reject(client, undefined, 'ETIMEDOUT');
     client.destroy();
   });
   const reader = new SocketReader(client);
@@ -101,15 +102,17 @@ async function serve(client, config, acceptHttp) {
 }
 
 function main() {
+  const desktop = process.connected && process.env.SIMPLE_TUNNEL_SUPERVISED === '1' &&
+    process.env.SIMPLE_TUNNEL_DESKTOP === '1' ? require('../control/client.js').createDesktopClient() : null;
   let config;
   try {
     config = loadConfig(process.argv.slice(2));
   } catch (err) {
-    fail(err.message);
-    return;
+    return desktop ? desktop.startupError(err.message, err.code) : fail(err.message);
   }
 
-  installProcessGuards();
+  installProcessGuards(desktop?.logsSkipped);
+  if (desktop) config.metrics = desktop.metrics;
 
   const acceptHttp = createHttpProxy(config);
 
@@ -117,8 +120,18 @@ function main() {
     host: config.host,
     port: config.port,
     maxConnections: config.maxConnections,
-    serve: (client) => serve(client, config, acceptHttp),
-    onListening: (port) => {
+    serve: (client) => {
+      desktop?.accept(client);
+      return serve(client, config, acceptHttp);
+    },
+    onDrop: desktop?.dropped,
+    onStartupError: desktop?.startupError,
+    onListening: (port, address) => {
+      // 监管每次重拉都可能得到不同的动态端口；不能在发布监听成功后才检查本机自指。
+      if (desktop && require('../control/listener.js').conflicts(address, config.server)) {
+        throw Object.assign(new Error('转发地址指向本地代理'), { code: 'ERR_SELF' });
+      }
+      desktop?.listening(address);
       log(
         `本地代理（SOCKS5/HTTP）已监听 ${config.host}:${port} → 加密隧道 ${config.server.text}（连接上限 ${
           config.maxConnections || '不限'
@@ -132,4 +145,4 @@ function main() {
   });
 }
 
-module.exports = { main };
+module.exports = { main, loadConfig };
