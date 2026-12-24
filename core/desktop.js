@@ -11,12 +11,20 @@ const execFile = promisify(require('node:child_process').execFile);
 const preload = ['desktop.js', 'client.js', 'src/control/client.js', 'src/control/supervisor.js', 'src/control/preflight.js']
   .flatMap((file) => ['--require', path.join(__dirname, file)]);
 
-async function project(action, signal) {
+async function project(action, signal, config) {
   let version = process.versions.node;
   try {
     // 可执行文件可能被原位替换，常驻适配器的版本和 require 缓存都不能代表下一次 fork。
     if (action === 'runtime' || action === 'preflight' || action === 'start') {
-      const { stdout } = await execFile(process.execPath, [...preload, '--print', 'process.versions.node'], { signal });
+      const entries = [...preload];
+      if (config?.routes) {
+        entries.push('--require', path.join(__dirname, '../networking/routing'),
+          '--require', path.join(__dirname, 'src/control/transports.js'));
+        if (config.capture?.dnsProxy || ['transparent', 'tun'].includes(config.capture?.mode)) {
+          entries.push('--require', path.join(__dirname, 'src/client/bridge.js'));
+        }
+      }
+      const { stdout } = await execFile(process.execPath, [...entries, '--print', 'process.versions.node'], { signal });
       version = stdout.trim();
     }
     return {
@@ -29,15 +37,16 @@ async function project(action, signal) {
   } catch (error) {
     if (signal.aborted) throw error;
     if (error.syscall?.startsWith('spawn')) {
-      throw Object.assign(new Error('无法启动 Node.js，请重新选择可执行文件。'), { code: 'ERR_NODE', field: 'nodePath' });
+      throw Object.assign(new Error('内置 Node.js 无法运行，请重新安装应用。'), { code: 'ERR_NODE', field: 'nodePath' });
     }
-    throw Object.assign(new Error('项目入口不完整或不可读，请检查项目目录。'), { code: 'ERR_PROJECT', field: 'projectPath' });
+    throw Object.assign(new Error('内置组件不完整或不可读，请重新安装应用。'), { code: 'ERR_PROJECT', field: 'projectPath' });
   }
 }
 
 async function run(request, stateDir, signal, onProgress) {
   const { action, requestID, routeID, configRevision, config, expected, probe, cursor, uu } = request;
-  const { assertSupportedRuntime, version, checkIdentity, preflight, launch, command, runCommand } = await project(action, signal);
+  const { assertSupportedRuntime, version, checkIdentity, preflight, launch, command, runCommand } = await project(action, signal, config);
+  const rulesFile = path.join(stateDir, 'rules.json');
   try {
     assertSupportedRuntime();
     if (version !== process.versions.node) assertSupportedRuntime(version);
@@ -51,15 +60,17 @@ async function run(request, stateDir, signal, onProgress) {
       checkIdentity(request.identity);
       return {};
     case 'preflight':
-      await preflight(config);
+      await preflight(config, rulesFile);
       // 调用方据此确认所选项目支持固定入口和受管 UU，不能误启动旧版代理或普通转发。
       return {
         fixedTarget: config.fixedTarget,
         uu: config.uu && { deviceID: config.uu.deviceID, exitHost: config.uu.exitHost, exitPort: config.uu.exitPort },
+        cloudflare: config.cloudflare && { hostname: config.cloudflare.hostname },
+        selectedRouteID: config.selectedRouteID,
       };
     case 'start': {
       const snapshot = await launch({
-        stateDir, routeID, configRevision, requestID, signal, ...await preflight(config),
+        stateDir, routeID, configRevision, requestID, signal, ...await preflight(config, rulesFile),
       });
       if (signal.aborted) {
         await command({ stateDir, action: 'stop', expected: snapshot });
@@ -70,10 +81,30 @@ async function run(request, stateDir, signal, onProgress) {
     case 'uu':
       if (!['login', 'devices', 'logout', 'status'].includes(uu?.command)) throw new Error('未知 UU 操作');
       return runCommand({ ...uu, signal, onEvent: onProgress });
+    case 'cloudflareLogin':
+      return require('./src/control/cloudflare.js').cloudflareLogin({ ...request.cloudflare, signal });
+    case 'policyPreview': {
+      const { createPolicy, readDatabase } = require('../networking/policy');
+      const policy = createPolicy(request.policy, readDatabase(rulesFile));
+      const { host, app, port = 443 } = request;
+      return { version: policy.version, conflicts: policy.conflicts,
+        decision: host ? policy.decide({ host, app, port }) : undefined };
+    }
+    case 'updateRules': {
+      const { updateDatabase } = require('../networking/policy');
+      const { version } = await updateDatabase(rulesFile, { signal });
+      const current = await command({ stateDir, action: 'snapshot', signal });
+      if (current.state === 'listening') {
+        await command({ stateDir, action: 'reloadRules', expected: current, signal });
+      }
+      return { version };
+    }
+    case 'networkChanged':
+    case 'clearLearning':
     case 'snapshot':
     case 'stop':
     case 'probe':
-      return command({ stateDir, action, signal, expected, probe, cursor, onProgress });
+      return command({ stateDir, action, signal, expected, probe, cursor, networkID: request.networkID, onProgress });
     default:
       throw new Error('未知控制操作');
   }
@@ -151,7 +182,7 @@ function main() {
       const outcome = error.unknown ? 'unknown' : controller.signal.aborted ? 'cancelled' : 'failed';
       const code = outcome === 'cancelled' ? 'ABORT_ERR' : error.code || 'ERR_CONTROL';
       const problem = (action === 'start' && startupProblems[code]) || { message: error.message, field: error.field };
-      send({ requestID, outcome, error: { code, ...problem, capability: error.capability } });
+      send({ requestID, outcome, error: { code, ...problem, capability: error.capability, routeID: error.routeID } });
     } finally {
       pending.delete(requestID);
     }

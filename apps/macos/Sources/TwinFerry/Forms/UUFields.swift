@@ -32,7 +32,7 @@ struct UURouteFields: View {
             if let message = errors["device"], model.formErrors["device"] != nil {
                 FieldNote(message, warning: true)
             }
-            FieldNote("无需安装 UU 官方客户端或建立端口映射。Linux 设备上保持 uu-host 和 server.js 运行即可。")
+            FieldNote("无需安装 UU 官方客户端或建立端口映射。Linux 设备上保持 uu-host 和 twinferry-server 运行即可。")
         }
         // 因错误展开后保持展开，不在输入第一个有效字符时收起。
         .onChange(of: endpointIssue, initial: true) { if endpointIssue { showEndpoint = true } }
@@ -61,7 +61,7 @@ struct UURouteFields: View {
             TextSetting("端点主机", field: "exitHost", value: uu.host, placeholder: "127.0.0.1", errors: errors)
             Divider().padding(.horizontal, 12)
             TextSetting("端点端口", field: "exitPort", value: uu.port, placeholder: "57723", errors: errors)
-            FieldNote("这是 server.js 在 Linux 设备上的监听地址，不是这台 Mac 的端口，也不是要访问的网站。")
+            FieldNote("这是 twinferry-server 在 Linux 设备上的监听地址，不是这台 Mac 的端口，也不是要访问的网站。")
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)

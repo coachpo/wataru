@@ -3,6 +3,7 @@
 use crate::error::{Code, Error};
 use serde::Serialize;
 use std::{
+    collections::BTreeSet,
     net::SocketAddr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -84,6 +85,10 @@ pub struct State {
     pub generation: u64,
     /// From the selected ICE candidates: p2p, relay or unknown.
     pub route: &'static str,
+    /// Only the supervising process needs outer routing hints. In particular
+    /// never publish these via the ordinary status socket.
+    #[serde(skip)]
+    pub outside: BTreeSet<String>,
     pub target: String,
     pub target_state: Target,
     /// Why there is no data session.
@@ -105,6 +110,7 @@ impl State {
             session: Session::Connecting,
             generation: 0,
             route: "unknown",
+            outside: BTreeSet::new(),
             target,
             target_state: Target::Unknown,
             error: None,

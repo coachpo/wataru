@@ -1,6 +1,11 @@
 import Foundation
 
 extension WizardDraft {
+    init(configuration: Configuration) {
+        self.init(runtime: configuration.runtime, proxy: configuration.proxy,
+                  capture: configuration.capture, bypass: configuration.bypass)
+    }
+
     func canSubmit(check: Bool) -> Bool {
         routeErrors.isEmpty && (!check || hasCheckTarget)
     }
@@ -15,9 +20,12 @@ extension WizardDraft {
         var draft = self
         if old.runtime.nodePath != current.runtime.nodePath { draft.runtime.nodePath = current.runtime.nodePath }
         if old.runtime.projectPath != current.runtime.projectPath { draft.runtime.projectPath = current.runtime.projectPath }
+        if old.capture != current.capture { draft.capture = current.capture }
+        if old.bypass != current.bypass { draft.bypass = current.bypass }
         if old.proxy.listenHost != current.proxy.listenHost { draft.proxy.listenHost = current.proxy.listenHost }
         if old.proxy.listenPort != current.proxy.listenPort { draft.proxy.listenPort = current.proxy.listenPort }
         if old.proxy.fixedTarget != current.proxy.fixedTarget { draft.proxy.fixedTarget = current.proxy.fixedTarget }
+        if draft.proxy.isFixed { draft.capture = CaptureProfile() }
         // 每个检查目标连同其响应预期一起同步，不把一个目标的验证条件用于另一个目标。
         if old.probes.mode != current.probes.mode { draft.probes.mode = current.probes.mode }
         if old.probes.connect != current.probes.connect { draft.probes.connect = current.probes.connect }
@@ -30,6 +38,7 @@ extension WizardDraft {
             if before.transport != updated.transport { draft.route.transport = updated.transport }
             if before.dialHost != updated.dialHost { draft.route.dialHost = updated.dialHost }
             if before.dialPort != updated.dialPort { draft.route.dialPort = updated.dialPort }
+            if before.hostname != updated.hostname { draft.route.hostname = updated.hostname }
             if before.uu != updated.uu {
                 if let original = before.uu, let saved = updated.uu, var edited = draft.route.uu {
                     // 名称仅属于对应的设备，刷新已保存的名称不能给另一个草稿设备改名。
@@ -125,6 +134,8 @@ extension AppModel {
         var candidate = config
         candidate.runtime = wizard.runtime
         candidate.proxy = wizard.proxy
+        candidate.capture = wizard.proxy.isFixed ? CaptureProfile() : wizard.capture
+        candidate.bypass = wizard.bypass
         if !wizard.proxy.isFixed {
             // 引导只编辑 CONNECT，不能用草稿中不可见的默认值覆盖完整检查的其他目标。
             candidate.probes.connect = wizard.probes.connect
@@ -156,6 +167,7 @@ extension AppModel {
 
     func matchesDraft(_ candidate: Configuration) -> Bool {
         candidate.runtime == wizard.runtime && candidate.proxy == wizard.proxy &&
+            candidate.capture == wizard.capture && candidate.bypass == wizard.bypass &&
             candidate.selectedRoute == wizard.route && candidate.selectedEndpoint == wizard.endpoint &&
             (wizard.proxy.isFixed || candidate.probes.connect == wizard.probes.connect)
     }

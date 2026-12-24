@@ -1,0 +1,7 @@
+{
+  "mode": "smart",
+  "unknownAction": "direct",
+  "rules": [
+    { "id": "exit-only", "enabled": true, "type": "domain", "value": "only-at-exit.test", "action": "proxy" }
+  ]
+}

@@ -35,11 +35,12 @@ if (require.main === module) {
 }
 
 /** 创建本次独占的监管进程。仅在监听交接成功后解除进程关系。 */
-async function launch({ stateDir, requestID, routeID, configRevision, args, uu, signal }) {
+async function launch({ stateDir, requestID, routeID, configRevision, args, uu, network, signal }) {
   if (signal?.aborted) throw cancelled();
   if (![requestID, routeID, configRevision].every((id) => typeof id === 'string' && id)) {
     throw failure('ERR_CONFIG', '缺少启动请求、线路或配置标识');
   }
+  if (network && routeID !== network.selectedRouteID) throw failure('ERR_CONFIG', '启动线路与所选线路不一致');
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const out = fs.openSync(path.join(stateDir, 'client.log'), 'a', 0o600);
   let child;
@@ -104,13 +105,13 @@ async function launch({ stateDir, requestID, routeID, configRevision, args, uu, 
       reject(failure('ERR_STARTUP', '无法启动监管进程', true));
     });
     signal?.addEventListener('abort', abort, { once: true });
-    child.send({ stateDir, requestID, routeID, configRevision, args, uu }, (err) => {
+    child.send({ stateDir, requestID, routeID, configRevision, args, uu, network }, (err) => {
       if (err) cancel(failure('ERR_STARTUP', '无法提交启动请求', true));
     });
   });
 }
 
-async function command({ stateDir, action, expected, probe, signal, onProgress, cursor }) {
+async function command({ stateDir, action, expected, probe, signal, onProgress, cursor, networkID }) {
   if (signal?.aborted) throw cancelled();
   const pidFile = path.join(stateDir, 'client.pid');
   const missing = () => {
@@ -147,7 +148,7 @@ async function command({ stateDir, action, expected, probe, signal, onProgress, 
     });
     socket.once('connect', () => {
       connected = true;
-      socket.write(JSON.stringify({ entry: ENTRY, pidFile, action, expected, probe, cursor }) + '\n');
+      socket.write(JSON.stringify({ entry: ENTRY, pidFile, action, expected, probe, cursor, networkID }) + '\n');
     });
     socket.on('error', (err) => {
       if (!connected && (err.code === 'ENOENT' || err.code === 'ECONNREFUSED')) {

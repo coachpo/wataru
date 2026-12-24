@@ -1,16 +1,16 @@
 # uu-host · Linux TCP 端口映射
 
-## 下载和校验
+## 独立主机包
 
-在 [GitHub Releases](https://github.com/coachpo/uu-transport/releases/latest) 下载 `SHA256SUMS` 和对应的 Linux 压缩包，放在同一个空目录里。`uname -m` 为 `x86_64` 选 amd64，为 `aarch64` 选 arm64。
+本文适用于单独运行 `uu-host`，不启动内层代理出口。使用 TwinFerry 统一包时，进入其 `bin/` 目录后从运行命令开始；使用独立包时，`uname -m` 为 `x86_64` 选 amd64，为 `aarch64` 选 arm64。
 
-例如，下载 amd64 包后在 Linux 上执行：
+若拿到配套的 `SHA256SUMS`，先在只含该清单和目标包的目录中执行：
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-清单包含两种架构。确认所下载的包显示 `OK` 后再解压，在 UTF-8 终端运行（arm64 将命令中的 `amd64` 换为 `arm64`）：
+确认目标包显示 `OK` 后再解压，在 UTF-8 终端运行（arm64 将命令中的 `amd64` 换为 `arm64`）：
 
 ```sh
 tar -xzf uu-host-*-linux-amd64.tar.gz

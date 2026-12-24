@@ -219,6 +219,44 @@ test('桌面适配：运行中的适配器在切换前重新检查项目入口',
   assert.equal((await send('snapshot')).data.state, 'absent');
 });
 
+test('受管扩展：切换前用当前内核复核所有线路与策略依赖和实际规则库', { timeout: 15000 }, async (t) => {
+  const { config, stateDir } = fixture(t);
+  const project = path.join(stateDir, 'core');
+  fs.mkdirSync(project);
+  for (const file of ['desktop.js', 'daemon.js', 'client.js', 'src', '../networking', '../rules']) {
+    fs.cpSync(file, path.join(project, file), { recursive: true });
+  }
+  const { send } = await bridge(t, stateDir, project);
+  const options = { ...config, selectedRouteID: 'r', endpointID: 'e', routePolicy: 'automatic',
+    policy: { mode: 'smart' }, capture: { mode: 'transparent' },
+    routes: [{ id: 'r', endpointID: 'e', kind: 'tcp', ...config }] };
+  const check = () => send('preflight', { config: options });
+  assert.equal((await check()).outcome, 'succeeded');
+  for (const entry of ['../networking/routing/selection.js', '../networking/dns/index.js',
+    'src/control/transports.js', 'src/client/bridge.js', 'src/packet/client.js']) {
+    const file = path.join(project, entry);
+    fs.renameSync(file, file + '.moved');
+    const { error } = await check();
+    assert.equal(error?.code, 'ERR_PROJECT', entry);
+    fs.renameSync(file + '.moved', file);
+    assert.equal((await check()).outcome, 'succeeded');
+  }
+  fs.writeFileSync(path.join(stateDir, 'rules.json'), '{}');
+  assert.equal((await check()).error.code, 'ERR_POLICY_DATABASE');
+  assert.equal((await send('snapshot')).data.state, 'absent');
+});
+
+test('运行时：内核和桌面预检仅接受从 26.15.1 起的 Node 26 正式版', () => {
+  const { assertSupportedRuntime } = require('../src/shared/config.js');
+  assert.equal(require('../package.json').engines.node, '^26.15.1');
+  for (const version of ['24.24.0', '26.14.9', '26.15.0', '26.16.0-rc.1', '27.0.0']) {
+    assert.throws(() => assertSupportedRuntime(version), /Node\.js 26 LTS/, version);
+  }
+  for (const version of ['26.15.1', '26.15.2', '26.16.0']) {
+    assert.doesNotThrow(() => assertSupportedRuntime(version), version);
+  }
+});
+
 test('桌面适配：Node 升级移走旧的可执行文件后，不能用缓存的适配器通过预检', { timeout: 10000 }, async (t) => {
   const { config, stateDir } = fixture(t);
   const old = path.join(stateDir, 'old-node');
@@ -256,7 +294,7 @@ test('桌面适配：Node 原位更换后预检核对实际子进程版本，旧
   fs.renameSync(selected + '.new', selected);
   const setVersion = (version) => fs.writeFileSync(selected + '.cjs',
     `Object.defineProperty(process.versions, 'node', { value: '${version}' });\n`);
-  setVersion('24.22.0');
+  setVersion('26.15.0');
   for (const action of ['preflight', 'runtime', 'start']) {
     const reply = await send(action, options);
     assert.equal(reply.outcome, 'failed', action);
@@ -266,7 +304,7 @@ test('桌面适配：Node 原位更换后预检核对实际子进程版本，旧
   assert.equal((await send('snapshot')).data.runID, started.data.runID);
   assert.equal((await send('stop', { expected: started.data })).data.state, 'absent');
 
-  const supported = process.versions.node === '24.22.1' ? '26.12.1' : '24.22.1';
+  const supported = process.versions.node === '26.15.1' ? '26.15.2' : '26.15.1';
   setVersion(supported);
   assert.equal((await send('runtime')).data.version, supported);
   assert.equal((await send('preflight', options)).outcome, 'succeeded');

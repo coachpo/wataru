@@ -8,7 +8,7 @@ struct MenuLabel: View {
         case .absent: nil
         case .listening:
             model.uuSummary.status == .checking ? "circle.dotted" :
-                model.uuNeedsAttention ? "exclamationmark.circle.fill" :
+                model.uuNeedsAttention || model.capture.issue != nil || model.selectedHealth?.healthy == false ? "exclamationmark.circle.fill" :
                 model.probe.isRetrying ? "arrow.triangle.2.circlepath" :
                 model.probe.passed == false ? "exclamationmark.circle.fill" : nil
         case .unknown: "questionmark.circle"
@@ -20,7 +20,7 @@ struct MenuLabel: View {
         let image = Self.template(dim: model.visibleState == .absent, badge: badge)
         Image(nsImage: image)
             .renderingMode(.template)
-            .accessibilityLabel(["Simple Tunnel", model.serviceTitle, model.uuStatus.map { _ in "UU \(model.uuSummary.text)" },
+            .accessibilityLabel(["TwinFerry", model.serviceTitle, model.uuStatus.map { _ in "UU \(model.uuSummary.text)" },
                                  model.probe.summary].compactMap { $0 }.joined(separator: "，"))
     }
 
@@ -63,7 +63,7 @@ struct TunnelMenu: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 BrandIcon(size: 40)
-                Text("Simple Tunnel").font(.title2.bold())
+                Text("TwinFerry").font(.title2.bold())
                 Spacer()
                 Button("设置", systemImage: "gearshape") { open(.settings) }
                     .disabled(!model.canNavigate)
@@ -74,7 +74,35 @@ struct TunnelMenu: View {
             }
             ServiceHeader(compact: true).padding(.top, 4)
             Divider()
-            routePicker
+            VStack(spacing: 0) {
+                routePicker
+                if !model.serviceConfig.proxy.isFixed {
+                    capturePicker
+                    policyPicker
+                    if model.showCaptureDetail {
+                        Text(model.capture.statusText)
+                            .font(.callout)
+                            .foregroundStyle(Palette.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .lineLimit(2)
+                            .help(model.capture.issue ?? model.capture.statusText)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    if let summary = model.snapshot.metrics?.routingTitle {
+                        Text("当前网络：\(summary)")
+                    }
+                    if let route = model.lastProxyRoute {
+                        let name = model.serviceConfig.endpoints.first(where: { $0.id == route.endpointID })?.name
+                        Text("最近代理：\(name ?? "未知出口") · \(route.name)")
+                            .help(model.serviceConfig.routeSummary(route))
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(Palette.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .lineLimit(1).truncationMode(.middle)
+            }
             Divider()
             if !model.busy && (model.showWizard || model.recovery != nil || model.loadFailed ||
                 (model.needsReload && model.visibleState == .absent)) {
@@ -101,14 +129,27 @@ struct TunnelMenu: View {
                 command("设置…", "gearshape", "⌘,") { open(.settings) }
                     .disabled(!model.canNavigate)
                 Divider().padding(.vertical, 6)
-                command("退出控制台", "rectangle.portrait.and.arrow.right", "⌘Q") {
-                    dismiss()
-                    NSApp.terminate(nil)
+                if model.visibleState == .listening || model.snapshot.restarting {
+                    if !model.monitoringInBackground {
+                        command("仅退出控制台，保留后台", "rectangle.portrait.and.arrow.right") {
+                            dismiss()
+                            model.requestQuit(keepRunning: true)
+                        }
+                    }
+                    command("停止服务并退出…", "stop.circle") {
+                        dismiss()
+                        model.requestQuit(keepRunning: false)
+                    }
+                } else {
+                    command("退出控制台", "rectangle.portrait.and.arrow.right", "⌘Q") {
+                        dismiss()
+                        NSApp.terminate(nil)
+                    }
                 }
             }
         }
         .padding(16)
-        .disabled(model.confirmation != nil || model.showProbeOptions)
+        .disabled(model.confirmation != nil || model.showProbeOptions || model.editingPolicyRule)
     }
 
     private var routePicker: some View {
@@ -126,6 +167,16 @@ struct TunnelMenu: View {
                 }
             }
             if !model.serviceConfig.endpoints.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(.sectionHeader(title: "默认线路策略"))
+            for policy in RoutePolicy.allCases {
+                let selected = policy == model.serviceConfig.routePolicy
+                menu.addAction(policy.title, policy == .locked ? "lock" : "arrow.triangle.branch",
+                               enabled: canChange && !selected, checked: selected) {
+                    dismiss()
+                    model.changeNetworkSettings { $0.routePolicy = policy }
+                }
+            }
+            menu.addItem(.separator())
             if model.visibleState == .listening {
                 menu.addAction("切换线路会中断当前连接。", "exclamationmark.triangle", enabled: false) {}
             }
@@ -146,6 +197,44 @@ struct TunnelMenu: View {
         }
         .accessibilityLabel("选择线路，\(model.routeLabel)")
         .help(model.routeLabel)
+    }
+
+    private var canChange: Bool { model.canEdit && !model.showWizard }
+
+    private var capturePicker: some View {
+        MenuBranch { menu in
+            for mode in CaptureMode.allCases {
+                let selected = mode == model.serviceConfig.capture.mode
+                menu.addAction(mode.title, "network", enabled: canChange && !selected, checked: selected) {
+                    dismiss()
+                    model.chooseCapture(mode)
+                }
+            }
+            menu.addItem(.separator())
+            menu.addAction("接管设置…", "gearshape", enabled: model.canNavigate) {
+                dismiss()
+                model.openConsole()
+                model.navigate(.settings) { model.settingsTab = .proxy }
+            }
+        } label: {
+            menuRow("接管 · \(model.serviceConfig.capture.mode.title)", "network", symbol: "chevron.right")
+        }
+    }
+
+    private var policyPicker: some View {
+        MenuBranch { menu in
+            for mode in PolicyMode.allCases {
+                let selected = mode == model.serviceConfig.policy.mode
+                menu.addAction(mode.title, "arrow.triangle.branch", enabled: canChange && !selected, checked: selected) {
+                    dismiss()
+                    model.changeNetworkSettings { $0.policy.mode = mode }
+                }
+            }
+            menu.addItem(.separator())
+            menu.addAction("管理分流规则…", "slider.horizontal.3", enabled: model.canNavigate) { open(.policy) }
+        } label: {
+            menuRow("分流 · \(model.serviceConfig.policy.mode.title)", "slider.horizontal.3", symbol: "chevron.right")
+        }
     }
 
     private var copyMenu: some View {

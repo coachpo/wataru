@@ -46,22 +46,31 @@ struct Route: Codable, Equatable, Identifiable, Sendable {
     var id = UUID().uuidString
     var name = ""
     var endpointID = ""
-    var transport = Transport.cloudflare
+    var transport = Transport.tcp
     var dialHost = "127.0.0.1"
     var dialPort = ""
     var uu: UUDestination?
+    /// Cloudflare 发布的主机名，和 Linux 出口证书名称、本地拨号地址相互独立。
+    var hostname: String?
+
+    var cloudflareHost: String {
+        get { hostname ?? "" }
+        set { hostname = newValue.isEmpty ? nil : newValue }
+    }
 
     /// 转发去向。UU 线路显示设备与它的出口端点，其余显示本机拨向的地址。
     var address: String {
+        if transport == .cloudflare { return cloudflareHost }
         if transport == .uu, let uu { return "\(uu.label) · \(uu.address)" }
         let host = dialHost.contains(":") ? "[\(dialHost)]" : dialHost
         return "\(host):\(dialPort)"
     }
 }
 
-struct RuntimeConfig: Codable, Equatable, Sendable {
-    var nodePath = ""
-    var projectPath = ""
+/// 运行位置由当前应用包提供，不是用户配置。不从磁盘、环境变量或 PATH 恢复可执行文件。
+struct RuntimeConfig: Equatable, Sendable {
+    var nodePath = Bundle.main.bundleURL.appending(path: "Contents/Helpers/node").path
+    var projectPath = Bundle.main.bundleURL.appending(path: "Contents/Resources/core").path
 }
 
 struct ProxyConfig: Codable, Equatable, Sendable {
@@ -104,6 +113,11 @@ struct Preferences: Codable, Equatable, Sendable {
 }
 
 struct Configuration: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case proxy, limits, endpoints, routes, selectedRouteID, probes, preferences
+        case capture, policy, routePolicy, routePolicies, dnsServers, bypass
+    }
+
     var runtime = RuntimeConfig()
     var proxy = ProxyConfig()
     var limits = Limits()
@@ -112,6 +126,12 @@ struct Configuration: Codable, Equatable, Sendable {
     var selectedRouteID: String?
     var probes = ProbeOptions()
     var preferences = Preferences()
+    var capture = CaptureProfile()
+    var policy = PolicyProfile()
+    var routePolicy = RoutePolicy.automatic
+    var routePolicies: [String: RoutePolicy] = [:]
+    var dnsServers: [String] = []
+    var bypass: [String] = []
 
     var selectedRoute: Route? { routes.first { $0.id == selectedRouteID } }
 
@@ -152,21 +172,30 @@ struct Configuration: Codable, Equatable, Sendable {
 }
 
 struct WizardDraft: Codable, Equatable, Sendable {
+    private enum CodingKeys: String, CodingKey {
+        case step, endpoint, route, proxy, probes, capture, bypass
+    }
+
     var step: Int
-    var runtime: RuntimeConfig
+    var runtime = RuntimeConfig()
     var endpoint: Endpoint
     var route: Route
     var proxy: ProxyConfig
     var probes: ProbeOptions
+    var capture: CaptureProfile
+    var bypass: [String]
 
     init(step: Int = 1, runtime: RuntimeConfig = .init(), endpoint: Endpoint = .init(),
-         route: Route? = nil, proxy: ProxyConfig = .init(), probes: ProbeOptions = .init()) {
+         route: Route? = nil, proxy: ProxyConfig = .init(), probes: ProbeOptions = .init(),
+         capture: CaptureProfile = .init(), bypass: [String] = []) {
         self.step = step
         self.runtime = runtime
         self.endpoint = endpoint
         self.route = route ?? Route(endpointID: endpoint.id)
         self.proxy = proxy
         self.probes = probes
+        self.capture = capture
+        self.bypass = bypass
     }
 
     /// “稍后配置”允许保存尚未通过表单校验的草稿，但不能把误填的 URL 凭据写入磁盘。
@@ -177,11 +206,12 @@ struct WizardDraft: Codable, Equatable, Sendable {
             copy.probes.connect.url = ""
         }
         if proxy.fixedTarget?.contains("@") == true { copy.proxy.fixedTarget = "" }
+        if route.hostname?.contains("@") == true { copy.route.hostname = nil }
         return copy
     }
 }
 
-/// 只包含会影响客户端进程的参数。修改名称、其他线路或检查偏好不需要重启。
+/// 只包含影响运行的参数。修改显示名称或检查偏好不需要重启。
 struct LaunchConfig: Codable, Equatable, Sendable {
     struct UU: Codable, Equatable, Sendable {
         var deviceID: String
@@ -190,6 +220,26 @@ struct LaunchConfig: Codable, Equatable, Sendable {
         /// 组件和账号目录随应用位置变化，发送时才补入，不参与配置比较。
         var helper: String?
         var stateDir: String?
+    }
+
+    struct Cloudflare: Codable, Equatable, Sendable {
+        var hostname: String
+        var helper: String?
+        var stateDir: String?
+    }
+
+    struct Path: Codable, Equatable, Sendable {
+        enum Kind: String, Codable, Sendable { case tcp, uu, cloudflare }
+        var id: String
+        var endpointID: String
+        var kind: Kind
+        var dialHost: String?
+        var dialPort: Int?
+        var uu: UU?
+        var cloudflare: Cloudflare?
+        var serverName: String
+        var tokenFile: String
+        var caFile: String?
     }
 
     var listenHost: String
@@ -205,4 +255,15 @@ struct LaunchConfig: Codable, Equatable, Sendable {
     var stallTimeoutMs: Int
     var maxConnections: Int
     var fixedTarget: String?
+    var cloudflare: Cloudflare?
+    var selectedRouteID: String?
+    var endpointID: String?
+    var routePolicy = RoutePolicy.automatic
+    var routePolicies: [String: RoutePolicy] = [:]
+    var routes: [Path] = []
+    var policy = PolicyProfile()
+    var capture = CaptureProfile()
+    var dnsServers: [String]?
+    var bypass: [String]?
+    var networkID: String?
 }

@@ -11,7 +11,7 @@ use packet::{Kind, Packet};
 use room::{Direct, Renewal};
 use serde_json::Value;
 use soac::Route;
-use std::{path::Path, time::Duration};
+use std::{net::IpAddr, path::Path, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -72,6 +72,7 @@ enum Event {
 /// A single authorized room connection. ICE credentials and SDP are ephemeral.
 pub struct Signal {
     ice: Value,
+    peer_ip: Option<IpAddr>,
     candidates: Option<mpsc::Receiver<String>>,
     send: Option<oneshot::Sender<SendRequest>>,
     receive: Option<oneshot::Receiver<String>>,
@@ -81,6 +82,26 @@ pub struct Signal {
 }
 
 impl Signal {
+    /// Addresses advertised by this ticket, for bootstrap before WSS connects.
+    /// Never return the URL path, port, userinfo, ticket or query parameters.
+    pub fn bootstrap(room: &Room) -> Vec<String> {
+        use tokio_tungstenite::tungstenite::http::Uri;
+        room.signaling_list
+            .iter()
+            .filter_map(|base| {
+                let uri: Uri = base.parse().ok()?;
+                let authority = uri.authority()?;
+                (uri.scheme_str() == Some("wss") && !authority.as_str().contains('@'))
+                    .then(|| authority.host().trim_matches(['[', ']']).to_owned())
+            })
+            .collect()
+    }
+
+    /// Actual remote IP of the established, authenticated WSS transport.
+    pub fn peer_ip(&self) -> Option<IpAddr> {
+        self.peer_ip
+    }
+
     /// Direct account room. ICE policy is available only after control is granted.
     /// A host calls `published` on a successful room_info acknowledgement while
     /// still waiting for its peer. This is not a data-channel readiness signal.
@@ -135,12 +156,14 @@ impl Signal {
             candidate_tx,
             description: Some(responses),
         };
+        let peer_ip = engine.peer_ip();
         let task = tokio::spawn(async move {
             let result = run(&mut engine, session, early, requests, stopped).await;
             result.err().unwrap_or(Error::Released)
         });
         Self {
             ice,
+            peer_ip,
             candidates: Some(rx),
             send: Some(send),
             receive: Some(receive),

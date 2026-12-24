@@ -199,6 +199,47 @@ async fn per_stream_buffer_and_active_limit_only_fail_affected_streams() {
 }
 
 #[tokio::test]
+async fn credit_tracks_target_writes_without_changing_other_streams() {
+    let mut h = Host::start(
+        Limits {
+            buffer_bytes: 64,
+            ..Default::default()
+        },
+        true,
+    );
+    let addr = listener().await;
+    let open = || {
+        Request::SynWithCredit(Target {
+            host: "127.0.0.1".into(),
+            port: addr.local_addr().unwrap().port(),
+        })
+    };
+    h.send(1, open()).await;
+    let mut first = addr.accept().await.unwrap().0;
+    assert_eq!(h.next(1).await, Reply::Window(64));
+    let mut second = h.connect(2, &addr, "127.0.0.1").await;
+    for i in 1..=4 {
+        h.send(1, Request::Data(Bytes::from(vec![i; 64]))).await;
+        let mut data = [0; 64];
+        first.read_exact(&mut data).await.unwrap();
+        assert_eq!(data, [i; 64]);
+        assert_eq!(h.next(1).await, Reply::Written(64 * u64::from(i)));
+    }
+    first.shutdown().await.unwrap();
+    assert_eq!(h.next(1).await, Reply::End(Ok(256)));
+    h.send(3, open()).await;
+    let _third = addr.accept().await.unwrap().0;
+    assert_eq!(h.next(3).await, Reply::Window(64));
+    h.send(3, Request::Data(Bytes::from(vec![0; 65]))).await;
+    assert_eq!(h.next(3).await, Reply::End(Err(Reason::Overflow)));
+    second.write_all(b"ok").await.unwrap();
+    assert_eq!(h.next(2).await, Reply::Data(Bytes::from_static(b"ok")));
+    second.shutdown().await.unwrap();
+    assert_eq!(h.next(2).await, Reply::Fin);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn signaling_loss_rejects_new_syn_and_drains_existing_connections() {
     let mut h = Host::start(Limits::default(), true);
     let mut target = h.connect(1, &listener().await, "127.0.0.1").await;

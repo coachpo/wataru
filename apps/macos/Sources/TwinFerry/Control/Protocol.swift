@@ -76,6 +76,7 @@ struct ServiceSnapshot: Decodable, Equatable, Sendable {
     var lastExit: Exit?
     var metrics: Metrics?
     var transport: UUStatus?
+    var bridge: CaptureBridge?
     var events: [LogEvent] = []
     var cursor: EventCursor?
     var gap = false
@@ -98,6 +99,7 @@ struct DesktopError: LocalizedError, Decodable, Equatable, Sendable {
     var message: String
     var field: String?
     var capability: String?
+    var routeID: String?
     var errorDescription: String? { message }
 
     static let offline = DesktopError(code: "ERR_OFFLINE", message: "无法确认本地服务状态，请检查运行环境并刷新。")
@@ -105,7 +107,10 @@ struct DesktopError: LocalizedError, Decodable, Equatable, Sendable {
 }
 
 struct ControlRequest: Encodable, Sendable {
-    enum Action: String, Encodable { case runtime, identity, preflight, start, snapshot, stop, probe, cancel, uu }
+    enum Action: String, Encodable {
+        case runtime, identity, preflight, start, snapshot, stop, probe, cancel, uu
+        case policyPreview, updateRules, clearLearning, networkChanged, cloudflareLogin
+    }
 
     var requestID = UUID().uuidString
     var action: Action
@@ -117,6 +122,12 @@ struct ControlRequest: Encodable, Sendable {
     var cursor: EventCursor?
     var probe: ProbeRequest?
     var uu: UUCommand?
+    var policy: PolicyProfile?
+    var host: String?
+    var app: String?
+    var port: Int?
+    var networkID: String?
+    var cloudflare: LaunchConfig.Cloudflare?
 }
 
 /// 内置组件的一次性操作。
@@ -132,7 +143,11 @@ struct RuntimeInfo: Decodable, Sendable { let version: String }
 struct Validated: Decodable, Sendable {
     var fixedTarget: String?
     var uu: LaunchConfig.UU?
+    var cloudflare: LaunchConfig.Cloudflare?
+    var selectedRouteID: String?
 }
+
+struct EmptyResponse: Decodable, Sendable {}
 
 /// 最终应答之前的消息：链路检查的阶段，或扫码登录的进展。
 enum ControlProgress: Decodable, Sendable {

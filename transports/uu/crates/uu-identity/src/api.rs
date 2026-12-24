@@ -294,6 +294,16 @@ impl LoginLease<'_> {
 }
 
 impl Direct {
+    /// Host of the configured HTTPS issuer for transport bootstrap, without
+    /// URL syntax, a port, account state or application parameters.
+    pub fn issuer_host(&self) -> &str {
+        self.api
+            .origin
+            .host_str()
+            .expect("validated HTTPS origin")
+            .trim_matches(['[', ']'])
+    }
+
     /// Validate the application and trust roots without contacting the issuer.
     /// Resolve relative paths with [DirectConfig::resolve] beforehand.
     pub fn new(config: DirectConfig, profile: &str, loopback_only: bool) -> Result<Self, Error> {

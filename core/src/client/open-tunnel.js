@@ -3,7 +3,7 @@
 const { setImmediate: yieldToIO } = require('node:timers/promises');
 const { formatTarget } = require('../shared/address.js');
 const { log } = require('../shared/log.js');
-const { writeTo, inputFull, watchPausedReads } = require('../shared/relay.js');
+const { writeTo, inputFull, watchPausedReads, endSoon } = require('../shared/relay.js');
 const { clientHandshake } = require('../tunnel/handshake.js');
 const { STATUS, STATUS_LABEL, encodeTarget, mapConnectError } = require('../tunnel/protocol.js');
 const { dialTls } = require('../tunnel/tls-transport.js');
@@ -14,7 +14,7 @@ function tunnelFailure(tunnel) {
 }
 
 /** 建链的 Promise 已完成，但返回调用方前任一端仍可能出错。只在实际交接时开始业务计数。 */
-function claimTunnel({ tunnel, trace }, client, response) {
+function claimTunnel({ tunnel, trace, learned }, client, response) {
   if (!tunnel) return;
   const failure = tunnelFailure(tunnel);
   if (client.destroyed || response?.destroyed || failure) {
@@ -22,6 +22,7 @@ function claimTunnel({ tunnel, trace }, client, response) {
     tunnel.destroy();
     return;
   }
+  learned?.();
   trace?.handoff(tunnel);
   return tunnel;
 }
@@ -43,96 +44,113 @@ function clientWriteBarrier(client, signal) {
   });
 }
 
-/**
- * 建立一个代理目标的隧道；connectTimeoutMs 是拨号、握手、目标状态的共同期限。
- * client 关闭只取消尚未完成的建链，成功后由调用方接管隧道生命周期。
- */
-async function openTunnel(config, target, peer, tag, client) {
-  const targetText = formatTarget(target);
-  if (client.destroyed) return { error: STATUS.GENERAL_FAILURE };
-
-  const controller = new AbortController();
-  const trace = config.metrics?.begin(client, target, tag);
-  let stage = 'TCP/TLS';
+/** 仅完成一条 v6 连接。调用者在 OPEN 之前仍可取消，不得把目标失败当作线路故障。 */
+async function openRemote(config, target, signal, onStage, barrier, onAuthenticated) {
   let raw;
   let tunnel;
-  const onClose = () => {
-    const err = Object.assign(new Error('本地连接已关闭，取消隧道建链'), { code: 'ABORT_ERR' });
-    controller.abort(err);
+  let stage = 'TCP/TLS';
+  const cancel = () => {
+    if (tunnel) tunnel.destroy(signal.reason);
+    else if (raw && !raw.writableEnded) endSoon(raw);
   };
-  const onAbort = () => {
-    // 销毁会唤醒握手的 SocketReader 或目标状态的 readExactly，避免留下挂起等待。
-    if (tunnel) tunnel.destroy(controller.signal.reason);
-    else raw?.destroy(controller.signal.reason);
-  };
-  client.once('close', onClose);
-  controller.signal.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => {
-    const err = Object.assign(new Error(`隧道建链超时（${config.connectTimeoutMs}ms）`), { code: 'ETIMEDOUT' });
-    controller.abort(err);
-  }, config.connectTimeoutMs);
-  const ensureActive = () => {
-    if (client.destroyed && !controller.signal.aborted) onClose();
-    if (controller.signal.aborted) throw controller.signal.reason;
+  const check = () => {
+    signal.throwIfAborted();
     const failure = tunnel && tunnelFailure(tunnel);
     if (failure) throw failure;
   };
-  const stopWatching = watchPausedReads(client);
-
   try {
-    trace?.stage?.(stage);
+    onStage?.(stage);
     raw = await dialTls({
-      host: config.server.host,
-      port: config.server.port,
-      lookup: config.serverLookup,
-      ca: config.ca,
-      servername: config.servername,
-      timeoutMs: config.connectTimeoutMs,
-      signal: controller.signal,
+      host: config.server.host, port: config.server.port, lookup: config.serverLookup, ca: config.ca,
+      servername: config.servername, timeoutMs: config.connectTimeoutMs, signal,
     });
-    ensureActive();
+    signal.addEventListener('abort', cancel, { once: true });
+    check();
     stage = 'AUTH';
-    trace?.stage?.(stage);
+    onStage?.(stage);
     tunnel = await clientHandshake(raw, config.token, config.heartbeatTimeoutMs);
-    ensureActive();
+    check();
+    onAuthenticated?.();
     stage = 'OPEN/RESULT';
-    trace?.stage?.(stage);
-    if (inputFull(client)) {
-      await clientWriteBarrier(client, controller.signal);
-      ensureActive();
-    }
+    onStage?.(stage);
+    if (barrier) await barrier();
+    check();
     writeTo(tunnel, encodeTarget(target.host, target.port));
     const [status] = await tunnel.readExactly(1);
-    // readExactly 可能先完成，而同批后续记录已使解码流同步失败。
-    ensureActive();
+    // readExactly 可以与同批尾部错误同时完成。
+    check();
     if (status !== STATUS.OK) {
-      trace?.failed(stage, 'ERR_TARGET', status);
-      log(`失败 [${tag}] ${peer} → ${targetText}: 服务器返回 ${STATUS_LABEL[status] ?? `0x${status.toString(16)}`}`);
-      tunnel.destroy();
-      return { error: status };
-    }
-    if (inputFull(client)) {
-      await clientWriteBarrier(client, controller.signal);
-      ensureActive();
+      const label = STATUS_LABEL[status] ?? '0x' + status.toString(16);
+      throw Object.assign(new Error('服务器返回 ' + label), { code: 'ERR_TARGET', status });
     }
     tunnel.monitor();
+    return tunnel;
+  } catch (error) {
+    if (tunnel) tunnel.destroy();
+    else if (!raw?.writableEnded) raw?.destroy();
+    const failure = signal.aborted ? signal.reason : error;
+    failure.stage ??= stage;
+    throw failure;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
+/** 建链总期限包括直连尝试、TLS、认证、目标状态和交接检查。 */
+async function openTunnel(config, target, peer, tag, client) {
+  if (client.destroyed) return { error: STATUS.GENERAL_FAILURE };
+  const controller = new AbortController();
+  const { signal } = controller;
+  const trace = config.metrics?.begin(client, target, tag);
+  const targetText = formatTarget(target);
+  let stage = 'TCP/TLS';
+  let tunnel;
+  const onClose = () => controller.abort(Object.assign(new Error('本地连接已关闭，取消建链'), { code: 'ABORT_ERR' }));
+  const onStage = (next) => {
+    stage = next;
+    trace?.stage?.(stage);
+  };
+  const barrier = () => {
+    if (client.destroyed) onClose();
+    signal.throwIfAborted();
+    if (inputFull(client)) return clientWriteBarrier(client, signal);
+  };
+  client.once('close', onClose);
+  const timer = setTimeout(() => {
+    controller.abort(Object.assign(new Error(`建链超时（${config.connectTimeoutMs}ms）`), { code: 'ETIMEDOUT' }));
+  }, config.connectTimeoutMs);
+  const stopWatching = watchPausedReads(client);
+  try {
+    const remote = (route, attempt = signal, onAuthenticated) =>
+      openRemote(route, target, attempt, onStage, barrier, onAuthenticated);
+    let learned;
+    if (config.network) {
+      const result = await config.network.tcp(target, { signal, remote, trace, onStage });
+      tunnel = result.tunnel;
+      learned = result.learned;
+    } else {
+      tunnel = await remote(config);
+    }
+    await barrier();
+    signal.throwIfAborted();
+    const failure = tunnelFailure(tunnel);
+    if (failure) throw failure;
     tunnel.once('error', (err) => log(`中断 [${tag}] ${peer} → ${targetText}: ${err.message}`));
-    return { tunnel, trace };
+    return { tunnel, trace, learned };
   } catch (err) {
-    const failure = controller.signal.aborted ? controller.signal.reason : err;
-    const connectError = mapConnectError(failure, raw ? targetText : `${config.server.host}:${config.server.port}`);
-    const detail = failure.code ? `${failure.code} ${failure.message}` : failure.message;
-    trace?.failed(stage, failure.code ?? 'ERR_TUNNEL');
-    log(`失败 [${tag}/${stage}] ${peer} → ${targetText}: ${detail}`);
+    const failure = signal.aborted ? signal.reason : err;
+    stage = failure.stage ?? stage;
+    if (trace?.isProbe && stage === 'TRANSPORT') stage = failure.code?.startsWith('ERR_UU_') ? 'UU' : 'TCP/TLS';
+    trace?.failed(stage, failure.code ?? 'ERR_TUNNEL', failure.status);
+    log(`失败 [${tag}/${stage}] ${peer} → ${targetText}: ${failure.code ?? ''} ${failure.message}`);
     tunnel?.destroy();
-    raw?.destroy();
-    return { error: connectError.status };
+    const error = failure.status ?? mapConnectError(failure, targetText).status;
+    return config.network ? { error, code: failure.code } : { error };
   } finally {
     stopWatching?.();
     clearTimeout(timer);
     client.off('close', onClose);
-    controller.signal.removeEventListener('abort', onAbort);
   }
 }
 
-module.exports = { openTunnel, claimTunnel };
+module.exports = { openTunnel, claimTunnel, openRemote };

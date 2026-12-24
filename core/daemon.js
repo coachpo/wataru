@@ -188,6 +188,8 @@ function supervise(config, desktop) {
   let startingDetached = config.action === '--detach';
   let child;
   let transport;
+  let pool;
+  let bridgeIdentity;
   let ready;
   let stopping = false;
   let startedAt;
@@ -267,11 +269,17 @@ function supervise(config, desktop) {
       env: role ? {
         ...process.env, SIMPLE_TUNNEL_SUPERVISED: '1',
         SIMPLE_TUNNEL_DESKTOP: session ? '1' : undefined,
+        TWINFERRY_NETWORK: pool ? '1' : undefined,
       } : process.env,
       stdio: role ? ['ignore', 'inherit', 'inherit', 'ipc'] : ['ignore', 'inherit', 'inherit'],
     });
     child = worker;
     session?.started(worker);
+    if (pool) {
+      worker.send({ type: 'network', profile: desktop.network, states: pool.snapshot(),
+        rulesFile: path.join(path.dirname(config.pidFile), 'rules.json'),
+        bridgePort: session.bridge?.bridgePort, bridgeIdentity }, () => {});
+    }
     // 不回显可能包含误传凭据的 argv。
     log(`拉起 ${path.basename(config.entry)} pid=${worker.pid}`);
     const started = (text, message, metrics) => {
@@ -318,8 +326,8 @@ function supervise(config, desktop) {
   function ended() {
     if (startingDetached) exitCode = 1;
     if (stopping || startingDetached) {
-      if (transport && !stopping) return shutdown('启动失败');
-      if (child || transport) return;
+      if ((transport || pool) && !stopping) return shutdown('SIGTERM');
+      if (child || transport || pool) return;
       process.exitCode = exitCode;
       return cleanUp();
     }
@@ -338,10 +346,11 @@ function supervise(config, desktop) {
     session?.stopping();
     ready = undefined;
     clearTimeout(restart);
-    if (!child && !transport) return cleanUp();
+    if (!child && !transport && !pool) return cleanUp();
     log(`收到 ${signal}，转发给子进程并等待退出（不会再拉起）`);
     child?.kill(signal);
     transport?.stop();
+    pool?.stop().then(() => { pool = undefined; ended(); });
     setTimeout(() => {
       if (!child && !transport) return;
       log(`子进程 ${SHUTDOWN_GRACE_MS}ms 内没有退出，强制结束`);
@@ -368,8 +377,22 @@ function supervise(config, desktop) {
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     if (desktop) session = new DesktopSession(config, desktop);
     if (startingDetached && !process.connected) return cleanUp();
+    if (desktop?.network) {
+      // 线路进程与入口并列监管。线路重连或动态端口变化不再销毁本地监听及其他连接。
+      const { routes, policy, capture } = desktop.network;
+      // 只为需要扩展的会话生成一次本机身份。worker 换代不换证书，也不向线路助手分发它。
+      if (capture.dnsProxy || ['transparent', 'tun'].includes(capture.mode)) {
+        bridgeIdentity = require('./src/client/bridge-identity.js').createBridgeIdentity();
+      }
+      const { createTransportPool } = require('./src/control/transports.js');
+      pool = createTransportPool({ routes, onChange: (states) => session.routesChanged(states) });
+      session.pool = pool;
+      session.network = desktop.network;
+      if (desktop.network.fixed || capture.mode === 'tun' || policy.mode !== 'direct' ||
+          policy.rules?.some((rule) => rule.enabled !== false && rule.action === 'proxy')) pool.start();
+    }
     if (startingDetached) {
-      process.once('disconnect', () => { if (startingDetached && (child || transport)) shutdown('SIGTERM'); });
+      process.once('disconnect', () => { if (startingDetached && (child || transport || pool)) shutdown('SIGTERM'); });
     }
     log(`守护启动 pid=${process.pid}，监控 ${config.entry}（pid 文件 ${config.pidFile}）`);
     start();

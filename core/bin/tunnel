@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# simple-tunnel 快捷启停脚本。
+# TwinFerry 内核快捷启停脚本（不是 Linux 安装包管理器）。
 #
 # 用法:
 #   bin/tunnel up              启动两端（同机自测/同机部署；server 57723、client 57724）
@@ -32,7 +32,7 @@
 #   TUNNEL_STALL_TIMEOUT_MS    背压、半关闭与普通 HTTP 无进展超时毫秒（可选）
 #   TUNNEL_MAX_CONNECTIONS     连接上限（可选）
 #   TUNNEL_STATE_DIR           状态目录，默认 ~/.simple-tunnel
-#   TUNNEL_ENV                 第二个配置文件，默认项目根目录的 tunnel.env
+#   TUNNEL_ENV                 第二个配置文件，默认 core/tunnel.env
 #
 # 后台进程由 daemon.js 监管：角色退出后自动拉起，向 daemon 发送 SIGTERM 停止监管。
 

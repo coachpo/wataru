@@ -1,12 +1,12 @@
 import Foundation
 import Observation
 import Testing
-@testable import SimpleTunnel
+@testable import TwinFerry
 
 struct FormsSetupTests {
     private func configuredDraft() -> WizardDraft {
         let endpoint = Endpoint(name: "测试出口", serverName: "exit.test", tokenFile: "/fixture/client.token")
-        return WizardDraft(step: 3, runtime: .init(nodePath: "/fixture/node", projectPath: "/fixture/app"),
+        return WizardDraft(step: 3,
                            endpoint: endpoint, route: Route(name: "映射", endpointID: endpoint.id, dialPort: "57725"))
     }
 

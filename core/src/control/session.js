@@ -30,7 +30,9 @@ class DesktopSession {
   record(event) {
     this.journal.append({
       at: new Date().toISOString(), level: 'INFO', source: 'daemon', ...event,
-      supervisorID: this.owner.supervisorID, routeID: this.owner.routeID, runID: this.runID, seq: ++this.eventSeq,
+      supervisorID: this.owner.supervisorID,
+      routeID: this.network && event.source === 'client' ? event.routeID : event.routeID ?? this.owner.routeID,
+      runID: this.runID, seq: ++this.eventSeq,
     });
   }
 
@@ -39,7 +41,8 @@ class DesktopSession {
     return {
       ...this.owner, state: this.state, runID: this.runID, seq: ++this.seq, pid: process.pid,
       childPID: this.worker?.pid, restartCount: this.restartCount, retryAt: this.retryAt,
-      lastExit: this.lastExit, ...this.bound, metrics, transport: this.transport?.snapshot(),
+      lastExit: this.lastExit, ...this.bound, metrics, transport: this.transport?.snapshot() ?? this.selectedUU,
+      bridge: this.state === 'listening' ? this.bridge : undefined,
       ...this.journal.read(cursor),
     };
   }
@@ -57,7 +60,7 @@ class DesktopSession {
     this.worker = worker;
     let handled = Promise.resolve();
     worker.on('message', (message) => {
-      if (!this.transport) return this.receiveWorker(worker, message);
+      if (!this.transport && !this.pool) return this.receiveWorker(worker, message);
       // 连接失败要先问过外层会话才能归因，同一客户端的消息仍按原有顺序处理。
       handled = handled.then(async () => this.receiveWorker(worker, await this.explain(message)));
     });
@@ -65,7 +68,16 @@ class DesktopSession {
 
   receiveWorker(worker, message) {
     if (worker !== this.worker) return;
-    if (message.type === 'event') this.record(message.event);
+    if (message.type === 'bridge') this.bridge = message.bridge;
+    else if (message.type === 'refreshOutside') {
+      this.pool.refreshOutside().then((states) => {
+        if (worker === this.worker && worker.connected) worker.send({ type: 'outside', states }, () => {});
+      }, () => {
+        if (worker === this.worker && worker.connected) worker.send({ type: 'outside' }, () => {});
+      });
+    }
+    else if (message.type === 'connected') this.pool?.connected(message.routeID, message.dialPort);
+    else if (message.type === 'event') this.record(message.event);
     else if (message.type === 'startupError') {
       this.startupError = message.code;
       this.record({ kind: 'service.failed', level: 'ERROR', code: message.code, message: '本地监听启动失败' });
@@ -78,11 +90,32 @@ class DesktopSession {
     }
   }
 
+  routesChanged(states) {
+    const selected = states.find((s) => s.id === this.owner.routeID);
+    if (selected?.kind === 'uu' && selected.session) {
+      const { outside, ...status } = selected;
+      this.selectedUU = status;
+    } else this.selectedUU = undefined;
+    if (this.worker?.connected) this.worker.send({ type: 'routes', states }, () => {});
+    for (const route of states) {
+      const old = this.routes?.find((s) => s.id === route.id);
+      if (old?.state === route.state && old?.code === route.code && old?.session === route.session &&
+          old?.path === route.path && old?.generation === route.generation) continue;
+      this.record({ source: route.kind, routeID: route.id, kind: 'route.state', code: route.code,
+        level: route.code ? 'WARN' : 'INFO', message: [route.kind, route.state, route.session, route.path, route.code]
+          .filter(Boolean).join(' · ') });
+    }
+    this.routes = states;
+  }
+
   async explain(message) {
-    const { transport } = this;
-    if (!transport) return message;
+    const { transport, pool } = this;
+    if (!transport && !pool) return message;
     const { type, event, data } = message;
-    if (type === 'event') return { ...message, event: await transport.explain(event) };
+    if (type === 'event') {
+      const report = pool ? await pool.explain(event.routeID, event) : await transport.explain(event);
+      return { ...message, event: report };
+    }
     if (type === 'probeResult') {
       // 分项只在结束时归因一次。会话此后的变化不能改写它的原因。
       const results = this.explained.get(message.id) ?? [];
@@ -91,10 +124,10 @@ class DesktopSession {
     }
     if (type !== 'probeProgress') return message;
     // 会话建立之前，这一步仍在等待 UU，不能显示为正在连接出口。
-    if (!data.outcome && data.stage === 'TCP/TLS' && transport.problem()) {
+    if (!data.outcome && data.stage === 'TCP/TLS' && transport?.problem()) {
       return { ...message, data: { ...data, stage: 'UU' } };
     }
-    const report = await transport.explain(data);
+    const report = pool ? await pool.explain(this.owner.routeID, data) : await transport.explain(data);
     if (report.outcome) {
       this.explained.set(message.id, [...this.explained.get(message.id) ?? [], report]);
     }
@@ -203,7 +236,17 @@ class DesktopSession {
       return reply(socket, { error: { code: 'ERR_CONFLICT', message: '监听状态已变化，请刷新后再试' } });
     }
     if (action === 'stop') return stop(() => reply(socket, { data: absent(this.journal, cursor) }));
-    if (action === 'probe') return this.forward(socket, { type: 'probe', probe });
+    if (action === 'probe') {
+      this.pool?.start();
+      return this.forward(socket, { type: 'probe', probe });
+    }
+    if (this.network && ['networkChanged', 'clearLearning', 'reloadRules'].includes(action)) {
+      if (action === 'networkChanged') {
+        this.network.networkID = request.networkID;
+        this.pool.networkChanged();
+      }
+      return this.forward(socket, { type: action, networkID: request.networkID });
+    }
     reply(socket, { error: { code: 'ERR_ACTION', message: '未知监管操作' } });
   }
 

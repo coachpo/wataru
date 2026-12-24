@@ -20,6 +20,11 @@ const SYN: u64 = 0;
 const FIN: u64 = 1;
 const DATA: u64 = 2;
 const SYN_ACK: u64 = 3;
+// Only after the viewer offered and the host accepted twinferry_credit=1.
+// The official DATA_ACK (4) is unrelated to target socket progress.
+const TF_WRITTEN: u64 = 0x5446_0001;
+const TF_END: u64 = 0x5446_0002;
+const TF_RESET: u64 = 0x5446_0003;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,10 +95,11 @@ pub struct Target {
     pub port: u16,
 }
 
-fn target(payload: &[u8]) -> Result<Target, Reason> {
+fn target(payload: &[u8]) -> Result<(Target, bool), Reason> {
     #[derive(Deserialize)]
     struct Syn {
         version: Option<u32>,
+        twinferry_credit: Option<u32>,
         #[serde(flatten)]
         target: Target,
     }
@@ -104,27 +110,35 @@ fn target(payload: &[u8]) -> Result<Target, Reason> {
     {
         return Err(Reason::InvalidTarget);
     }
-    Ok(target)
+    Ok((target, syn.twinferry_credit == Some(1)))
 }
 
 /// The host's answer to a SYN. A host may word a refusal in its own way.
-fn acknowledgement(payload: &[u8]) -> Result<(), Reason> {
+fn acknowledgement(payload: &[u8]) -> Reply {
     #[derive(Deserialize)]
     struct Ack {
         ok: bool,
+        version: Option<u32>,
+        twinferry_credit: Option<u32>,
+        twinferry_window: Option<u64>,
         #[serde(default)]
         error: serde_json::Value,
     }
     match serde_json::from_slice::<Ack>(payload) {
-        Ok(ack) if ack.ok => Ok(()),
-        Ok(ack) => Err(serde_json::from_value(ack.error).unwrap_or(Reason::Io)),
-        Err(_) => Err(Reason::Protocol),
+        Ok(ack) if ack.ok => match (ack.twinferry_credit, ack.twinferry_window) {
+            (None, None) => Reply::SynAck(Ok(())),
+            (Some(1), Some(n)) if ack.version == Some(1) && n > 0 => Reply::Window(n),
+            _ => Reply::Malformed,
+        },
+        Ok(ack) => Reply::SynAck(Err(serde_json::from_value(ack.error).unwrap_or(Reason::Io))),
+        Err(_) => Reply::Malformed,
     }
 }
 
 /// What a host receives from its viewer.
 pub enum Request {
     Syn(Result<Target, Reason>),
+    SynWithCredit(Target),
     Data(Bytes),
     Fin,
 }
@@ -132,6 +146,8 @@ pub enum Request {
 /// What a viewer sends. FIN ends both directions of a stream.
 pub enum Command {
     Syn(Target),
+    /// Ask for progress-based flow control. A plain SynAck remains valid.
+    SynWithCredit(Target),
     Data(Bytes),
     Fin,
 }
@@ -139,7 +155,16 @@ pub enum Command {
 /// What a host sends and a viewer receives.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
+    /// A keyed but malformed reply does not establish that the target closed.
+    /// The viewer must cancel that flow. A host reporting it sends a reset.
+    Malformed,
     SynAck(Result<(), Reason>),
+    /// Positive initial per-flow byte allowance, conveyed in a successful SYN_ACK.
+    Window(u64),
+    /// Cumulative bytes written to the target TCP socket, not application acknowledgements.
+    Written(u64),
+    /// Final upload count or an explicit failure, only on a negotiated flow.
+    End(Result<u64, Reason>),
     Data(Bytes),
     Fin,
 }
@@ -152,6 +177,11 @@ pub struct Frame<T> {
 /// Frame types one side acts on. `None` skips the others, such as DATA_ACK.
 pub trait Incoming: Sized {
     fn parse(kind: u64, payload: &[u8]) -> Option<Self>;
+
+    /// Only a successful SYN_ACK establishes whether the host reports upload progress.
+    fn upload_credit(&self) -> Option<bool> {
+        None
+    }
 }
 
 pub trait Outgoing: From<Bytes> {
@@ -164,7 +194,11 @@ pub trait Outgoing: From<Bytes> {
 impl Incoming for Request {
     fn parse(kind: u64, payload: &[u8]) -> Option<Self> {
         match kind {
-            SYN => Some(Self::Syn(target(payload))),
+            SYN => Some(match target(payload) {
+                Ok((target, true)) => Self::SynWithCredit(target),
+                Ok((target, false)) => Self::Syn(Ok(target)),
+                Err(error) => Self::Syn(Err(error)),
+            }),
             FIN => Some(Self::Fin),
             DATA => Some(Self::Data(Bytes::copy_from_slice(payload))),
             _ => None,
@@ -173,9 +207,26 @@ impl Incoming for Request {
 }
 
 impl Incoming for Reply {
+    fn upload_credit(&self) -> Option<bool> {
+        match self {
+            Self::SynAck(Ok(())) => Some(false),
+            Self::Window(_) => Some(true),
+            _ => None,
+        }
+    }
+
     fn parse(kind: u64, payload: &[u8]) -> Option<Self> {
         match kind {
-            SYN_ACK => Some(Self::SynAck(acknowledgement(payload))),
+            SYN_ACK => Some(acknowledgement(payload)),
+            TF_WRITTEN | TF_END => Some(match payload.try_into().map(u64::from_be_bytes) {
+                Ok(n) if kind == TF_WRITTEN => Self::Written(n),
+                Ok(n) => Self::End(Ok(n)),
+                Err(_) => Self::Malformed,
+            }),
+            TF_RESET => Some(match serde_json::from_slice(payload) {
+                Ok(reason) => Self::End(Err(reason)),
+                Err(_) => Self::Malformed,
+            }),
             FIN => Some(Self::Fin),
             DATA => Some(Self::Data(Bytes::copy_from_slice(payload))),
             _ => None,
@@ -192,7 +243,7 @@ impl From<Bytes> for Command {
 impl Outgoing for Command {
     fn kind(&self) -> u64 {
         match self {
-            Self::Syn(_) => SYN,
+            Self::Syn(_) | Self::SynWithCredit(_) => SYN,
             Self::Data(_) => DATA,
             Self::Fin => FIN,
         }
@@ -200,13 +251,15 @@ impl Outgoing for Command {
 
     fn payload(&self) -> Option<Bytes> {
         match self {
-            Self::Syn(target) => Some(
-                serde_json::json!({
+            Self::Syn(target) | Self::SynWithCredit(target) => {
+                let mut value = serde_json::json!({
                     "version":1, "target_host":target.host, "target_port":target.port
-                })
-                .to_string()
-                .into(),
-            ),
+                });
+                if matches!(self, Self::SynWithCredit(_)) {
+                    value["twinferry_credit"] = serde_json::json!(1);
+                }
+                Some(value.to_string().into())
+            }
             Self::Data(data) => Some(data.clone()),
             Self::Fin => None,
         }
@@ -229,7 +282,10 @@ impl From<Bytes> for Reply {
 impl Outgoing for Reply {
     fn kind(&self) -> u64 {
         match self {
-            Self::SynAck(_) => SYN_ACK,
+            Self::SynAck(_) | Self::Window(_) => SYN_ACK,
+            Self::Written(_) => TF_WRITTEN,
+            Self::End(Ok(_)) => TF_END,
+            Self::End(Err(_)) | Self::Malformed => TF_RESET,
             Self::Data(_) => DATA,
             Self::Fin => FIN,
         }
@@ -237,6 +293,18 @@ impl Outgoing for Reply {
 
     fn payload(&self) -> Option<Bytes> {
         match self {
+            Self::Window(window) => Some(
+                serde_json::json!({
+                    "version":1, "ok":true, "twinferry_credit":1, "twinferry_window":window
+                })
+                .to_string()
+                .into(),
+            ),
+            Self::Written(total) | Self::End(Ok(total)) => {
+                Some(Bytes::copy_from_slice(&total.to_be_bytes()))
+            }
+            Self::End(Err(reason)) => Some(serde_json::json!(reason).to_string().into()),
+            Self::Malformed => Some(serde_json::json!(Reason::Protocol).to_string().into()),
             Self::SynAck(result) => {
                 let mut value = serde_json::json!({"version":1,"ok":result.is_ok()});
                 if let Err(reason) = result {
@@ -406,10 +474,11 @@ mod tests {
             ),
             (br#"{"ok":false,"error":"worded differently"}"#, Reason::Io),
             (br#"{"ok":false}"#, Reason::Io),
-            (b"{", Reason::Protocol),
+            (br#"{"ok":false,"error":"protocol"}"#, Reason::Protocol),
         ] {
             assert_eq!(with(3, body), Some(Reply::SynAck(Err(reason))));
         }
+        assert_eq!(with(3, b"{"), Some(Reply::Malformed));
         assert_eq!(
             with(2, b"\x00\xff"),
             Some(Reply::Data(Bytes::from_static(b"\x00\xff")))
@@ -422,8 +491,60 @@ mod tests {
 
     #[test]
     fn accepts_target_without_an_explicit_version() {
-        let t = target(br#"{"targetHost":"[::1]","targetPort":23}"#).unwrap();
+        let (t, credit) = target(br#"{"targetHost":"[::1]","targetPort":23}"#).unwrap();
+        assert!(!credit);
         assert_eq!(t.port, 23);
+    }
+
+    #[test]
+    fn only_a_successful_host_reply_reports_upload_credit() {
+        assert_eq!(Reply::SynAck(Ok(())).upload_credit(), Some(false));
+        assert_eq!(Reply::Window(8192).upload_credit(), Some(true));
+        assert_eq!(Reply::SynAck(Err(Reason::Busy)).upload_credit(), None);
+        assert_eq!(Reply::Malformed.upload_credit(), None);
+        assert_eq!(Reply::Written(32).upload_credit(), None);
+        assert_eq!(Request::Fin.upload_credit(), None);
+    }
+
+    #[test]
+    fn upload_credit_requires_an_explicit_offer_and_positive_acceptance() {
+        let key = Key::numeric(1, 2, 3);
+        let target = Target {
+            host: "target.test".into(),
+            port: 57723,
+        };
+        let offer = Frame {
+            key: key.clone(),
+            kind: Command::SynWithCredit(target.clone()),
+        }
+        .encode(5);
+        let frame = Frame::<Request>::decode(&offer).unwrap().unwrap();
+        assert!(matches!(frame.kind, Request::SynWithCredit(t) if t == target));
+        for kind in [
+            Reply::Window(512),
+            Reply::Written(1 << 35),
+            Reply::End(Ok(1 << 35)),
+            Reply::End(Err(Reason::Overflow)),
+        ] {
+            let frame = Frame {
+                key: key.clone(),
+                kind,
+            };
+            let bytes = frame.encode(6);
+            let decoded = Frame::<Reply>::decode(&bytes).unwrap().unwrap();
+            assert!(decoded.key == key);
+            assert_eq!(decoded.kind, frame.kind);
+        }
+        for payload in [
+            &br#"{"ok":true,"twinferry_credit":1}"#[..],
+            br#"{"ok":true,"twinferry_credit":1,"twinferry_window":0}"#,
+            br#"{"ok":true,"twinferry_credit":2,"twinferry_window":1024}"#,
+        ] {
+            assert_eq!(acknowledgement(payload), Reply::Malformed);
+        }
+        for kind in [TF_WRITTEN, TF_END, TF_RESET] {
+            assert_eq!(Reply::parse(kind, b""), Some(Reply::Malformed));
+        }
     }
 
     #[test]

@@ -46,7 +46,7 @@ net.connect = function connect(options, ...args) {
   return socket;
 };
 
-const dialModule = require('../../src/server/dial.js');
+const dialModule = require('../../src/shared/dial.js');
 const originalDial = dialModule.dial;
 dialModule.dial = async function dial(options) {
   if (options.host !== targetHost) return originalDial(options);

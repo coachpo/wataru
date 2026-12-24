@@ -7,7 +7,7 @@ use crate::{
     error::{Code, Error},
     state::{Fault, Session, State, Target, unix_ms},
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -275,8 +275,14 @@ impl Daemon {
             _=self.stop.cancelled()=>return Ok(()),
             joined=self.join()=>joined?,
         };
-        self.state.send_modify(|s| s.admitted());
+        self.state.send_modify(|s| {
+            s.admitted();
+            s.outside.extend(Signal::bootstrap(&room));
+        });
         let result = self.admitted(room, &controller, &lease, links).await;
+        self.state.send_modify(|s| {
+            s.outside.retain(|host| host == self.account.issuer_host());
+        });
         if result.as_ref().is_err_and(Error::requires_login) {
             lease.expire()?;
         }
@@ -376,12 +382,22 @@ impl Daemon {
         });
     }
 
+    fn outside(&self, peer: Option<IpAddr>, ice: &[String]) -> BTreeSet<String> {
+        std::iter::once(self.account.issuer_host().to_owned())
+            .chain(peer.map(|ip| ip.to_string()))
+            .chain(ice.iter().cloned())
+            .collect()
+    }
+
     async fn converse(
         &self,
         signal: &mut Signal,
         viewer: &mut Viewer,
         links: &mpsc::Sender<Link>,
     ) -> Result<(), Error> {
+        let outside = viewer.outside();
+        self.state
+            .send_modify(|s| s.outside = self.outside(signal.peer_ip(), &outside.borrow()));
         let route = timeout(SETUP_TIMEOUT, negotiate(signal, viewer))
             .await
             .map_err(|_| Error::SetupTimeout)??;
@@ -392,6 +408,7 @@ impl Daemon {
             s.session = Session::Connected;
             s.generation += 1;
             s.route = route_name(route);
+            s.outside = self.outside(signal.peer_ip(), &outside.borrow());
             s.target_state = Target::Unknown;
             s.error = None;
         });
@@ -418,6 +435,8 @@ impl Daemon {
         commands: mpsc::Receiver<Frame<Command>>,
     ) -> Error {
         let mut route = viewer.route();
+        let mut outside = viewer.outside();
+        let mut peer = signal.peer_ip();
         let transport = viewer.drive(replies, commands, self.stop.clone());
         tokio::pin!(transport);
         let mut signaling = true;
@@ -432,6 +451,12 @@ impl Daemon {
                     // The host ends it if the service tells it to.
                     eprintln!("signaling lost; the data session continues");
                     signaling = false;
+                    peer = None;
+                    self.state.send_modify(|s| s.outside = self.outside(peer, &outside.borrow()));
+                }
+                Ok(())=outside.changed()=>{
+                    let hosts = self.outside(peer, &outside.borrow_and_update());
+                    self.state.send_modify(|s| s.outside = hosts);
                 }
                 Ok(())=route.changed()=>{
                     let current = route_name(*route.borrow_and_update());

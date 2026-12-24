@@ -27,7 +27,7 @@ struct SettingsView: View {
                 case .general:
                     GeneralSettings()
                 case .proxy:
-                    ProxySettings(model.config.proxy)
+                    ProxySettings(model.config)
                         .disabled(!model.canEditDraft)
                 case .advanced:
                     AdvancedSettings(model.config)
@@ -44,6 +44,9 @@ private struct GeneralSettings: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                if model.canImportLegacy {
+                    Button("从 Simple Tunnel 导入…", action: model.requestLegacyImport)
+                }
                 VStack(alignment: .leading, spacing: 8) {
                     FormCaption("启动与退出")
                     GroupCard {
@@ -140,13 +143,18 @@ private struct GeneralSettings: View {
 private struct ProxySettings: View {
     @Environment(AppModel.self) private var model
     @State private var draft: ProxyConfig
+    @State private var capture: CaptureProfile
+    @State private var bypass: [String]
 
-    init(_ proxy: ProxyConfig) {
-        _draft = State(initialValue: proxy)
+    init(_ config: Configuration) {
+        _draft = State(initialValue: config.proxy)
+        _capture = State(initialValue: config.capture)
+        _bypass = State(initialValue: config.bypass)
     }
 
     private var errors: [String: String] {
         var result = draft.errors
+        if !draft.isFixed { result["capture"] = capture.validationError ?? candidate.tunnelDNSRequirement }
         if let route = model.config.selectedRoute, draft.conflicts(with: route) {
             result["listenPort"] = "此端口与已选线路的转发端口冲突。"
         }
@@ -154,7 +162,7 @@ private struct ProxySettings: View {
     }
 
     private var canSave: Bool {
-        draft != model.config.proxy && model.canEdit && errors.isEmpty
+        changed && model.canEdit && errors.isEmpty
     }
 
     var body: some View {
@@ -168,21 +176,49 @@ private struct ProxySettings: View {
                         ProxyFields(proxy: $draft, errors: errors)
                             .disabled(model.busy)
                     }
+                    if !draft.isFixed {
+                        CaptureFields(profile: $capture, bypass: $bypass)
+                        if let message = candidate.tunnelDNSRequirement { FieldNote(message, warning: true) }
+                        if let message = errors["bypass"] { FieldNote(message, warning: true) }
+                    }
+                    if !draft.isFixed || model.capture.issue != nil { CaptureStatus() }
                     EntryUsageView(draft: draft)
                 }
                 .onSubmit { if canSave && model.snapshot.state == .absent { save() } }
             }
             FormFooter(saveTitle: "应用更改", canSave: canSave, action: save) { Spacer() }
         }
-        .onChange(of: draft) {
-            model.dirty = draft != model.config.proxy
-            model.draftChanged(to: candidate)
+        .onChange(of: model.captureDraftMode, initial: true) { _, mode in
+            guard let mode else { return }
+            model.captureDraftMode = nil
+            capture.mode = mode
+            if !mode.usesNetworkExtension { capture.dnsProxy = false }
         }
+        .onChange(of: draft.isFixed) { _, fixed in
+            if fixed { capture = CaptureProfile() }
+        }
+        .onChange(of: draft) { edited() }
+        .onChange(of: capture) { edited() }
+        .onChange(of: bypass) { edited() }
+        .onChange(of: model.config.capture) { _, saved in
+            if !model.dirty { capture = saved }
+        }
+    }
+
+    private var changed: Bool {
+        draft != model.config.proxy || capture != model.config.capture || bypass != model.config.bypass
+    }
+
+    private func edited() {
+        model.dirty = changed
+        model.draftChanged(to: candidate)
     }
 
     private var candidate: Configuration {
         var config = model.config
         config.proxy = draft
+        config.capture = draft.isFixed ? CaptureProfile() : capture
+        config.bypass = bypass
         return config
     }
 
@@ -223,8 +259,8 @@ struct EntryUsageView: View {
                 FieldNote(model.entryWaitMessage ?? "监听地址尚未确定，启动后即可复制。")
             } else if draft.isFixed {
                 FieldNote("应用直接连接本地映射地址，无需设置代理。")
-            } else {
-                FieldNote("开启代理后，仍需在应用中填写代理地址。")
+            } else if model.config.capture.mode == .manual {
+                FieldNote("手动接入时，请在应用中填写代理地址。")
             }
         }
     }
@@ -254,18 +290,20 @@ struct EntryUsageView: View {
 
 private struct AdvancedSettings: View {
     @Environment(AppModel.self) private var model
-    @State private var runtime: RuntimeConfig
+    private let runtime: RuntimeConfig
     @State private var limits: Limits
+    @State private var routePolicies: [String: RoutePolicy]
     @State private var check = FileCheck()
     @State private var revision = 0
 
     init(_ config: Configuration) {
-        _runtime = State(initialValue: config.runtime)
+        runtime = config.runtime
         _limits = State(initialValue: config.limits)
+        _routePolicies = State(initialValue: config.routePolicies)
     }
 
     private var changed: Bool {
-        runtime != model.config.runtime || limits != model.config.limits
+        limits != model.config.limits || routePolicies != model.config.routePolicies
     }
 
     private var errors: [String: String] {
@@ -284,13 +322,14 @@ private struct AdvancedSettings: View {
             FormScroll(field: errors.keys.sorted().first) {
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 8) {
-                        FormCaption("运行环境")
-                        RuntimeFields(runtime: $runtime, version: nil, checking: check.checking, errors: errors) {
+                        FormCaption("应用状态")
+                        ComponentCheck(check: check, errors: errors) {
                             model.reselectRuntime()
                             revision += 1
                         }
                     }
                     connectionSettings
+                    NetworkSettings(policies: $routePolicies)
                 }
                 .disabled(model.busy)
                 .onSubmit { if canSave && model.snapshot.state == .absent { save() } }
@@ -302,8 +341,8 @@ private struct AdvancedSettings: View {
             }
         }
         .checkFiles(runtime: runtime, revision: revision, state: $check)
-        .onChange(of: runtime) { draftChanged() }
         .onChange(of: limits) { draftChanged() }
+        .onChange(of: routePolicies) { draftChanged() }
     }
 
     private var connectionSettings: some View {
@@ -333,8 +372,8 @@ private struct AdvancedSettings: View {
 
     private var candidate: Configuration {
         var config = model.config
-        config.runtime = runtime
         config.limits = limits
+        config.routePolicies = routePolicies
         return config
     }
 

@@ -82,6 +82,8 @@ struct LogsView: View {
                     Text("监管").tag("daemon")
                     Text("诊断").tag("probe")
                     Text("UU").tag("uu")
+                    Text("Cloudflare").tag("cloudflare")
+                    Text("通用 TCP").tag("tcp")
                 }
                 .labelsHidden()
                 .frame(width: 114)
@@ -204,6 +206,13 @@ private struct EventDetail: View {
             HStack {
                 Text("事件详情").font(.headline)
                 Spacer()
+                if event.targetRule != nil {
+                    Button("按目标建规则") {
+                        guard let rule = event.targetRule else { return }
+                        model.navigate(.policy) { model.policySeed = rule }
+                    }
+                    .disabled(!model.canEdit || !model.canNavigate || model.config.proxy.isFixed)
+                }
                 Button("复制脱敏摘要", systemImage: "doc.on.doc") { model.copy(event.redactedSummary) }
             }
             ScrollView {
@@ -215,6 +224,16 @@ private struct EventDetail: View {
                     }
                     Text(details).font(.system(.body, design: .monospaced))
                         .fixedSize(horizontal: false, vertical: true)
+                    if let action = event.action.flatMap(RuleAction.init(rawValue:)) {
+                        Text("\(action.title) · \(event.reason ?? "命中原因未知")")
+                        if action == .proxy, let endpoint = event.endpointID {
+                            let name = model.config.endpoints.first(where: { $0.id == endpoint })?.name
+                            let route = model.config.routes.first(where: { $0.id == event.routeID })?.name
+                            Text("出口：\(name ?? endpoint) · 线路：\(route ?? event.routeID ?? "未知")")
+                        }
+                        let source = event.capture.flatMap(CaptureMode.init(rawValue:))?.title ?? "未知"
+                        Text("接管：\(source) · 来源应用：\(event.app ?? "未知")")
+                    }
                     Text("\(event.sourceLabel) · \(event.localTime)")
                         .foregroundStyle(Palette.secondary)
                         .font(.callout)

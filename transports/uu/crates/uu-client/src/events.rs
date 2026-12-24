@@ -81,6 +81,7 @@ pub async fn report(
     mut asked: watch::Receiver<u64>,
 ) -> io::Result<()> {
     let mut out = tokio::io::stdout();
+    let private_pipe = piped()?;
     let mut tick = interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last = Value::Null;
@@ -92,7 +93,14 @@ pub async fn report(
         }
         // Read before the state, which is then no older than the request.
         let answered = *asked.borrow_and_update();
-        let current = record(&state.borrow_and_update(), &stats);
+        let current = {
+            let state = state.borrow_and_update();
+            let mut value = record(&state, &stats);
+            if private_pipe {
+                value["outside"] = json!(state.outside);
+            }
+            value
+        };
         let event = json!({"event":"state","asked":answered,"state":current});
         if event != last {
             out.write_all(format!("{event}\n").as_bytes()).await?;

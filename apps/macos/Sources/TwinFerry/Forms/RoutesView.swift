@@ -34,7 +34,7 @@ private struct RouteList: View {
     }
 
     var body: some View {
-        ConsolePage("线路") {
+        ConsolePage("出口与线路") {
             if let endpoint {
                 Button("添加线路", systemImage: "plus") {
                     model.editor = .route(Route(endpointID: endpoint.id))
@@ -50,6 +50,7 @@ private struct RouteList: View {
                     if let endpoint {
                         endpointHeader(endpoint)
                         Divider()
+                        RoutePolicyPicker()
                         routeGroup
                     } else {
                         ContentUnavailableView {
@@ -174,13 +175,14 @@ private struct RouteList: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(route.name).font(.headline)
                 Text(address).foregroundStyle(Palette.secondary).monospacedDigit()
+                RouteHealthView(route: route)
             }
             .lineLimit(1)
             .truncationMode(.middle)
             .help("\(route.name) · \(address)")
             Spacer(minLength: 0)
             if selected {
-                Label(live ? "使用中" : "已选", systemImage: "checkmark.circle")
+                Label(live && model.config.routePolicy == .locked ? "已锁定" : "已选", systemImage: "checkmark.circle")
                     .foregroundStyle(Palette.text)
                     .fixedSize()
             } else {
@@ -213,6 +215,7 @@ private struct RouteList: View {
                 if routes.indices.contains(next) { focus = .route(routes[next].id) }
             }
         }
+        .padding(.vertical, 10)
         .frame(minHeight: 72)
         .padding(.horizontal, 16)
         .background(selected ? Palette.select : Color.clear)

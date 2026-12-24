@@ -1,0 +1,92 @@
+# TwinFerry Linux 出口
+
+Linux GNU 软件包内含 Node.js 26.15.1 LTS、出口内核、`uu-host`、`cloudflared`、身份工具和 IP 隧道组件。Node 需要的 `libatomic.so.1` 随包提供。基础使用只需系统提供 glibc、libstdc++、常用 shell 工具和证书信任库，不需要安装 Node、Cargo、OpenSSL 命令行程序或官方 UU 客户端。普通 TCP 和 UDP 不需要 root 权限。完整 IP 出口还需要管理员准备专用网络，见 [Linux IP 出口](linux-tun.md)。
+
+## 解压与安装
+
+以运行服务的普通用户操作。只使用对应原生架构的软件包，不使用架构翻译。用 `uname -m` 判断架构：`aarch64` 用 arm64，`x86_64` 用原生 Intel CI 构建的 amd64 包。管理命令和出口程序启动前会核对机型。使用同一版本的校验清单，在全新目录解压。例如：
+
+```bash
+archive=twinferry-v1.0.0-linux-arm64.tar.gz
+sha256sum --strict --check "$archive.sha256"
+release="$HOME/.local/opt/${archive%.tar.gz}"
+mkdir -p "$HOME/.local/opt"
+mkdir "$release" && tar -xzf "$archive" -C "$release"
+cd "$release/twinferry"
+bin/twinferry version
+bin/twinferry install
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+使用合并的 `SHA256SUMS` 时，改用 `sha256sum --strict --check --ignore-missing SHA256SUMS`，确认正在安装的包显示 `OK`。安装操作只创建当前用户的 `~/.local/bin/twinferry` 与 `~/.local/bin/twinferry-server` 命令链接，通过 `~/.local/opt/twinferry-current` 指向解压目录。不要移动该目录。不安装链接也可从软件包根目录直接执行 `bin/twinferry`。首次使用开发构建前应核对对应构建记录，包名中的版本并非已发布或已完成跨网验收的证明。
+
+## 初始化与连接
+
+下面几种方式任选一种。命令不会创建远程 Tunnel、修改路由或设置开放端口。默认出口监听 `127.0.0.1:57723`。
+
+| 入口到 Linux 的通路 | 首次设置 |
+|---|---|
+| 内置 UU 远程 | `twinferry setup --uu`，再执行 `twinferry uu login` |
+| 内置 Cloudflare | `twinferry setup --cloudflare-token /absolute/path/connector.token` |
+| 同一出口双线路 | `twinferry setup --uu --cloudflare-token /absolute/path/connector.token`，再执行 `twinferry uu login` |
+| 已有 TCP 映射或共享连接器 | `twinferry setup`，保持原工具由原管理器维护 |
+| 直接连接出口的 TCP 端口 | `twinferry setup --host 192.0.2.10 --port 57723`，替换为实际出口 IP |
+
+初次设置自动创建私有 CA、服务器证书和密钥、独立的客户端凭据。初始化后输出服务器身份 `serverName`（默认 `exit.twinferry.test`，可用 `--name` 指定）、证书指纹、到期时间和文件路径。将 `ca.pem` 与 `client.token` 通过可信的安全通道传给 Mac，填写相同的服务器身份和文件。不要分发 `server-key.pem`；不要把隧道信任证书装成系统根证书。
+
+签发用的 CA 私钥不会保存。服务器证书有效期为一年；到期前停服，执行 `twinferry setup --new-identity` 在新目录生成一套身份并切换配置。将新 CA 和客户端凭据同步给 Mac，重启服务后检查链路。旧目录 `previousIdentity` 会保留；回退到仍有效的旧身份时，用下面的 `--identity` 方式并同步恢复 Mac 上的信任和凭据。
+
+沿用已有出口时先在旧服务管理器中停用旧进程，不导入其 PID、环境文件或控制套接字。用 `twinferry setup --identity /absolute/path/identity --name exit.tunnel.test` 引用原目录；该目录需包含 `server-chain.pem`、`server-key.pem`、`client.token` 和私有 CA 场景下的 `ca.pem`。使用公开受信任证书时可省略 CA 文件。已有文件不会被改写。TLS 身份是证书中的 DNS 名或 IP，不是转发器地址或 Cloudflare 主机名；国际化域名使用 Punycode。
+
+`setup` 保存前、启动出口前及 `doctor` 诊断时，会在回环地址的临时端口进行 TLS 握手，按客户端实际使用的 CA 与服务器名核对证书链和身份，不发送客户端凭据或访问目标。验证失败不会提交新配置。
+
+```bash
+twinferry start
+twinferry status
+twinferry doctor
+```
+
+在 Mac 上为同一个出口添加所选线路。UU 线路选择已登录的 Linux 设备，目标为 Linux 上的出口地址；Cloudflare 线路填写给该出口配置的 Tunnel 主机名；已有其他映射选择通用 TCP 并填写 Mac 实际拨号地址。最后在应用中检查完整链路并发起实际请求。
+
+### UU
+
+在交互终端扫码登录；通过 SSH 远程执行单条登录命令时需要 PTY。已登录的主机使用原用户、相同的 `XDG_STATE_HOME` 和相同的账号文件即可沿用授权；有独立 TOML 配置时使用 `--uu-config /absolute/path/host.toml`。无头启动使用 `uu-host run`，未授权时等待另一终端执行 `twinferry uu login`。用 `twinferry uu status` 查看本地授权、信令、设备会话及可确认的 P2P 或中继路径。
+
+**访问范围**：获授权的 UU 主控端可选择 Linux 能访问的其他 TCP 目标，包括仅在 Linux 回环监听的服务和局域网服务。内层 `--allow-target` 只限制经 TwinFerry 出口服务器的 TCP 请求，不限制独立 UU 映射。原有 `bin/uu-host` 可供官方 Mac 客户端独立使用；同一账号文件不要同时运行两个实例。管理器不接管独立实例。
+
+### Cloudflare
+
+先准备远程管理的 Tunnel 及所需的 [Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/non-http/cloudflared-authentication/arbitrary-tcp/) 访问策略。为主机名配置 [Published application](https://developers.cloudflare.com/tunnel/concepts/routing/) 的 **TCP** 服务，例如 `tcp://127.0.0.1:57723`，不要填成 HTTP 或 HTTPS。将专属连接器令牌保存在安装目录外的私有文件；它不是内层 `client.token`，也不是 Mac 端浏览器登录信息。
+
+内置连接器以独立 HOME 和[显式令牌文件](https://developers.cloudflare.com/tunnel/reference/run-parameters/)启动；不继承宿主 shell 的 `TUNNEL_TOKEN`、`TUNNEL_TOKEN_FILE` 或其他连接器配置。不要把已有共享连接器也交给本管理器。轮换连接器令牌后，在原路径更新令牌文件，再执行 `twinferry cloudflare restart`。Mac 端 Access 失效时需在 Mac 上重新登录。
+
+## 日常管理与诊断
+
+- `twinferry start|stop|restart|status|logs` 管理全部启用的组件。在命令前加组件名可只管理一个，例如 `twinferry server status`、`twinferry uu restart`、`twinferry cloudflare logs`。停止与重启会中断现存连接，不自动重放。日志命令读取每个组件最近 80 行。
+- `twinferry status` 通过私有控制套接字核对运行目录与安装来源。退出码 0 表示所选本地进程在运行、出口已报告监听（如已选择），3 表示全部停止或没有启用的组件，1 表示故障或部分不可用。进程存活不等于线路可用。UU 的 `waiting_login` 表示待扫码，`unmanagedUU` 只报告管理器之外的账号状态；Cloudflare 的 `edgeReady` 来自本代连接器的[本机就绪接口](https://developers.cloudflare.com/tunnel/observability/)，未知时为 `null`。即使为 `true` 也不证明应用路由、Access、内层 TLS 或目标可达。
+- `twinferry doctor` 检查配置和组件；本管理器的出口已监听时进行本机 TLS 身份、认证及协议能力探测。不拨业务目标，不代表远程线路实测。若启用 IP，还会以当前用户核对 helper 权限、设备和双栈转发；`twinferry ip status` 单独查看这些信息和活动 MTU。检查不创建接口，`helperReady` 不代表接口未被占用或已配置回程。
+- `twinferry stop` 后用 `twinferry setup` 变更选项，未指定项保留。使用 `--no-uu`、`--no-cloudflare` 停用内置线路。仅需代理特定 TCP 服务时可用 `--allow-target 127.0.0.1:8080`；用 `--unrestricted` 显式解除。TCP 限制和 UDP/IP 不可同时启用。更多参数见 `twinferry --help`。
+- TCP 始终使用兼容旧版出口的 `simple-tunnel/6`。需要按目标的 UDP 会话时启用 `--udp`。完整 IP 隧道另外启用 `--tun`，务必先按 [Linux IP 出口](linux-tun.md) 配置权限、回程和恢复方案；普通启停不修改全局转发或防火墙。需要单独由其他进程管理器运行内层出口时使用 `twinferry-server --help` 查看原参数；不要同时用两种方式绑定同一端口。
+
+## 存储与 systemd
+
+配置在 `${XDG_CONFIG_HOME:-$HOME/.config}/twinferry/config.json`，自动创建的身份在其同级 `identity/`。监管与日志位于 `${XDG_STATE_HOME:-$HOME/.local/state}/twinferry/`，默认 UU 账号在相邻的 `uu-transport/`，账号、私钥和配置目录不随软件包分发。运行时不要手删 PID、锁或套接字。监管者独立重启异常退出的组件；系统重启后再次启动，或使用附带的用户级 systemd 服务。
+
+在已安装命令链接且完成配置后，可从软件包目录执行：
+
+```bash
+twinferry stop
+mkdir -p "$HOME/.config/systemd/user"
+install -m 644 systemd/twinferry.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+systemctl --user enable --now twinferry.service
+systemctl --user status twinferry.service
+```
+
+服务使用 `twinferry run` 前台监管。非默认 XDG 路径需确保用户服务与命令行的环境一致。使用 systemd 时整体启停用 `systemctl --user start|stop|restart twinferry.service`；组件查询和单独重启仍可用管理命令。用户管理器何时随登录或注销启动和停止，取决于系统配置。
+
+## 升级、回退与卸载
+
+1. 停用原管理器的服务。升级时保留完整旧软件包；IP 出口先按专门指南处理现有会话和 helper 权限。
+2. 将新包校验后解压到独立目录，运行新目录的 `bin/twinferry install` 切换命令。无需重新生成身份或覆盖账号。按需更新用户服务文件、核对网络权限，重新启动并检查链路。回退时先停止服务，在保留的旧版本目录再次执行安装命令。切回原先独立部署的 `uu-host` 或 TCP 出口时，使用其原有管理方式和保留的文件。
+3. 卸载时先停止服务；若使用用户服务，运行 `systemctl --user disable --now twinferry.service`，核对并移除自己安装的单元文件，再执行 `systemctl --user daemon-reload`。按 [Linux IP 出口](linux-tun.md) 撤销专门配置。执行 `twinferry uninstall` 撤销当前版本的命令链接，然后核对并删除不再使用的解压目录。配置、身份、UU 账号、连接器令牌与日志保留；不要误删其他独立程序仍在使用的文件。

@@ -31,9 +31,14 @@ extension AppModel {
     var visibleState: ServiceState { servicePresentation.state }
     var serviceConfig: Configuration { servicePresentation.config }
 
-    var operationTitle: String { phase == .validating ? "正在校验配置…" : serviceTitle }
+    var operationTitle: String {
+        if capture.busy { return serviceTitle }
+        return phase == .validating ? "正在校验配置…" : serviceTitle
+    }
 
     var serviceTitle: String {
+        if recoveringNetworkOnly { return "正在恢复网络设置…" }
+        if capture.busy { return "正在更新系统接管…" }
         let name = "本地\(serviceConfig.proxy.entryName)"
         return switch visibleState {
         case .absent: "\(name)未启动"
@@ -142,6 +147,21 @@ struct ServiceHeader: View {
                     .font(.system(size: compact ? 16 : 18, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
+                if !compact && model.visibleState == .listening, let sample = model.activity.frame.rates.last {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 16) {
+                            Label(ActivityFormat.rate(sample.download), systemImage: "arrow.down")
+                                .foregroundStyle(Palette.accent)
+                                .accessibilityLabel("下载 \(ActivityFormat.rate(sample.download))")
+                            Label(ActivityFormat.rate(sample.upload), systemImage: "arrow.up")
+                                .foregroundStyle(Palette.positive)
+                                .accessibilityLabel("上传 \(ActivityFormat.rate(sample.upload))")
+                        }
+                        .monospacedDigit()
+                        .fixedSize()
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                }
                 switch model.visibleState {
                 case .listening, .absent:
                     Toggle("本地\(model.config.proxy.entryName)", isOn: Binding(
@@ -221,11 +241,11 @@ private struct UUStatusLines: View {
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
             line("UU 设备", nil, device)
             line("UU 连接", model.uuSummary.status, model.uuSummary.text)
-            if model.visibleState == .listening {
+            if model.visibleState == .listening && (model.selectedHealth == nil || model.probe.request != nil) {
                 let tls = model.checkedSummary(.transport)
-                line("出口 TLS", tls.status, tls.text)
+                line("检查 · 出口 TLS", tls.status, tls.text)
                 let auth = model.checkedSummary(.authentication)
-                line("隧道认证", auth.status, auth.text)
+                line("检查 · 隧道认证", auth.status, auth.text)
             }
         }
         .font(.callout)
@@ -325,7 +345,9 @@ struct CheckSummary: View {
                                          probe.passed == false ? Palette.warning : Palette.accent)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 10) {
-                            Text(probe.summary).fontWeight(.semibold)
+                            Text(model.selectedHealth != nil && probe.idle
+                                 ? "尚未主动检查" : probe.summary)
+                                .fontWeight(.semibold)
                             if compact { Spacer(minLength: 0) }
                             Text([probe.timeText, probe.durationText].compactMap { $0 }.joined(separator: " · "))
                                 .foregroundStyle(Palette.secondary)

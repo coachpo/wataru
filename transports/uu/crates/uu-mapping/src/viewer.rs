@@ -3,7 +3,7 @@
 //! 主控侧映射：一个常驻的本地监听，每条连接在主机侧打开同一个 TCP 目标。
 //!
 //! 会话可以中断和更换，监听、等待中的连接和已由主机结束的连接都不受影响；已经打开
-//! 的流从不跨会话。线上协议没有半关闭、授信或按流暂停：FIN 同时结束两个方向，主机
+//! 的流从不跨会话。旧协议没有半关闭、授信或按流暂停：FIN 同时结束两个方向，主机
 //! 收到后丢弃尚未发出的下行，因此本地 EOF 不能立即转成 FIN；目标读得快、本地读得慢
 //! 时，只能由本端缓存，直至停止接收整条通道。
 
@@ -458,16 +458,49 @@ impl Table<'_> {
             return true;
         };
         match (&mut *flow, kind) {
+            // After a target's terminal message, an upload already in flight
+            // can still elicit the host's standard FIN for an unknown key.
+            (Flow::Live(local), _) if local.host_ended => {}
             (Flow::Live(local), Reply::Data(data)) => {
                 self.totals.bytes_received += data.len() as u64;
                 local.receive(data);
             }
-            (Flow::Live(local), Reply::Fin) => local.finish(),
-            (Flow::Opening { asked: Some(_), .. }, Reply::SynAck(Ok(()))) => {
+            (Flow::Live(local), Reply::Written(total)) => {
+                if let Err(reason) = local.written(total) {
+                    self.abort(&key, reason);
+                }
+            }
+            (Flow::Live(local), end @ (Reply::Fin | Reply::End(_))) => {
+                let outcome = if let Reply::End(result) = end {
+                    Some(result)
+                } else {
+                    None
+                };
+                match local.finish(outcome) {
+                    Ok(n) => self.totals.unconfirmed_bytes += n,
+                    Err(Reason::Protocol) if matches!(outcome, Some(Ok(_))) => {
+                        self.abort(&key, Reason::Protocol);
+                    }
+                    Err(reason) => {
+                        *flow = Flow::Closed;
+                        self.totals.record_failure(reason);
+                    }
+                }
+            }
+            (
+                Flow::Opening { asked: Some(_), .. },
+                ack @ (Reply::SynAck(Ok(())) | Reply::Window(_)),
+            ) => {
                 let Flow::Opening { socket, .. } = std::mem::replace(flow, Flow::Closed) else {
                     unreachable!()
                 };
-                *flow = Flow::Live(Local::new(socket));
+                let window = if let Reply::Window(bytes) = ack {
+                    self.totals.credited += 1;
+                    Some(bytes)
+                } else {
+                    None
+                };
+                *flow = Flow::Live(Local::new(socket, window));
                 let hosted = self.accepted();
                 self.accepted = self.accepted.max(hosted);
                 self.ceiling = self.ceiling.filter(|ceiling| hosted <= *ceiling);
@@ -492,8 +525,16 @@ impl Table<'_> {
                 }
                 self.abort(&key, reason);
             }
-            (Flow::Closing, Reply::Fin | Reply::SynAck(Err(_))) => *flow = Flow::Closed,
+            (Flow::Closing, Reply::Fin | Reply::End(_) | Reply::SynAck(Err(_))) => {
+                *flow = Flow::Closed
+            }
             (Flow::Closing | Flow::Closed, _) => {}
+            (Flow::Opening { asked: Some(_), .. }, _) => {
+                // A malformed ACK may follow a successful target dial. Keep
+                // the claim until the cancellation is placed on FILE.
+                (self.answered)(Err(Reason::Protocol));
+                self.abort(&key, Reason::Protocol);
+            }
             _ => self.abort(&key, Reason::Protocol),
         }
         true
@@ -537,7 +578,7 @@ impl Table<'_> {
                 let kind = match flow {
                     Flow::Opening { asked, .. } if asked.is_none() && vacant => {
                         *asked = Some(Instant::now());
-                        Command::Syn(self.target.clone())
+                        Command::SynWithCredit(self.target.clone())
                     }
                     Flow::Live(local) => {
                         let Some(data) = local.take_output() else {

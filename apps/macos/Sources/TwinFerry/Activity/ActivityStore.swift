@@ -10,14 +10,18 @@ struct RateSample: Equatable {
 struct ConnectionFilter: Hashable {
     var method = ""
     var search = ""
+    var action = ""
 
-    var isFiltering: Bool { !method.isEmpty || !search.isEmpty }
+    var isFiltering: Bool { !method.isEmpty || !search.isEmpty || !action.isEmpty }
 
     func apply(_ rows: [TunnelRow]) -> [TunnelRow] {
         guard isFiltering else { return rows }
-        return rows.filter {
-            (method.isEmpty || $0.protocol == method) &&
-                (search.isEmpty || $0.target.localizedStandardContains(search))
+        return rows.filter { row in
+            guard method.isEmpty || row.protocol == method,
+                  action.isEmpty || row.action == action else { return false }
+            return search.isEmpty || [row.target, row.app, row.reason].contains {
+                $0?.localizedStandardContains(search) == true
+            }
         }
     }
 }
@@ -37,7 +41,7 @@ struct LogFilter: Hashable {
             if let probeID, item.probeID != probeID { return false }
             if let caseID, probeID == nil || item.caseID != caseID { return false }
             guard !search.isEmpty else { return true }
-            return [item.displayMessage, item.stageLabel, item.code, item.target, item.protocol, item.resultCode]
+            return [item.displayMessage, item.stageLabel, item.code, item.target, item.protocol, item.resultCode, item.app, item.reason]
                 .contains { $0?.localizedStandardContains(search) == true }
         }
     }

@@ -10,7 +10,8 @@ enum ServiceCommand {
 extension AppModel {
     /// 退出登录影响使用这份授权的所有线路，不影响官方客户端和账号里的设备登记。
     func signOutUU(using runtime: RuntimeConfig) {
-        let live = uuStatus == nil ? "" : "正在使用的 UU 连接会断开。\n"
+        let usesAccount = snapshot.state == .listening && (config.launchConfig?.routes.contains { $0.kind == .uu } == true)
+        let live = usesAccount ? "正在使用的 UU 连接会断开。\n" : ""
         let count = config.routes.count { $0.transport == .uu }
         confirm(Confirmation(
             symbol: "rectangle.portrait.and.arrow.right", title: "退出 UU 登录？",
@@ -69,7 +70,7 @@ extension AppModel {
                     throw ConfigStoreError.conflict
                 }
                 if saved.wizard == nil { showWizard = false }
-                wizard = saved.wizard ?? WizardDraft(runtime: saved.current.runtime, proxy: saved.current.proxy)
+                wizard = saved.wizard ?? WizardDraft(configuration: saved.current)
             }
             record = saved
             cancellationNeedsSave = false
@@ -100,7 +101,7 @@ extension AppModel {
         if andQuit || snapshot.restarting {
             stop()
         } else if owner.state == .listening {
-            let count = snapshot.metrics.map { "当前有 \($0.activeCount) 条活跃隧道。\n" } ?? ""
+            let count = snapshot.metrics.map { "当前有 \($0.activeCount) 条活跃连接。\n" } ?? ""
             let name = config.proxy.entryName
             let uu = usesUU ? "UU 会话会一并断开，登录状态保留。" : ""
             confirm(Confirmation(symbol: "stop.fill", title: "停止本地\(name)？",
@@ -113,6 +114,7 @@ extension AppModel {
         guard snapshot.instance == expected else { throw DesktopError.conflict }
         probe.reset()
         phase = .stopping
+        try await capture.stop(expected: expected)
         let stopped: ServiceSnapshot = try await control.send(
             ControlRequest(action: .stop, expected: expected, cursor: cursor), using: config.runtime
         )
@@ -121,7 +123,8 @@ extension AppModel {
     }
 
     private func preflight(_ args: LaunchConfig, using runtime: RuntimeConfig) async throws {
-        let unsupported = DesktopError(code: "ERR_PROJECT", message: "当前项目不支持内置 UU，请选择配套项目。",
+        try capture.preflight(args.capture)
+        let unsupported = DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套，请重新安装 TwinFerry。",
                                        field: "projectPath", capability: "uu")
         let accepted: Validated
         do {
@@ -131,9 +134,13 @@ extension AppModel {
             throw unsupported
         }
         guard accepted.uu == args.uu else { throw unsupported }
+        guard accepted.cloudflare == args.cloudflare, accepted.selectedRouteID == args.selectedRouteID else {
+            throw DesktopError(code: "ERR_PROJECT", message: "内置控制组件未确认线路，请重新安装 TwinFerry。",
+                               field: "projectPath")
+        }
         // 旧版 desktop.js 会忽略未知字段并启动代理，固定映射绝不能静默退回代理模式。
         guard accepted.fixedTarget == args.fixedTarget else {
-            throw DesktopError(code: "ERR_FIXED_UNSUPPORTED", message: "当前项目未确认固定 TCP 目标，请选择支持固定映射的项目。",
+            throw DesktopError(code: "ERR_FIXED_UNSUPPORTED", message: "控制组件未确认固定 TCP 目标，请重新安装 TwinFerry。",
                                field: "projectPath")
         }
     }
@@ -167,6 +174,8 @@ extension AppModel {
                     // 不能依据进入操作时的阶段或普通表单的 dirty 推断错误字段。
                     if phase == .stopping {
                         issue = "停止本地服务失败：\(UUProblem.describe(error))"
+                    } else if phase == .starting, record.pending == nil, snapshot.state == .listening {
+                        issue = "本地入口已启动，但系统接管失败：\(error.localizedDescription)"
                     } else if case .launch(let candidate, _, let feedback) = command {
                         switch feedback {
                         case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
@@ -198,6 +207,7 @@ extension AppModel {
             // 通过预检后仍可能在确认或绑定处停下。已挂载表单按自己的输入复核，不用先前的缓存。
             if let verifiedRuntime, previousRun == observedListenerID { recheckFiles(using: verifiedRuntime) }
             phase = .idle
+            syncNetworkState()
             if !quitBlocked { showingQuitWait = false }
             operation = nil
             if completed { success() } else { failure() }
@@ -206,6 +216,13 @@ extension AppModel {
 
     func showError(_ error: Error, candidate: Configuration? = nil, routeID: String? = nil) {
         if let failure = error as? DesktopError, let field = failure.field {
+            if showWizard, let id = failure.routeID, id != wizard.route.id,
+               let route = candidate?.routes.first(where: { $0.id == id }) {
+                // 引导只能编辑当前线路，不能把其他出口的凭据错误归到这里。
+                formErrors = [:]
+                issue = "请先在「出口与线路」中检查「\(route.name)」：\(failure.message)"
+                return
+            }
             rejectedField = RejectedField(field, error: failure, candidate: candidate, routeID: routeID)
             formErrors = [field: failure.message]
             if showWizard {
@@ -227,22 +244,40 @@ extension AppModel {
             snapshot.state == .stopping || (snapshot.state == .loading && !initialRefresh)
     }
 
-    func requestQuit() {
-        openConsole()
-        guard !showProbeOptions, confirmation == nil else { return }
+    func requestQuit(keepRunning: Bool? = nil) {
+        if keepRunning == nil { openConsole() }
+        guard !showProbeOptions, !editingPolicyRule, confirmation == nil else { return }
         guard !quitBlocked else {
             showingQuitWait = true
             return
+        }
+        let owner = snapshot.instance
+        let quit = {
+            if let keepRunning, let owner {
+                if keepRunning { self.finishQuit() }
+                else if self.snapshot.instance == owner {
+                    self.confirm(Confirmation(
+                        symbol: "stop.circle", title: "停止服务并退出？",
+                        detail: "这将中断现有连接，并恢复仍由 TwinFerry 管理的网络设置。",
+                        action: "停止并退出", destructive: true
+                    ) {
+                        guard self.snapshot.instance == owner else { self.issue = DesktopError.conflict.message; return }
+                        self.requestStop(andQuit: true)
+                    })
+                } else { self.issue = DesktopError.conflict.message }
+            } else {
+                self.confirmQuit()
+            }
         }
         guardChanges {
             if self.showWizard && !self.persistWizard() {
                 self.confirm(Confirmation(
                     symbol: "pencil", title: "引导草稿未保存",
                     detail: "无法写入本次更改。放弃更改后继续退出，或返回检查配置。",
-                    action: "放弃更改", destructive: true, cancel: "继续编辑", perform: self.confirmQuit
+                    action: "放弃更改", destructive: true, cancel: "继续编辑", perform: quit
                 ))
             } else {
-                self.confirmQuit()
+                quit()
             }
         }
     }
@@ -250,6 +285,7 @@ extension AppModel {
     private func finishQuit() {
         guard saveCancellationIfNeeded() else { return }
         probe.cancel()
+        uu.cancelSignIn()
         quitApplication()
     }
 
@@ -266,7 +302,8 @@ extension AppModel {
         confirm(Confirmation(
             symbol: "rectangle.portrait.and.arrow.right", title: "退出控制台？",
             detail: unknown ? "\(loading ? "仍在读取" : "无法确认")本地服务状态。仅退出不会发送停止命令。" :
-                (retry ? "是否保留后台监管？" : "是否让本地\(name)\(usesUU ? "和 UU 连接" : "")继续在后台运行？"),
+                (retry ? "是否保留后台监管？" : "是否让本地\(name)\(usesUU ? "和 UU 连接" : "")继续在后台运行？") +
+                "\n保留后台会隐藏控制台和程序坞图标，菜单栏仍可停止服务。",
             action: unknown ? "仅退出控制台" : (retry ? "仅退出控制台，保留后台监管" : "仅退出控制台，保持\(name)运行"),
             alternative: loading ? nil : (unknown ? "重试" : "停止\(name)并退出"),
             alternativeFirst: !unknown && !config.preferences.keepRunningOnQuit,

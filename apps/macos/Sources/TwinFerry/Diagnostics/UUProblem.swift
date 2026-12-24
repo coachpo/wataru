@@ -62,7 +62,7 @@ enum UUProblem: String, CaseIterable, Sendable {
         case .negotiationFailed: "两端网络可能受限，请确认都允许发出 UDP。正在自动重试。"
         case .sessionLost: "正在自动重连。中断时的连接不会重放，请在应用中重试。"
         case .connecting: "请稍候，会话建立后即可使用。"
-        case .targetRefused: "UU 已连通。请确认该设备上的 server.js 正在运行，并核对线路的出口端点。"
+        case .targetRefused: "UU 已连通。请在 Linux 上用 twinferry server status 检查出口服务（旧版为 server.js），并核对线路端点。"
         case .targetTimeout, .targetFailed: "UU 已连通。请核对线路的出口端点和该设备上的隧道服务。"
         case .targetBusy: "一个会话最多同时承载约 120 条连接，请关闭部分连接后重试。"
         case .helper, .application: "请重新安装应用。"

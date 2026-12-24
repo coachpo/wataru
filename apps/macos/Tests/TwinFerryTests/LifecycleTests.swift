@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import Testing
-@testable import SimpleTunnel
+@testable import TwinFerry
 
 @MainActor
 final class SimulatedControl: DesktopControlling {
@@ -9,8 +9,12 @@ final class SimulatedControl: DesktopControlling {
     var calls: [ControlRequest] = []
     var preflightError: DesktopError?
     var onPreflight: (() async -> Void)?
+    var onProbe: (() async throws -> Void)?
+    var onAccess: (() async throws -> Void)?
     var acceptsFixed = true
     var acceptsUU = true
+    var acceptsCloudflare = true
+    var acceptsRoute = true
     var failStart = false
     var failStop = false
     var onStart: (() async throws -> Void)?
@@ -27,13 +31,22 @@ final class SimulatedControl: DesktopControlling {
         case .identity, .runtime:
             guard let fileCheck else { throw DesktopError.offline }
             try await fileCheck(request)
-            if request.action == .runtime { return try #require(RuntimeInfo(version: "24.24.0") as? T) }
+            if request.action == .runtime { return try #require(RuntimeInfo(version: "26.15.1") as? T) }
             return try #require(Validated(fixedTarget: nil) as? T)
+        case .cloudflareLogin:
+            guard let onAccess else { throw DesktopError.offline }
+            try await onAccess()
+            return try #require(EmptyResponse() as? T)
+        case .networkChanged:
+            guard request.expected == current.instance else { throw DesktopError.conflict }
+            return try #require(EmptyResponse() as? T)
         case .preflight:
             await onPreflight?()
             if let preflightError { throw preflightError }
             return try #require(Validated(fixedTarget: acceptsFixed ? request.config?.fixedTarget : nil,
-                                          uu: acceptsUU ? request.config?.uu : nil) as? T)
+                                          uu: acceptsUU ? request.config?.uu : nil,
+                                          cloudflare: acceptsCloudflare ? request.config?.cloudflare : nil,
+                                          selectedRouteID: acceptsRoute ? request.config?.selectedRouteID : nil) as? T)
         case .snapshot:
             let snapshot = current
             try await onSnapshot?()
@@ -50,6 +63,7 @@ final class SimulatedControl: DesktopControlling {
                                       boundPort: request.config?.listenPort == 0 ? 49178 : request.config?.listenPort)
             try await onStart?()
         case .probe:
+            try await onProbe?()
             let probe = try #require(request.probe)
             let item = try #require(probe.cases.first)
             let fixed = probe.mode == .fixed
@@ -988,6 +1002,10 @@ struct LifecycleTests {
 
     @Test func failedRestartRetainsAllOtherEditsOnExplicitRecovery() async throws {
         try await withFixture { model, control in
+            // 自动选路中同出口的其他线路也参与运行；只有锁定时这些调整才是独立编辑。
+            var locked = model.config
+            locked.routePolicy = .locked
+            model.apply(locked)
             model.start()
             await model.operation?.value
             var latest = model.config
@@ -997,6 +1015,7 @@ struct LifecycleTests {
             latest.preferences.showMenuBar = false
             latest.probes.connect.url = "https://example.test/a"
             model.apply(latest)
+            #expect(model.confirmation == nil && model.config == latest && !model.busy)
             var candidate = latest
             candidate.proxy.listenPort = "57727"
             model.apply(candidate)
@@ -1271,7 +1290,11 @@ struct LifecycleTests {
                 #expect(model.dirty && model.settingsTab == .advanced)
             } else {
                 #expect(model.showWizard && model.wizard == draft)
-                #expect(try model.store.load().wizard == draft)
+                var restored = draft
+                restored.runtime = model.store.runtime
+                let stored = try model.store.load()
+                #expect(stored.wizard == restored)
+                #expect(stored.wizard?.runtime != replacement.runtime)
             }
         }
     }
@@ -1373,7 +1396,7 @@ struct LifecycleTests {
             try await waitUntil { delivered }
             #expect(check.ready(runtime: runtime, endpoint: endpoint, revision: 0))
             #expect(check.errors.isEmpty)
-            #expect(check.version == (identity ? nil : "v24.24.0"))
+            #expect(check.version == (identity ? nil : "v26.15.1"))
             await model.syncStatus()
             view.layoutSubtreeIfNeeded()
             #expect(control.actions.filter { $0 == .identity || $0 == .runtime }.count == 2)
@@ -2003,7 +2026,9 @@ struct LifecycleTests {
                 let launches = control.calls.filter { $0.action == .start }
                 #expect(launches.count == 1)
                 #expect(launches.first?.routeID == settings.current.selectedRouteID)
-                #expect(launches.first?.config == settings.current.launchConfig)
+                var expected = try #require(settings.current.launchConfig)
+                expected.networkID = reopened.networkID
+                #expect(launches.first?.config == expected)
                 #expect(!control.actions.contains(.probe))
             }
             let saved = try model.store.load()
@@ -2052,8 +2077,8 @@ struct LifecycleTests {
     @Test func missingRuntimeAllowsInitialConfigurationButCannotTakeOverExistingState() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = ConfigStore(directory: directory)
         let missing = RuntimeConfig(nodePath: directory.appending(path: "absent").path, projectPath: directory.path)
+        let store = ConfigStore(directory: directory, runtime: missing)
         _ = try store.save(ConfigRecord(current: Configuration(runtime: missing), wizard: .init(runtime: missing)))
         let model = AppModel(store: store)
         await model.bootstrap()
@@ -2067,5 +2092,183 @@ struct LifecycleTests {
         #expect(model.snapshot.state == .unknown)
         #expect(!model.canEdit)
         #expect(FileManager.default.fileExists(atPath: pid.path))
+    }
+}
+
+extension LifecycleTests {
+    @Test(arguments: [false, true])
+    func explicitMenuExitKeepsOrStopsItsOwnService(keepRunning: Bool) async throws {
+        try await withFixture { model, control in
+            var finished = false
+            model.quitApplication = { finished = true }
+            model.start()
+            await model.operation?.value
+            let owner = try #require(model.snapshot.instance)
+            model.requestQuit(keepRunning: keepRunning)
+            if keepRunning {
+                #expect(finished && model.confirmation == nil)
+                #expect(control.current.instance == owner)
+                #expect(!control.actions.contains(.stop))
+            } else {
+                #expect(!finished && control.current.instance == owner)
+                try await confirm(model)
+                #expect(finished && control.current.state == .absent)
+                #expect(control.calls.first { $0.action == .stop }?.expected == owner)
+            }
+        }
+    }
+
+    @Test func automaticRoutesChangeTheLaunchTransactionButNotTheCurrentServiceBeforeConfirmation() async throws {
+        try await withFixture { model, control in
+            model.start()
+            await model.operation?.value
+            let original = try #require(model.snapshot.instance)
+            var replacement = model.config
+            replacement.routes[1].dialPort = "40311"
+            model.apply(replacement)
+            await model.operation?.value
+            #expect(model.snapshot.instance == original && model.config != replacement)
+            #expect(model.confirmation?.detail.contains("更新可用线路") == true)
+            #expect(!control.actions.contains(.stop))
+            try await confirm(model)
+            #expect(model.config == replacement && model.snapshot.instance != original)
+            #expect(control.calls.last { $0.action == .start }?.config?.routes[1].dialPort == 40311)
+        }
+    }
+
+    @Test func networkEpochsAreScopedToTheCurrentOwnerAndNotSaved() async throws {
+        try await withFixture { model, control in
+            var configured = model.config
+            configured.routePolicies = ["wifi": .preferUU, "metered": .preferCloudflare]
+            model.apply(configured)
+            model.networkEnvironmentChanged(.wifi)
+            model.start()
+            await model.operation?.value
+            let started = try #require(control.calls.last { $0.action == .start }?.config)
+            #expect(started.routePolicies == configured.routePolicies)
+            let first = try #require(started.networkID)
+            #expect(first.hasPrefix("wifi/"))
+            let owner = try #require(model.snapshot.instance)
+            for category in [NetworkCategory.wifi, .metered, .wired] {
+                model.networkEnvironmentChanged(category)
+                await model.networkUpdate?.value
+                let update = try #require(control.calls.last { $0.action == .networkChanged })
+                #expect(update.expected == owner)
+                #expect(update.networkID?.hasPrefix(category.rawValue + "/") == true)
+                #expect(update.networkID != first)
+            }
+            #expect(control.actions.filter { $0 == .start }.count == 1 && !control.actions.contains(.stop))
+            let restored = try model.store.load()
+            #expect(restored.current.routePolicies == configured.routePolicies)
+            #expect(restored.current.launchConfig?.networkID == nil)
+        }
+    }
+
+    @Test func missingRouteOrCloudflareConfirmationLeavesTheOriginalServiceUntouched() async throws {
+        try await withFixture { model, control in
+            model.start()
+            await model.operation?.value
+            let owner = try #require(model.snapshot.instance)
+            var replacement = model.config
+            replacement.routes[0].transport = .cloudflare
+            replacement.routes[0].hostname = "edge.example.test"
+            for omitHostname in [false, true] {
+                control.acceptsCloudflare = !omitHostname
+                control.acceptsRoute = omitHostname
+                model.apply(replacement)
+                await model.operation?.value
+                #expect(model.formErrors["projectPath"] != nil)
+                #expect(model.confirmation == nil && !control.actions.contains(.stop))
+                #expect(model.snapshot.instance == owner)
+                #expect(try model.store.load().current != replacement)
+            }
+        }
+    }
+
+    @Test func linkedRoutesAndEndpointsMustBeDetachedFromRulesBeforeDeletion() async throws {
+        try await withFixture { model, _ in
+            var linked = model.config
+            let unused = Endpoint(name: "备用出口", serverName: "second.test", tokenFile: "/fixture/second")
+            linked.upsert(unused)
+            linked.policy.rules = [
+                PolicyRule(value: "route.test", routeID: linked.routes[1].id),
+                PolicyRule(value: "endpoint.test", endpointID: unused.id),
+            ]
+            model.apply(linked)
+            model.deleteRoute(linked.routes[1])
+            #expect(model.confirmation == nil && model.issue?.contains("分流规则") == true)
+            model.issue = nil
+            model.deleteEndpoint(unused)
+            #expect(model.confirmation == nil && model.issue?.contains("分流规则") == true)
+            let persisted = try model.store.load()
+            #expect(persisted.current == linked)
+        }
+    }
+}
+
+extension LifecycleTests {
+    @Test func secondaryIdentityFailureOpensTheCorrectEditorWithoutSwitchingRoutes() async throws {
+        try await withFixture { model, control in
+            var candidate = model.config
+            let other = Endpoint(name: "备用", serverName: "second.example.test", tokenFile: "/fixture/backup")
+            candidate.upsert(other)
+            candidate.routes[1].endpointID = other.id
+            let second = candidate.routes[1]
+            candidate.policy.rules = [.init(value: "example.test", action: .proxy, routeID: second.id)]
+            model.apply(candidate)
+            control.preflightError = DesktopError(code: "ERR_CONFIG", message: "备用凭据已更换", field: "tokenFile",
+                                                  routeID: second.id)
+            model.start()
+            await model.operation?.value
+            #expect(model.issue == "备用凭据已更换")
+            #expect(!control.actions.contains(.start))
+            model.repairConfiguration()
+            #expect(model.browsedEndpointID == other.id && model.editor == .endpoint(other))
+            #expect(model.config.selectedRouteID == candidate.routes[0].id)
+            var replacement = candidate
+            replacement.endpoints[0].tokenFile = "/other/primary"
+            model.draftChanged(to: replacement)
+            #expect(model.formErrors["tokenFile"] != nil)
+            replacement.endpoints[1].tokenFile = "/other/secondary"
+            model.draftChanged(to: replacement)
+            #expect(model.formErrors.isEmpty)
+            model.editor = nil
+            model.wizard = WizardDraft(step: 3, endpoint: candidate.endpoints[0], route: candidate.routes[0])
+            model.showWizard = true
+            model.showError(try #require(control.preflightError), candidate: candidate)
+            #expect(model.wizard.step == 3 && model.formErrors.isEmpty)
+            #expect(model.issue?.contains("出口与线路") == true)
+        }
+    }
+
+    @Test func policyAndRoutingErrorsOfferTheRelevantPage() async throws {
+        try await withFixture { model, _ in
+            for (field, page) in [("policy", Page.policy), ("dnsServers", .policy),
+                                  ("routePolicy", .routes), ("routes", .routes), ("bypass", .settings)] {
+                model.page = .overview
+                model.showError(DesktopError(code: "ERR_CONFIG", message: "不适用", field: field), candidate: model.config)
+                model.repairConfiguration()
+                #expect(model.page == page && model.showingFailedForm)
+                if page == .settings { #expect(model.settingsTab == .proxy) }
+            }
+        }
+    }
+}
+
+extension LifecycleTests {
+    @Test func firstNetworkUpdateCannotConsumeTheBootstrapSnapshot() async throws {
+        try await withFixture { model, _ in
+            var saved = model.record
+            saved.current.preferences.startOnOpen = true
+            _ = try model.store.save(saved)
+            let control = SimulatedControl()
+            let reopened = AppModel(store: model.store, control: control)
+            reopened.networkEnvironmentChanged(.wired)
+            await reopened.bootstrap()
+            await reopened.operation?.value
+            #expect(reopened.snapshot.state == .listening)
+            #expect(control.actions == [.snapshot, .preflight, .start])
+            #expect(control.calls.last?.config?.networkID?.hasPrefix("wired/") == true)
+        }
     }
 }

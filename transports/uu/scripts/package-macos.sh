@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # Build uu-client on a Mac from a locked, prefetched source tree; no network or
-# user login. Fetch first: cargo fetch --locked --target aarch64-apple-darwin
+# user login. Fetch with --manifest-path transports/uu/Cargo.toml first.
 set -euo pipefail
 
-usage="usage: bash scripts/package-macos.sh [--loopback] OUTPUT [arm64|x86_64]..."
+usage="usage: bash transports/uu/scripts/package-macos.sh [--loopback] OUTPUT"
 kind=service
 if [ "${1:-}" = --loopback ]; then kind=loopback; shift; fi
+[ "$#" -eq 1 ] || { echo "$usage" >&2; exit 2; }
 output=${1:?$usage}
-shift
-if [ $# -eq 0 ]; then set -- "$(uname -m)"; fi
+[[ "$output" == /* ]] || output="$PWD/$output"
+cd "$(dirname "$0")/.."
+arch=$(python3 -IB ../../packaging/macos/verify.py --native-arch)
+case "$arch" in
+  arm64) target=aarch64-apple-darwin ;;
+  x86_64) target=x86_64-apple-darwin ;;
+esac
 
 identity="$PWD/crates/uu-identity/src"
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)
@@ -30,29 +36,24 @@ sysroot=$(rustc --print sysroot)
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=uu-transport${separator}--remap-path-prefix=$cargo_home=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
 export CFLAGS="-ffile-prefix-map=$cargo_home=cargo"
 
-slices=()
-for arch in "$@"; do
-  case "$arch" in
-    arm64) target=aarch64-apple-darwin ;;
-    x86_64) target=x86_64-apple-darwin ;;
-    *) echo "$usage" >&2; exit 2 ;;
-  esac
-  cargo build --locked --offline --release --target-dir "$build" --target "$target" -p uu-client
-  binary="$build/$target/release/uu-client"
-  minimum=$(otool -l "$binary" | awk '/LC_BUILD_VERSION/ {found = 1} found && $1 == "minos" {print $2; exit}')
-  if [ "$minimum" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
-    echo "$arch requires macOS $minimum instead of $MACOSX_DEPLOYMENT_TARGET" >&2
-    exit 1
-  fi
-  if otool -L "$binary" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
-    echo "$arch links a library that macOS does not provide" >&2
-    exit 1
-  fi
-  slices+=("$binary")
-done
+cargo build --locked --offline --release --target-dir "$build" --target "$target" -p uu-client
+binary="$build/$target/release/uu-client"
+if [ "$(lipo -archs "$binary")" != "$arch" ]; then
+  echo "uu-client does not target native $arch" >&2
+  exit 1
+fi
+minimum=$(otool -l "$binary" | awk '/LC_BUILD_VERSION/ {found = 1} found && $1 == "minos" {print $2; exit}')
+if [ "$minimum" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+  echo "$arch requires macOS $minimum instead of $MACOSX_DEPLOYMENT_TARGET" >&2
+  exit 1
+fi
+if otool -L "$binary" | tail -n +2 | grep -Ev '^[[:space:]]+(/usr/lib/|/System/Library/)'; then
+  echo "$arch links a library that macOS does not provide" >&2
+  exit 1
+fi
 
 mkdir -p "$(dirname "$output")"
-lipo -create "${slices[@]}" -output "$output"
+cp "$binary" "$output"
 strip -S -x "$output"
 codesign --force --sign - --timestamp=none "$output"
 python3 - "$output" "$UU_TRANSPORT_APPLICATION" "$other" "$HOME" <<'PY'

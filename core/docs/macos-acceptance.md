@@ -1,6 +1,8 @@
-# macOS 入口验收记录
+# Simple Tunnel 原生入口验收记录（历史）
 
-[使用说明](macos.md) · [本地接口](desktop-control.md) · [复验方法](../CONTRIBUTING.md#原生控制台)
+以下为旧应用的历史证据，原命令、目录及组件名称按记录当时的工作树理解，不代表 TwinFerry 已通过验收。正文链接指向单仓内对应材料。
+
+[TwinFerry 使用说明](../../docs/macos.md) · [本地接口](desktop-control.md) · [复验方法](../../CONTRIBUTING.md) · [当前验收](../../docs/acceptance/README.md)
 
 ## 内置 UU 远程验收
 
@@ -8,7 +10,7 @@
 
 ### 真实联调
 
-2026-12-24，用 `bin/build-macos` 在仓库中构建的「Simple Tunnel」，由用户在应用内亲自扫码登录，连接一台运行 v0.1.0 发布版 `uu-host` 和现有 `server.js` 的临时 Linux。没有建立端口映射。环境、程序摘要和传输层的逐项结果见 [uu-transport 验收记录](https://github.com/coachpo/uu-transport/blob/main/docs/acceptance.md#uu-client-真实联调--2026-12-24)。
+2026-12-24，用 `bin/build-macos` 在仓库中构建的「Simple Tunnel」，由用户在应用内亲自扫码登录，连接一台运行 v0.1.0 发布版 `uu-host` 和现有 `server.js` 的临时 Linux。没有建立端口映射。环境、程序摘要和传输层的逐项结果见 [uu-transport 验收记录](../../transports/uu/docs/acceptance.md#uu-client-真实联调--2026-12-24)。
 
 | 操作 | 结果 |
 | --- | --- |
@@ -38,7 +40,7 @@
 | --- | --- |
 | 一次性容器、无外网、Node 24.24.0：`npm test` | 256 项通过，0 失败。[组件替身](../test/fixtures/uu-helper.js)覆盖预检、启动顺序、会话中断与归因、两个进程分别崩溃、组件文件被移走、命令超过期限、取消、强制停止和登录。 |
 | Node 24.22.1 和 26.12.1：桌面、固定转发与监管测试 | 两个受支持系列的最低版本各 63 项通过。 |
-| 四进程：桌面适配器、监管者、`client.js`、真实 `uu-client` ⇄ 未改动的 v0.1.0 `uu-host`、`server.js`、独立目标 | 在 Linux 容器和 macOS 上均通过。环境和逐项结果见 [uu-transport 验收记录](https://github.com/coachpo/uu-transport/blob/main/docs/acceptance.md#uu-client-离线互通--2026-12-23)。 |
+| 四进程：桌面适配器、监管者、`client.js`、真实 `uu-client` ⇄ 未改动的 v0.1.0 `uu-host`、`server.js`、独立目标 | 在 Linux 容器和 macOS 上均通过。环境和逐项结果见 [uu-transport 验收记录](../../transports/uu/docs/acceptance.md#uu-client-离线互通--2026-12-23)。 |
 | Apple Silicon、macOS 26.7.3、Command Line Tools（Swift 6.4、macOS 26.5 SDK）：`bin/test-macos` | 10 组、85 项通过，包含经真实 Node 适配器和组件替身的扫码、选择设备、固定检查、业务流量、重开接管与停止，以及等待和拒绝文件夹权限。 |
 | 同一 Mac 的源码副本：`bin/build-macos`、`bin/build-macos --loopback`、`codesign --verify --deep --strict`、`plutil -lint` | 两个应用均构建成功，签名和 Info.plist 有效，组件为 arm64、最低系统 14.0。工具链装有 `rust-src` 时同样通过。 |
 | 「Simple Tunnel Loopback」实机操作，独立用户目录 | 见下文。 |
@@ -70,7 +72,7 @@
 | Apple Silicon、macOS 26.7.3、Swift 6.3.3：`bin/test-macos` | 8 组、63 项通过。含配置和探测状态、旧代理、固定 TCP 端到端原生回环、目标 HTTP 响应标记、流量统计及重开。 |
 | 源码副本：`bin/build-macos`、`codesign --verify --strict`、`plutil -lint` | 本地 Release 应用构建、临时签名及 Info.plist 通过。未注册登录项、未安装，未进行本轮交互式 UI 复验。 |
 
-测试使用 [Swift 回环联调](../apps/macos/Tests/SimpleTunnelTests/NativeIntegrationTests.swift) 和 [Node 夹具](../test/fixtures/desktop-native.js)。其中 `.uu` 当时表示外部 TCP 映射类型，不代表实际网易会话。固定目标检查只到 OPEN/RESULT；真正的 HTTP 应用响应由独立业务请求验证。
+测试使用 [Swift 回环联调](../../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift) 和 [Node 夹具](../test/fixtures/desktop-native.js)。其中 `.uu` 当时表示外部 TCP 映射类型，不代表实际网易会话。固定目标检查只到 OPEN/RESULT；真正的 HTTP 应用响应由独立业务请求验证。
 
 ### Mac 到 Linux 四进程联调
 
@@ -99,7 +101,7 @@
 
 ## 设计 → 实现 → 验收
 
-图号对应同一设计包的浅深色及状态变体，不要求每个变体独立一份代码。Swift 源码位于 [SimpleTunnel](../apps/macos/Sources/SimpleTunnel/)，测试位于 [SimpleTunnelTests](../apps/macos/Tests/SimpleTunnelTests/)。
+图号对应同一设计包的浅深色及状态变体，不要求每个变体独立一份代码。Swift 源码位于 [SimpleTunnel](../../apps/macos/Sources/TwinFerry/)，测试位于 [SimpleTunnelTests](../../apps/macos/Tests/TwinFerryTests/)。
 
 | 图号 / 状态 | 界面和接口 | 验收条件与证据 |
 |---|---|---|
@@ -116,7 +118,7 @@
 
 ### 分层验证
 
-- [原生回环集成](../apps/macos/Tests/SimpleTunnelTests/NativeIntegrationTests.swift) 实际穿过 Swift → 匿名管道 → Node 适配器 → 监管者 → 客户端 → TLS 出口 → 测试目标。使用[公开夹具](../test/fixtures/desktop-native.js)，目标 HTTPS 只在测试进程中附加测试 CA，不关闭证书校验。检查三种协议、完整检查部分失败、关联日志、取消、业务计数、切换释放旧连接、凭据拒绝、重开与停止。
+- [原生回环集成](../../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift) 实际穿过 Swift → 匿名管道 → Node 适配器 → 监管者 → 客户端 → TLS 出口 → 测试目标。使用[公开夹具](../test/fixtures/desktop-native.js)，目标 HTTPS 只在测试进程中附加测试 CA，不关闭证书校验。检查三种协议、完整检查部分失败、关联日志、取消、业务计数、切换释放旧连接、凭据拒绝、重开与停止。
 - **实机操作**：在临时应用中检查环境识别、空字段禁用、稍后配置、⌘,、无效端口、⌘W 放弃提示与 Esc 保留、监听端口 0 禁用未分配地址复制、⌘F、检查选项未保存提示。另一组本地测试配置验证动态监听、切线确认不被裸回车触发、切换后实际地址变化、仅退出后重开接回同一端口、停止及事件跳转、日志暂停和无匹配提示。未用真实转发器或代理数据。
 - **离屏检查**：NSHostingView 加载同一组 SwiftUI 视图和临时模拟状态。抽查浅深色、默认宽、760 × 520、折叠与手动展开侧栏、长主机名、IPv6、菜单、确认和行内错误；另以 17 pt 环境字号模拟约 130% 正文。该模拟不等于系统全局字号缩放；已验证重新排版后端口与凭据错误滚入可见区。
 - **复核裁定**：C5 分项包含 probeID 和 caseID，汇总不带 caseID；0x04 只表示目标主机不可达；自动复检与后台重启分开；未认证身份不画已认证盾牌。相同路径换证书或凭据要显式重载；启动与查询并发不会用旧回执覆盖新实例；恢复上次配置不恢复已删除的无关线路。

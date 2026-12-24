@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+umask 077
+root=$(dirname "$(dirname "$(readlink -f -- "$0")")")
+# 不把 shell 的 TUNNEL_*、代理环境、NODE_OPTIONS 传给监管者及其子进程。
+exec env -i HOME="$HOME" PATH=/usr/bin:/bin LANG="${LANG:-C.UTF-8}" TERM="${TERM:-dumb}" \
+  XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}" XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}" \
+  "$root/lib/native-node" "$root/lib/cli.js" "$@"

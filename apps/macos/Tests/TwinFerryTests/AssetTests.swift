@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 import Testing
-@testable import SimpleTunnel
+@testable import TwinFerry
 
 @MainActor
 struct AssetTests {

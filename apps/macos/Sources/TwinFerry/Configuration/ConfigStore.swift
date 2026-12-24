@@ -23,6 +23,8 @@ struct ConfigRecord: Codable, Equatable, Sendable {
     var pending: PendingChange?
     var wizard: WizardDraft?
     var configRevision: String?
+    /// 与磁盘版本、实际运行实例无关；完成导入后即使删光线路也不能重复导入。
+    var importedLegacy: Bool?
 }
 
 enum ConfigStoreError: LocalizedError {
@@ -39,19 +41,25 @@ enum ConfigStoreError: LocalizedError {
 
 struct ConfigStore: Sendable {
     let directory: URL
+    var runtime = RuntimeConfig()
     var stateDirectory: URL { directory.appending(path: "state", directoryHint: .isDirectory) }
     /// UU 登录状态。由内置组件以仅本人可访问的权限创建，不与日志放在一起。
     var uuDirectory: URL { directory.appending(path: "uu", directoryHint: .isDirectory) }
+    var cloudflareDirectory: URL { directory.appending(path: "cloudflare", directoryHint: .isDirectory) }
     private var file: URL { directory.appending(path: "config.json") }
 
     func load() throws -> ConfigRecord {
         do {
-            let record = try JSONDecoder().decode(ConfigRecord.self, from: Data(contentsOf: file))
+            var record = try JSONDecoder().decode(ConfigRecord.self, from: Data(contentsOf: file))
             guard record.version != nil else { throw ConfigStoreError.invalid }
             try checkReferences(in: record)
+            record.current.runtime = runtime
+            record.previous?.runtime = runtime
+            record.pending?.config.runtime = runtime
+            record.wizard?.runtime = runtime
             return record
         } catch CocoaError.fileReadNoSuchFile {
-            return ConfigRecord()
+            return ConfigRecord(current: Configuration(runtime: runtime))
         } catch is DecodingError {
             throw ConfigStoreError.invalid
         }

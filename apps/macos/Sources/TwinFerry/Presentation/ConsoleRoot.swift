@@ -23,7 +23,7 @@ struct ConsoleRoot: View {
                                 Divider().overlay { resizer }
                             }
                             page
-                                .disabled(model.recovery != nil && (model.editor != nil || model.page == .settings))
+                                .disabled(model.recovery != nil && (model.editor != nil || model.page == .settings || model.page == .policy))
                         }
                     }
                     ConsoleFeedback()
@@ -89,9 +89,13 @@ struct ConsoleRoot: View {
             .frame(height: 48)
             HStack(spacing: 9) {
                 BrandIcon(size: 46)
-                Text("Simple Tunnel")
-                    .font(.system(size: 16, weight: .semibold))
-                    .lineLimit(1).minimumScaleFactor(0.85)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("TwinFerry")
+                        .font(.system(size: 16, weight: .semibold))
+                        .lineLimit(1).minimumScaleFactor(0.85)
+                    Text("双渡").font(.callout).foregroundStyle(Palette.secondary)
+                }
+                .accessibilityElement(children: .combine)
             }
             .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
             .padding(.horizontal, 8)
@@ -137,6 +141,7 @@ struct ConsoleRoot: View {
         switch model.page {
         case .overview: OverviewView()
         case .routes: RoutesView().id(model.formResetID)
+        case .policy: PolicyView().id(model.formResetID)
         case .connections: ConnectionsView()
         case .diagnostics: DiagnosticsView()
         case .logs: LogsView()
@@ -173,7 +178,17 @@ private struct ConsoleFeedback: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        if model.busy && !model.showWizard && model.page != .overview {
+        if let phase = model.accessPhase {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(phase.title)
+                Spacer()
+                if phase == .browser { Button("取消登录", action: model.cancelAccessLogin) }
+            }
+            .padding(.horizontal, 20)
+            .frame(minHeight: 44)
+            .background(Palette.hint)
+        } else if model.busy && !model.showWizard && model.page != .overview {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
                 Text(model.operationTitle)
@@ -211,6 +226,9 @@ private struct ConsoleFeedback: View {
                 Button(model.snapshot.restarting ? "停止重试" : "停止服务…") { model.requestStop() }
             }
         } else if model.needsReload || model.loadFailed {
+            if model.loadFailed && model.recoveryLease != nil {
+                Button("仅恢复网络设置…", action: model.requestNetworkRecovery)
+            }
             Button("重新载入") { model.reload() }
         } else if let recovery = model.recovery {
             switch recovery {

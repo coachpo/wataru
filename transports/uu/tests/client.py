@@ -1,9 +1,13 @@
 """Offline acceptance of uu-client against a separately built uu-host."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import hashlib
 import json
+import os
 from pathlib import Path
 import socket
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -11,7 +15,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from direct import LO, NAME, OTHER, decode_terminal_qr, require, wait_until
+from direct import LO, NAME, OTHER, TIMEOUT, decode_terminal_qr, require, wait_until
 from lab import Client, Forward, Lab, Target, distant, everything, exactly, isolated, pattern, reset
 
 
@@ -33,6 +37,7 @@ def sign_in(lab, stack):
     target = Target().start(stack)
     client = Client(lab, "--device", "host", "--target", f"{LO}:{target.port}")
     state = client.wait(lambda s: s["session"] == "waiting_login", "login prompt")
+    require(state["outside"] == [LO], "missing issuer bootstrap hint")
     require(state["identity"] == "login_required" and state["listen"].startswith(LO + ":"), state)
     client.refused("early")
 
@@ -81,7 +86,9 @@ def sign_in(lab, stack):
     with client.dial("echo first 5") as connection:
         connection.sendall(b"hello")
         require(exactly(connection, 5) == b"hello", "echo")
-    require(lab.result("status")["generation"] == 1, "status of the running client")
+    status = lab.result("status")
+    require(status["generation"] == 1, "status of the running client")
+    require(state["outside"] == [LO] and "outside" not in status, "private route hint in public status")
     refused = Client(lab, "--device", "host")
     require(refused.process.wait(8) and refused.fault["code"] == "already_running", refused.fault)
 
@@ -142,6 +149,49 @@ def sign_in(lab, stack):
         require(not any(secret in log.read_text() for secret in secrets), "account material in a log")
 
 
+def negotiation(lab, stack, credit):
+    """A plain ACK from an old host is not a grant. New hosts must enforce per-flow pressure."""
+    lab.start_host()
+    lab.sign_in()
+    target = Target().start(stack)
+    client = Client(lab, "--device", "host", "--target", f"{LO}:{target.port}")
+    session = client.connected()
+    with client.dial("echo negotiation 5") as stream:
+        stream.sendall(b"first")
+        require(everything(stream) == b"first", "SYN with a capability offer failed")
+    client.idle()
+    streams = client.current()["streams"]
+    require(streams["opened"] == 1 and streams["credited"] == int(credit), streams)
+    if not credit:
+        require(target.requests == ["echo negotiation 5"], "retried instead of accepting legacy ACK")
+        client.finish()
+        return
+
+    data = pattern(24 << 20, 17)
+    with client.dial(f"gated backlog {len(data)}") as held, ThreadPoolExecutor(1) as pool:
+        sending = pool.submit(held.sendall, data)
+        try:
+            wait_until(lambda: lab.host_status()["streams"]["bytes_received"] >= 4 << 20,
+                       "the initial upload window to reach the blocked target")
+            with client.dial("echo independent 5") as stream:
+                stream.sendall(b"other")
+                require(everything(stream) == b"other", "one upload blocked the entire mapping")
+            require(not sending.done() and lab.host_status()["streams"]["failed"] == 0,
+                    "the stopped target did not apply backpressure")
+        finally:
+            target.release.set()
+        sending.result(timeout=TIMEOUT)
+        require(everything(held) == b"25165824\n", "incomplete gated upload")
+        require(target.received["backlog"] == (len(data), hashlib.sha256(data).hexdigest()), "upload mismatch")
+    client.idle()
+    final = client.current()
+    require(final["generation"] == session["generation"], "a blocked write caused a new session")
+    for stats in (final["streams"], lab.host_status()["streams"]):
+        require(stats["opened"] == stats["credited"] == 3 and not stats["failed"], stats)
+        require(not stats["unconfirmed_bytes"], stats)
+    client.finish()
+
+
 def traffic(lab, stack):
     """Concurrent, large, slow, half-closed and refused connections."""
     lab.start_host()
@@ -200,8 +250,14 @@ def traffic(lab, stack):
         require(bytes(data) == pattern(size, 6), "truncated slow response")
     step("slow reader")
     with client.dial("sink upload 25165824 0") as connection:
-        connection.sendall(pattern(24 << 20, 7))
-        require(everything(connection) == b"25165824\n", "upload")
+        payload = pattern(24 << 20, 7)
+        connection.sendall(payload)
+        reply = everything(connection)
+        if reply != b"25165824\n":
+            raise AssertionError(f"upload: reply={reply!r}, target={target.received.get('upload')}, "
+                                 f"viewer={client.current()['streams']}, host={lab.host_status()['streams']}")
+        require(target.received.get("upload") == (len(payload), hashlib.sha256(payload).hexdigest()),
+                "upload contents")
     step("upload")
     client.idle()
     require(client.state["streams"]["failed"] == 0, client.state)
@@ -388,21 +444,119 @@ def frozen(lab, stack):
     client.finish()
 
 
+def expiry(lab, stack):
+    """Local expiration of a synthetic token, without a revocation message."""
+    lab.start_host()
+    lab.accounts.token_lifetime = 10
+    lab.sign_in()
+    target = Target().start(stack)
+    stack.callback(target.release.set)
+    client = Client(lab, "--device", "host", "--target", f"{LO}:{target.port}")
+    session = client.connected()
+    with client.dial("hold expiring") as held:
+        require(exactly(held, 5) == b"held\n", "no active stream before expiry")
+        before = lab.accounts.count["login/by_qrcode"]
+        client.wait(lambda s: s["session"] == "waiting_login" and s["identity"] == "expired", "local expiry")
+        reset(held)
+        require(lab.accounts.count["login/by_qrcode"] == before, "automatic re-login")
+    lab.accounts.token_lifetime = 600
+    lab.sign_in()
+    client.connected(session["generation"])
+    with client.dial("echo authorized 5") as stream:
+        stream.sendall(b"works")
+        require(everything(stream) == b"works", "new authorization not applied")
+    require(target.requests == ["hold expiring", "echo authorized 5"], "replayed stream")
+    client.finish()
+
+
+def process_sample(process):
+    root = Path("/proc") / str(process.pid)
+    stats = (root / "stat").read_text().rsplit(") ", 1)[1].split()
+    ticks = int(stats[11]) + int(stats[12])  # utime and stime
+    status = (root / "status").read_text()
+    return {"fd": len(os.listdir(root / "fd")), "cpu_ms": round(ticks * 1000 / os.sysconf("SC_CLK_TCK")),
+            "rss_kib": int(status.split("VmRSS:")[1].split()[0]),
+            "peak_kib": int(status.split("VmHWM:")[1].split()[0])}
+
+
+def soak(lab, stack, seconds):
+    """Keep one stream active during the entire series of short connections."""
+    # Expiry must terminate a session (tested separately). The two synthetic
+    # identities for a steady-state measurement must outlive the workload.
+    lab.accounts.token_lifetime = seconds + 4 * TIMEOUT
+    lab.start_host()
+    lab.sign_in()
+    target = Target().start(stack)
+    client = Client(lab, "--device", "host", "--target", f"{LO}:{target.port}")
+    session = client.connected()
+    require(session["route"] == lab.route, session)
+    samples, received = [], 0
+    started = time.monotonic()
+    with client.dial(f"echo steady {64 * seconds + 1}") as persistent:
+        for i in range(seconds):
+            probe = os.urandom(64)
+            before = time.monotonic()
+            persistent.sendall(probe)
+            require(exactly(persistent, len(probe)) == probe, "persistent echo mismatch")
+            samples.append(1000 * (time.monotonic() - before))
+            bulk = i % 30 == 0
+            data = os.urandom(1 << 20 if bulk else 4096)
+            before = time.monotonic()
+            with client.dial(f"echo short-{i} {len(data)}") as other:
+                other.sendall(data)
+                require(everything(other) == data, "short echo mismatch")
+            elapsed = time.monotonic() - before
+            received += len(probe) + len(data)
+            if bulk or i == seconds - 1:
+                def steady():
+                    state = client.current()
+                    require(state["generation"] == session["generation"], "session changed")
+                    return state["streams"]["active"] == 1 and not state["streams"]["draining"]
+
+                wait_until(steady, "only the persistent connection left")
+                print(json.dumps({"step": i + 1, "wall_s": round(time.monotonic() - started, 3),
+                                  "route": lab.route, "client": process_sample(client.process),
+                                  "host": process_sample(lab.host), "echo_bytes": received,
+                                  "bulk_mib_s": round(2 / elapsed, 2) if bulk else None}), flush=True)
+            time.sleep(max(0, started + i + 1 - time.monotonic()))
+        persistent.sendall(b".")
+        require(everything(persistent) == b".", "the persistent stream lost its tail")
+    client.idle()
+    expected = ["steady"] + [f"short-{i}" for i in range(seconds)]
+    require([line.split()[1] for line in target.requests] == expected, "repeated or missing request")
+    for stats in (client.current()["streams"], lab.host_status()["streams"]):
+        require(stats["opened"] == seconds + 1 and stats["failed"] == 0, stats)
+    client.finish()
+    print(json.dumps({"messages": seconds, "bytes_each_way": received + 1,
+                      "median_rtt_ms": round(median(samples), 3),
+                      "p95_rtt_ms": round(sorted(samples)[(95 * seconds - 1) // 100], 3)}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    groups = {"login": sign_in, "traffic": traffic, "faults": faults, "far": far, "frozen": frozen}
-    parser.add_argument("group", choices=groups)
+    groups = {"login": sign_in, "expiry": expiry, "traffic": traffic, "faults": faults, "far": far, "frozen": frozen,
+              "credit": lambda lab, stack: negotiation(lab, stack, True),
+              "legacy": lambda lab, stack: negotiation(lab, stack, False)}
+    parser.add_argument("group", choices=[*groups, "soak"])
     parser.add_argument("--host", type=Path, required=True, help="uu-host to interoperate with")
     parser.add_argument("--client", type=Path, required=True)
     parser.add_argument("--relay", type=Path, help="relay-fixture, for every route except direct")
     parser.add_argument("--route", choices=["direct", "udp", "tcp", "tls"], default="direct")
     parser.add_argument("--decode-qr", action="store_true")
+    parser.add_argument("--seconds", type=int, help="length of the Linux soak workload (default: 1800)")
     args = parser.parse_args()
+    if args.seconds is not None and (args.group != "soak" or args.seconds <= 0):
+        parser.error("--seconds is a positive integer only for soak")
+    if args.group == "soak" and sys.platform != "linux":
+        parser.error("soak requires Linux process accounting")
     isolated()
     with tempfile.TemporaryDirectory(prefix="uu-") as work, contextlib.ExitStack() as stack:
         lab = Lab(stack, Path(work), args.host, args.client, args.relay, args.route, args.decode_qr)
         started = time.monotonic()
-        groups[args.group](lab, stack)
+        if args.group == "soak":
+            soak(lab, stack, args.seconds or 1800)
+        else:
+            groups[args.group](lab, stack)
         require(not lab.accounts.errors and not lab.rooms.errors,
                 f"service: {lab.accounts.errors} {lab.rooms.errors}")
         host = subprocess.check_output([args.host, "version"], text=True).strip()

@@ -1,32 +1,35 @@
-# 架构与协议
+# 内核架构与 TCP 协议
 
 [文档导航](README.md) · [运行手册](operations.md) · [安全边界](security.md)
 
 ## 连接关系
 
 ```text
-入口应用
-  │ 原始 TCP，或 SOCKS5、HTTP、CONNECT
-  ▼
-client/main.js ── 固定入口交给 fixed-forward.js；代理按首字节分流
-  │ client/open-tunnel.js 为一个目标建立隧道
-  ▼
-tls-transport.js → handshake.js → framed-socket.js
-  ║ TLS 1.3 内的 AUTH、地址、结果、数据、方向结束和心跳
-  ║ 中间可以经过本地 TCP 转发器或端口映射
-  ▼
-server/main.js ── 目标检查 ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
+手动 / 系统代理 → SOCKS5、HTTP 或 CONNECT ┐
+透明代理 → 本机扩展桥 → TCP 或 UDP         ┘→ 业务策略 ┬→ 本地直连
+                                                     └→ 代理分支
+固定 TCP 映射 ────────────────────────────────────────→ 代理分支
+Packet Tunnel → 按系统路由接管的 IP 包 → 本机扩展桥 ──→ 代理分支
+
+代理分支 → 出口与线路选择 → 通用 TCP、UU 或 Cloudflare 承载端到端 TLS 1.3
+        → server.js ┬→ v6：检查 TCP 目标 → 出口解析和拨号
+                    ├→ v7：能力探测或单目标 UDP
+                    └→ v7：Linux TUN → 内核转发
 ```
 
-各种部署只改变两端之间的 TCP 通路。客户端在入口本机终止隧道 TLS，向应用交付解密后的目标字节。服务端在出口终止另一端 TLS，解析目标域名。每条隧道只承载一个目标。外层映射即使共用设备会话，也要为每条隧道提供独立、有序、双向的字节流，保留背压、方向结束、尾部排空和错误传播。simple-tunnel 不池化隧道、不恢复旧流、不重放请求。
+[接管](../../docs/capture.md)决定哪些流量进入内核，[业务策略](../../docs/policy.md)决定目标是直连还是代理，[线路选择](../../docs/routing.md)决定如何抵达指定出口。命令行未指定策略文件时，代理统一交给出口。**固定 TCP 绕过业务策略，直接进入出口与线路选择**。显式诊断独立检查所选线路，不反映某个普通请求必然使用的路径。
+
+透明代理和独立 DNS 接管使用不同的 Provider。按目的地址工作的 TUN 在接管前把地址规则转成系统路由；已接管的包只能发往远端，不再转成本机 TCP 代理。具体边界见[扩展数据路径](../../docs/extensions.md)和 [DNS 分流](../../docs/dns.md)。
+
+隧道 TLS 在客户端与出口终止。每条 v6 隧道只承载一个 TCP 目标；外层映射即使共用设备会话，也要为每条隧道提供独立、有序、双向的字节流。内层帧表达方向结束、尾部排空和错误，不能假定外层能传递 TCP 半关闭。TwinFerry 不池化业务 TCP 隧道，不恢复旧流，不重放请求。v7 的 IP 会话承载多个 IP 流，报文边界和队头阻塞见[数据报协议](../../docs/packet.md)。
 
 ## 模块职责
 
-根目录的 [client.js](../client.js) 和 [server.js](../server.js) 分别启动对应的 `main.js`。[daemon.js](../daemon.js) 和 [bin/tunnel](../bin/tunnel) 负责进程监管、就绪控制和启动配置，不处理业务字节。
+`core/` 下的 [client.js](../client.js) 和 [server.js](../server.js) 分别启动对应的 `main.js`。[daemon.js](../daemon.js) 和 [bin/tunnel](../bin/tunnel) 负责内核进程监管、就绪控制和启动配置，不处理业务字节。[Linux 管理命令](../../docs/linux.md)另行管理出口、UU 和 Cloudflare 组件。
 
-[macOS 控制台](../apps/macos/Package.swift) 通过 [desktop.js](../desktop.js) 和 [src/control/](../src/control/) 连接入口端的本地监管。控制请求、探测标识和指标不写入线上协议，普通客户端不启动桌面采样。[本地接口与数据口径](desktop-control.md)单独说明。
+[macOS 控制台](../../apps/macos/Package.swift) 通过 [desktop.js](../desktop.js) 和 [src/control/](../src/control/) 连接入口端的本地监管。控制请求、探测标识和指标不写入线上协议，普通客户端不启动桌面采样。[本地接口与数据口径](desktop-control.md)单独说明。
 
-控制台的 UU 线路由同一个监管者另外运行 `uu-client`。这个独立的 Rust 程序来自 [uu-transport](https://github.com/coachpo/uu-transport)，随应用打包，在本机回环地址提供到 Linux 上 `server.js` 的 TCP 通路。客户端像使用其他转发器一样以 `--server` 连接它，隧道协议、证书校验和凭据都不经过它。
+[传输池](../src/control/transports.js)按配置监管 [uu-client](../../transports/uu/crates/uu-client/) 和 [cloudflared](../src/control/cloudflare.js)。两者分别提供到 Linux 出口的回环 TCP 端点，使用独立的外层授权，不持有内层客户端凭据和服务器私钥。通用 TCP 不产生受管组件。传输状态经 IPC 提供给入口进程；单个辅助进程退出时只重建该组件，不必更换本地代理监听。以 UU 为例：
 
 ```text
 Mac    应用 → client.js → uu-client 的回环端点
@@ -36,16 +39,18 @@ Linux  目标 ← server.js 127.0.0.1:57723 ← uu-host
 
 `src/client/` 和 `src/server/` 互不引用，共用 `src/tunnel/` 中的隧道协议和 `src/shared/` 中的基础模块。隧道层可以依赖基础模块，基础模块不依赖隧道层或任一端。
 
-| 模块（相对 `src/`） | 行为边界 |
+| 模块（相对 `core/src/`） | 行为边界 |
 | --- | --- |
 | [client/main.js](../src/client/main.js) | 本地监听、入口模式选择、代理首字节分流 |
 | [client/fixed-forward.js](../src/client/fixed-forward.js) | 固定目标 TCP 建链和原始字节交接 |
 | [client/socks5.js](../src/client/socks5.js) | SOCKS5 协商、请求解析和连接接管 |
 | [client/http-proxy.js](../src/client/http-proxy.js) | 普通 HTTP 逐请求路由、调度、报文转发和 CONNECT 切换 |
 | [client/open-tunnel.js](../src/client/open-tunnel.js) | 客户端建链总期限、关闭取消和交接校验 |
+| [client/bridge.js](../src/client/bridge.js)、[client/packet-routes.js](../src/client/packet-routes.js) | 本机扩展的会话认证、流与报文交接、TUN 路由投影及更新 |
+| [packet/](../src/packet/) | v7 的能力协商、报文边界、目标 UDP 和 Linux TUN 组件 |
 | [server/main.js](../src/server/main.js) | 出口接入、认证后读取及限制目标、取消拨号、结果交付和转发 |
-| [server/dial.js](../src/server/dial.js) | 目标 TCP 拨号、超时与取消 |
-| [server/dns.js](../src/server/dns.js) | 系统解析调度、在途查询共享与缓存 |
+| [shared/dial.js](../src/shared/dial.js) | 目标 TCP 拨号、超时与取消 |
+| [shared/dns.js](../src/shared/dns.js) | 系统解析调度、在途查询共享与缓存 |
 | [tunnel/tls-transport.js](../src/tunnel/tls-transport.js) | TLS 拨号、服务器工厂、证书身份与 ALPN 校验 |
 | [tunnel/handshake.js](../src/tunnel/handshake.js) | TLS 内认证、交换存活期限和交还握手余留字节 |
 | [tunnel/framed-socket.js](../src/tunnel/framed-socket.js) | 应用层 Duplex、精确读取、帧编解码、心跳、背压与关闭 |
@@ -60,6 +65,8 @@ Linux  目标 ← server.js 127.0.0.1:57723 ← uu-host
 | [shared/log.js](../src/shared/log.js) | 日志背压、错误输出和进程级异常处理 |
 
 ## 线上协议
+
+本节只定义 TCP 的 `simple-tunnel/6`（v6）。同一出口监听点接收的 [`twinferry/7`](../../docs/packet.md) 使用独立 ALPN、AUTH 版本、OPEN 与 RESULT；不能用 v6 解释 v7 的业务数据。旧 TCP 出口可继续用于 v6，不能通过它提供 UDP 或 IP 隧道。本机扩展的 [`twinferry/local-2`](../../docs/control.md#系统扩展) 不属于出口协议。
 
 多字节整数均为网络字节序。TCP、TLS 记录、应用帧和应用写入的分界彼此独立。握手、地址和结果都按字节数读取，解析器必须保留同批后续字节。
 
@@ -101,7 +108,7 @@ OPEN 和 RESULT 分别是两个方向 DATA 流的前缀，允许跨帧。OPEN �
 
 服务器向客户端交付一次单字节 RESULT。成功后剩余 DATA 是应用字节。客户端收到成功码还要确认本地连接和隧道都可交接。已经失败的上游不能报告成功，合法的单向结束仍可读取反向数据。各入口在停读且读取队列达到高水位时，发送 OPEN 和交接成功隧道前检查已有的本地 TCP 错误。在 TLS、AUTH 或 RESULT 持续等待期间，也会在本地写侧空闲时用空写检查复位，不读走应用字节、不把正常 FIN 当作取消。发送 OPEN 或交接前，若前序 HTTP 响应已有在途写入，只让当前 I/O 回调先执行，不把后序建链排在前序业务写入之后。等待仍受原建链期限约束，空写成功不证明对端存活。
 
-出口设置 `--allow-target` 时先比较 OPEN 中的主机与端口，不匹配则返回 `0x02`，不提交 DNS 或拨号。匹配时使用出口配置的地址拨号。该限制适用于所有入口模式，无需额外的线上字段。匹配规则见[身份与授权](security.md#身份与授权)。
+出口设置 `--allow-target` 时先比较 OPEN 中的主机与端口，不匹配则返回 `0x02`，不提交 DNS 或拨号。匹配时使用出口配置的地址拨号。该限制只适用于经过此出口实例的 TCP 请求，不能与 UDP 或 IP 转发同时启用，不约束本地直连或独立的 UU 映射。匹配规则见[身份与授权](security.md#身份与授权)。
 
 | 结果 | SOCKS5 REP 对应语义 |
 | --- | --- |
@@ -123,7 +130,7 @@ OPEN 和 RESULT 分别是两个方向 DATA 流的前缀，允许跨帧。OPEN �
 
 ## 固定 TCP 入口
 
-指定 `--target` 后，监听端口只用于固定目标，每条本地 TCP 连接独立建链。接入时立即暂停本地读取并启动建链，不等首字节，允许目标先发送欢迎消息。交接后按序转发早到数据及 FIN，沿用双向 END 和排空流程。失败时关闭连接，不插入代理响应；即便传输 HTTP，也不会解析请求或切换目标。
+指定 `--target` 后，监听端口只用于固定目标，每条本地 TCP 连接独立建链。目标始终由 Linux 出口解析或拨号，包括 `127.0.0.1:8080`。接入时立即暂停本地读取并启动建链，不等首字节，允许目标先发送欢迎消息。交接后按序转发早到数据及 FIN，沿用双向 END 和排空流程。失败时关闭连接，不插入代理响应；即便传输 HTTP，也不会解析请求或切换目标。
 
 本地监听与实际拨号端点 `--server` 不能回指同一入口。固定模式在报告监听就绪前检查已知地址；同端口拨号时按实际 DNS 候选过滤自指地址，保留其余地址顺序，证书身份校验不变。此处比较的是转发器地址，不是出口的业务目标。
 

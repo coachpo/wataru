@@ -1,35 +1,37 @@
-# 开发与验证
+# TwinFerry 开发和验证
 
-[文档导航](docs/README.md) · [仓库指引](AGENTS.md) · [架构与协议](docs/architecture.md)
+[仓库指引](AGENTS.md) · [产品文档](docs/README.md) · [六层数据路径](docs/routing.md) · [验收索引](docs/acceptance/README.md)
 
-## 开发环境
+## 工作区和环境
 
-网络内核采用 CommonJS 和 Node.js 内置模块。运行时为 `^24.22.1 || ^26.12.1`，无需构建或安装依赖。可选的 [Mac 入口](docs/macos.md) 使用 Swift 6 与系统框架，并内置独立仓库 [uu-transport](https://github.com/coachpo/uu-transport) 中的 `uu-client`。快捷脚本和相关测试需要 Bash 与常用命令行工具。测试证书、私钥和固定凭据位于 `test/fixtures/`，均为公开测试材料，禁止用于实际部署。
+从仓库根执行命令。开发与兼容检查需要完整 Git 历史和 `legacy/uu-transport/v0.1.0` 标签；运行不需要旧仓。内核使用 CommonJS、Node.js `^26.15.1` 和内置模块，不需要 npm 安装。UU 使用 Rust 1.100.1 和独立 Cargo.lock；Linux 身份工具有自己的 manifest 和锁文件。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
 
-测试在一次性容器中使用源码副本，工作目录为副本根目录。默认关闭外部网络，只用回环 TCP 和 TLS。使用适用的 Docker 引擎，装有 OrbStack 时显式选择 `orbstack`，无需切换默认 context。不要挂载用户配置、凭据或状态目录。以下示例用 Bash，将 `engine` 设为实际使用的命令。
-
-```bash
-engine=(docker)
-# OrbStack 环境使用 engine=(docker --context orbstack)
-image=node:24-bookworm
-
-run_tunnel_check() {
-  tar --format=ustar -cf - ./*.js src/*/*.js package.json bin/tunnel tunnel.env.example \
-    test/*.js test/fixtures/*.js test/fixtures/tls-*.pem |
-    "${engine[@]}" run --rm --init -i --network none -w /tmp/project \
-      -e HOME=/tmp -e TUNNEL_ENV=/tmp/tunnel.env -e TUNNEL_STATE_DIR=/tmp/tunnel-state \
-      "$image" sh -ec 'tar xf -; exec "$@"' -- "$@"
-}
-
-run_tunnel_check node --version
-run_tunnel_check npm test
-```
-
-可将 `image` 换为满足运行时范围且具备 Bash 的 Node.js 26 镜像。执行前核对实际 `node --version`。若本地镜像不符合范围，选择对应的受支持补丁版。
+使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 的公开测试材料和测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
 
 ## 验证命令
 
-下表列出容器内命令，可直接接在 `run_tunnel_check` 后面。按影响范围选择窄测，跨模块使用 `npm test`，覆盖 `test/*.test.js`。先验证可观察行为，再核对语法和补丁。
+对源码副本运行。例如在 Bash 中执行：
+
+```bash
+set -eo pipefail
+engine=(docker)
+if [[ -d /Applications/OrbStack.app ]]; then engine+=(--context orbstack); fi
+unset DOCKER_DEFAULT_PLATFORM
+image=node:26.15.1-bookworm
+run_core() {
+  COPYFILE_DISABLE=1 tar --format=ustar -cf - \
+    bin/test-{core,policy,dns} core/{*.js,package.json,src,test,bin/tunnel,tunnel.env.example} \
+    networking rules tests/{policy,dns} |
+    "${engine[@]}" run --rm --init -i --network none -w /tmp/project \
+      --env-file .github/scripts/isolated.env "$image" \
+      bash -ec 'tar xf -; node --version; exec "$@"' -- "$@"
+}
+run_core bin/test-core
+run_core bin/test-policy
+run_core bin/test-dns
+```
+
+打包、CI 和原生测试锁定 [Node.js 26.15.1 LTS](packaging/runtime/lock.json)，不以其他系列代验。内核跨模块回归为 `npm --prefix core test`，等价于 `bin/test-core`。以下是单项检查，在容器副本中先 `cd core`，避免只检查语法或把模拟服务当作真实网络。
 
 | 验证范围 | 命令 |
 | --- | --- |
@@ -45,78 +47,70 @@ run_tunnel_check npm test
 | 内置 UU 组件的预检、启动顺序、崩溃与断线恢复、失败归因、登录和停止 | `node --test test/desktop-uu.test.js` |
 | 代理及固定建链检查、事件、流量与排空 | `node --test test/desktop-probe.test.js test/desktop-metrics.test.js` |
 | 单文件语法 | `node --check client.js`、`bash -n bin/tunnel`、`bash -n tunnel.env.example` |
+| 多线路入口、学习、切网与按应用真实落点 | `node --test test/routing.test.js test/route-selection.test.js test/bridge.test.js` |
+| 组件退出、会话恢复和诊断归因 | `node --test test/transports*.test.js` |
+| UDP、IP、能力协商与主动取消 | `node --test test/packet*.test.js` |
+
+`bin/test-policy` 验证规则、双栈投影和数据库；`bin/test-dns` 含内核 DNS 队列测试与真实进程解析路径。旧端的 TCP 兼容和解析分别见[协议复现](docs/acceptance/protocol.md#复现)、[DNS 复现](docs/acceptance/dns.md#复现)。Git 工作区另查 `git diff --check`、`git diff --cached --check`。
+
+### UU 和四进程
+
+按[离线环境说明](transports/uu/docs/testing.md)准备锁定的 Rust 依赖、回环主控端、合成房间和旧主机。以下在临时 Linux 副本内执行，Cargo 输出设置为独立临时位置：
 
 ```bash
-run_tunnel_check sh -ec 'for file in ./*.js src/*/*.js test/*.js test/fixtures/*.js; do node --check "$file"; done'
-run_tunnel_check bash -n bin/tunnel
-run_tunnel_check bash -n tunnel.env.example
-git diff --check
+bin/test-uu
+bin/test-integration
 ```
 
-`git diff --check` 在版本库根目录执行。直接运行脚本的测试必须使用独立的 `TUNNEL_ENV` 和 `TUNNEL_STATE_DIR`。隔离测试的 `server-dial-gate.js` 和 `path-role.js` 仅用于协调 DNS、接管、写队列与采样，不能作为运行配置。
+前者包含如下检查和回环二进制、样例构建以及 ELF 依赖核对：
 
-`test/desktop-uu.test.js` 使用[组件替身](test/fixtures/uu-helper.js)，只验证本项目一侧。改动监管、客户端关闭流程或组件接口时，还要用 uu-transport 的[四进程检查](https://github.com/coachpo/uu-transport/blob/main/docs/testing.md#uu-client-与主机互通)验证真实的 `uu-client`、`uu-host` 和本项目两端。
+```bash
+cargo fmt --manifest-path transports/uu/Cargo.toml --all -- --check
+cargo clippy --locked --manifest-path transports/uu/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-targets
+```
+
+后者从标签独立构建旧主机，不能以当前源码替代。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/acceptance/uu.md)。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。
+
+### 网络、恢复和资源
+
+- [bin/test-network](bin/test-network) 运行 tc netem、真实 Linux TUN、UDP、QUIC、长时中断与性能测试。按[容器说明](docs/acceptance/network.md#复现)准备复现环境。单独检查 Linux 虚拟接口可运行 `tests/network/linux-lab`，它自动在独立容器中准备工具和执行测试。
+- `bin/test-network performance policy` 对照单线路使用策略后的入口；`performance rules` 检查真实规则表的冷加载、热查询与双栈投影。TCP 两种模型各自使用一或两个中间转发器，不替代真实 UU 和 cloudflared。
+- `bin/test-network soak 1800`、`soak-udp 1800`、`packet 1800` 按固定工作集持续统计。区分实际载荷和重传，比较相同工作集下的 CPU、RSS、FD 和往返耗时。测试桥只负责投递系统侧字节，不能代替实际 Apple 网络接管。
+- [Cloudflare 隔离检查](docs/transports.md#离线验证)使用官方程序和本地 WSS。不得为复测而连接线上账号或修改本机信任。
+
+## GNU Linux 构建
+
+只在原生 GNU Linux 容器中构建当前架构，禁止交叉编译和转译运行。准备 Rust、cc、readelf、Python 3.11+、Bash、curl、tar、gzip 和 sha256sum。固定运行时文件和 Go 源码校验见[运行时说明](packaging/runtime/README.md)。本地示例为 arm64，amd64 交给[原生 CI](.github/workflows/linux.yml)。使用已隔离的工作目录，准备阶段：
+
+```bash
+target=aarch64-unknown-linux-gnu
+cargo fetch --locked --target "$target" --manifest-path transports/uu/Cargo.toml
+cargo fetch --locked --target "$target" --manifest-path packaging/linux/identity/Cargo.toml
+TWINFERRY_RUNTIME_CACHE=/cache python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/preflight
+```
+
+保留临时缓存，在离线源码副本中：
+
+```bash
+export CARGO_NET_OFFLINE=true TWINFERRY_RUNTIME_CACHE=/cache TWINFERRY_RUNTIME_OFFLINE=1
+bin/build-linux arm64
+```
+
+将成品只读挂载到没有预装 Node 的临时验证容器，在仓库副本运行 `python3 -IB tests/packaging/linux.py /packages/twinferry-v1.0.0-linux-arm64.tar.gz`。另在有 TUN 和 NET_ADMIN 的专用空间运行 `tests/packaging/linux-ip.py`。具体参数见 [linux.yml](.github/workflows/linux.yml)。不要以测试权限配置真实出口。
 
 ## 原生控制台
 
-Linux 容器不提供 macOS SDK。仅在获准直接进行原生验证的 Mac 上，从仓库根执行下列命令。Node 测试仍用上面的一次性容器。不要挂载真实用户配置。
+仅在明确获准的 Mac 上运行。Linux 容器不能验证 Apple SDK、SwiftUI、签名或系统服务。使用临时用户目录、源码副本和公开测试材料；测试夹具使用与锁定清单一致的原生 Node，成品包运行不需要它。Apple 芯片上只构建和验证 arm64，x64 由[原生 Intel CI](.github/workflows/macos.yml)负责，不使用 Rosetta。
 
 ```bash
 bin/test-macos
-bin/build-macos
-codesign --verify --strict "apps/macos/.build/Simple Tunnel.app"
+bin/build-macos --loopback --dmg
+bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
 ```
 
-`bin/build-macos` 从 uu-transport 源码构建组件，前提和选项见[构建和打开](docs/macos.md#构建和打开)。[bin/test-macos](bin/test-macos) 使用组件替身，不需要 uu-transport。它使用临时源码副本和独立的用户目录、SwiftPM 缓存、测试凭据及回环端口，附加参数传给 Swift Testing（例如 `--filter LifecycleTests`）。需要 PATH 中有受支持的 Node。仅直接运行 SwiftPM 而未提供隔离根目录时，不会自动启动回环集成用例。默认 SDK 缺少 SwiftUI 宏插件时，两个脚本都可以用 `SDKROOT` 指定其他 SDK。普通测试不注册登录项或修改系统偏好。UI 与系统交互的检查边界见[验收记录](docs/macos-acceptance.md)。
-
-## 持续运行检查
-
-```bash
-run_tunnel_check npm run test:soak -- A 1800
-run_tunnel_check npm run test:soak -- B 1800
-```
-
-A 用两个独立 TCP 转发点表示入口和出口连接器，B 用一个独立端口映射表示本地到远端的可观察通路。两者各自启动完整角色进程。最后一个参数是负载阶段的秒数，默认 1800。每条链路单独判断，模型不模拟厂商的控制面、认证会话或路由策略。
-
-检查保持活动和空闲连接的同时轮换 SOCKS5、CONNECT 与普通 HTTP，然后重复中断和恢复转发端口。逐字节比对载荷，检查失败与新请求的结果。输出的 `bytes` 只累计校验通过的单向载荷，`failures` 是预期的断流和不可用应答数，意外失败会使检查失败。
-
-在相同活动连接数的采样点比较 Linux 文件描述符、活动 TCP 资源及定时器。测试角色在采样时请求 GC，同时输出堆、ArrayBuffer 及 RSS。观察多轮趋势，不能用单次采样推断内存硬上界。`process.getActiveResourcesInfo()` 只覆盖维持事件循环活动的资源。
-
-## 内核网络损伤检查
-
-`test/netem.js` 使用 Linux `tc netem`，只允许在专属 Docker 容器的独立网络空间运行。要求只有 `lo` 且初始根队列为 `noqueue`。工具准备容器需能下载 Debian 包，实际实验容器无外部网络。不要对宿主、共用网络空间或真实转发器施加故障。
-
-沿用开发环境中的 `engine`，从仓库根执行。准备与实验使用同一镜像，临时卷只包含 `tc` 和相关库。
-
-```bash
-(
-  set -euo pipefail
-  image=node:24-bookworm
-  tools=$("${engine[@]}" volume create)
-  trap '"${engine[@]}" volume rm "$tools"' EXIT
-  "${engine[@]}" run --init --rm -v "$tools:/tools" "$image" bash -euc '
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends iproute2
-    cp -L "$(command -v tc)" /tools/
-    for lib in $(ldd "$(command -v tc)" | grep -Eo "/[^ ]*/lib(bpf|mnl|xtables|elf|cap)[.][^ ]+"); do
-      cp -L "$lib" /tools/
-    done'
-  for model in A B; do
-    tar --format=ustar -cf - ./*.js src/*/*.js test/netem.js test/fixtures/tls.js test/fixtures/tls-*.pem package.json |
-      "${engine[@]}" run --rm --init -i --network none --cap-add NET_ADMIN \
-        -w /tmp/project -v "$tools:/tools:ro" -e LD_LIBRARY_PATH=/tools \
-        -e HOME=/tmp -e TUNNEL_ENV=/tmp/tunnel.env -e TUNNEL_STATE_DIR=/tmp/tunnel-state \
-        -e PATH=/tools:/usr/local/bin:/usr/sbin:/usr/bin:/bin "$image" \
-        bash -euc 'tar xf -; node test/netem.js "$1"' -- "$model"
-  done
-)
-```
-
-实验只对选定的回环 TCP 段引入单程延迟、抖动、随机丢包、带宽变化和短时全丢包。检查队列统计、传输暂停、既有连接恢复、后续请求与实际载荷。随机事件数和耗时不适合直接作为性能差异。
+`bin/test-macos --filter CaptureTests` 可窄测。两种应用的包级测试均在临时目录编译独立 Swift 通道客户端。另可按[跨包检查](docs/acceptance/native-pair.md)在原生 arm64 上核对真实 Linux TUN 与包内 Mac 后台的双栈互通。正式签名、扩展安装、系统网络设置、真实账号、提交公证和远程发布均不属于这些检查。详见[原生构建](docs/build-macos.md)和[工作流](docs/ci.md)。
 
 ## 维护原则
 
-- 保持模块内聚，协议、配置和入口变化同步修改相应调用方、帮助、测试和[职责文档](docs/README.md)。不要加入只有某个转发厂商才能解释的协议分支。
-- 测试用真实字节流和可观测结果。涉及异步竞争时优先用事件、门控和可控时钟，验证取消与正常排空两条路径。不能只检查日志或仅凭端口监听宣告代理可用。
-- 覆盖授权前不得拨号、失败不得报告成功、报文不得跨目标串流、关闭不得吞掉错误。涉及连接限额时同时验证故障后的可用名额。测试应在成功和失败时清理自己创建的进程、监听、数据和临时卷。
-- 普通文档只描述当前接口和用法。文档改动核对本地链接、锚点、配置示例、CLI 帮助和可执行命令。说明性注释保留不易由代码直接表达的原因与约束。
+协议变化同步更新调用方、配置、帮助、行为测试和中文说明。控制协议按实际状态更新 UI，不从进程存在、DNS 缓存或历史验收推测连接成功。改动监管、传输或策略时保留“不能发生”的验证：授权前零访问、强制规则不降级、失败不伪报、错误请求不重放，取消和排空都能释放资源。

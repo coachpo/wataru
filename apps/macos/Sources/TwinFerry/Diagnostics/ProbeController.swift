@@ -29,6 +29,7 @@ final class ProbeController {
         self.tick = tick
     }
 
+    var idle: Bool { state == .idle }
     var isRunning: Bool { state == .checking }
     var resultUnavailable: Bool { state == .unavailable }
     var isRetrying: Bool { isRunning && retryAttempt != nil }

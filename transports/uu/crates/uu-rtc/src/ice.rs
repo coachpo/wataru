@@ -67,6 +67,7 @@ pub(crate) struct Ice {
     pub network: Network,
     pub failed: Arc<Notify>,
     pub route: watch::Receiver<Route>,
+    pub outside: watch::Receiver<Vec<String>>,
     trickle: AtomicBool,
     permits: Option<Arc<Mutex<Permits>>>,
 }
@@ -202,6 +203,8 @@ impl Ice {
         net: Option<Arc<webrtc_util::vnet::net::Net>>,
     ) -> Result<Self, Error> {
         let (urls, relay_only) = configuration(config, network)?;
+        // Use the effective ICE policy, never a raw URL or a relay credential.
+        let servers: Vec<_> = urls.iter().map(|url| url.host.clone()).collect();
         let tls = tls_config(roots_pem)?;
         let mut settings = AgentConfig {
             urls,
@@ -241,7 +244,13 @@ impl Ice {
             Box::pin(async {})
         }));
         let (route_tx, route) = watch::channel(Route::Unknown);
+        let (outside_tx, outside) = watch::channel(servers.clone());
         agent.on_selected_candidate_pair_change(Box::new(move |a, b| {
+            if controlling {
+                let mut hosts = servers.clone();
+                hosts.push(b.addr().ip().to_string());
+                outside_tx.send_replace(hosts);
+            }
             route_tx.send_replace(classify(a.candidate_type(), b.candidate_type()));
             Box::pin(async {})
         }));
@@ -251,6 +260,7 @@ impl Ice {
             network,
             failed,
             route,
+            outside,
             trickle: AtomicBool::new(false),
             permits: controlling.then(Arc::default),
         })

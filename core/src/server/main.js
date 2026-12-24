@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('node:fs');
+const path = require('node:path');
 const { canonicalHost, formatTarget, isLoopbackHost, parseFixedTarget } = require('../shared/address.js');
 const { parseArgv, parseNonNegativeInt } = require('../shared/cli.js');
 const {
@@ -9,10 +11,12 @@ const { log, fail, installProcessGuards, DROP_LOG_INTERVAL_MS } = require('../sh
 const { writeTo, endSoon, relay } = require('../shared/relay.js');
 const { startService } = require('../shared/service.js');
 const { serverHandshake } = require('../tunnel/handshake.js');
-const { mapConnectError, STATUS, STATUS_LABEL } = require('../tunnel/protocol.js');
+const { mapConnectError, STATUS, STATUS_LABEL, PACKET_ALPN } = require('../tunnel/protocol.js');
 const { createTlsServer } = require('../tunnel/tls-transport.js');
-const { dial } = require('./dial.js');
-const { createDnsLookup } = require('./dns.js');
+const { dial } = require('../shared/dial.js');
+const { createDnsLookup } = require('../shared/dns.js');
+const { DEFAULT_MTU, validMtu, readRequest } = require('../packet/protocol.js');
+const { servePacket } = require('../packet/server.js');
 
 const DEFAULT_PORT = 57723;
 const DEFAULT_HOST = '127.0.0.1';
@@ -27,6 +31,9 @@ const FLAGS = {
   '--cert-file': 'certFile',
   '--key-file': 'keyFile',
   '--allow-target': 'allowTarget',
+  '--udp': 'udp',
+  '--tun-helper': 'tunHelper',
+  '--mtu': 'mtu',
   '--connect-timeout': 'connectTimeoutMs',
   '--heartbeat-timeout': 'heartbeatTimeoutMs',
   '--stall-timeout': 'stallTimeoutMs',
@@ -38,7 +45,7 @@ const FLAGS = {
 const HELP = [
   '用法: node server.js [选项]',
   '',
-  '加密隧道中转端：解密客户端流量 → 连接目标 → 加密回传。不提供本地 SOCKS5/HTTP 代理。',
+  'TwinFerry 出口：认证后转发 TCP、可选 UDP 或原始 IP 包。不提供本地 SOCKS5/HTTP 代理。',
   '',
   '  -p, --port <端口>             监听端口（默认 57723）',
   '  -h, --host <地址>             监听地址（默认 127.0.0.1）',
@@ -47,6 +54,10 @@ const HELP = [
   '      --key-file <路径>        对应 PEM 私钥（必填，权限应为 600）',
   '      --allow-target <主机:端口> 仅允许此 TCP 目标（默认不限）；域名不区分大小写，拒绝时不查 DNS',
   '                               IPv6 写作 [IPv6]:端口，仅支持十六进制分组及 ::',
+  '      --udp <0|1>              启用 UDP 数据报转发（默认 0）',
+  '      --tun-helper <绝对路径>   指定 Linux twinferry-tun，启用 IP 隧道（默认关闭）',
+  '      --mtu <字节>             IP 隧道 MTU 上限（1280 至 9000，默认 1280）',
+  '                               UDP 和 IP 均不能与 --allow-target 同时启用',
   '      --connect-timeout <毫秒>  连接上游目标的超时（默认 15000）',
   '      --heartbeat-timeout <毫秒> 隧道存活超时（默认 90000）',
   '      --stall-timeout <毫秒>    背压与半关闭无进展超时（默认 300000）',
@@ -57,7 +68,7 @@ const HELP = [
   '也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CERT_FILE / TUNNEL_TLS_KEY_FILE，',
   '以及 TUNNEL_PORT / TUNNEL_HOST / TUNNEL_ALLOW_TARGET / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS / TUNNEL_DNS_TTL。',
   '存活与无进展期限可用 TUNNEL_HEARTBEAT_TIMEOUT_MS / TUNNEL_STALL_TIMEOUT_MS。',
-  '仅接受 TLS 1.3 与 simple-tunnel/6，客户端认证成功后才连接目标。',
+  '仅接受 TLS 1.3：TCP 用 simple-tunnel/6，能力探测、UDP 与 IP 用 twinferry/7。',
   '',
 ].join('\n');
 
@@ -77,7 +88,20 @@ function loadConfig(argv) {
   );
 
   const allowTarget = parseFixedTarget(args.allowTarget ?? process.env.TUNNEL_ALLOW_TARGET, '--allow-target');
-  return { ...common, allowTarget, dnsTtlMs: dnsTtlSeconds * 1000, token: loadToken(args), ...loadServerIdentity(args) };
+  if (!['0', '1'].includes(args.udp ?? '0')) throw new Error('--udp 需要 0 或 1');
+  const udp = args.udp === '1';
+  const tunHelper = args.tunHelper;
+  const mtu = parseNonNegativeInt(args.mtu ?? DEFAULT_MTU, '--mtu');
+  if (!validMtu(mtu)) throw new Error('--mtu 必须为 1280 至 9000');
+  if (allowTarget && (udp || tunHelper)) throw new Error('--allow-target 只允许 TCP，不能启用 UDP 或 IP 隧道');
+  if (tunHelper !== undefined) {
+    if (!path.isAbsolute(tunHelper)) throw new Error('--tun-helper 需要绝对路径');
+    fs.accessSync(tunHelper, fs.constants.X_OK);
+  }
+  return {
+    ...common, allowTarget, udp, tunHelper, mtu, dnsTtlMs: dnsTtlSeconds * 1000,
+    token: loadToken(args), ...loadServerIdentity(args),
+  };
 }
 
 /** 同一窗口内区分 TLS、AUTH、OPEN，避免最后一条错误掩盖其他阶段的失败。 */
@@ -112,7 +136,7 @@ async function serve(client, config, trackUpstream) {
 
   let tunnel;
   try {
-    tunnel = await serverHandshake(client, config.token, config.heartbeatTimeoutMs);
+    tunnel = await serverHandshake(client, config.token, config.heartbeatTimeoutMs, client.alpnProtocol);
   } catch (err) {
     config.logHandshakeFailure('AUTH', err, peer);
     // AUTH 拒绝已由协议层发送失败应答并结束；其他失败直接取消 TLS。
@@ -120,9 +144,10 @@ async function serve(client, config, trackUpstream) {
     return;
   }
 
+  const packet = client.alpnProtocol === PACKET_ALPN;
   let target;
   try {
-    target = await tunnel.readTarget();
+    target = packet ? await readRequest(tunnel) : await tunnel.readTarget();
   } catch (err) {
     config.logHandshakeFailure('OPEN', err, peer);
     tunnel.destroy();
@@ -131,6 +156,7 @@ async function serve(client, config, trackUpstream) {
 
   client.setTimeout(0);
   client.off('timeout', onTimeout);
+  if (packet) return servePacket(tunnel, target, config, peer);
   if (config.allowTarget) {
     const allowed = config.allowTarget;
     if (target.port !== allowed.port || canonicalHost(target.host) !== canonicalHost(allowed.host)) {
@@ -206,7 +232,9 @@ function main() {
     port: config.port,
     maxConnections: config.maxConnections,
     serverFactory: (accept) => {
-      const server = createTlsServer({ key: config.key, cert: config.cert, handshakeTimeout: HANDSHAKE_TIMEOUT_MS }, accept);
+      const server = createTlsServer({
+        key: config.key, cert: config.cert, handshakeTimeout: HANDSHAKE_TIMEOUT_MS, allowPackets: true,
+      }, accept);
       server.on('tlsClientError', (err) => config.logHandshakeFailure('TLS', err));
       return server;
     },
@@ -215,6 +243,7 @@ function main() {
       log(`隧道服务器已监听 ${config.host}:${port}（连接上限 ${config.maxConnections || '不限'}）`);
       if (config.allowTarget) log(`仅允许目标 ${formatTarget(config.allowTarget)}`);
       log(`传输: TLS 1.3 / simple-tunnel/6；目标拨号 ${config.connectTimeoutMs}ms，存活 ${config.heartbeatTimeoutMs}ms，无进展 ${config.stallTimeoutMs}ms`);
+      log(`twinferry/7：UDP ${config.udp ? '开启' : '关闭'}，IP ${config.tunHelper ? 'MTU 上限 ' + config.mtu : '关闭'}`);
       if (!isLoopbackHost(config.host)) {
         log('注意: TLS 入口监听非回环地址，请核对可访问该端口的网络范围。');
       }
@@ -222,4 +251,4 @@ function main() {
   });
 }
 
-module.exports = { main };
+module.exports = { main, loadConfig };

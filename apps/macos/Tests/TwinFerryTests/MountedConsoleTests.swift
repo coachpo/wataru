@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 import Testing
-@testable import SimpleTunnel
+@testable import TwinFerry
 
 /// AppKit 的文本编辑会影响同一进程中其他窗口尚未完成的焦点交接。
 /// 只互斥实际移动焦点的操作，控制请求、回执和其他测试仍并行执行。
@@ -201,7 +201,7 @@ extension LifecycleTests {
             @MainActor func shows(_ word: String) -> Bool { ui.labels.contains { $0.contains(word) } }
             #expect(shows("已监听") == (scenario == "same"))
             if scenario == "same" {
-                #expect(!shows("代理已就绪"))
+                #expect(!shows("代理链路已验证"))
                 model.launchWizard(check: true)
                 #expect(control.actions.filter { $0 == .start }.count == 1)
                 #expect(model.probe.isRunning && shows("已监听"))

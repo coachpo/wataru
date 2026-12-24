@@ -9,7 +9,7 @@ const DNS_NEGATIVE_TTL_MS = 5_000;
 const DNS_CACHE_MAX_ENTRIES = 1024;
 
 /**
- * 作为 net.connect 的 lookup 使用。相同查询共享在途工作，ttlMs 为 0 时逐次独立解析。
+ * 作为 net.connect 的 lookup 使用。每个实例独立缓存，ttlMs 为 0 时逐次独立解析。
  * 等待者由各自的拨号期限和取消信号管理，最后一人离开即放弃该批次。
  */
 function createDnsLookup(ttlMs, concurrency = DNS_LOOKUP_CONCURRENCY) {

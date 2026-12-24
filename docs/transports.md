@@ -1,0 +1,51 @@
+# 出口与传输线路
+
+一个出口代表一套 TLS 服务器身份、可信 CA 和独立客户端凭据。线路只决定**如何到达这个出口**。同一台 Linux 的 UU 和 Cloudflare 应添加到同一出口下；另一台使用不同身份的 Linux 应另建出口。打开「出口与线路」，先添加出口，再为它添加线路。无需在 Mac 终端常驻转发器。
+
+| 线路 | Mac 端填写 | Linux 端准备 |
+|---|---|---|
+| UU 远程 | 扫码登录、选择 Linux 设备，填写该设备可达的出口地址，例如 `127.0.0.1:57723` | `twinferry setup --uu`，再用 `twinferry uu login` 扫码 |
+| Cloudflare | Tunnel 应用的完整主机名，例如 `exit.example.com` | 将该主机名指向 **TCP** 服务 `tcp://127.0.0.1:57723`，为专属连接器配置 `twinferry setup --cloudflare-token /absolute/path/connector.token` |
+| 通用 TCP | Mac 实际可连接的主机与端口，可以是已有映射的本机端点 | 确保出口监听地址从这条线路可达；外部映射由原管理程序维护 |
+
+示例端口均指向 `twinferry-server`，不是网站或固定映射的业务目标。固定映射中的 `127.0.0.1:8080` 始终表示 Linux 出口上的服务。Linux 初始化、同时启用两条线路、独立启停与升级见[出口管理](linux.md)。
+
+## UU 远程
+
+Mac 内置 `uu-client`，Linux 运行 `uu-host`；两端使用同一 UU 账号。Mac 授权位于 `~/Library/Application Support/TwinFerry/uu/`，与出口身份分开。一个授权目录只能有一个运行中的主控会话。配置多台设备时，优先使用当前选中的 UU 线路；同目录的其他线路显示占用，不会复制授权或抢占运行实例。P2P 或 TURN 以实际会话报告为准，并不表示最终业务是 TCP 还是 UDP。
+
+设备离线、设备被占用、登录过期、会话中断和设备侧拒绝 TCP 连接是不同的故障。先看 Linux 的 `twinferry uu status` 和 Mac 的登录、设备、会话状态，再检查设备上出口端口是否可达。已授权的 UU 主控端还能独立映射 Linux 可达的其他 TCP 目标；出口的 `--allow-target` 仅限制经过内层隧道的 TCP 请求。详见[UU 主控端](../transports/uu/docs/configuration.md#uu-client)和[传输契约](../transports/uu/docs/transport-contract.md)。
+
+## Cloudflare 与 Access
+
+1. 在已有 Tunnel 上配置 [Published application](https://developers.cloudflare.com/tunnel/concepts/routing/) 的 TCP 服务。填写实际发布的主机名，它与出口证书名相互独立。不要填隧道 ID、带端口的地址或 URL。国际化域名使用 Punycode。
+2. 如果应用启用了 [Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/non-http/cloudflared-authentication/arbitrary-tcp/)，在 Mac 线路表单点击「在浏览器中登录 Access…」，在默认浏览器中完成验证。授权过期时用同一操作重新登录，然后检查链路。连接时组件也可能提示登录。不要将一次性链接粘贴到日志或故障报告。
+3. 内置组件在 Mac 使用 `~/Library/Application Support/TwinFerry/cloudflare/` 作为独立用户目录，不借用外部 cloudflared 的会话。Access 会话、Linux 的[连接器令牌](https://developers.cloudflare.com/tunnel/reference/run-parameters/)和内层客户端凭据不能互换。两个进程都识别的 `TUNNEL_TOKEN`、`TUNNEL_TOKEN_FILE` 不会透传给内置 cloudflared。
+4. 已有共享连接器保持原管理方式。不要再用同一令牌启动专属实例。已有本机转发端口可作为通用 TCP 线路使用，TwinFerry 不会停止或重启这个外部程序。
+
+如果系统代理、透明代理或 TUN 正在接管网络，浏览器访问 Access 登录页可能依赖同一条尚未认证的线路。点击「在浏览器中登录 Access…」后请先暂停敏感操作，核对主机名并确认「暂停接管并登录」。**暂停期间其他应用也会使用原系统网络，可能直接访问目标，现有连接可能中断。** 不希望暂停时可取消确认；双渡不会添加同域直连规则。
+
+完成验证、验证失败或点击「取消登录」后，双渡都会重新核对后台归属和监听，再尝试恢复接管。请保持控制台运行并允许必要的系统授权；不要在此期间切换 VPN、DNS 或其他代理。后台或系统设置已改变、恢复失败时，请检查「设置 → 入口」并按提示重试，确认接管状态后重新检查链路。登录成功不代表出口可用。
+
+Mac 端使用固定版本的[官方 cloudflared](../packaging/runtime/README.md) 建立 `access tcp` 监听。端口由系统分配，应用只认自有子进程实际持有的回环监听，不根据日志猜测，也不会为确认监听而提前发起 Access 登录。该 TCP 服务由 WebSocket 承载；[Cloudflare 的路由说明](https://developers.cloudflare.com/tunnel/concepts/routing/)对长连接另有建议。内层心跳不能保证平台一直保留连接。
+
+## 状态和恢复
+
+- **本地**：`starting` 启动中，`ready` 表示已有拨号地址，`backoff` 表示组件退出后等待重启，`failed` 表示配置或资源冲突，`stopped` 表示未运行。通用 TCP 不启动任何外部程序，地址配置就绪不代表端口可用。
+- **传输**：UU 报告登录与会话状态。组件启动代次与 UU 会话代次分开；单纯重连不代表组件重启。Cloudflare 只显示能确认的浏览器提示、拒绝或连接错误；没有提示不等于已通过 Access。若无法打开浏览器，请检查默认浏览器设置。若持续无法连接，核对主机名、Access 策略、Linux 连接器状态和源站端口。
+- **出口**：在本地地址可用后，还要区分 TLS 身份、隧道认证、目标拨号与应用响应。证书错误应核对预期服务器名和 CA，不能绕过验证。旧 TCP 出口未提供 UDP 或 IP 能力时要先升级出口并开启相应能力；详见[Linux IP 出口](linux-tun.md)。
+- **切换**：自动选路只在允许的出口和线路内影响新连接。手动锁定后不会找其他线路代替。会话断开由 UU 组件自身恢复，辅助进程退出由监管者单独退避重启。自动重启不更换本地代理入口，也不会恢复已断开的业务连接或重放数据。手工变更运行配置可能重启服务并中断既有连接。
+- **异常退出**：每次启动的 Cloudflare 守卫与组件处于独立进程组。守卫被强制结束时，监管者只回收该组，确认回收后才安排重启。停止外部共享连接器不在它的职责范围内。
+- **防止回环**：准备 TUN 路由时核对通用 TCP 地址、UU 会话报告以及 Cloudflare 主机名和可观测的活动 WebSocket 对端。Mac 仅按受管进程 PID 查询 TCP 套接字。切网重采期间保留当前排除项，按网络代次统一替换；单个组件采样失败时保留其上次有效结果。地址集只用于内部路由控制；动态端点和共享 IP 不能据此推断为某个网站或应用。
+
+## 离线验证
+
+在[隔离测试环境](../CONTRIBUTING.md)中执行 `cd core && node --test test/transports*.test.js`，覆盖模拟 Access 登录和重新认证提示、子进程归属、取消、异常退出与独立恢复。探测回归经实际桌面控制链路核对进度、错误码、故障阶段和日志，不访问真实账号。
+
+[网络工作流](../.github/workflows/networking.yml)的 Cloudflare 步骤使用专属 `--network none` 容器、仅容器内信任的临时证书和 `edge.twinferry.test` 回环地址。按该步骤准备依赖和网络空间后，在容器里运行：
+
+```bash
+node core/test/fixtures/cloudflare-edge.js /helpers/cloudflared /tmp/twinferry-tun
+```
+
+该[检查](../core/test/fixtures/cloudflare-edge.js)运行真实 cloudflared 客户端，**只用本地 WSS 转发点代替云端边缘和连接器**。它核验错误凭据、TCP 和双栈 UDP，带第二个参数时还通过 Linux TUN 及 QUIC 双端检查 IP 会话。不提供第二个参数只检查 TCP 和 UDP，不要求虚拟接口。不能据此推断公网 Tunnel、真实 Access 登录、跨网络稳定性或 Apple 系统扩展已经可用。

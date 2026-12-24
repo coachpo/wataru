@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import Testing
-@testable import SimpleTunnel
+@testable import TwinFerry
 
 struct ActivityTests {
     private let time = "2026-03-01T04:05:06.789Z"

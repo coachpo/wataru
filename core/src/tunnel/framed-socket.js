@@ -3,30 +3,34 @@
 const tls = require('node:tls');
 const { Duplex } = require('node:stream');
 const { ipv6ToString } = require('../shared/address.js');
-const { ALPN_PROTOCOL, STATUS, ConnectError } = require('./protocol.js');
+const { ALPN_PROTOCOL, PACKET_ALPN, BRIDGE_ALPN, STATUS, ConnectError } = require('./protocol.js');
 const ATYP_IPV4 = 0x01;
 const ATYP_DOMAIN = 0x03;
 const ATYP_IPV6 = 0x04;
 const FRAME_DATA = 0x00;
 const FRAME_END = 0x01;
 const FRAME_HEARTBEAT = 0x02;
+const FRAME_PACKET_CANCEL = 0x03;
+const CANCEL_DRAIN_MS = 2000;
 const FRAME_HEADER_LENGTH = 3;
 const MAX_PAYLOAD_LENGTH = 16 * 1024;
 const PLAIN_HIGH_WATER = 256 * 1024;
 const PLAIN_LOW_WATER = 64 * 1024;
 
-function assertTlsChannel(raw, client = false) {
+function assertTlsChannel(raw, client = false, alpn = ALPN_PROTOCOL) {
   if (!(raw instanceof tls.TLSSocket) || !raw.encrypted || raw.getProtocol() !== 'TLSv1.3') {
     throw new Error('隧道只接受 TLS 1.3 连接');
   }
-  if (raw.alpnProtocol !== ALPN_PROTOCOL) throw new Error('隧道 ALPN 不匹配');
+  if (![ALPN_PROTOCOL, PACKET_ALPN, BRIDGE_ALPN].includes(alpn) || raw.alpnProtocol !== alpn) {
+    throw new Error('隧道 ALPN 不匹配');
+  }
   if (client && !raw.authorized) throw new Error('隧道服务器证书未通过验证');
 }
 
 /** TLS 负责认证与加密。控制帧始终留在分帧层，应用流只能读到 DATA 和单向 EOF。 */
 class FramedSocket extends Duplex {
-  constructor(raw, initial, heartbeatMs, peerMs) {
-    assertTlsChannel(raw);
+  constructor(raw, initial, heartbeatMs, peerMs, alpn) {
+    assertTlsChannel(raw, false, alpn);
     super({ allowHalfOpen: true });
 
     // 握手和 relay 接管之间也可能收到 RST，常驻监听避免异步错误无人接收。
@@ -116,8 +120,8 @@ class FramedSocket extends Duplex {
   }
 
   stopMonitor() {
-    clearInterval(this.heartbeat);
-    clearTimeout(this.silence);
+    this.heartbeat?.[Symbol.dispose]();
+    this.silence?.[Symbol.dispose]();
     this.heartbeat = null;
     this.silence = null;
   }
@@ -223,6 +227,10 @@ class FramedSocket extends Duplex {
         if (length !== 0) throw new Error('心跳帧的载荷必须为空');
         offset += FRAME_HEADER_LENGTH;
         continue;
+      }
+      if (type === FRAME_PACKET_CANCEL && this.raw.alpnProtocol === PACKET_ALPN) {
+        if (length !== 0) throw new Error('会话取消帧的载荷必须为空');
+        throw Object.assign(new Error('对端取消数据报会话'), { code: 'ERR_PACKET_CANCELLED' });
       }
       if (type !== FRAME_DATA && type !== FRAME_END) throw new Error(`未知帧类型 0x${type.toString(16)}`);
       if (type === FRAME_END && length !== 0) throw new Error('应用 END 的载荷必须为空');
@@ -394,7 +402,9 @@ class FramedSocket extends Duplex {
 
   detachRaw() {
     this.stopMonitor();
-    clearTimeout(this.closeTimer);
+    // TLS 关闭可能迟于上层会话结束，释放各定时器本身，不经下一会话的计时环境。
+    this.closeTimer?.[Symbol.dispose]();
+    this.closeTimer = null;
     this.raw.off('data', this.onRawData);
     this.raw.off('end', this.onRawEnd);
     this.raw.off('close', this.onRawClose);
@@ -427,6 +437,26 @@ class FramedSocket extends Duplex {
     return super.destroy(err);
   }
 
+  // 外层端口映射不一定传播 TCP FIN。v6 以提前的 TLS close_notify 表示取消，绝不补应用 END；
+  // v7 使用专用取消帧。两种写入都有期限，完成不代表对端已经清理。
+  sendCancellation(err, callback) {
+    let completed = false;
+    const finish = () => {
+      if (completed) return;
+      completed = true;
+      timer[Symbol.dispose]();
+      this.raw.off('close', finish);
+      this.raw.destroy(err);
+      callback(err);
+    };
+    const timer = setTimeout(finish, Math.min(this.timeoutMs, CANCEL_DRAIN_MS)).unref();
+    this.raw.once('close', finish);
+    try {
+      if (this.raw.alpnProtocol === PACKET_ALPN) this.raw.write(this.encodeFrame(FRAME_PACKET_CANCEL, Buffer.alloc(0)), finish);
+      else this.raw.end(finish);
+    } catch { finish(); }
+  }
+
   _destroy(err, callback) {
     if (!err && !this.failure && this.receivedEnd && this.localEndFlushed && this.readableEnded && this.writableFinished) {
       // finished() 仍等待 close；逻辑双向 EOF 不得提前掩盖尚未完成的 TLS 关闭错误。
@@ -435,11 +465,17 @@ class FramedSocket extends Duplex {
       else this.endRaw();
       return;
     }
+    // 仅主动取消可请求 TLS 结束。不得为关闭通知而强制 uncork 或排空尚在等待的 DATA / END。
+    const closeNotify = this.raw.alpnProtocol === ALPN_PROTOCOL && !this.failure &&
+      !this.raw.writableCorked && !this.cancelWrite && !this.cancelFinal;
     this.failure = err ?? new Error('隧道已关闭');
     this.settleExact();
     this.detachRaw();
     // 未完成双向 END 的 TLS EOF 是取消，即使一方已合法半关闭也不会被误作正常完成。
-    if (!this.raw.destroyed) this.raw.destroy(err);
+    const packetCancel = this.raw.alpnProtocol === PACKET_ALPN && !this.localEndQueued &&
+      this.failure.code !== 'ERR_PACKET_CANCELLED';
+    const notify = (closeNotify || packetCancel) && this.raw.writable && !this.raw.readableEnded;
+    if (!notify && !this.raw.destroyed) this.raw.destroy(err);
     // 完成在途 _write 后，Writable 才能以错误释放排队写入和 end 等待者。
     const cancelWrite = this.cancelWrite;
     this.cancelWrite = null;
@@ -447,7 +483,8 @@ class FramedSocket extends Duplex {
     const cancelFinal = this.cancelFinal;
     this.cancelFinal = null;
     if (cancelFinal !== null) cancelFinal(this.failure);
-    callback(err);
+    if (notify) this.sendCancellation(err, callback);
+    else callback(err);
   }
 }
 

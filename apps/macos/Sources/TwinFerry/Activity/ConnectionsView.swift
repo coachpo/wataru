@@ -3,16 +3,17 @@ import SwiftUI
 struct ConnectionsView: View {
     @Environment(AppModel.self) private var model
     @State private var filter = ConnectionFilter()
-    @State private var frozen: (frame: ActivityFrame, events: [LogEvent], label: String)?
+    @State private var frozen: (frame: ActivityFrame, events: [LogEvent], config: Configuration)?
     @State private var selected: SelectedTunnel?
 
     private var frame: ActivityFrame { frozen?.frame ?? model.activity.frame }
+    private var config: Configuration { frozen?.config ?? model.serviceConfig }
 
     var body: some View {
         ConsolePage("连接") {
-            ActivityTools(placeholder: "搜索目标", search: $filter.search, paused: frozen != nil) {
+            ActivityTools(placeholder: "目标、应用或命中原因", search: $filter.search, paused: frozen != nil) {
                 if frozen == nil {
-                    frozen = (frame, model.activity.recent, model.routeLabel)
+                    frozen = (frame, model.activity.recent, model.serviceConfig)
                 } else {
                     frozen = nil
                     model.resumeConnectionSampling()
@@ -30,12 +31,17 @@ struct ConnectionsView: View {
 
                 HStack {
                     Picker("协议", selection: $filter.method) {
-                        Text("全部 \(frame.metrics?.activeCount.description ?? "—")").tag("")
-                        ForEach(["SOCKS5", "HTTP", "CONNECT", "TCP"], id: \.self) { Text($0).tag($0) }
+                        Text("全部协议 \(frame.metrics?.activeCount.description ?? "—")").tag("")
+                        ForEach(["SOCKS5", "HTTP", "CONNECT", "TCP", "UDP", "IP"], id: \.self) { Text($0).tag($0) }
                     }
                     .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 470, alignment: .leading)
+                    .frame(width: 142)
+                    Picker("路径", selection: $filter.action) {
+                        Text("全部路径").tag("")
+                        ForEach(RuleAction.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 110)
                     Spacer(minLength: 0)
                     if filter.isFiltering {
                         Button("清除筛选") { filter = ConnectionFilter() }
@@ -49,7 +55,7 @@ struct ConnectionsView: View {
                         TunnelDetails(
                             selection: selected, frame: frame, events: frozen?.events ?? model.activity.recent
                         ) { self.selected = nil }
-                        .frame(minHeight: 86, idealHeight: 124, maxHeight: 220)
+                        .frame(minHeight: 86, idealHeight: 168, maxHeight: 260)
                     }
                 }
 
@@ -61,21 +67,24 @@ struct ConnectionsView: View {
     }
 
     private func footerDetail(matches: Int) -> String {
-        let label = frozen?.label ?? model.routeLabel
-        if !filter.isFiltering { return label }
-        return "匹配 \(matches) 条 · \(label)"
+        let label = filter.isFiltering ? "匹配 \(matches) 条" : "选择连接查看路径与命中原因"
+        return frame.metrics?.routingTitle.map { "\(label) · \($0)" } ?? label
     }
 
     @ViewBuilder private func list(_ rows: [TunnelRow]) -> some View {
         if let runID = frame.runID, frame.metrics != nil, !rows.isEmpty {
             Table(rows, selection: selection(in: rows, runID: runID)) {
-                TableColumn("目标") { row in
-                    HStack {
-                        Image(systemName: "globe").foregroundStyle(.secondary).accessibilityHidden(true)
-                        Text(row.target).lineLimit(1).truncationMode(.middle)
+                TableColumn("目标 · 路径") { row in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.target)
+                        Text(row.pathLabel(config))
+                            .font(.callout)
+                            .foregroundStyle(row.action == "direct" ? Palette.positive : Palette.secondary)
                     }
-                    .help(row.target)
-                    .frame(minHeight: 24)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help("\(row.target)\n\(row.pathLabel(config))\n\(row.ruleLabel(config))")
+                    .frame(minHeight: 36)
+                    .accessibilityElement(children: .combine)
                 }
                 .width(min: 96, ideal: 100)
                 TableColumn("协议") { Text($0.protocol).lineLimit(1).minimumScaleFactor(0.8) }
@@ -113,7 +122,7 @@ struct ConnectionsView: View {
             return selected.row.id
         } set: { id in
             if let row = rows.first(where: { $0.id == id }) {
-                selected = SelectedTunnel(runID: runID, row: row)
+                selected = SelectedTunnel(runID: runID, row: row, config: config)
             }
         }
     }
@@ -127,6 +136,7 @@ struct ConnectionsView: View {
 struct SelectedTunnel {
     let runID: String
     let row: TunnelRow
+    var config: Configuration?
 
     func liveRow(in frame: ActivityFrame) -> TunnelRow? {
         guard runID == frame.runID else { return nil }
@@ -148,6 +158,7 @@ struct SelectedTunnel {
 }
 
 private struct TunnelDetails: View {
+    @Environment(AppModel.self) private var model
     let selection: SelectedTunnel
     let frame: ActivityFrame
     let events: [LogEvent]
@@ -155,35 +166,61 @@ private struct TunnelDetails: View {
 
     var body: some View {
         let row = selection.liveRow(in: frame)
+        let saved = selection.row
+        let config = selection.config ?? model.serviceConfig
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(selection.row.target).font(.headline).lineLimit(1).truncationMode(.middle)
                     .help(selection.row.target)
                 Spacer()
+                if !config.proxy.isFixed, !saved.host.isEmpty, saved.protocol != "IP" {
+                    if let app = saved.app, !app.isEmpty {
+                        Button("按应用建规则") { addRule(.init(type: .app, value: app, action: action)) }
+                            .disabled(!canAddRule)
+                    }
+                    Button("按目标建规则") { addRule(.target(saved.host, action: action)) }
+                        .disabled(!canAddRule)
+                        .help("将精确域名或 IP 规则放在草稿首行，检查后保存。")
+                }
                 Button("收起详情", systemImage: "xmark.circle", action: close)
                     .buttonStyle(.plain)
                     .labelStyle(.iconOnly)
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("\(selection.row.protocol) · \(selection.status(in: frame, events: events))")
-                    Text("开始 \(ActivityFormat.localTime(selection.row.openedAt))   建链 \(selection.row.openMs) ms")
+                    Text("\(saved.transportLabel) · \(selection.status(in: frame, events: events))")
+                    Text("接管：\(saved.captureLabel)   来源应用：\(saved.app ?? "未知")")
+                    Text("路径：\(saved.pathLabel(config))")
+                    Text("命中：\(saved.ruleLabel(config))")
+                    if saved.protocol == "IP" {
+                        Text("此行是一条完整 IP 会话，地址为隧道对端，不代表单个网站或应用。")
+                    }
+                    Text("开始 \(ActivityFormat.localTime(saved.openedAt))   建链 \(saved.openMs) ms")
                     if let row {
                         Text("持续 \(ActivityFormat.duration(row.elapsedMs))   下载 \(ActivityFormat.bytes(row.downBytes))   上传 \(ActivityFormat.bytes(row.upBytes))")
                     }
                 }
                 .foregroundStyle(Palette.secondary)
                 .monospacedDigit()
+                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.top, 8)
     }
+
+    private var action: RuleAction { selection.row.action.flatMap(RuleAction.init(rawValue:)) ?? .proxy }
+    private var canAddRule: Bool { model.canEdit && model.canNavigate && !model.config.proxy.isFixed }
+
+    private func addRule(_ rule: PolicyRule) {
+        model.navigate(.policy) { model.policySeed = rule }
+    }
 }
 
-private struct RateGraph: View {
+struct RateGraph: View {
     let samples: [RateSample]
     let upload: Bool
+    var compact = false
 
     private var color: Color { upload ? Palette.positive : Palette.accent }
     private var values: [Double?] { samples.map { upload ? $0.upload : $0.download } }
@@ -197,9 +234,9 @@ private struct RateGraph: View {
                 Text(title)
             }
             .font(.headline)
-            Text(current).font(.system(size: 26, weight: .semibold)).monospacedDigit()
+            Text(current).font(.system(size: compact ? 19 : 26, weight: .semibold)).monospacedDigit()
                 .minimumScaleFactor(0.7).lineLimit(1)
-            graph.frame(height: 72)
+            graph.frame(height: compact ? 42 : 72)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("最近 60 秒\(title)速率")

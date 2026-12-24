@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# 仅在无外网的一次性 Linux 容器内运行，详见 transports/uu/docs/testing.md。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset UU_SIGN_KEY UU_TRANSPORT_APPLICATION
+export CARGO_NET_OFFLINE=true
+
+usage="usage: bin/test-integration [--binaries DIR] [--tun-helper PATH] [--quic]"
+lab=
+packet_options=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --binaries) lab=$(realpath "${2:?$usage}") ;;
+    --tun-helper) packet_options+=(--tun-helper "$(realpath "${2:?$usage}")") ;;
+    --quic) packet_options+=(--quic); shift; continue ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+  shift 2
+done
+
+if [[ -z "$lab" ]]; then
+  # 旧标签的仓库根是 Cargo 工作区；不能用当前主机替代它验证兼容性。
+  commit=$(git rev-parse --verify 'refs/tags/legacy/uu-transport/v0.1.0^{commit}')
+  if [[ "$commit" != f0147e55583e8eca0d2e586cca447f2c0a88c9b1 ]]; then
+    echo "Unexpected legacy uu-host revision: $commit" >&2
+    exit 1
+  fi
+  target=$(realpath -m "${CARGO_TARGET_DIR:-transports/uu/target}")
+  work=$(mktemp -d)
+  trap 'rm -r -- "$work"' EXIT
+  git archive "$commit" | tar -xf - -C "$work"
+  cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
+    --target-dir "$target" -p uu-client -p uu-host
+  cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
+    --target-dir "$target" -p uu-rtc --example relay-fixture
+  cargo build --locked --release --manifest-path "$work/Cargo.toml" \
+    --target-dir "$target/legacy" -p uu-host
+  client="$target/release/uu-client"
+  relay="$target/release/examples/relay-fixture"
+  hosts=("$target/legacy/release/uu-host" "$target/release/uu-host")
+else
+  # CI 分开使用含 Rust 的构建容器和只带 Node.js 的离线运行容器。
+  client="$lab/uu-client"
+  relay="$lab/relay-fixture"
+  hosts=("$lab/released/uu-host" "$lab/current/uu-host")
+fi
+
+if cmp -s "${hosts[@]}"; then
+  echo 'The released and current hosts must be independently built' >&2
+  exit 1
+fi
+sha256sum "$client" "$relay" "${hosts[@]}"
+tests=transports/uu/tests
+failures=()
+check() {
+  local script=$1
+  shift
+  # 各项使用独立的账号、服务及临时目录。一项失败仍需报告其他路径的真实结果。
+  if ! python3 -IB "$tests/$script.py" "$@" --client "$client" --host "$host" --relay "$relay"; then
+    failures+=("$host: $script $*")
+  fi
+}
+for host in "${hosts[@]}"; do
+  echo "== $host =="
+  check client login
+  check client expiry
+  if [[ "$host" == "${hosts[0]}" ]]; then
+    check client legacy
+  else
+    check client credit
+  fi
+  for route in direct udp tcp tls; do
+    check client traffic --route "$route"
+  done
+  check client far --route udp
+  check client faults
+  check client frozen --route tcp
+  check four_process managed
+  for route in direct udp tls; do
+    check four_process proxy --route "$route"
+    check four_process recovery --route "$route"
+    check four_process packets --route "$route" "${packet_options[@]}"
+  done
+done
+if ((${#failures[@]})); then
+  printf 'FAILED %s\n' "${failures[@]}" >&2
+  exit 1
+fi

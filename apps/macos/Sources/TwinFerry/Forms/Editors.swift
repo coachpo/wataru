@@ -22,9 +22,14 @@ struct RouteEditor: View {
         return config
     }
 
-    private var restart: Bool { live && candidate.launchConfig != model.config.launchConfig }
+    private var restart: Bool { model.snapshot.state == .listening && candidate.launchConfig != model.config.launchConfig }
     private var errors: [String: String] {
-        model.config.errors(for: draft).merging(model.formErrors) { _, reported in reported }
+        var result = model.config.errors(for: draft)
+        result["capture"] = candidate.tunnelDNSRequirement
+        if draft.endpointID != original.endpointID && model.config.policy.references(route: original) {
+            result["endpointID"] = "此线路正被分流规则引用，请先修改相关规则。"
+        }
+        return result.merging(model.formErrors) { _, reported in reported }
     }
 
     private var canSave: Bool {
@@ -34,7 +39,7 @@ struct RouteEditor: View {
     var body: some View {
         ConsolePage(creating ? "添加线路" : "编辑线路", back: cancel) {
             if live {
-                Label("使用中", systemImage: "checkmark.circle")
+                Label("已选", systemImage: "checkmark.circle")
                     .foregroundStyle(Palette.accent)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
@@ -52,6 +57,9 @@ struct RouteEditor: View {
                             FormCaption("转发方式")
                             TransportPicker(selection: $draft.transport)
                             ForwardFields(route: $draft, runtime: model.config.runtime, errors: errors)
+                            if let message = errors["capture"] {
+                                FieldNote(message + " 请先前往「设置 → 入口」调整。", warning: true)
+                            }
                             if restart {
                                 FieldNote("应用更改将重启本地服务，并中断当前连接。", warning: true)
                             }
@@ -145,7 +153,7 @@ struct EndpointEditor: View {
     }
 
     var body: some View {
-        let restart = live && candidate.launchConfig != model.config.launchConfig
+        let restart = model.snapshot.state == .listening && candidate.launchConfig != model.config.launchConfig
         ConsolePage(creating ? "新建出口" : "出口身份", back: cancel) {
             if live {
                 Button("重新加载身份文件", systemImage: "arrow.clockwise") {
@@ -166,7 +174,7 @@ struct EndpointEditor: View {
                         }
                         if let issue = errors["nodePath"] ?? errors["projectPath"] ??
                             model.config.runtime.errors.values.first {
-                            FieldNote(issue + " 请在「设置 → 高级」中检查运行环境。", warning: true)
+                            FieldNote(issue + " 请在「设置 → 高级」中检查内置组件。", warning: true)
                         } else if count > 0 {
                             FieldNote("更改身份会影响使用此出口的所有线路。", warning: true)
                         }

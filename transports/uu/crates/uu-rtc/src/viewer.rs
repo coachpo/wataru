@@ -44,6 +44,13 @@ impl Viewer {
         self.link.ice.route.clone()
     }
 
+    /// Effective STUN/TURN server hosts (possibly DNS names), plus the remote
+    /// IP of the currently selected ICE pair. Never contains signaling data
+    /// or unused candidates. A path change replaces the previous remote IP.
+    pub fn outside(&self) -> watch::Receiver<Vec<String>> {
+        self.link.ice.outside.clone()
+    }
+
     /// Enable remote trickle ICE before calling `connect`.
     pub fn candidate_sink(&self) -> CandidateSink {
         self.link.ice.candidate_sink()
@@ -55,7 +62,8 @@ impl Viewer {
         let remote = session::answered(answer, self.link.ice.network)?;
         let send_limit = remote.send_limit;
         let (route, association) = self.link.connect(remote).await?;
-        self.channels = Some(Channels::dial(association, send_limit).await?);
+        self.channels =
+            Some(Channels::dial(association, send_limit, self.link.legacy.take()).await?);
         Ok(route)
     }
 

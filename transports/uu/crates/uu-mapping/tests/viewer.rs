@@ -428,7 +428,7 @@ impl Script {
 
     async fn syn(&mut self) -> Key {
         let frame = self.next().await;
-        assert!(matches!(frame.kind, Command::Syn(_)));
+        assert!(matches!(frame.kind, Command::SynWithCredit(_)));
         frame.key
     }
 
@@ -474,6 +474,127 @@ impl Script {
             }
         })
     }
+}
+
+#[tokio::test]
+async fn exhausted_credit_pauses_one_upload_but_not_its_peer_or_other_streams() {
+    let viewer = Viewer::start(1, ViewerLimits::default()).await;
+    let mut script = viewer.script().await;
+    let mut first = viewer.connect().await;
+    let key = script.syn().await;
+    first.write_all(b"abcdefgh").await.unwrap();
+    script.reply(&key, Reply::Window(3)).await;
+    async fn expect(script: &mut Script, key: &Key, expected: &[u8]) {
+        let mut bytes = Vec::new();
+        while bytes.len() < expected.len() {
+            let frame = script.next().await;
+            assert!(&frame.key == key);
+            let Command::Data(data) = frame.kind else {
+                panic!("expected DATA")
+            };
+            bytes.extend_from_slice(&data);
+        }
+        assert_eq!(bytes, expected);
+    }
+    expect(&mut script, &key, b"abc").await;
+    script.data(&key, b"hello").await;
+    let mut text = [0; 5];
+    first.read_exact(&mut text).await.unwrap();
+    assert_eq!(&text, b"hello");
+    let (mut second, legacy) = script.open(&viewer).await;
+    second.write_all(b"legacy").await.unwrap();
+    expect(&mut script, &legacy, b"legacy").await;
+    script.reply(&key, Reply::Written(2)).await;
+    expect(&mut script, &key, b"de").await;
+    script.reply(&key, Reply::Written(2)).await;
+    assert!(script.silent().await);
+    script.reply(&key, Reply::Written(5)).await;
+    expect(&mut script, &key, b"fgh").await;
+    script.reply(&key, Reply::End(Ok(8))).await;
+    assert!(read_all(&mut first).await.unwrap().is_empty());
+    script.reply(&legacy, Reply::Fin).await;
+    assert!(read_all(&mut second).await.unwrap().is_empty());
+    assert_eq!(viewer.stats.snapshot().credited, 1);
+    viewer.finish().await;
+}
+
+#[tokio::test]
+async fn crossing_a_clean_close_preserves_the_reply_and_accounts_for_late_bytes() {
+    let viewer = Viewer::start(1, ViewerLimits::default()).await;
+    let mut script = viewer.script().await;
+    let mut app = viewer.connect().await;
+    let key = script.syn().await;
+    script.reply(&key, Reply::Window(3)).await;
+    app.write_all(b"abc").await.unwrap();
+    viewer.until("upload", |s| s.bytes_sent == 3).await;
+    script.data(&key, b"reply").await;
+    script.reply(&key, Reply::End(Ok(2))).await;
+    script.reply(&key, Reply::Fin).await;
+    assert_eq!(read_all(&mut app).await.unwrap(), b"reply");
+    drop(app);
+    viewer.settled().await;
+    let stats = viewer.stats.snapshot();
+    assert_eq!((stats.failed, stats.unconfirmed_bytes), (0, 1));
+    viewer.finish().await;
+}
+
+#[tokio::test]
+async fn malformed_replies_cancel_the_host_flow_but_real_rejections_do_not() {
+    use uu_wire::Incoming;
+    let viewer = Viewer::start(1, ViewerLimits::default()).await;
+    let mut script = viewer.script().await;
+    let mut app = viewer.connect().await;
+    let key = script.syn().await;
+    let invalid = br#"{"version":1,"ok":true,"twinferry_credit":1,"twinferry_window":0}"#;
+    script.reply(&key, Reply::parse(3, invalid).unwrap()).await;
+    assert!(script.fin().await == key);
+    assert_reset(&mut app).await;
+    assert_eq!(*viewer.answers.lock().unwrap(), [Err(Reason::Protocol)]);
+    for kind in [0x5446_0001, 0x5446_0002, 0x5446_0003] {
+        let mut active = viewer.connect().await;
+        let key = script.syn().await;
+        script.reply(&key, Reply::Window(32)).await;
+        script.reply(&key, Reply::parse(kind, b"?").unwrap()).await;
+        assert!(script.fin().await == key);
+        assert_reset(&mut active).await;
+    }
+    let mut rejected = viewer.connect().await;
+    let key = script.syn().await;
+    let refusal = Reply::parse(3, br#"{"ok":false,"error":"protocol"}"#).unwrap();
+    script.reply(&key, refusal).await;
+    assert_reset(&mut rejected).await;
+    viewer.settled().await;
+    assert_eq!(viewer.stats.snapshot().failed, 5);
+    assert!(script.silent().await);
+    viewer.finish().await;
+}
+
+#[tokio::test]
+async fn a_prefix_or_failed_target_is_not_a_successful_credited_upload() {
+    let viewer = Viewer::start(1, ViewerLimits::default()).await;
+    let mut script = viewer.script().await;
+    for reply in [
+        Reply::Fin,
+        Reply::End(Ok(2)),
+        Reply::End(Err(Reason::Io)),
+        Reply::Written(4),
+        Reply::End(Ok(4)),
+    ] {
+        let mut app = viewer.connect().await;
+        let key = script.syn().await;
+        script.reply(&key, Reply::Window(3)).await;
+        app.write_all(b"abc").await.unwrap();
+        assert!(matches!(script.next().await.kind, Command::Data(_)));
+        let need_fin = matches!(reply, Reply::Written(_) | Reply::End(Ok(4)));
+        script.reply(&key, reply).await;
+        assert_reset(&mut app).await;
+        if need_fin {
+            assert!(script.fin().await == key);
+        }
+    }
+    viewer.settled().await;
+    assert_eq!(viewer.stats.snapshot().failed, 5);
+    viewer.finish().await;
 }
 
 #[tokio::test]

@@ -1,13 +1,13 @@
 {
-  "name": "simple-tunnel",
-  "version": "5.0.0",
+  "name": "twinferry-core",
+  "version": "1.0.0",
   "private": true,
-  "description": "TLS 1.3 隧道：服务器证书、独立客户端凭据、本地 SOCKS5/HTTP 代理与显式流结束（零依赖）",
+  "description": "TLS 1.3 隧道：服务器证书、独立客户端凭据、分流代理、TCP 和数据报（零依赖）",
   "type": "commonjs",
   "main": "server.js",
   "bin": {
-    "simple-tunnel-server": "./server.js",
-    "simple-tunnel-client": "./client.js"
+    "twinferry-server": "./server.js",
+    "twinferry-client": "./client.js"
   },
   "scripts": {
     "start": "node server.js",
@@ -22,6 +22,6 @@
     "test:soak": "node test/soak.js"
   },
   "engines": {
-    "node": "^24.22.1 || ^26.12.1"
+    "node": "^26.15.1"
   }
 }

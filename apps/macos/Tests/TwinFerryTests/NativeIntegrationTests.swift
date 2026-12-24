@@ -2,7 +2,7 @@ import AppKit
 import Darwin
 import Foundation
 import Testing
-@testable import SimpleTunnel
+@testable import TwinFerry
 
 private let environment = ProcessInfo.processInfo.environment
 
@@ -36,7 +36,7 @@ struct NativeIntegrationTests {
         let root = try #require(environment["SIMPLE_TUNNEL_FIXTURE_ROOT"])
         let node = try #require(environment["SIMPLE_TUNNEL_TEST_NODE"])
         let fs = FileManager.default
-        let directory = fs.temporaryDirectory.appendingPathComponent("Simple Tunnel \(UUID())")
+        let directory = fs.temporaryDirectory.appendingPathComponent("TwinFerry \(UUID())")
         try fs.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? fs.removeItem(at: directory) }
         func path(_ name: String) -> String { directory.appendingPathComponent(name).path }
@@ -68,28 +68,44 @@ struct NativeIntegrationTests {
         // 内置 UU 组件的替身把会话直接接到测试出口，不连接任何 UU 服务。
         let helper = "#!/bin/sh\nexec \(quote(node)) \(quote(root + "/test/fixtures/uu-helper.js")) \"$@\"\n"
         try #require(fs.createFile(atPath: path("uu-client"), contents: Data(helper.utf8), attributes: [.posixPermissions: 0o700]))
+        let access = "#!/bin/sh\nexec \(quote(node)) \(quote(root + "/test/fixtures/cloudflare-helper.js")) \"$@\"\n"
+        try #require(fs.createFile(atPath: path("cloudflared"), contents: Data(access.utf8), attributes: [.posixPermissions: 0o700]))
         let runtime = RuntimeConfig(nodePath: path("node"), projectPath: root)
         let fixtureID = Endpoint(name: "测试出口", serverName: "localhost", caFile: ca, tokenFile: path("client.token"))
-        try await check(ConfigStore(directory: directory), runtime, fixtureID, ports, input)
+        try await check(ConfigStore(directory: directory, runtime: runtime), runtime, fixtureID, ports, input)
     }
 
     /// 适配器由脚本代替、不需要 Node 的项目。入口文件由用例放在给出的路径。
     private func withStubProject(_ check: (AppModel, RuntimeConfig, String) async throws -> Void) async throws {
         let fs = FileManager.default
-        let directory = fs.temporaryDirectory.appending(path: "Simple Tunnel \(UUID())", directoryHint: .isDirectory)
+        let directory = fs.temporaryDirectory.appending(path: "TwinFerry \(UUID())", directoryHint: .isDirectory)
         try fs.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? fs.removeItem(at: directory) }
         func path(_ name: String) -> String { directory.appending(path: name).path }
         let adapter = """
         #!/bin/sh
+        printf '%s' "${NODE_OPTIONS-}" > "$0.options"
         read -r request
         id=${request#*\\"requestID\\":\\"}
-        printf '{"requestID":"%s","outcome":"succeeded","data":{"version":"24.22.1"}}\\n' "${id%%\\"*}"
+        printf '{"requestID":"%s","outcome":"succeeded","data":{"version":"26.15.1"}}\\n' "${id%%\\"*}"
         """
         try #require(fs.createFile(atPath: path("node"), contents: Data(adapter.utf8), attributes: [.posixPermissions: 0o700]))
         let store = ConfigStore(directory: directory.appending(path: "data", directoryHint: .isDirectory))
         let model = AppModel(store: store, control: NodeControl(store: store))
         try await check(model, RuntimeConfig(nodePath: path("node"), projectPath: directory.path), path("desktop.js"))
+    }
+
+    @Test func nodeLaunchOptionsMatchThePackagedArchitecture() async throws {
+        try await withStubProject { model, runtime, entry in
+            try Data().write(to: URL(fileURLWithPath: entry))
+            #expect(try await model.checkRuntime(runtime) == "v26.15.1")
+            let options = try String(contentsOfFile: runtime.nodePath + ".options", encoding: .utf8)
+            #if arch(x86_64)
+            #expect(options == "--jitless")
+            #else
+            #expect(options.isEmpty)
+            #endif
+        }
     }
 
     /// 命名管道让首次读取停住，与系统询问能否访问“文稿”时相同。
@@ -105,7 +121,7 @@ struct NativeIntegrationTests {
                 if answer >= 0 { close(answer) }
                 return answer >= 0
             }
-            #expect(try await check.value == "v24.22.1")
+            #expect(try await check.value == "v26.15.1")
         }
     }
 
@@ -221,6 +237,7 @@ struct NativeIntegrationTests {
             let entry = store.directory.appendingPathComponent("desktop.js")
             try fs.createSymbolicLink(atPath: entry.path, withDestinationPath: runtime.projectPath + "/desktop.js")
             let local = RuntimeConfig(nodePath: runtime.nodePath, projectPath: store.directory.path)
+            let store = ConfigStore(directory: store.directory, runtime: local)
             let route = Route(name: "当前线路", endpointID: endpoint.id, dialPort: String(ports.exit))
             let saved = Configuration(runtime: local, proxy: .init(listenPort: "0"), endpoints: [endpoint],
                                       routes: [route], selectedRouteID: route.id)
@@ -343,7 +360,7 @@ struct NativeIntegrationTests {
             let fs = FileManager.default
             let launcher = runtime.nodePath
             try fs.moveItem(atPath: launcher, toPath: launcher + ".original")
-            try "Object.defineProperty(process.versions, 'node', { value: '24.22.0' });"
+            try "Object.defineProperty(process.versions, 'node', { value: '26.15.0' });"
                 .write(toFile: launcher + ".cjs", atomically: true, encoding: .utf8)
             let replacement = "#!/bin/sh\nexec \"$0.original\" --require \"$0.cjs\" \"$@\"\n"
             try #require(fs.createFile(atPath: launcher, contents: Data(replacement.utf8),
@@ -477,6 +494,143 @@ struct NativeIntegrationTests {
             let runs = try String(contentsOf: store.uuDirectory.appending(path: "runs"), encoding: .utf8)
             let helpers = runs.split(separator: "\n").compactMap { pid_t($0) }
             #expect(helpers.count == 1 && helpers.allSatisfy { kill($0, 0) == -1 })
+        }
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func managedAccessUsesOnlyItsOwnLoopbackListenerAndConfirmsRealExitTraffic() async throws {
+        try await withFixture { store, runtime, endpoint, ports, input in
+            let fs = FileManager.default
+            try fs.createDirectory(at: store.cloudflareDirectory, withIntermediateDirectories: false)
+            let script = store.cloudflareDirectory.appending(path: "script.json")
+            try Data(#"{"forward":\#(ports.exit)}"#.utf8).write(to: script)
+            let bridge = NodeControl(store: store, cloudflared: store.directory.appending(path: "cloudflared"))
+            let hostname = "access.example.test"
+            let request = ControlRequest(action: .cloudflareLogin, cloudflare: .init(hostname: hostname))
+            let _: EmptyResponse = try await bridge.send(request, using: runtime)
+            let proxy = ProxyConfig(listenPort: "0", fixedTarget: "127.0.0.1:\(ports.plain)")
+            let route = Route(name: "内置 Access", endpointID: endpoint.id, transport: .cloudflare, hostname: hostname)
+            let current = Configuration(runtime: runtime, proxy: proxy, endpoints: [endpoint],
+                                        routes: [route], selectedRouteID: route.id)
+            _ = try store.save(ConfigRecord(current: current))
+            let model = AppModel(store: store, control: bridge)
+            await model.bootstrap()
+            model.start()
+            await model.operation?.value
+            try #require(model.issue == nil)
+            let port = try #require(model.snapshot.boundPort)
+            try input.fileHandleForWriting.write(contentsOf: Data("fixed \(port)\n".utf8))
+            try await wait(for: "固定映射通过内置 Access 组件到达测试出口") {
+                fs.fileExists(atPath: store.directory.appending(path: "business").path)
+            }
+            await model.syncStatus()
+            let active = try #require(model.snapshot.metrics?.tunnels.first)
+            #expect(active.action == "proxy" && active.routeID == route.id && active.endpointID == endpoint.id)
+            #expect(active.upBytes > 0 && active.downBytes > 0)
+            let helper = try #require(model.snapshot.metrics?.routes?.first)
+            #expect(helper.state == "ready" && helper.healthy == true)
+            #expect(helper.kind == "cloudflare" && helper.id == route.id)
+            #expect(!fs.fileExists(atPath: store.uuDirectory.path))
+            model.requestStop()
+            try await confirm(model)
+            let events = try String(contentsOf: store.cloudflareDirectory.appending(path: "runs.jsonl"), encoding: .utf8)
+            struct Invocation: Decodable { let args: [String]; let pid: Int32; var port: Int? }
+            let calls = try events.split(separator: "\n").map {
+                try JSONDecoder().decode(Invocation.self, from: Data($0.utf8))
+            }
+            #expect(calls.map { $0.args[1] } == ["login", "tcp"])
+            let forward = try #require(calls.last)
+            #expect(forward.args.contains(hostname) && forward.port != nil && forward.port != port)
+            #expect(calls.allSatisfy { kill($0.pid, 0) == -1 })
+        }
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func policyPreviewAndNetworkChangesReachTheActiveClient() async throws {
+        try await withFixture { store, runtime, endpoint, ports, _ in
+            let route = Route(name: "TCP", endpointID: endpoint.id, dialPort: String(ports.exit))
+            var config = Configuration(runtime: runtime, proxy: .init(listenPort: "0"), endpoints: [endpoint],
+                                       routes: [route], selectedRouteID: route.id)
+            config.policy.rules = [.init(id: "direct", value: "example.test", action: .direct)]
+            config.routePolicies = ["wifi": .preferUU, "wired": .locked]
+            _ = try store.save(ConfigRecord(current: config))
+            let model = AppModel(store: store)
+            await model.bootstrap()
+            let preview = try await model.preview(config.policy, host: "example.test")
+            #expect(preview.decision?.action == .direct && preview.decision?.ruleID == "direct")
+            model.start()
+            await model.operation?.value
+            let owner = try #require(model.snapshot.instance)
+            for category in [NetworkCategory.wifi, .wired] {
+                model.networkEnvironmentChanged(category)
+                await model.networkUpdate?.value
+                try await wait(for: "完成网络切换前的采样") { !model.isRefreshing }
+                await model.syncStatus()
+                let metrics = try #require(model.snapshot.metrics)
+                #expect(metrics.networkID == model.networkID)
+                #expect(metrics.routePolicy == config.routePolicies[category.rawValue]?.rawValue)
+                #expect(metrics.databaseVersion == preview.version)
+                #expect(model.snapshot.instance == owner)
+            }
+            try await model.clearLearning()
+            try await wait(for: "清除学习后采样") { !model.isRefreshing }
+            #expect(model.snapshot.metrics?.learned?.isEmpty == true)
+            model.requestStop()
+            try await confirm(model)
+        }
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func tunnelPreflightChecksBootstrapAndRefusesEmptyRoutesWithoutStartingCapture() async throws {
+        try await withFixture { store, runtime, endpoint, ports, _ in
+            let primary = Route(name: "IP", endpointID: endpoint.id, dialPort: String(ports.exit))
+            let secondary = Route(name: "域名", endpointID: endpoint.id, dialHost: "dial.example.test",
+                                  dialPort: String(ports.exit))
+            let config = Configuration(runtime: runtime, proxy: .init(listenPort: "0"), endpoints: [endpoint],
+                                       routes: [primary, secondary], selectedRouteID: primary.id,
+                                       capture: .init(mode: .tun, dnsProxy: true), policy: .init(mode: .proxy))
+            let control = NodeControl(store: store)
+            var launch = try #require(config.launchConfig)
+            let approved: Validated = try await control.send(
+                ControlRequest(action: .preflight, config: launch), using: runtime
+            )
+            #expect(approved.selectedRouteID == primary.id)
+            for field in ["capture", "policy"] {
+                launch.capture.dnsProxy = field == "policy"
+                launch.policy.mode = field == "capture" ? .proxy : .direct
+                do {
+                    let _: Validated = try await control.send(
+                        ControlRequest(action: .preflight, config: launch), using: runtime
+                    )
+                    Issue.record("无效 TUN 参数通过预检：\(field)")
+                } catch let error as DesktopError {
+                    #expect(error.field == field && error.code == "ERR_CONFIG")
+                }
+            }
+            #expect(!FileManager.default.fileExists(atPath: store.stateDirectory.appending(path: "client.pid").path))
+        }
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func alternateRouteFailureIdentifiesItsOwnCredential() async throws {
+        try await withFixture { store, runtime, endpoint, ports, _ in
+            let main = Route(name: "当前", endpointID: endpoint.id, dialPort: String(ports.exit))
+            let other = Endpoint(name: "备用", serverName: "localhost", caFile: endpoint.caFile,
+                                 tokenFile: store.directory.appending(path: "missing.token").path)
+            let backup = Route(name: "另一出口", endpointID: other.id, dialPort: String(ports.exit))
+            var config = Configuration(runtime: runtime, proxy: .init(listenPort: "0"), endpoints: [endpoint, other],
+                                       routes: [main, backup], selectedRouteID: main.id)
+            config.policy.rules = [.init(value: "example.test", action: .proxy, routeID: backup.id)]
+            _ = try store.save(ConfigRecord(current: config))
+            let model = AppModel(store: store)
+            await model.bootstrap()
+            model.start()
+            await model.operation?.value
+            #expect(model.formErrors["tokenFile"] != nil && model.snapshot.state == .absent)
+            #expect(model.failedRouteID == backup.id)
+            model.repairConfiguration()
+            #expect(model.editor == .endpoint(other) && model.config.selectedRouteID == main.id)
+            #expect(!FileManager.default.fileExists(atPath: store.stateDirectory.appending(path: "client.pid").path))
         }
     }
 

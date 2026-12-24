@@ -18,9 +18,15 @@ extension Configuration {
         merged.upsert(route)
         merged.upsert(endpoint)
         merged.selectedRouteID = route.id
-        merged.runtime = previous.runtime
         merged.proxy = previous.proxy
         merged.limits = previous.limits
+        merged.policy = previous.policy
+        merged.capture = previous.capture
+        merged.routePolicy = previous.routePolicy
+        merged.routePolicies = previous.routePolicies
+        merged.dnsServers = previous.dnsServers
+        merged.bypass = previous.bypass
+        guard merged.policy.referenceError(in: merged) == nil else { return nil }
         return merged
     }
 
@@ -36,7 +42,7 @@ extension Configuration {
                 lines.append("UU 设备：\(before?.uu?.label ?? "未选择") → \(after?.uu?.label ?? "未选择")")
             }
             change("出口端点", before?.uu?.address, after?.uu?.address)
-        } else if before?.transport == .uu || after?.transport == .uu {
+        } else if before?.transport != .tcp || after?.transport != .tcp {
             change("连接到", before?.address, after?.address)
         } else {
             change("转发地址", before?.dialHost, after?.dialHost)
@@ -54,8 +60,21 @@ extension Configuration {
         change("心跳超时（秒）", old.limits.heartbeatSeconds, limits.heartbeatSeconds)
         change("无进展超时（秒）", old.limits.stallSeconds, limits.stallSeconds)
         change("连接上限", old.limits.maxConnections, limits.maxConnections)
-        if runtime.nodePath != old.runtime.nodePath { lines.append("更换 Node.js 可执行文件") }
-        if runtime.projectPath != old.runtime.projectPath { lines.append("更换项目入口") }
+        change("线路策略", old.routePolicy.title, routePolicy.title)
+        if old.routePolicies != routePolicies { lines.append("更新按网络选择的线路策略") }
+        change("接管方式", old.capture.mode.title, capture.mode.title)
+        if old.capture.serviceIDs != capture.serviceIDs { lines.append("更新系统代理网络服务") }
+        if old.capture.dnsProxy != capture.dnsProxy { lines.append(capture.dnsProxy ? "启用 DNS 代理" : "停用 DNS 代理") }
+        if old.capture.mtu != capture.mtu { lines.append("虚拟接口 MTU：\(old.capture.mtu) → \(capture.mtu)") }
+        if old.bypass != bypass { lines.append("更新隧道排除路由") }
+        if old.dnsServers != dnsServers { lines.append("更新出口 DNS") }
+        change("分流策略", old.policy.mode.title, policy.mode.title)
+        change("未知目标", old.policy.unknownAction.title, policy.unknownAction.title)
+        change("默认动作", old.policy.defaultAction.title, policy.defaultAction.title)
+        if old.policy.rules != policy.rules { lines.append("更新分流规则（\(policy.rules.count) 条）") }
+        if before?.id == after?.id && old.launchConfig?.routes != launchConfig?.routes {
+            lines.append("更新可用线路及其身份")
+        }
         lines.append("重启会中断当前连接。")
         if old.proxy != proxy || Int(proxy.listenPort) == 0 { lines.append("请在启动后核对\(proxy.addressLabel)。") }
         return lines.joined(separator: "\n")
@@ -87,6 +106,10 @@ extension AppModel {
 
     func deleteRoute(_ route: Route) {
         guard canEdit, snapshot.routeID != route.id else { return }
+        guard !config.policy.references(route: route) else {
+            issue = "请先修改使用「\(route.name)」的分流规则。"
+            return
+        }
         confirm(Confirmation(symbol: "trash", title: "删除「\(route.name)」线路？",
                              detail: "\(config.routeSummary(route))\n仅删除本地线路，保留出口身份和凭据文件。",
                              action: "删除线路", destructive: true) {
@@ -99,6 +122,10 @@ extension AppModel {
 
     func deleteEndpoint(_ endpoint: Endpoint) {
         guard canEdit, !config.routes.contains(where: { $0.endpointID == endpoint.id }) else { return }
+        guard !config.policy.references(endpoint: endpoint) else {
+            issue = "请先修改使用「\(endpoint.name)」的分流规则。"
+            return
+        }
         confirm(Confirmation(symbol: "trash", title: "删除出口「\(endpoint.name)」？",
                              detail: "\(endpoint.serverName)\n仅删除本地出口配置，保留证书和凭据文件。",
                              action: "删除出口", destructive: true) {
@@ -116,6 +143,11 @@ extension AppModel {
     func submit(_ candidate: Configuration, launch: Bool = false, reloadIdentity: Bool = false,
                 onSaved: @escaping () -> Void) {
         guard canEdit else { return }
+        if let message = candidate.tunnelDNSRequirement {
+            showError(DesktopError(code: "ERR_CONFIG", message: message + " 请在「设置 → 入口」调整。", field: "capture"),
+                      candidate: candidate)
+            return
+        }
         let current = config
         let live = snapshot.state == .listening
         let switching = current.selectedRouteID != candidate.selectedRouteID
@@ -195,6 +227,7 @@ extension AppModel {
     private func runCandidate(_ candidate: Configuration, args: LaunchConfig, replacing owner: Instance?,
                               retryCheck: Bool? = nil) async throws {
         guard let routeID = candidate.selectedRouteID, owner == snapshot.instance else { throw DesktopError.conflict }
+        if owner == nil { try await capture.prepareToLaunch() }
         var next = record
         let change = PendingChange(supervisorID: owner?.supervisorID,
                                    phase: owner == nil ? .starting : .stopping, config: candidate,
@@ -205,13 +238,15 @@ extension AppModel {
         guard persist(next, from: editing ? .editor : .record) else { throw ConfigStoreError.write }
         if let owner {
             try await stop(owner)
+            try await capture.prepareToLaunch()
             next = record
             next.pending?.phase = .starting
             guard persist(next) else { throw ConfigStoreError.write }
         }
         phase = .starting
-        let request = ControlRequest(requestID: change.requestID, action: .start, config: args,
+        var request = ControlRequest(requestID: change.requestID, action: .start, config: args,
                                      routeID: routeID, configRevision: change.configRevision)
+        request.config?.networkID = networkID
         let result: ServiceSnapshot = try await control.send(request, using: candidate.runtime)
         guard result.state == .listening, let started = result.instance, result.requestID == change.requestID,
               result.routeID == routeID, result.configRevision == change.configRevision else {
@@ -226,6 +261,9 @@ extension AppModel {
         }
         ingest(result)
         guard commitCandidate() else { throw ConfigStoreError.write }
+        if networkID == request.config?.networkID { pendingNetworkID = nil }
+        // 本地监听、系统接管是分开的状态。接管失败时保留可停止、可诊断的本地服务。
+        try await capture.start(candidate.capture, snapshot: result, fixed: candidate.proxy.isFixed)
     }
 
     private func stopCancelledLaunch(_ started: Instance, change: PendingChange) async throws {

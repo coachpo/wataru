@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use rustls::{ClientConfig, RootCertStore};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{net::IpAddr, path::Path, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
     time::{Instant, timeout, timeout_at},
@@ -132,6 +132,10 @@ async fn read(ws: &mut Socket) -> Result<Message, Error> {
 }
 
 impl Engine {
+    pub(super) fn peer_ip(&self) -> Option<IpAddr> {
+        self.ws.get_ref().get_ref().peer_addr().ok().map(|a| a.ip())
+    }
+
     pub(super) async fn open(
         url: &str,
         token: &str,

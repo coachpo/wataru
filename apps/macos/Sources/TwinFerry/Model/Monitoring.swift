@@ -8,9 +8,10 @@ extension AppModel {
     func bootstrap() async {
         guard initialRefresh else { return }
         await syncStatus()
+        await capture.finishReconciliation()
         initialRefresh = false
         // 首次状态返回前就可以打开退出确认框，此时再启动会被退出打断，或留在后台。
-        if canEdit, confirmation == nil, snapshot.state == .absent, config.preferences.startOnOpen,
+        if canEdit, confirmation == nil, capture.issue == nil, snapshot.state == .absent, config.preferences.startOnOpen,
            !showWizard, record.wizard?.route.id != config.selectedRouteID, config.errors.isEmpty {
             start()
         }
@@ -28,9 +29,61 @@ extension AppModel {
         refresh()
     }
 
-    func networkEnvironmentChanged() {
+    func networkEnvironmentChanged(_ category: NetworkCategory = .other) {
+        networkID = category.newID()
+        pendingNetworkID = networkID
         probe.invalidate()
-        resumeConnectionSampling()
+        // 首次 NWPath 更新可能先于 bootstrap；不能让额外的刷新抢走自动启动所需的首份快照。
+        if !initialRefresh { resumeConnectionSampling() }
+        updateNetworkIfNeeded()
+    }
+
+    /// 切线、重启及唤醒可能交错，按顺序发布，跳过已经过期的中间网络。
+    private func updateNetworkIfNeeded() {
+        guard networkUpdate == nil, !busy, pendingNetworkID != nil, snapshot.state == .listening else { return }
+        networkUpdate = Task {
+            defer { networkUpdate = nil }
+            while let next = pendingNetworkID, !busy, snapshot.state == .listening, let expected = snapshot.instance {
+                pendingNetworkID = nil
+                do {
+                    let _: EmptyResponse = try await control.send(
+                        ControlRequest(action: .networkChanged, expected: expected, networkID: next), using: config.runtime
+                    )
+                } catch {
+                    if networkID == next {
+                        pendingNetworkID = next
+                        if snapshot.instance == expected { notice = "网络变化尚未同步：\(error.localizedDescription)" }
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    func syncNetworkState() {
+        guard !busy else { return }
+        updateNetworkIfNeeded()
+        if record.pending?.phase != .cancelling {
+            capture.reconcile(config.capture, snapshot: snapshot, fixed: config.proxy.isFixed)
+        }
+    }
+
+    func retryCapture() {
+        guard canEdit else { return }
+        let current = snapshot
+        Task {
+            guard canEdit, snapshot.instance == current.instance else { return }
+            do {
+                if current.state == .listening {
+                    try await capture.start(config.capture, snapshot: current, fixed: config.proxy.isFixed)
+                } else {
+                    try await capture.stop()
+                }
+                issue = nil
+            } catch {
+                issue = error.localizedDescription
+            }
+        }
     }
 
     func syncStatus() async {
@@ -49,43 +102,30 @@ extension AppModel {
         }
     }
 
-    /// 崩溃可能发生在提交新入口和写回配置之间。仅尝试预先记下的入口，不按 PID 猜测所有权。
+    /// 新旧配置共用同一应用包，只按本地监管协议中的请求、线路和运行版本核对归属。
     func readSnapshot() async throws -> ServiceSnapshot {
-        let old = record.current.runtime
         let pending = record.pending
-        var runtimes = [old]
-        if let pending, pending.config.runtime != old {
-            if pending.phase == .starting || pending.phase == .cancelling { runtimes.insert(pending.config.runtime, at: 0) }
-            else { runtimes.append(pending.config.runtime) }
-        }
-        var error: Error = DesktopError.offline
-        for runtime in runtimes {
-            do {
-                let value: ServiceSnapshot = try await control.send(
-                    ControlRequest(action: .snapshot, cursor: cursor), using: runtime
-                )
-                if value.state == .absent { return value }
-                if value.instance != nil && (
-                    (value.configRevision == record.configRevision &&
-                     value.routeID == record.current.selectedRouteID && runtime == old) ||
-                    (value.configRevision == pending?.configRevision &&
-                     value.routeID == pending?.config.selectedRouteID &&
-                     value.requestID == pending?.requestID && runtime == pending?.config.runtime)
-                ) { return value }
-                throw DesktopError.conflict
-            } catch let failure {
-                error = failure
-            }
-        }
-        // 尚未选定运行环境时，只有明确不存在控制记录才允许新建配置。
-        if let failure = error as? DesktopError, ["ERR_NODE", "ERR_PROJECT", "ERR_OFFLINE"].contains(failure.code) {
+        do {
+            let value: ServiceSnapshot = try await control.send(
+                ControlRequest(action: .snapshot, cursor: cursor), using: store.runtime
+            )
+            if value.state == .absent { return value }
+            let current = value.configRevision == record.configRevision && value.routeID == record.current.selectedRouteID
+            let candidate = pending.map {
+                value.configRevision == $0.configRevision && value.routeID == $0.config.selectedRouteID &&
+                    value.requestID == $0.requestID
+            } ?? false
+            guard value.instance != nil && (current || candidate) else { throw DesktopError.conflict }
+            return value
+        } catch let failure as DesktopError where ["ERR_NODE", "ERR_PROJECT", "ERR_OFFLINE"].contains(failure.code) {
+            // 内置组件异常时，只有明确不存在控制记录才允许新建配置。
             do {
                 _ = try FileManager.default.attributesOfItem(atPath: stateDir.appendingPathComponent("client.pid").path)
             } catch CocoaError.fileReadNoSuchFile {
                 return ServiceSnapshot(state: .absent)
             }
+            throw failure
         }
-        throw error
     }
 
     func ingest(_ value: ServiceSnapshot) {
@@ -93,9 +133,20 @@ extension AppModel {
         let previousEntry = config.proxy.entryName
         if old.instance != value.instance || value.state != .listening {
             probe.reset()
+            selectedComponent = nil
+        }
+        // 缺失整批采样不表示线路消失。下次仍应与最近一次可观察的代次比较。
+        if let routes = value.metrics?.routes, value.state == .listening {
+            let current = routes.first { $0.id == value.routeID }
+            if probe.passed == true, let previous = selectedComponent, previous.id == value.routeID,
+               (previous.state == "ready" && current?.state != "ready") ||
+               (previous.generation != nil && previous.generation != current?.generation) {
+                probe.invalidate()
+            }
+            selectedComponent = current
         }
         // 检查通过只说明当时的会话可用。检查本身可能就在等会话建立，进行中的不能取消。
-        if !probe.isRunning, old.transport?.generation != value.transport?.generation
+        if usesUU, !probe.isRunning, old.transport?.generation != value.transport?.generation
             || (old.transport?.session == .connected && value.transport?.session != .connected) {
             probe.invalidate()
         }
@@ -120,6 +171,7 @@ extension AppModel {
             }
             if value.state == .listening && old.instance == value.instance { notifiedSupervisor = nil }
             reconcile()
+            syncNetworkState()
         }
     }
 

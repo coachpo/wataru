@@ -92,6 +92,7 @@ impl Session {
         key: Key,
         target: Result<Target, Reason>,
         quiescing: bool,
+        credit: bool,
     ) -> Result<(), Reason> {
         if quiescing || self.flows.len() >= self.limits.max_streams {
             return Err(Reason::Busy);
@@ -112,11 +113,13 @@ impl Session {
             Flow::Dialing(
                 Box::pin(TcpStream::connect((ip, port))),
                 Instant::now() + self.limits.connect_timeout,
+                credit,
             )
         } else {
             Flow::Dialing(
                 Box::pin(TcpStream::connect((host.to_owned(), port))),
                 Instant::now() + self.limits.connect_timeout,
+                credit,
             )
         };
         self.flows.insert(key, dial);
@@ -131,18 +134,25 @@ impl Session {
             flow.receive(kind);
             return;
         }
-        let reply = match kind {
-            Request::Syn(target) => match self.open(key.clone(), target, quiescing) {
-                Ok(()) => return,
-                Err(reason) => {
-                    self.totals.record_failure(reason);
-                    Reply::SynAck(Err(reason))
-                }
-            },
-            Request::Data(_) => Reply::Fin,
+        let (target, credit) = match kind {
+            Request::SynWithCredit(target) => (Ok(target), true),
+            Request::Syn(target) => (target, false),
+            Request::Data(_) => {
+                self.rejection = Some(Frame {
+                    key,
+                    kind: Reply::Fin,
+                });
+                return;
+            }
             Request::Fin => return,
         };
-        self.rejection = Some(Frame { key, kind: reply });
+        if let Err(reason) = self.open(key.clone(), target, quiescing, credit) {
+            self.totals.record_failure(reason);
+            self.rejection = Some(Frame {
+                key,
+                kind: Reply::SynAck(Err(reason)),
+            });
+        }
     }
 
     fn poll_io(&mut self, cx: &mut Context<'_>, scratch: &mut [u8]) -> Poll<()> {
@@ -172,6 +182,10 @@ impl Session {
                     match &kind {
                         Reply::Data(b) => self.totals.bytes_sent += b.len() as u64,
                         Reply::SynAck(Ok(())) => self.totals.opened += 1,
+                        Reply::Window(_) => {
+                            self.totals.opened += 1;
+                            self.totals.credited += 1;
+                        }
                         _ => {}
                     }
                     return Frame {
@@ -300,6 +314,7 @@ mod tests {
         let waiting = Flow::Dialing(
             Box::pin(async move { rx.await.unwrap() }),
             Instant::now() + limits.connect_timeout,
+            false,
         );
         session.flows.insert(key.clone(), waiting);
         let mut scratch = vec![0; CHUNK];

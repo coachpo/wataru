@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# 在目标架构的原生 GNU Linux 上构建，检查通过前不拉取运行时或创建输出。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C
+usage() { echo '用法: bin/build-linux [amd64|arm64]' >&2; exit 2; }
+[[ $# -le 1 && "$(uname -s)" == Linux ]] || usage
+native=$(python3 -IB packaging/runtime/fetch.py --native-arch)
+case "$native" in
+  arm64) arch=arm64; cpu=aarch64; machine=AArch64 ;;
+  x86_64) arch=amd64; cpu=x86_64; machine=X86-64 ;;
+  *) usage ;;
+esac
+if [[ $# -eq 1 && "$1" != "$arch" && "$1" != "$cpu" ]]; then
+  echo "只允许为当前系统原生架构 $arch 构建，不支持跨架构目标。" >&2
+  exit 2
+fi
+target="$cpu-unknown-linux-gnu"
+host=$(rustc -vV | sed -n 's/^host: //p')
+compiler=${CC:-cc}
+if [[ $host != "$target" || $("$compiler" -dumpmachine) != "$cpu"-*linux-gnu* ]]; then
+  echo "需要与 $arch 对应的原生 GNU Linux Rust 和 C 工具链。" >&2
+  exit 2
+fi
+version=$(< VERSION)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'VERSION 无效' >&2; exit 1; }
+name="twinferry-v$version-linux-$arch.tar.gz"
+mkdir -p dist
+work=$(mktemp -d "$PWD/dist/.linux-$arch.XXXXXXXX")
+trap 'rm -r -- "$work"' EXIT
+app="$work/twinferry"
+mkdir -p "$app"/{bin,lib,systemd,examples,core/src/control}
+
+python3 -IB packaging/runtime/fetch.py linux "$arch" "$app/runtime"
+mv "$app/runtime/cloudflared" "$app/bin/"
+printf '%s\n' "$cpu" > "$app/runtime/machine"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/linux}"
+if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"; fi
+(
+  cd transports/uu
+  bash scripts/package.sh "$target"
+)
+install -m 755 "$CARGO_TARGET_DIR/release-host/$target/release/uu-host" "$app/bin/"
+install -m 644 transports/uu/LICENSE "$app/uu-host-LICENSE"
+cargo build --locked --offline --release --target "$target" --manifest-path packaging/linux/identity/Cargo.toml
+install -m 755 "$CARGO_TARGET_DIR/$target/release/twinferry-identity" "$app/lib/"
+cc=("$compiler" -std=c11 -O2 -Wall -Wextra -Werror)
+"${cc[@]}" packaging/linux/child.c -o "$app/lib/child"
+"${cc[@]}" networking/packet/linux/tun.c -o "$app/bin/twinferry-tun"
+install -m 755 networking/packet/linux/tun-network "$app/bin/twinferry-tun-network"
+install -m 755 packaging/linux/lib/native-node "$app/lib/"
+objects=("$app"/{runtime/node,lib/child,lib/twinferry-identity,bin/uu-host,bin/cloudflared,bin/twinferry-tun})
+# Node 26 的 GNU 发行文件可能依赖 libatomic，精简系统不一定预装。
+if [[ $(readelf -d "$app/runtime/node") == *'[libatomic.so.1]'* ]]; then
+  atomic=$("$compiler" -print-file-name=libatomic.so.1)
+  [[ $atomic == /* && -f $atomic ]] || { echo '编译工具链缺少 libatomic.so.1' >&2; exit 1; }
+  install -Dm 644 "$atomic" "$app/runtime/lib/libatomic.so.1"
+  objects+=("$app/runtime/lib/libatomic.so.1")
+fi
+for executable in "${objects[@]}"; do
+  readelf -h "$executable" | grep -Ei "Machine:.*$machine" ||
+    { echo "目标架构不符: $executable" >&2; exit 1; }
+done
+locked_node=$(python3 -IB -c 'import json; print(json.load(open("packaging/runtime/lock.json"))["node"]["version"])')
+[[ "$("$app/lib/native-node" --version)" == "$locked_node" ]] ||
+  { echo "内置 Node.js 与锁定版本 $locked_node 不符" >&2; exit 1; }
+
+install -m 755 packaging/linux/bin/{twinferry,twinferry-server} "$app/bin/"
+install -m 644 packaging/linux/lib/*.js "$app/lib/"
+install -m 644 packaging/linux/systemd/twinferry.service "$app/systemd/"
+install -m 644 packaging/linux/examples/cloudflared.yml "$app/examples/"
+install -m 644 packaging/linux/package.json "$app/"
+install -m 644 core/server.js "$app/core/"
+install -m 644 core/src/control/channel.js "$app/core/src/control/"
+for dir in server shared tunnel packet; do
+  mkdir "$app/core/src/$dir"
+  install -m 644 core/src/"$dir"/*.js "$app/core/src/$dir/"
+done
+install -m 644 VERSION docs/linux-tun.md "$app/"
+install -m 644 docs/linux.md "$app/README.md"
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
+  -C "$work" -cf - twinferry | gzip -n > "$work/$name"
+(cd "$work" && sha256sum "$name" > "$name.sha256")
+mv "$work/$name" "$work/$name.sha256" dist/
+(cd dist && sha256sum -c "$name.sha256" && cat "$name.sha256")

@@ -36,10 +36,10 @@ function conflicts({ address, port }, server) {
 }
 
 /** 同端口固定转发在 accept 时立即拨号，别名回指会递归耗尽连接。保留其他实际拨号候选及顺序。 */
-function lookupWithoutListener(listener) {
+function lookupWithoutListener(listener, lookup) {
   const allowed = (host) => !conflicts(listener, { host, port: listener.port });
-  return (hostname, options, callback) => {
-    dns.lookup(hostname, options, (error, result, family) => {
+  return (hostname, options, callback, signal) => {
+    const filter = (error, result, family) => {
       if (error) return callback(error);
       if (options.all) {
         const remaining = result.filter(({ address }) => allowed(address));
@@ -48,7 +48,9 @@ function lookupWithoutListener(listener) {
         return callback(null, result, family);
       }
       callback(Object.assign(new Error('转发地址解析到本地监听端口'), { code: 'ERR_SELF' }));
-    });
+    };
+    if (lookup) lookup(hostname, options, filter, signal);
+    else dns.lookup(hostname, options, filter);
   };
 }
 

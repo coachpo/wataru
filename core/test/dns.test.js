@@ -6,8 +6,8 @@ const dns = require('node:dns');
 const net = require('node:net');
 const { once } = require('node:events');
 const { setImmediate } = require('node:timers/promises');
-const { createDnsLookup } = require('../src/server/dns.js');
-const { dial } = require('../src/server/dial.js');
+const { createDnsLookup } = require('../src/shared/dns.js');
+const { dial } = require('../src/shared/dial.js');
 
 const HOST = 'origin.test';
 const LOOPBACK = { address: '127.0.0.1', family: 4 };

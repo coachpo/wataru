@@ -1,17 +1,44 @@
 import Foundation
 
-/// 轮询、停机和检查复用已接通的适配器。环境校验和启动始终从用户选择的路径进入。
+extension ControlRequest {
+    /// 仅在发给内核时补入本次安装的组件位置，绝不随线路导入或从业务配置恢复。
+    mutating func attachHelpers(uuClient: URL, cloudflared: URL, store: ConfigStore) {
+        func uuSettings(_ value: inout LaunchConfig.UU?) {
+            value?.helper = uuClient.path
+            value?.stateDir = store.uuDirectory.path
+        }
+        func accessSettings(_ value: inout LaunchConfig.Cloudflare?) {
+            value?.helper = cloudflared.path
+            value?.stateDir = store.cloudflareDirectory.path
+        }
+        if var config {
+            uuSettings(&config.uu)
+            accessSettings(&config.cloudflare)
+            for index in config.routes.indices {
+                uuSettings(&config.routes[index].uu)
+                accessSettings(&config.routes[index].cloudflare)
+            }
+            self.config = config
+        }
+        uu?.helper = uuClient.path
+        uu?.stateDir = store.uuDirectory.path
+        accessSettings(&cloudflare)
+    }
+}
+
+/// 轮询、停机和检查复用已接通的适配器。预检和启动始终重新校验当前应用包。
 @MainActor
 final class NodeControl: DesktopControlling {
-    private let stateDirectory: URL
-    private let uuDirectory: URL
+    private let store: ConfigStore
     private let helper: URL
+    private let cloudflared: URL
     private var channel: ControlChannel?
 
-    init(store: ConfigStore, helper: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/uu-client")) {
-        stateDirectory = store.stateDirectory
-        uuDirectory = store.uuDirectory
+    init(store: ConfigStore, helper: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/uu-client"),
+         cloudflared: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/cloudflared")) {
+        self.store = store
         self.helper = helper
+        self.cloudflared = cloudflared
     }
 
     func call<T: Decodable & Sendable>(
@@ -19,32 +46,27 @@ final class NodeControl: DesktopControlling {
         progress: ProgressHandler?
     ) async throws -> T {
         var request = request
-        request.config?.uu?.helper = helper.path
-        request.config?.uu?.stateDir = uuDirectory.path
-        request.uu?.helper = helper.path
-        request.uu?.stateDir = uuDirectory.path
+        request.attachHelpers(uuClient: helper, cloudflared: cloudflared, store: store)
         let previous = channel
         if let previous, previous.connected, previous.runtime == runtime,
-           [.snapshot, .probe, .stop].contains(request.action) {
+           [.snapshot, .probe, .stop, .clearLearning, .networkChanged, .policyPreview].contains(request.action) {
             return try await previous.send(request, progress: progress)
         }
         try await awaitAccess(toProject: runtime.projectPath)
         try Task.checkCancellation()
-        // execPath 不一定是用户选择的路径：版本管理器的链接或启动脚本可能已改指其他版本。
-        // 新环境校验失败时仍须能用已有通道查询和停止原实例。
+        // 更新应用期间，已有通道仍可查询和停止原实例，但不能证明包内文件仍可执行。
         guard FileManager.default.isExecutableFile(atPath: runtime.nodePath) else {
-            throw DesktopError(code: "ERR_NODE", message: "找不到可执行的 Node.js。", field: "nodePath")
+            throw DesktopError(code: "ERR_NODE", message: "找不到内置运行时，请重新安装 TwinFerry。", field: "nodePath")
         }
-        let fresh = try ControlChannel(runtime: runtime, stateDirectory: stateDirectory)
+        let fresh = try ControlChannel(runtime: runtime, stateDirectory: store.stateDirectory)
         let result: T = try await fresh.send(request, progress: progress)
-        if request.action == .start || (request.action == .snapshot && channel === previous) {
+        if request.action == .start || ([.snapshot, .policyPreview].contains(request.action) && channel === previous) {
             channel = fresh
         }
         return result
     }
 
-    /// 首次读取“文稿”等文件夹中的项目时，系统会询问用户，读取一直等到用户回答。由应用先读一次，
-    /// 等待不会算作适配器无应答，拒绝也能与其他启动失败区分。适配器沿用应用得到的权限。
+    /// 应用包所在卷可能需要系统授权；首次读取等待不算作适配器无应答。适配器沿用应用得到的权限。
     private func awaitAccess(toProject path: String) async throws {
         let refused = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -57,7 +79,7 @@ final class NodeControl: DesktopControlling {
         guard refused else { return }
         throw DesktopError(
             code: "ERR_PROJECT",
-            message: "系统没有允许读取这个文件夹。请在“系统设置 → 隐私与安全性 → 文件与文件夹”中允许 Simple Tunnel，再重新打开应用。",
+            message: "系统拒绝读取应用包，请将 TwinFerry 安装到“应用程序”后再试。",
             field: "projectPath"
         )
     }
@@ -76,6 +98,8 @@ private extension ControlRequest {
         switch action {
         case .probe: 245
         case .start: 30
+        case .cloudflareLogin: 330
+        case .updateRules: 180
         case .uu: uu?.command == .login ? 330 : 25
         default: 12
         }
@@ -94,7 +118,7 @@ private final class ControlChannel {
     private let process = Process()
     private let input: FileHandle
     private var pending: [String: Pending] = [:]
-    private let writer = DispatchQueue(label: "SimpleTunnel.commands")
+    private let writer = DispatchQueue(label: "TwinFerry.commands")
     private(set) var connected = true
 
     init(runtime: RuntimeConfig, stateDirectory: URL) throws {
@@ -103,7 +127,7 @@ private final class ControlChannel {
         let script = project.appendingPathComponent("desktop.js")
         let fs = FileManager.default
         guard fs.isReadableFile(atPath: script.path) else {
-            throw DesktopError(code: "ERR_PROJECT", message: "请选择包含 desktop.js 的项目目录。", field: "projectPath")
+            throw DesktopError(code: "ERR_PROJECT", message: "内置控制组件缺失，请重新安装 TwinFerry。", field: "projectPath")
         }
         try fs.createDirectory(at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let inbound = Pipe()
@@ -114,18 +138,22 @@ private final class ControlChannel {
         process.arguments = [script.path, "--state-dir", stateDirectory.path]
         // 不继承终端中的代理、Node 注入选项、信任覆盖或 TUNNEL_* 配置。
         process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
+        #if arch(x86_64)
+        // Intel 的内置 V8 需要解释执行。固定环境选项也覆盖后续不继承 execArgv 的 Node 监管进程。
+        process.environment?["NODE_OPTIONS"] = "--jitless"
+        #endif
         process.standardInput = outbound
         process.standardOutput = inbound
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
-            throw DesktopError(code: "ERR_NODE", message: "无法启动 Node.js，请检查可执行文件。", field: "nodePath")
+            throw DesktopError(code: "ERR_NODE", message: "无法启动内置运行时，请重新安装 TwinFerry。", field: "nodePath")
         }
 
         // 阻塞读放在专用队列，按字节拆帧，保留跨块的 UTF-8 字符。EOF 之前的回执必须先投递。
         let reader = inbound.fileHandleForReading
-        DispatchQueue(label: "SimpleTunnel.results").async { [weak self] in
+        DispatchQueue(label: "TwinFerry.results").async { [weak self] in
             var buffer = Data()
             // 长期开启的管道不能等待填满固定长度才处理短应答。
             while true {

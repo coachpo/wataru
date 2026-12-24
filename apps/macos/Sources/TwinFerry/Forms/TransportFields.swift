@@ -79,7 +79,7 @@ struct ForwardFields: View {
 
     private var hint: String {
         route.transport == .cloudflare
-            ? "请先启动 cloudflared，再填写它在本机监听的地址和端口。"
+            ? "填写发布到 Linux 出口的 Tunnel 主机名。使用 Access 时，请先在浏览器中登录，授权过期后可在此重新登录。"
             : "填写 TCP 转发地址和端口；直连时填写出口服务的地址和端口。由 UU 官方客户端或其他工具建立的本地映射也填在这里。"
     }
 
@@ -94,7 +94,10 @@ struct ForwardFields: View {
                                     placeholder: "输入线路名称", errors: errors)
                     }
                     if includeName && !managed { Divider().padding(.horizontal, 12) }
-                    if !managed {
+                    if route.transport == .cloudflare {
+                        TextSetting("Tunnel 主机名", field: "hostname", value: $route.cloudflareHost,
+                                    placeholder: "edge.example.com", errors: errors)
+                    } else if !managed {
                         TextSetting("转发地址", field: "dialHost", value: $route.dialHost,
                                     placeholder: "输入主机名或 IP 地址", errors: errors)
                         Divider().padding(.horizontal, 12)
@@ -107,6 +110,7 @@ struct ForwardFields: View {
                 UURouteFields(destination: $route.uu, runtime: runtime, errors: errors)
             } else {
                 FieldNote(hint)
+                if route.transport == .cloudflare { CloudflareAccessButton(route: route) }
             }
         }
     }

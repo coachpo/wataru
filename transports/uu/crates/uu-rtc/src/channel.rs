@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! The viewer opens channels via DCEP. Dispatch by label, never by stream ID.
-use crate::Error;
+use crate::{
+    Error,
+    sctp::{LegacyUpload, MAX_QUEUED},
+};
 use bytes::Bytes;
 use std::{
     future::pending,
@@ -28,7 +31,6 @@ use webrtc_sctp::association::Association;
 const CONTROL: &str = "CONTROL_DATA_CHANNEL";
 const TEXT: &str = "TEXT_DATA_CHANNEL";
 const FILE: &str = "FILE_DATA_CHANNEL";
-const HIGH: usize = 1024 * 1024;
 const STALL: Duration = Duration::from_secs(30);
 /// How long a viewer hears nothing before it asks for a sign of life.
 const QUIET: Duration = Duration::from_secs(10);
@@ -177,6 +179,7 @@ pub struct Channels {
     seq: Sequence,
     drain: Arc<Notify>,
     send_limit: usize,
+    legacy: Option<LegacyUpload>,
     /// When the last message arrived.
     heard: Arc<watch::Sender<Instant>>,
     /// Only a viewer asks its host for an echo.
@@ -199,7 +202,11 @@ impl Channels {
 
     /// Open CONTROL and FILE, then wait for the host's first message.
     /// The DTLS client uses even stream IDs.
-    pub async fn dial(assoc: Arc<Association>, send_limit: usize) -> Result<Self, Error> {
+    pub async fn dial(
+        assoc: Arc<Association>,
+        send_limit: usize,
+        legacy: Option<LegacyUpload>,
+    ) -> Result<Self, Error> {
         let open = |id, label: &str| {
             let config = Config {
                 label: label.into(),
@@ -218,6 +225,7 @@ impl Channels {
         let data = open(2, FILE).await?;
         let seq = Arc::new(AtomicU64::new(1));
         let mut channels = Self::new(data, seq.clone(), send_limit, JoinSet::new());
+        channels.legacy = legacy;
         let (ready, greeting) = oneshot::channel();
         let control = Arc::new(control);
         let greeted = greeted(control.clone(), ready, channels.heard.clone());
@@ -243,7 +251,7 @@ impl Channels {
     ) -> Self {
         let drain = Arc::new(Notify::new());
         let notify = drain.clone();
-        data.set_buffered_amount_low_threshold(HIGH / 2);
+        data.set_buffered_amount_low_threshold(MAX_QUEUED / 2);
         data.on_buffered_amount_low(Box::new(move || {
             notify.notify_one();
             Box::pin(async {})
@@ -253,6 +261,7 @@ impl Channels {
             seq,
             drain,
             send_limit,
+            legacy: None,
             heard: Arc::new(watch::Sender::new(Instant::now())),
             ask: None,
             background,
@@ -268,7 +277,12 @@ impl Channels {
             .map_err(|_| Error::Channel)?
         {
             self.heard.send_replace(Instant::now());
-            if !text && let Some(frame) = Frame::decode(&buf[..n])? {
+            if !text && let Some(frame) = Frame::<T>::decode(&buf[..n])? {
+                if let Some(legacy) = &self.legacy
+                    && let Some(credit) = frame.kind.upload_credit()
+                {
+                    legacy.negotiated(credit);
+                }
                 tx.send(frame).await.map_err(|_| Error::Closed)?;
             }
         }
@@ -286,7 +300,13 @@ impl Channels {
             return Err(Error::Channel);
         }
         timeout(STALL, async {
-            while self.data.buffered_amount() >= HIGH {
+            // Install the matching wakeup threshold before checking the
+            // queue. The same bound applies to each fragment of a split DATA.
+            let high = self.legacy.as_ref().map_or(MAX_QUEUED, LegacyUpload::high);
+            if self.data.buffered_amount_low_threshold() != high / 2 {
+                self.data.set_buffered_amount_low_threshold(high / 2);
+            }
+            while self.data.buffered_amount() >= high {
                 self.drain.notified().await;
             }
             send(&self.data, data).await

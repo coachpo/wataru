@@ -34,7 +34,7 @@ struct SetupVerification: View {
         case .status: break
         }
         if model.busy { return model.operationTitle }
-        if ready { return draft.proxy.isFixed ? "TCP 建链成功" : "代理已就绪" }
+        if ready { return draft.proxy.isFixed ? "TCP 建链成功" : "代理链路已验证" }
         if failed { return "验证未通过" }
         if current && model.probe.isRunning { return "正在验证\(draft.proxy.entryName)" }
         if current && model.probe.cancelled { return "验证已取消" }
@@ -156,9 +156,14 @@ struct SetupVerification: View {
         }
         .padding(16)
         .background(Palette.hint, in: .rect(cornerRadius: 12))
-        Text(draft.proxy.isFixed ? "直接连接上方地址，无需设置代理。本次检查不验证应用响应。"
-                                 : "在应用中选择 SOCKS5 或 HTTP，填入上方地址。")
-            .foregroundStyle(Palette.secondary)
+        if draft.proxy.isFixed {
+            FieldNote("直接连接上方地址，无需设置代理。本次检查不验证应用响应。")
+        } else if draft.capture.mode == .manual {
+            FieldNote("在应用中选择 SOCKS5 或 HTTP，填入上方地址。")
+        } else {
+            CaptureStatus()
+            FieldNote("本次检查只验证本地入口到目标的链路，不代表系统流量已通过。")
+        }
     }
 
     @ViewBuilder private func suggestion(_ finding: ProbeFinding) -> some View {

@@ -2,8 +2,9 @@
 
 const net = require('node:net');
 const tls = require('node:tls');
-const { ALPN_PROTOCOL } = require('./protocol.js');
+const { ALPN_PROTOCOL, PACKET_ALPN } = require('./protocol.js');
 const { HANDSHAKE_TIMEOUT_MS, KEEPALIVE_INITIAL_DELAY_MS } = require('../shared/config.js');
+const { endSoon } = require('../shared/relay.js');
 // 变更套件时需要单独核对 TLS 记录的密钥用量与运行时的 KeyUpdate 策略。
 const TLS_CIPHERS = 'TLS_CHACHA20_POLY1305_SHA256';
 
@@ -21,7 +22,7 @@ function abortReason(signal) {
  * 建立证书链、主机身份与应用协议均验证通过的 TLS 连接。
  * signal 和 timeoutMs 仅约束 TCP / TLS 建连；成功后由调用方接管生命周期。
  */
-function dialTls({ host = 'localhost', port, lookup, ca, servername, timeoutMs = 15_000, signal }) {
+function dialTls({ host = 'localhost', port, lookup, ca, servername, timeoutMs = 15_000, signal, packet = false }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(abortReason(signal));
@@ -48,7 +49,9 @@ function dialTls({ host = 'localhost', port, lookup, ca, servername, timeoutMs =
       settled = true;
       cleanup();
       if (error) {
-        socket?.destroy();
+        // 旧出口已完成受信 TLS 握手。用 close_notify 回收其 AUTH 等待，不依赖外层传递 FIN。
+        if (error.code === 'ERR_TUNNEL_CAPABILITY') endSoon(socket);
+        else socket?.destroy();
         reject(error);
       } else {
         socket.setNoDelay(true);
@@ -63,7 +66,9 @@ function dialTls({ host = 'localhost', port, lookup, ca, servername, timeoutMs =
         finish(transportError('ERR_TUNNEL_CERTIFICATE', '隧道服务器证书验证失败'));
       } else if (socket.getProtocol() !== 'TLSv1.3') {
         finish(transportError('ERR_TUNNEL_TLS_VERSION', '隧道需要 TLS 1.3'));
-      } else if (socket.alpnProtocol !== ALPN_PROTOCOL) {
+      } else if (packet && socket.alpnProtocol === ALPN_PROTOCOL) {
+        finish(transportError('ERR_TUNNEL_CAPABILITY', '该出口只支持 TCP，请升级出口以使用 UDP 或 IP 隧道'));
+      } else if (socket.alpnProtocol !== (packet ? PACKET_ALPN : ALPN_PROTOCOL)) {
         finish(transportError('ERR_TUNNEL_ALPN', '隧道服务器未协商所需应用协议'));
       } else {
         finish();
@@ -85,7 +90,8 @@ function dialTls({ host = 'localhost', port, lookup, ca, servername, timeoutMs =
         rejectUnauthorized: true,
         minVersion: 'TLSv1.3',
         ciphers: TLS_CIPHERS,
-        ALPNProtocols: [ALPN_PROTOCOL],
+        // 允许旧出口协商出 v6 仅用于明确识别；上方拒绝交接，不发送凭据或降级请求。
+        ALPNProtocols: packet ? [PACKET_ALPN, ALPN_PROTOCOL] : [ALPN_PROTOCOL],
         allowHalfOpen: true,
         keepAlive: true,
         keepAliveInitialDelay: KEEPALIVE_INITIAL_DELAY_MS,
@@ -106,12 +112,13 @@ function dialTls({ host = 'localhost', port, lookup, ca, servername, timeoutMs =
 }
 
 /** 客户端凭据认证由上层在 secureConnection 后执行。 */
-function createTlsServer(options, listener) {
+function createTlsServer({ allowPackets = false, ...options }, listener) {
+  const protocols = allowPackets ? [PACKET_ALPN, ALPN_PROTOCOL] : [ALPN_PROTOCOL];
   const server = tls.createServer({
     ...options,
     minVersion: 'TLSv1.3',
     ciphers: TLS_CIPHERS,
-    ALPNProtocols: [ALPN_PROTOCOL],
+    ALPNProtocols: protocols,
     // 握手前的 FIN 意味着对端无法再完成 TLS。让 Node 立即回收此连接，
     // 避免等待握手期限才释放名额并把主动离开记为超时。
     allowHalfOpen: false,
@@ -125,7 +132,7 @@ function createTlsServer(options, listener) {
       socket.destroy(transportError('ERR_TUNNEL_TLS_VERSION', '隧道需要 TLS 1.3'));
       return;
     }
-    if (socket.alpnProtocol !== ALPN_PROTOCOL) {
+    if (!protocols.includes(socket.alpnProtocol)) {
       socket.destroy(transportError('ERR_TUNNEL_ALPN', '客户端未协商所需应用协议'));
       return;
     }

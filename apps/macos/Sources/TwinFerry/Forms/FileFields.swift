@@ -6,32 +6,27 @@ private struct FileSetting: View {
     let field: String
     let icon: String
     @Binding var path: String
-    var folder = false
     var optionalCA = false
-    var version: String?
-    var verified = false
     let errors: [String: String]
     let onReselect: () -> Void
     @FocusState private var choosing: Bool
     @Environment(AppModel.self) private var model
 
     private var display: String {
-        if let version { return version }
-        if path.isEmpty { return optionalCA ? "Node 默认信任" : "未选择" }
-        if field == "tokenFile" || field == "caFile" { return URL(filePath: path).lastPathComponent }
-        return (path as NSString).abbreviatingWithTildeInPath
+        if path.isEmpty { return optionalCA ? "默认信任" : "未选择" }
+        return URL(filePath: path).lastPathComponent
     }
 
     var body: some View {
         let error = errors[field]
-        SettingRow(title: title, icon: icon, verified: verified && error == nil, error: error) {
+        SettingRow(title: title, icon: icon, error: error) {
             HStack(spacing: 10) {
                 Text(display)
                     .font(.system(.body, design: path.isEmpty ? .default : .monospaced))
                     .foregroundStyle(path.isEmpty ? Palette.secondary : Palette.text)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .help(field == "nodePath" || field == "projectPath" ? path : display)
+                    .help(display)
                 Spacer(minLength: 0)
                 if optionalCA && !path.isEmpty {
                     Button("使用默认信任") { path = "" }
@@ -56,8 +51,8 @@ private struct FileSetting: View {
     private func select() {
         let panel = NSOpenPanel()
         panel.title = "选择\(title)"
-        panel.canChooseDirectories = folder
-        panel.canChooseFiles = !folder
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
         panel.showsHiddenFiles = true
@@ -77,27 +72,31 @@ private struct FileSetting: View {
     }
 }
 
-struct RuntimeFields: View {
-    @Binding var runtime: RuntimeConfig
-    let version: String?
-    let checking: Bool
+struct ComponentCheck: View {
+    let check: FileCheck
     let errors: [String: String]
-    let onReselect: () -> Void
+    let retry: () -> Void
 
     var body: some View {
-        GroupCard {
-            FileSetting(title: "Node.js", field: "nodePath", icon: "terminal",
-                        path: $runtime.nodePath, version: version, verified: version != nil,
-                        errors: errors, onReselect: onReselect)
-            Divider().padding(.horizontal, 12)
-            FileSetting(title: "项目目录", field: "projectPath", icon: "folder",
-                        path: $runtime.projectPath, folder: true, verified: version != nil,
-                        errors: errors, onReselect: onReselect)
-        }
-        .overlay(alignment: .bottom) {
-            if checking { ProgressView().progressViewStyle(.linear).accessibilityLabel("正在检查运行环境") }
+        VStack(alignment: .leading, spacing: 8) {
+            GroupCard {
+                SettingRow(title: "内置组件", icon: "shippingbox",
+                           verified: check.version != nil && message == nil, error: message) {
+                    HStack {
+                        Spacer()
+                        if check.checking {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            if check.version != nil && message == nil { Text("可用").foregroundStyle(Palette.positive) }
+                            Button("重新检查", action: retry)
+                        }
+                    }
+                }
+            }
         }
     }
+
+    private var message: String? { errors["nodePath"] ?? errors["projectPath"] }
 }
 
 struct EndpointFields: View {

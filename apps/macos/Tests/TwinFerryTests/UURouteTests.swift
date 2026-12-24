@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import SimpleTunnel
+@testable import TwinFerry
 
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
@@ -89,7 +89,7 @@ struct UURouteTests {
                 control.preflightError = error
                 model.selectRoute(model.config.routes[0])
                 await model.operation?.value
-                #expect(model.formErrors["projectPath"]?.contains("配套项目") == true)
+                #expect(model.formErrors["projectPath"]?.contains("控制组件不配套") == true)
                 #expect(model.confirmation == nil && !control.actions.contains(.stop))
                 #expect(model.snapshot.instance == running)
                 #expect(model.config.selectedRouteID == model.config.routes[1].id)
@@ -444,7 +444,7 @@ struct UUAccountTests {
         #expect(account.devices.isEmpty && account.loadedAt == nil)
         control.failure = DesktopError(code: "ERR_CONTROL", message: "未知控制操作")
         await account.load(using: runtime)
-        #expect(account.failure?.contains("配套项目") == true)
+        #expect(account.failure?.contains("控制组件不配套") == true)
     }
 
     @Test func returningWhileACancelledReadIsStillEndingReadsAgain() async throws {

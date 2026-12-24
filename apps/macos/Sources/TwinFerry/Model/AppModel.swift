@@ -2,13 +2,14 @@ import Foundation
 import Observation
 
 enum Page: String, CaseIterable {
-    case overview = "概览", routes = "线路", connections = "连接"
+    case overview = "概览", routes = "出口与线路", policy = "分流规则", connections = "连接"
     case diagnostics = "诊断", logs = "日志", settings = "设置"
 
     var symbol: String {
         switch self {
         case .overview: "speedometer"
         case .routes: "arrow.triangle.branch"
+        case .policy: "slider.horizontal.3"
         case .connections: "arrow.left.arrow.right"
         case .diagnostics: "waveform.path.ecg"
         case .logs: "doc.text"
@@ -49,6 +50,7 @@ final class AppModel {
     let store: ConfigStore
     let control: any DesktopControlling
     let uu: UUAccount
+    let capture: CaptureController
     let probe = ProbeController()
     let activity = ActivityStore()
 
@@ -62,6 +64,8 @@ final class AppModel {
     var snapshot = ServiceSnapshot(state: .loading)
     var phase = OperationPhase.idle
     var page = Page.overview
+    var policySeed: PolicyRule?
+    var editingPolicyRule = false
     var editor: Editor? {
         didSet {
             if let editor, failedRouteID != nil, editor != failedEditor {
@@ -70,6 +74,7 @@ final class AppModel {
         }
     }
     var settingsTab = SettingsTab.general
+    var captureDraftMode: CaptureMode?
     var browsedEndpointID: String?
     var sidebarVisible = true
     var dirty = false {
@@ -112,6 +117,7 @@ final class AppModel {
     }
     private var successMessage: String?
     var showingQuitWait = false
+    var monitoringInBackground = false
     var toast: String? {
         guard showingQuitWait else { return successMessage }
         return canCancelStart ? "请等待启动完成，或先取消启动。" : "请等待当前操作完成后再退出。"
@@ -119,12 +125,19 @@ final class AppModel {
     var loginNeedsApproval = false
     var notificationsDenied = false
     var loadFailed = false
+    var recoveryLease: CaptureLease?
+    var recoveringNetworkOnly = false
+    var accessPhase: AccessPhase?
+    @ObservationIgnored var selectedComponent: RouteHealth?
     private var failedSave: SaveSource?
     var saveFailed: Bool { failedSave != nil }
     var cancellationNeedsSave = false
     var needsReload = false
     var notice: String?
     var retryDate: Date?
+    var networkID = NetworkCategory.other.newID()
+    @ObservationIgnored var pendingNetworkID: String?
+    @ObservationIgnored var networkUpdate: Task<Void, Never>?
     var generation = 0
     var refreshingGeneration: Int?
     var isRefreshing: Bool { refreshingGeneration == generation }
@@ -140,8 +153,9 @@ final class AppModel {
     @ObservationIgnored var quitApplication: () -> Void = {}
     @ObservationIgnored var unexpectedExit: (String) -> Void = { _ in }
 
-    init(store: ConfigStore, control: (any DesktopControlling)? = nil) {
+    init(store: ConfigStore, control: (any DesktopControlling)? = nil, capture: CaptureController? = nil) {
         self.store = store
+        self.capture = capture ?? CaptureController(directory: store.directory)
         let control = control ?? NodeControl(store: store)
         self.control = control
         uu = UUAccount(control: control)
@@ -156,18 +170,18 @@ final class AppModel {
     }
 
     var stateDir: URL { store.stateDirectory }
-    var busy: Bool { phase != .idle }
+    var busy: Bool { phase != .idle || capture.busy || recoveringNetworkOnly || accessPhase != nil }
     // 退避或重载时 recovery 可以短暂为空。仅启动已保存配置不会更换独立编辑的基线。
     var pendingReplacesDraft: Bool { record.pending.map { $0.config != record.current } ?? false }
     // 入口及已挂载表单都要遵循同一编辑基线；不能只在进入引导时判断。
     var canEditDraft: Bool { !busy && !pendingReplacesDraft }
-    var canNavigate: Bool { !busy && confirmation == nil }
+    var canNavigate: Bool { !busy && !editingPolicyRule && confirmation == nil }
     var canEdit: Bool {
         !busy && !loadFailed && !needsReload && recovery == nil &&
             (snapshot.state == .absent || snapshot.state == .listening)
     }
     var canProbe: Bool { !busy && snapshot.state == .listening && recovery == nil }
-    var canCancelStart: Bool { phase == .starting }
+    var canCancelStart: Bool { phase == .starting && !capture.busy }
     var usesUU: Bool { serviceConfig.selectedRoute?.transport == .uu }
     /// 本次运行的 UU 会话。组件启动中或已退出时，监管者不报告它。只有客户端在重启时，会话仍然保持。
     var uuStatus: UUStatus? { usesUU ? snapshot.transport : nil }
@@ -177,12 +191,10 @@ final class AppModel {
     }
 
     func load() {
+        recoveryLease = nil
         do {
             record = try store.load()
-            if record.version == nil {
-                record.current.runtime = RuntimeConfig.suggested
-            }
-            wizard = record.wizard ?? WizardDraft(runtime: record.current.runtime, proxy: record.current.proxy)
+            wizard = record.wizard ?? WizardDraft(configuration: record.current)
             loadFailed = false
             failedSave = nil
             needsReload = false
@@ -193,6 +205,7 @@ final class AppModel {
             loadFailed = true
             snapshot = ServiceSnapshot(state: .unknown)
             issue = "无法载入本机配置。\(error.localizedDescription)"
+            readRecoveryLease()
         }
     }
 
@@ -221,7 +234,7 @@ final class AppModel {
             record = try store.save(updated)
             cancellationNeedsSave = false
             if !showWizard {
-                wizard = record.wizard ?? WizardDraft(runtime: record.current.runtime, proxy: record.current.proxy)
+                wizard = record.wizard ?? WizardDraft(configuration: record.current)
             }
             clearSaveFailure()
             return true
@@ -311,7 +324,7 @@ final class AppModel {
         }
     }
 
-    // 后台重拉只经过客户端入口，不能代替选择器中的启动器、desktop.js 及身份预检。
+    // 后台重拉只经过客户端入口，不能代替内置启动器、desktop.js 及身份预检。
     // 重新接回同一代或重试写盘都不产生新的监听证明。
     func acceptLaunchValidation() {
         guard snapshot.state == .listening, let runID = snapshot.runID, runID != observedListenerID else { return }
@@ -354,6 +367,8 @@ final class AppModel {
     }
 
     var showingFailedForm: Bool {
+        if case .policy = rejectedField?.owner { return page == .policy }
+        if case .routes = rejectedField?.owner { return page == .routes && editor == nil }
         if let failedEditor { return page == .routes && editor == failedEditor }
         return page == .settings && settingsTab == failedSettingsTab
     }
@@ -364,7 +379,11 @@ final class AppModel {
     }
 
     func repairConfiguration() {
-        if let failedEditor {
+        if case .policy = rejectedField?.owner {
+            page = .policy
+        } else if case .routes = rejectedField?.owner {
+            page = .routes
+        } else if let failedEditor {
             page = .routes
             editor = failedEditor
             switch failedEditor {
@@ -396,25 +415,5 @@ final class AppModel {
     func repairProxy() {
         page = .settings
         settingsTab = .proxy
-    }
-}
-
-extension RuntimeConfig {
-    static var suggested: RuntimeConfig {
-        let fs = FileManager.default
-        let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        let node = (paths + ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"])
-            .filter { $0.hasPrefix("/") }
-            .map { URL(fileURLWithPath: $0).appendingPathComponent("node").path }
-            .first { fs.isExecutableFile(atPath: $0) }
-        // 从构建产物逐级定位同一份项目，不执行 shell 配置或扫描个人目录。
-        var dir = Bundle.main.bundleURL.deletingLastPathComponent()
-        while dir.path != "/" {
-            if fs.fileExists(atPath: dir.appendingPathComponent("desktop.js").path) {
-                return RuntimeConfig(nodePath: node ?? "", projectPath: dir.path)
-            }
-            dir.deleteLastPathComponent()
-        }
-        return RuntimeConfig(nodePath: node ?? "")
     }
 }

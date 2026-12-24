@@ -12,6 +12,7 @@ const { SocketReader } = require('../shared/socket-reader.js');
 const { createHttpProxy } = require('./http-proxy.js');
 const { fixedForward } = require('./fixed-forward.js');
 const { SOCKS_VERSION, acceptSocks } = require('./socks5.js');
+const fs = require('node:fs');
 
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_PORT = 57724;
@@ -21,6 +22,7 @@ const FLAGS = {
   '-s': 'server',
   '--server': 'server',
   '--target': 'target',
+  '--policy-file': 'policyFile',
   '--token-file': 'tokenFile',
   '--ca-file': 'caFile',
   '--server-name': 'servername',
@@ -39,10 +41,11 @@ const HELP = [
   '用法: node client.js --server <主机[:端口]> --token-file <凭据文件> [选项]',
   '',
   '默认在同一端口提供 SOCKS5、普通 HTTP 和 CONNECT 代理；指定 --target 时仅转发原始 TCP。',
-  '目标由出口服务器解析并连接。IPv6 目标写作 [IPv6]:端口，仅支持十六进制分组及 ::。',
+  '默认由出口解析并连接。启用分流时，只有直连使用本地解析。IPv6 目标写作 [IPv6]:端口。',
   '',
   '  -s, --server <主机[:端口]>  实际拨号地址，转发时填写入口本地转发端口（默认 57723）',
   '      --target <主机:端口>    固定 TCP 目标（可选，不限制出口凭据范围）',
+  '      --policy-file <路径>    手动代理使用的 PolicyProfile JSON；不改变固定 TCP 目标',
   '      --token-file <路径>    32 字节随机凭据的 base64url 文件（43 字符）',
   '      --ca-file <路径>       私有 CA 文件；省略时使用 Node.js 默认 CA 信任',
   '      --server-name <DNS名或IP> 预期 TLS 身份，独立于本地转发端口的地址',
@@ -61,7 +64,7 @@ const HELP = [
   '',
 ].join('\n');
 
-function loadConfig(argv) {
+function loadConfig(argv, managed = false) {
   const args = parseArgv(argv, FLAGS);
 
   if (args.help) {
@@ -71,15 +74,15 @@ function loadConfig(argv) {
   assertSupportedRuntime();
 
   const serverText = args.server ?? process.env.TUNNEL_SERVER;
-  if (serverText === undefined || serverText === '') {
+  if (!managed && (serverText === undefined || serverText === '')) {
     throw new Error('缺少服务器地址：--server <主机[:端口]>');
   }
-  const server = parseAuthority(serverText, DEFAULT_SERVER_PORT);
+  const server = managed ? undefined : parseAuthority(serverText, DEFAULT_SERVER_PORT);
   if (server === null) throw new Error(`服务器地址不合法: ${serverText}`);
 
   const target = parseFixedTarget(args.target ?? process.env.TUNNEL_TARGET, '--target');
   const common = loadCommonConfig(args, { defaultHost: DEFAULT_HOST, defaultPort: DEFAULT_PORT, portName: '本地监听端口' });
-  return { ...common, server, target, token: loadToken(args), ...loadClientTrust(args, server) };
+  return { ...common, server, target, policyFile: args.policyFile, token: loadToken(args), ...loadClientTrust(args, server ?? {}) };
 }
 
 async function serve(client, config, acceptHttp) {
@@ -108,18 +111,47 @@ async function serve(client, config, acceptHttp) {
   acceptHttp(client, reader);
 }
 
-function main() {
+function manualNetwork(config) {
+  const policy = JSON.parse(fs.readFileSync(config.policyFile, 'utf8'));
+  const { server, token, servername, ca } = config;
+  const route = { id: 'tcp', endpointID: 'exit', kind: 'tcp', dialHost: server.host, dialPort: server.port };
+  return { profile: { policy, capture: { mode: 'manual' }, selectedRouteID: 'tcp', endpointID: 'exit',
+    routePolicy: 'locked', fixed: !!config.target, routes: [{ ...route, identity: { token, servername, ca } }] },
+    states: [{ ...route, state: 'ready' }] };
+}
+
+async function main() {
+  const orphaned = () => process.exit(1);
+  if (process.send && process.env.SIMPLE_TUNNEL_SUPERVISED === '1') process.once('disconnect', orphaned);
   const desktop = process.connected && process.env.SIMPLE_TUNNEL_SUPERVISED === '1' &&
     process.env.SIMPLE_TUNNEL_DESKTOP === '1' ? require('../control/client.js').createDesktopClient() : null;
   let config;
   try {
-    config = loadConfig(process.argv.slice(2));
+    const managed = !!desktop && process.env.TWINFERRY_NETWORK === '1';
+    config = loadConfig(process.argv.slice(2), managed);
+    if (desktop) config.metrics = desktop.metrics;
+    if (managed || config.policyFile) {
+      const request = managed ? await new Promise((resolve) => process.once('message', resolve)) : manualNetwork(config);
+      if (managed && request.type !== 'network') throw new Error('监管配置缺失');
+      const { createNetwork } = require('../../../networking/routing');
+      const notify = managed ? (routeID, dialPort) => {
+        if (process.connected) process.send({ type: 'connected', routeID, dialPort }, () => {});
+      } : undefined;
+      const network = createNetwork(config, { ...request, notify });
+      config.network = network;
+      if (managed) {
+        process.on('message', ({ type, states }) => { if (type === 'routes') network.update(states); });
+        if (request.bridgeIdentity) {
+          const bridge = await require('./bridge.js').startBridge(config, request.bridgePort, request.bridgeIdentity);
+          process.send({ type: 'bridge', bridge }, () => {});
+        }
+      }
+    }
   } catch (err) {
     return desktop ? desktop.startupError(err.message, err.code) : fail(err.message);
   }
 
   installProcessGuards(desktop?.logsSkipped);
-  if (desktop) config.metrics = desktop.metrics;
 
   const acceptHttp = config.target ? null : createHttpProxy(config);
   const mode = config.target ? '固定 TCP 映射' : '本地代理（SOCKS5/HTTP）';
@@ -136,14 +168,15 @@ function main() {
     onStartupError: desktop?.startupError,
     onListening: (port, address) => {
       // 监管每次重拉都可能得到不同的动态端口；不能在发布监听成功后才检查本机自指。
-      if ((desktop || config.target) && conflicts(address, config.server)) {
+      config.network?.bind(address);
+      if (config.server && (desktop || config.target) && conflicts(address, config.server)) {
         throw Object.assign(new Error('转发地址指向本地监听端口'), { code: 'ERR_SELF' });
       }
-      if (config.target && config.server.port === port) config.serverLookup = lookupWithoutListener(address);
-      desktop?.listening(address, config.target);
+      if (config.target && config.server?.port === port) config.serverLookup = lookupWithoutListener(address);
+      desktop?.listening(address, config.target, config.network);
       const destination = config.target ? ` → ${formatTarget(config.target)}` : '';
       log(
-        `${mode}已监听 ${config.host}:${port} → 加密隧道 ${config.server.text}${destination}（连接上限 ${
+        `${mode}已监听 ${config.host}:${port} → ${config.network ? '按配置选路' : '加密隧道 ' + config.server.text}${destination}（连接上限 ${
           config.maxConnections || '不限'
         }）`,
       );
@@ -153,6 +186,7 @@ function main() {
       }
     },
   });
+  process.off('disconnect', orphaned);
 }
 
 module.exports = { main, loadConfig };

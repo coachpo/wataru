@@ -1,93 +1,145 @@
 #!/usr/bin/env bash
-# 在项目内生成个人使用的 macOS 应用，并内置从 uu-transport 源码构建的 uu-client。
-# Node 与项目入口仍由用户独立选择。
+# 在目标架构的 Mac 上组装完整应用。只有显式的 --distribution 会使用开发者签名。
 set -euo pipefail
-
 cd "$(dirname "$0")/.."
 project="$PWD/apps/macos"
-name="Simple Tunnel"
-identifier=local.simple-tunnel.console
+transport="$PWD/transports/uu"
+version=$(<VERSION)
+name=TwinFerry
+identifier=local.twinferry.app
 application=service
-loopback=""
-case "${1:-}" in
-  "") ;;
-  --loopback)
-    # 只能连接本机合成服务的测试应用。名称、标识和数据目录都不同，不会读写正式应用的数据。
-    name="Simple Tunnel Loopback"
-    identifier=local.simple-tunnel.loopback
-    application=loopback
-    loopback=1
-    ;;
-  *) echo "用法: bin/build-macos [--loopback]" >&2; exit 2 ;;
+label=TwinFerry-local
+distribution=0
+dmg=0
+for option in "$@"; do
+  case "$option" in
+    --loopback)
+      name="TwinFerry Loopback"
+      identifier=local.twinferry.loopback
+      application=loopback
+      label=TwinFerry-Loopback ;;
+    --distribution) distribution=1 ;;
+    --dmg) dmg=1 ;;
+    *) echo "用法: bin/build-macos [--loopback | --distribution] [--dmg]" >&2; exit 2 ;;
+  esac
+done
+
+team=LOCALBUILD
+sign=(--force --options runtime --sign - --timestamp=none)
+if (( distribution )); then
+  [ "$application" = service ] || { echo "Loopback 不能作为分发包" >&2; exit 2; }
+  : "${TWINFERRY_SIGN_IDENTITY:?需要 Developer ID Application 签名身份}"
+  : "${TWINFERRY_APP_PROFILE:?需要 App 的 Developer ID 描述文件}"
+  : "${TWINFERRY_NETWORK_PROFILE:?需要 System Extension 的 Developer ID 描述文件}"
+  team=${TWINFERRY_TEAM_ID:?需要 Team ID}
+  [[ "$team" =~ ^[A-Z0-9]{10}$ && "$team" != LOCALBUILD && "$TWINFERRY_SIGN_IDENTITY" != - ]] ||
+    { echo "分发身份无效" >&2; exit 2; }
+  sign=(--force --options runtime --sign "$TWINFERRY_SIGN_IDENTITY" --timestamp)
+  label=TwinFerry
+fi
+
+arch=$(python3 -IB packaging/macos/verify.py --native-arch)
+case "$arch" in
+  arm64) cpu=arm64; target=aarch64-apple-darwin ;;
+  x86_64) cpu=x64; target=x86_64-apple-darwin ;;
 esac
-app="$project/.build/$name.app"
-version=$(plutil -extract version raw package.json)
-transport=${UU_TRANSPORT_DIR:-"$PWD/../uu-transport"}
-if [ ! -f "$transport/scripts/package-macos.sh" ]; then
-  echo "找不到 uu-transport 源码: ${transport}。请放在本项目的同级目录，或用 UU_TRANSPORT_DIR 指定。" >&2
+image="$PWD/dist/$label-v$version-macos-$cpu.dmg"
+if (( dmg )) && [[ -e "$image" || -L "$image" ]]; then
+  echo "请先移走已有镜像：$image" >&2
   exit 1
 fi
 
 swift build --package-path "$project" -c release
 products=$(swift build --package-path "$project" -c release --show-bin-path)
+app="$project/.build/$name.app"
 work=$(mktemp -d "$project/.build/assemble.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
-
-# 只有构建需要 Cargo 和已锁定的 crate。组件与应用使用相同的架构。
-helper="$work/uu-client"
-read -r -a archs <<<"$(lipo -archs "$products/SimpleTunnel")"
-(
-  cd "$transport"
-  cargo fetch --locked
-  bash scripts/package-macos.sh ${loopback:+--loopback} "$helper" "${archs[@]}"
-)
-facts=$("$helper" version --json)
-fact() { plutil -extract "data.$1" raw - <<<"$facts"; }
-control=$(sed -n 's/^const CONTROL = \([0-9]*\);$/\1/p' src/control/uu.js)
-if [ "$(fact name)" != uu-client ] || [ "$(fact application)" != "$application" ] ||
-  [ "$(fact control)" != "$control" ]; then
-  echo "uu-client 与本项目不配套: $facts" >&2
-  exit 1
-fi
-
-icons="$work/AppIcon.iconset"
 bundle="$work/$name.app"
 contents="$bundle/Contents"
-mkdir -p "$icons" "$contents/MacOS" "$contents/Helpers" "$contents/Resources"
-cp "$project/Info.plist" "$contents/"
-plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
-plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
-if [ -n "$loopback" ]; then
-  plutil -replace CFBundleName -string "$name" "$contents/Info.plist"
-  plutil -replace CFBundleDisplayName -string "$name" "$contents/Info.plist"
-  plutil -replace CFBundleIdentifier -string "$identifier" "$contents/Info.plist"
-  plutil -insert SimpleTunnelDataDirectory -string "$name" "$contents/Info.plist"
-fi
-cp "$products/SimpleTunnel" "$contents/MacOS/"
-cp "$helper" "$contents/Helpers/"
+extension="$contents/Library/SystemExtensions/$identifier.network.systemextension"
+mkdir -p "$contents/MacOS" "$contents/Resources" "$extension/Contents/MacOS"
+cp "$products/TwinFerry" "$contents/MacOS/"
+cp "$products/TwinFerryNetwork" "$extension/Contents/MacOS/"
+cp -R "$products/TwinFerry_TwinFerry.bundle" "$contents/Resources/"
 cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
-cp -R "$products/SimpleTunnel_SimpleTunnel.bundle" "$contents/Resources/"
+python3 -IB packaging/macos/stage.py "$contents/Resources"
+python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
 
+(
+  cd "$transport"
+  cargo fetch --locked --target "$target"
+  if [ "$application" = loopback ]; then set -- --loopback; else set --; fi
+  bash scripts/package-macos.sh "$@" "$contents/Helpers/uu-client"
+)
+
+# Bundle 身份、系统扩展名和 NEMachServiceName 必须作为整体切换。
+cp "$project/Info.plist" "$contents/"
+render() {
+  sed -e "s/TEAMID/$team/g" -e "s/local\\.twinferry\\.app/$identifier/g" "$project/Extensions/$1" |
+    plutil -convert xml1 -o "$2" -
+}
+render Info.plist "$extension/Contents/Info.plist"
+for plist in "$contents/Info.plist" "$extension/Contents/Info.plist"; do
+  plutil -insert CFBundleVersion -string "$version" "$plist"
+  plutil -insert CFBundleShortVersionString -string "$version" "$plist"
+done
+for key in CFBundleName CFBundleDisplayName TwinFerryDataDirectory; do
+  plutil -replace "$key" -string "$name" "$contents/Info.plist"
+done
+plutil -replace CFBundleIdentifier -string "$identifier" "$contents/Info.plist"
+
+icons="$work/AppIcon.iconset"
+mkdir "$icons"
 for pt in 16 32 128 256 512; do
   for scale in 1 2; do
     suffix=""
     if [ "$scale" -eq 2 ]; then suffix="@2x"; fi
     px=$((pt * scale))
-    sips -z "$px" "$px" "$project/Sources/SimpleTunnel/Resources/AppIcon.png" \
+    sips -z "$px" "$px" "$project/Sources/TwinFerry/Resources/AppIcon.png" \
       --out "$icons/icon_${pt}x${pt}${suffix}.png" >/dev/null
   done
 done
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
-# 应用的签名包含组件的签名，因此先签组件。
-codesign --force --sign - --timestamp=none --identifier "$identifier.uu-client" "$contents/Helpers/uu-client"
-codesign --sign - --timestamp=none "$bundle"
-codesign --verify --deep --strict "$bundle"
-if [ -e "$app" ]; then
-  # 仅替换本脚本生成的同一应用，不覆盖其他目标或用户放入的文件。
+
+# 只有 arm64 的 V8 使用 JIT。Intel 构建采用解释执行，不放宽可执行内存限制。
+for helper in uu-client cloudflared; do
+  codesign "${sign[@]}" --identifier "$identifier.$helper" "$contents/Helpers/$helper"
+done
+node_sign=("${sign[@]}" --identifier "$identifier.node")
+if [ "$arch" = arm64 ]; then node_sign+=(--entitlements packaging/macos/Node.entitlements); fi
+codesign "${node_sign[@]}" "$contents/Helpers/node"
+if (( distribution )); then
+  render App.entitlements "$work/App.entitlements"
+  render Network.entitlements "$work/Network.entitlements"
+  cp "$TWINFERRY_APP_PROFILE" "$contents/embedded.provisionprofile"
+  cp "$TWINFERRY_NETWORK_PROFILE" "$extension/Contents/embedded.provisionprofile"
+  plutil -replace TwinFerryNetworkProvisioned -bool YES "$contents/Info.plist"
+  codesign "${sign[@]}" --entitlements "$work/Network.entitlements" "$extension"
+  codesign "${sign[@]}" --entitlements "$work/App.entitlements" "$bundle"
+else
+  codesign "${sign[@]}" "$extension"
+  codesign "${sign[@]}" "$bundle"
+fi
+python3 -IB packaging/macos/verify.py "$bundle" "$application" "$team"
+if [ -e "$app" ] || [ -L "$app" ]; then
   [ ! -L "$app" ] && [ -f "$app/Contents/Info.plist" ] &&
     [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = "$identifier" ] ||
     { echo "构建位置已被占用: $app" >&2; exit 1; }
   mv "$app" "$work/previous.app"
 fi
 mv "$bundle" "$app"
-printf '已构建：%s（uu-client %s，%s）\n' "$app" "$(fact version)" "${archs[*]}"
+printf '已构建：%s（%s，%s）\n' "$app" "$arch" "$application"
+
+if (( dmg )); then
+  mkdir -p "$work/image" dist
+  ditto "$app" "$work/image/$name.app"
+  ln -s /Applications "$work/image/Applications"
+  hdiutil create -quiet -volname "$name" -srcfolder "$work/image" -format UDZO "$work/twinferry.dmg"
+  if (( distribution )); then
+    codesign --sign "$TWINFERRY_SIGN_IDENTITY" --timestamp --identifier "$identifier.dmg" "$work/twinferry.dmg"
+    codesign --verify --strict "$work/twinferry.dmg"
+  fi
+  hdiutil verify -quiet "$work/twinferry.dmg"
+  mv "$work/twinferry.dmg" "$image"
+  shasum -a 256 "$image"
+fi

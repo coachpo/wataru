@@ -2,7 +2,9 @@
 
 [文档导航](README.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
 
-各种部署共用一套端到端身份。下文使用 `exit.tunnel.test` 作为证书的 DNS 身份。这个名称只需与证书的 SAN 匹配，使用本地转发端口时无需解析它。转发工具的公网主机名和本地拨号地址各自独立。
+同一出口的各条线路共用一套端到端身份。下文用于手动管理内核，使用 `exit.tunnel.test` 作为证书的 DNS 身份。这个名称只需与证书的 SAN 匹配，使用本地转发端口时无需解析它。转发工具的公网主机名和本地拨号地址各自独立。
+
+使用 [Linux 统一出口包](../../docs/linux.md#初始化与连接)时，`twinferry setup` 可以生成新身份或引用已有身份。直接按该命令输出的文件路径和 `serverName` 配置 Mac，不必执行下文的创建命令。CA 文件只用于验证出口，既不安装到系统信任库，也不用于解密目标网站。
 
 | 文件 | 出口电脑 | 入口电脑 |
 | --- | --- | --- |
@@ -12,7 +14,7 @@
 | `identity/client.token` | 用于校验 | 同一份文件，用于认证 |
 | `issuer/` | 私有 CA 的签发材料，签发后移到受保护的离线位置 | 禁止分发 |
 
-路径以 `$HOME/.simple-tunnel` 为基准。真实材料保存在仓库外。测试目录里的私钥、证书与固定凭据都是公开的。
+手动示例沿用底层脚本目录 `$HOME/.simple-tunnel`，不是应用包或 Linux 管理命令的默认配置路径。已有文件可直接引用绝对路径。真实材料保存在仓库外。测试目录里的私钥、证书与固定凭据都是公开的。
 
 ## 生成客户端凭据
 
@@ -49,7 +51,7 @@
   test ! -e "$D/ca.pem"
   mkdir "$I"
   openssl req -x509 -newkey rsa:3072 -sha256 -days 3650 \
-    -subj '/CN=Simple Tunnel Private CA' \
+    -subj '/CN=TwinFerry Private CA' \
     -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
     -addext 'keyUsage=critical,keyCertSign,cRLSign' \
     -keyout "$I/ca-key.pem" -out "$I/ca.pem"

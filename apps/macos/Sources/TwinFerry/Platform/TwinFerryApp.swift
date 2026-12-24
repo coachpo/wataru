@@ -3,12 +3,12 @@ import Network
 import UserNotifications
 
 @main
-struct SimpleTunnelApp: App {
+struct TwinFerryApp: App {
     @NSApplicationDelegateAdaptor(ConsoleDelegate.self) private var delegate
 
     var body: some Scene {
         let model = delegate.model
-        Window("Simple Tunnel", id: "console") {
+        Window("TwinFerry", id: "console") {
             ConsoleHost(delegate: delegate)
                 .environment(model)
         }
@@ -31,8 +31,9 @@ struct SimpleTunnelApp: App {
         }
 
         MenuBarExtra(isInserted: Binding(
-            get: { model.config.preferences.showMenuBar },
+            get: { model.monitoringInBackground || model.config.preferences.showMenuBar },
             set: { value in
+                guard !model.monitoringInBackground else { return }
                 var preferences = model.config.preferences
                 preferences.showMenuBar = value
                 model.updatePreferences(preferences)
@@ -57,6 +58,10 @@ private struct ConsoleOpener: ViewModifier {
             .onAppear {
                 let action = openWindow
                 delegate.model.openConsole = { [weak delegate] in
+                    if delegate?.model.monitoringInBackground == true {
+                        NSApp.setActivationPolicy(.regular)
+                        delegate?.model.monitoringInBackground = false
+                    }
                     NSApp.activate(ignoringOtherApps: true)
                     if let window = delegate?.window {
                         window.deminiaturize(nil)
@@ -117,7 +122,7 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
 
     override init() {
         // 回环测试构建使用另一个目录名，不能读写正式应用的配置、后台实例和 UU 登录。
-        let name = Bundle.main.object(forInfoDictionaryKey: "SimpleTunnelDataDirectory") as? String ?? "Simple Tunnel"
+        let name = Bundle.main.object(forInfoDictionaryKey: "TwinFerryDataDirectory") as? String ?? "TwinFerry"
         let directory = URL.applicationSupportDirectory.appending(path: name, directoryHint: .isDirectory)
         model = AppModel(store: ConfigStore(directory: directory))
         super.init()
@@ -126,8 +131,16 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
         model.quitApplication = { [weak self] in
-            self?.allowedToQuit = true
-            NSApp.terminate(nil)
+            guard let self else { return }
+            if self.model.snapshot.instance != nil {
+                // 退出界面后仍需跟踪网络、休眠和监管进程，按归属恢复代理与扩展。
+                self.model.monitoringInBackground = true
+                self.window?.orderOut(nil)
+                NSApp.setActivationPolicy(.accessory)
+            } else {
+                self.allowedToQuit = true
+                NSApp.terminate(nil)
+            }
         }
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().delegate = self
@@ -140,7 +153,7 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
         network.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
                 guard let self else { return }
-                if let previous = self.lastPath, previous != path { self.model.networkEnvironmentChanged() }
+                if self.lastPath != path { self.model.networkEnvironmentChanged(NetworkCategory(path)) }
                 self.lastPath = path
             }
         }
@@ -157,7 +170,7 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
     }
 
     @objc private func wake() {
-        model.networkEnvironmentChanged()
+        model.networkEnvironmentChanged(NetworkCategory(network.currentPath))
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {

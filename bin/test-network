@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# 仅在本次实验专用的无外网 Docker 网络空间运行。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ -f /.dockerenv && $(ls /sys/class/net) == lo ]] || {
+  echo '需要隔离的 Docker --network none' >&2
+  exit 1
+}
+case "${1:-all}" in
+  all)
+    for suite in tcp packet weak outage performance; do bin/test-network "$suite"; done ;;
+  tcp)
+    for mode in A B; do (cd core && node test/netem.js "$mode"); done ;;
+  packet)
+    bash tests/network/linux-check "${@:2}" ;;
+  weak|outage)
+    work=$(mktemp -d)
+    trap 'if [[ -f $work/twinferry-tun ]]; then unlink "$work/twinferry-tun"; fi; rmdir "$work"' EXIT
+    cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o "$work/twinferry-tun"
+    script=weak
+    if [[ $1 == outage ]]; then script=weak-outage; fi
+    node "tests/network/$script.js" "$work/twinferry-tun" ;;
+  performance)
+    case "${2:-}" in
+      ""|policy) node tests/network/performance.js core "${@:2}" ;;
+      rules) node --expose-gc tests/network/performance-rules.js ;;
+      *) echo '用法: bin/test-network performance [policy|rules]' >&2; exit 2 ;;
+    esac ;;
+  soak)
+    for mode in A B; do (cd core && node test/soak.js "$mode" "${2:-1800}"); done ;;
+  soak-udp)
+    node tests/network/performance-udp.js "${2:-1800}" ;;
+  *)
+    echo '用法: bin/test-network [all|tcp|packet [秒数]|weak|outage|performance [policy|rules]|soak [秒数]|soak-udp [秒数]]' >&2
+    exit 2 ;;
+esac

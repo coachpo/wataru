@@ -17,6 +17,21 @@ use uu_signaling::{Description, Error, Signal};
 
 const LIMIT: Duration = Duration::from_secs(5);
 
+#[test]
+fn routing_hints_exclude_ticket_material_and_url_syntax() {
+    let room = Room {
+        signaling_list: vec![
+            "wss://host.invalid:7000/path?ticket=private".into(),
+            "wss://[::1]:443/".into(),
+            "wss://user:private@untrusted.invalid".into(),
+            "http://untrusted.invalid".into(),
+        ],
+        token: "private".into(),
+        ws_connect_timeout_ms: 3000,
+    };
+    assert_eq!(Signal::bootstrap(&room), ["host.invalid", "::1"]);
+}
+
 async fn next(ws: &mut Socket) -> Message {
     ws.next().await.unwrap().unwrap()
 }
@@ -116,6 +131,7 @@ async fn offers_after_the_grant_and_keeps_events_that_overtook_it() {
     })
     .await;
     let mut signal = timeout(LIMIT, client).await.unwrap().unwrap().unwrap();
+    assert_eq!(signal.peer_ip(), Some(Ipv4Addr::LOCALHOST.into()));
     assert_eq!(signal.ice(), &json!({"iceServers":[],"force_relay":true}));
     let (line, candidates) = mpsc::channel(1);
     line.send("local".into()).await.unwrap();

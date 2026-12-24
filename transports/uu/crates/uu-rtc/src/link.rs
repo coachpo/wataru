@@ -2,7 +2,12 @@
 
 //! ICE, DTLS and SCTP below the data channels. Both roles authenticate the
 //! peer by the fingerprint in its description and close in the same order.
-use crate::{Error, Network, Route, ice::Ice, sctp::Tuned, session::Remote};
+use crate::{
+    Error, Network, Route,
+    ice::Ice,
+    sctp::{LegacyUpload, Tuned},
+    session::Remote,
+};
 use async_trait::async_trait;
 use dtls::{
     config::{ClientAuthType, Config as DtlsConfig, ExtendedMasterSecretType},
@@ -58,6 +63,7 @@ impl Conn for Lossy {
 
 pub(crate) struct Link {
     pub ice: Arc<Ice>,
+    pub legacy: Option<LegacyUpload>,
     certificate: Certificate,
     controlling: bool,
     dtls: Option<Arc<DTLSConn>>,
@@ -80,6 +86,7 @@ impl Link {
         let ice = Ice::new(controlling, network, config, turn_ca, None).await?;
         Ok(Self {
             ice: Arc::new(ice),
+            legacy: None,
             certificate,
             controlling,
             dtls: None,
@@ -153,7 +160,9 @@ impl Link {
         self.dtls = Some(dtls.clone());
         let config = SctpConfig {
             net_conn: if self.controlling {
-                Arc::new(Tuned::new(dtls))
+                let (tuned, legacy) = Tuned::with_upload_queue(dtls);
+                self.legacy = Some(legacy);
+                Arc::new(tuned)
             } else {
                 dtls
             },

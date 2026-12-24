@@ -17,10 +17,10 @@ const TOKEN_LENGTH = 32;
 
 /** CLI 和 package.json 使用相同的 Node.js 版本范围。 */
 function assertSupportedRuntime(version = process.versions.node) {
-  const [major, minor, patch] = version.split('.').map(Number);
-  const supported = (major === 24 && (minor > 22 || (minor === 22 && patch >= 1))) ||
-    (major === 26 && (minor > 12 || (minor === 12 && patch >= 1)));
-  if (!supported) throw new Error('需要 Node.js 24.22.1+（24 LTS）或 26.12.1+（26 LTS）');
+  const release = /^26\.(\d+)\.(\d+)$/.exec(version);
+  if (!release || Number(release[1]) < 15 || (Number(release[1]) === 15 && Number(release[2]) < 1)) {
+    throw new Error('需要 Node.js 26 LTS（26.15.1 或更高的 26.x 正式版）');
+  }
 }
 
 /** 文件只去掉末尾一个换行，保留其余字节供凭据格式校验。 */

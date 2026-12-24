@@ -51,6 +51,10 @@ struct DiagnosticsView: View {
                             statusPanel(compact: compact)
                             routeBar(compact: compact)
                             if model.usesUU && model.visibleState == .listening { UUStatusLine() }
+                            if let route = model.serviceConfig.selectedRoute, route.transport == .cloudflare,
+                               model.visibleState == .listening {
+                                CloudflareStatus(route: route)
+                            }
                             if let request = probe.request, request.mode == .full {
                                 caseSelector(request)
                             }
@@ -113,7 +117,7 @@ struct DiagnosticsView: View {
     private func suggestion(for finding: ProbeFinding?) -> String {
         if probe.isRunning { return probe.detail ?? "正在等待本地入口。" }
         if probe.selectedResult?.stage == .transport, probe.selectedResult?.code == "ECONNREFUSED",
-           let route = model.serviceConfig.selectedRoute, route.transport != .uu {
+           let route = model.serviceConfig.selectedRoute, route.transport == .tcp {
             return "无法连接 \(route.address)，请核对转发地址和线路状态。"
         }
         if let finding { return finding.suggestion }

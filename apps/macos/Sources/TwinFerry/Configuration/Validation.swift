@@ -24,8 +24,8 @@ private func validTargetHost(_ host: String) -> Bool {
 extension RuntimeConfig {
     var errors: [String: String] {
         var result: [String: String] = [:]
-        if !nodePath.hasPrefix("/") { result["nodePath"] = "请选择 Node.js 可执行文件。" }
-        if !projectPath.hasPrefix("/") { result["projectPath"] = "请选择项目目录。" }
+        if !nodePath.hasPrefix("/") { result["nodePath"] = "内置运行时路径无效，请重新安装 TwinFerry。" }
+        if !projectPath.hasPrefix("/") { result["projectPath"] = "内置控制组件路径无效，请重新安装 TwinFerry。" }
         return result
     }
 }
@@ -44,12 +44,28 @@ extension Endpoint {
 }
 
 extension Route {
+    private var validHostname: Bool {
+        let host = cloudflareHost
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard host.utf8.count <= 253, labels.count > 1, IPv4Address(host) == nil else { return false }
+        return labels.allSatisfy { label in
+            (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-" &&
+                label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+        }
+    }
+
     var errors: [String: String] {
         var result: [String: String] = [:]
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             result["name"] = "请填写线路名称。"
         }
         if endpointID.isEmpty { result["endpointID"] = "请选择所属出口。" }
+        if transport == .cloudflare {
+            if !validHostname {
+                result["hostname"] = "请填写 Tunnel 的完整域名，不含协议、端口或路径。国际化域名请使用 Punycode。"
+            }
+            return result
+        }
         if transport == .uu {
             let uu = uu ?? UUDestination()
             if uu.deviceID.isEmpty { result["device"] = "请选择 UU 设备。" }
@@ -137,8 +153,8 @@ extension ProxyConfig {
 
     /// 表单不进行网络查询。动态端口、别名等在获得实际监听地址后另行核对。
     func conflicts(with route: Route) -> Bool {
-        // 内置 UU 的本机端点由系统分配，出口端点又在另一台设备上，都不会与本地监听冲突。
-        guard route.transport != .uu, let port = decimal(listenPort, in: 1...65535),
+        // 内置传输的本机端点由组件动态分配，不与之前填写的通用 TCP 端点混用。
+        guard route.transport == .tcp, let port = decimal(listenPort, in: 1...65535),
               port == decimal(route.dialPort, in: 1...65535) else { return false }
         return ListenerHost(listenHost).includes(ListenerHost(route.dialHost))
     }
@@ -192,6 +208,13 @@ extension Configuration {
         var result = runtime.errors
         result.merge(proxy.errors, uniquingKeysWith: { first, _ in first })
         result.merge(limits.errors, uniquingKeysWith: { first, _ in first })
+        if proxy.isFixed {
+            if capture.mode != .manual || capture.dnsProxy { result["capture"] = "固定 TCP 映射不支持系统接管。" }
+        } else {
+            result["capture"] = capture.validationError ?? tunnelDNSRequirement
+            result["policy"] = policy.referenceError(in: self)
+            result["dnsServers"] = PolicyDraft(self).resolverError
+        }
         guard let route = selectedRoute else {
             result["selectedRouteID"] = "请先选择线路。"
             return result
@@ -200,27 +223,83 @@ extension Configuration {
         if let endpoint = selectedEndpoint {
             result.merge(endpoint.errors, uniquingKeysWith: { first, _ in first })
         }
+        for other in activeRoutes.dropFirst() {
+            if let message = errors(for: other).sorted(by: { $0.key < $1.key }).first?.value ??
+                endpoints.first(where: { $0.id == other.endpointID })?.errors.values.first {
+                result["routes"] = "请检查「\(other.name)」：\(message)"
+                break
+            }
+        }
         return result
     }
 
+    /// 首条为用户所选线路。除明确的代理规则外，其他出口不启动辅助进程，也不读取凭据。
+    private var activeRoutes: [Route] {
+        guard let selectedRoute else { return [] }
+        if routePolicy == .locked { return [selectedRoute] }
+        let rules = proxy.isFixed ? [] : policy.rules.filter { $0.enabled && $0.action == .proxy }
+        return [selectedRoute] + routes.filter { route in
+            guard route.id != selectedRoute.id else { return false }
+            if route.endpointID == selectedRoute.endpointID { return true }
+            return rules.contains { rule in
+                if let id = rule.routeID { return route.id == id }
+                return route.endpointID == rule.endpointID
+            }
+        }
+    }
+
+    /// 线路重连依赖的域名不能由已断开的隧道解析。仅看外层拨号点，不检查 TLS 身份或业务目标。
+    var tunnelDNSRequirement: String? {
+        guard capture.mode == .tun, !capture.dnsProxy, !proxy.isFixed else { return nil }
+        guard let route = activeRoutes.first(where: { route in
+            route.transport != .tcp || (IPv4Address(route.dialHost) == nil && IPv6Address(route.dialHost) == nil)
+        }) else { return nil }
+        let name = route.name.isEmpty ? route.transport.title : route.name
+        return "线路「\(name)」需要引导解析。使用 TUN 时请勾选「同时启用独立的 DNS 代理」，否则隧道断线后可能无法重连。"
+    }
+
+    private func path(_ route: Route) -> LaunchConfig.Path? {
+        guard let endpoint = endpoints.first(where: { $0.id == route.endpointID }) else { return nil }
+        var path = LaunchConfig.Path(id: route.id, endpointID: endpoint.id, kind: .tcp,
+                                     serverName: endpoint.serverName, tokenFile: endpoint.tokenFile,
+                                     caFile: endpoint.caFile.isEmpty ? nil : endpoint.caFile)
+        switch route.transport {
+        case .tcp:
+            path.dialHost = route.dialHost
+            path.dialPort = Int(route.dialPort)
+        case .uu:
+            guard let uu = route.uu, let port = Int(uu.port) else { return nil }
+            path.kind = .uu
+            path.uu = .init(deviceID: uu.deviceID, exitHost: uu.host, exitPort: port)
+        case .cloudflare:
+            path.kind = .cloudflare
+            path.cloudflare = .init(hostname: route.cloudflareHost)
+        }
+        return path
+    }
+
     var launchConfig: LaunchConfig? {
-        guard errors.isEmpty, let endpoint = selectedEndpoint, let route = selectedRoute,
+        guard errors.isEmpty,
               let local = Int(proxy.listenPort),
               let connect = Limits.milliseconds(limits.connectSeconds),
               let heartbeat = Limits.milliseconds(limits.heartbeatSeconds),
               let stall = Limits.milliseconds(limits.stallSeconds),
               let count = Int(limits.maxConnections) else { return nil }
-        let managed = route.transport == .uu
-        let uu = route.uu.flatMap { uu in
-            Int(uu.port).map { LaunchConfig.UU(deviceID: uu.deviceID, exitHost: uu.host, exitPort: $0) }
-        }
+        let routes = activeRoutes
+        let paths = routes.compactMap(path)
+        guard let selected = paths.first, paths.count == routes.count else { return nil }
         return LaunchConfig(
-            listenHost: proxy.listenHost, listenPort: local, dialHost: managed ? nil : route.dialHost,
-            dialPort: managed ? nil : Int(route.dialPort), uu: managed ? uu : nil,
-            serverName: endpoint.serverName, tokenFile: endpoint.tokenFile,
-            caFile: endpoint.caFile.isEmpty ? nil : endpoint.caFile, connectTimeoutMs: connect,
+            listenHost: proxy.listenHost, listenPort: local, dialHost: selected.dialHost,
+            dialPort: selected.dialPort, uu: selected.uu,
+            serverName: selected.serverName, tokenFile: selected.tokenFile,
+            caFile: selected.caFile, connectTimeoutMs: connect,
             heartbeatTimeoutMs: heartbeat, stallTimeoutMs: stall, maxConnections: count,
-            fixedTarget: proxy.fixedTarget
+            fixedTarget: proxy.fixedTarget, cloudflare: selected.cloudflare,
+            selectedRouteID: selected.id, endpointID: selected.endpointID,
+            routePolicy: routePolicy, routePolicies: routePolicies, routes: paths,
+            policy: proxy.isFixed ? PolicyProfile(mode: .proxy) : policy, capture: capture,
+            dnsServers: proxy.isFixed || dnsServers.isEmpty ? nil : dnsServers,
+            bypass: capture.mode == .tun && !bypass.isEmpty ? bypass : nil
         )
     }
 }

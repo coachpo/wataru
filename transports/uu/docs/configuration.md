@@ -86,7 +86,7 @@ stall_timeout_ms = 300000
 
 ### 状态
 
-`status` 和机器接口的 `state` 事件使用同一组字段：
+`status` 和机器接口的 `state` 事件共有以下字段：
 
 | 字段 | 含义 |
 | --- | --- |
@@ -99,7 +99,7 @@ stall_timeout_ms = 300000
 | `route` | 由实际选中的 ICE 候选得出：`p2p`、`relay` 或 `unknown`。在会话建立时确定，更换会话后可能不同。 |
 | `target`、`target_state` | 目标，以及主机在本次会话中最近一次应答：`unknown`、`accepted`、`refused`、`timeout`、`busy` 或 `failed`。`accepted` 只表示 TCP 已接通；`busy` 表示流数已满，由主机答复或本机排队到期得出。 |
 | `error`、`retry_at` | 没有会话的原因（`code`、`message`），以及等待重试时的下次尝试时间（Unix 毫秒）。 |
-| `streams` | 连接计数、双向字节数和最近一次失败的原因。 |
+| `streams` | 连接计数、双向字节数和最近一次失败的原因。`credited` 是已协商[上传流控](transport-contract.md#twinferry-可选的上传流控)的连接数，`unconfirmed_bytes` 是主控端在目标正常结束时遇到的交叉在途上行字节数，不是请求失败数。 |
 
 错误码是稳定标识，`message` 只供人阅读：
 
@@ -118,11 +118,14 @@ stall_timeout_ms = 300000
 加 `--json` 后，标准输出每行一个 JSON 对象，诊断文字只写标准错误。供启动它的程序使用：
 
 - `run` 输出 `{"event":"state","asked":N,"state":{…}}`，状态变化时立即输出，仅连接计数变化时每秒至多一次。向标准输入写一行即索取当前状态，`asked` 是已应答的行数，因此可以判断一份状态是否晚于某次索取。
+- 仅在管道或套接字上，`run --json` 的 `state.outside` 另含当前外层路由提示，格式为去重的字符串数组。包括 HTTPS 账号服务主机名或 IP，建房时的 WSS 候选主机，进入房间后替换为实际 WSS 对端 IP，另包含有效 STUN/TURN 服务器的主机及已选 ICE 对端 IP。只交给监管者用于防环；不含端口、URL 路径、认证参数或映射目标，普通状态查询和持久化日志不包含此字段。
 - `login` 先输出 `{"event":"qr","width":W,"modules":"0101…"}`，`modules` 按行排列，`1` 为深色。随后是 `{"event":"progress","state":…}`：`waiting`、`scanned`、`expired`、`interrupted`（后两者之后会有新的二维码）和 `confirmed`。
 - 其他命令和 `login` 成功时输出 `{"event":"result","data":{…}}`。命令失败时输出 `{"event":"error","code":…,"message":…}`，并以非零状态退出。命令行本身无法解析时（缺少必填参数或格式错误）只写标准错误，退出码为 2。
 - 标准输入关闭时，`run` 正常停止，`login` 取消，因此调用方意外退出不会留下进程。
 
 二维码内容等同于一次登录机会。`login --json` 只把它写入管道或套接字，标准输出是文件或终端时拒绝执行。状态和其他事件不含账号令牌、二维码、信令或房间票据。
+
+外层路由提示不是 UDP 流量清单。ICE 尚未选定时不知道未来对端，STUN/TURN 可能只提供域名。系统需要在隧道外完成引导解析，并随网络、房间和 ICE 路径变化重新计算排除路由；不能从这里推断用户业务域名、应用或连通性。
 
 ### 可选配置
 

@@ -104,6 +104,7 @@ class Accounts:
         self.installs = {}
         self.challenges = {}
         self.tokens = {}
+        self.token_lifetime = 600
         self.errors = []
         self.expired = set()
         self.listed = True
@@ -202,7 +203,7 @@ class Accounts:
             csrf = secrets.token_hex(16)
             payload = {"csrf": csrf}
             if not self.issuer_fixture:
-                payload["exp"] = int(time.time()) + 600
+                payload["exp"] = int(time.time()) + self.token_lifetime
             claims = json.dumps(payload).encode()
             token = "offline." + base64.urlsafe_b64encode(claims).decode().rstrip("=") + ".test"
             self.tokens[role] = (token, csrf)

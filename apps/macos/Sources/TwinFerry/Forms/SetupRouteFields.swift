@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SetupRouteFields: View {
+    @Environment(AppModel.self) private var model
     @Binding var draft: WizardDraft
     @Binding var editProxy: Bool
     @Binding var editExpectation: Bool
@@ -17,7 +18,17 @@ struct SetupRouteFields: View {
         TransportPicker(selection: $draft.route.transport)
         ForwardFields(route: $draft.route, runtime: draft.runtime, errors: errors, includeName: true)
         EntryModeFields(proxy: $draft.proxy, errors: errors)
-        if !draft.proxy.isFixed { checkFields }
+            .onChange(of: draft.proxy.isFixed) { _, fixed in
+                if fixed { draft.capture = CaptureProfile() }
+            }
+        if !draft.proxy.isFixed {
+            CaptureFields(profile: $draft.capture, bypass: $draft.bypass)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let message = model.wizardCandidate.tunnelDNSRequirement { FieldNote(message, warning: true) }
+            if let message = errors["bypass"] { FieldNote(message, warning: true) }
+            if model.capture.issue != nil { CaptureStatus() }
+            checkFields
+        }
         HStack(spacing: 8) {
             Text(draft.proxy.addressLabel)
             Text(configuredAddress)

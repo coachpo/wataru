@@ -2,7 +2,7 @@ import SwiftUI
 
 extension Bundle {
     // SwiftPM 可执行文件旁的资源包与独立 .app 的 Contents/Resources 布局不同。
-    static let tunnelAssets = Bundle.main.url(forResource: "SimpleTunnel_SimpleTunnel", withExtension: "bundle")
+    static let tunnelAssets = Bundle.main.url(forResource: "TwinFerry_TwinFerry", withExtension: "bundle")
         .flatMap(Bundle.init(url:)) ?? .module
 }
 

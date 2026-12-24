@@ -70,6 +70,15 @@ impl Drop for Socket {
     }
 }
 
+/// Target writes, not SCTP delivery, free upload capacity. A cumulative count
+/// lets us coalesce progress even when the FILE send queue is temporarily full.
+#[derive(Default)]
+struct Progress {
+    written: u64,
+    announced: u64,
+    last_was_credit: bool,
+}
+
 pub(crate) struct Relay {
     socket: Socket,
     buffer: VecDeque<u8>,
@@ -80,10 +89,11 @@ pub(crate) struct Relay {
     pub deadline: Option<Instant>,
     stall: Duration,
     capacity: usize,
+    credit: Option<Progress>,
 }
 
 impl Relay {
-    pub fn new(socket: Socket, limits: crate::Limits) -> Self {
+    pub fn new(socket: Socket, limits: crate::Limits, credit: bool) -> Self {
         Self {
             socket,
             buffer: VecDeque::new(),
@@ -94,6 +104,7 @@ impl Relay {
             deadline: None,
             stall: limits.stall_timeout,
             capacity: limits.buffer_bytes,
+            credit: credit.then(Progress::default),
         }
     }
 
@@ -108,16 +119,27 @@ impl Relay {
         if data.len() > self.capacity - self.buffer.len() {
             return Err(Reason::Overflow);
         }
+        if let Some(progress) = &self.credit
+            && progress.written - progress.announced
+                > (self.capacity - self.buffer.len() - data.len()) as u64
+        {
+            return Err(Reason::Protocol);
+        }
         // A single incoming frame can exceed the preferred outbound chunk
         // many times over. Don't build up a backlog on a writable target.
         let mut written = 0;
         if self.buffer.is_empty() {
             match self.socket.stream.try_write(&data) {
-                Ok(n) if n == data.len() => return Ok(()),
                 Ok(0) => return Err(Reason::Io),
                 Ok(n) => written = n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => return Err(Reason::Io),
+            }
+            if let Some(progress) = &mut self.credit {
+                progress.written += written as u64;
+            }
+            if written == data.len() {
+                return Ok(());
             }
             self.deadline = Some(Instant::now() + self.stall);
         }
@@ -132,12 +154,39 @@ impl Relay {
         self.outbound = None;
     }
 
+    pub fn end(&self, failure: Option<Reason>) -> Reply {
+        match &self.credit {
+            None => Reply::Fin,
+            Some(p) => Reply::End(failure.map_or(Ok(p.written), Err)),
+        }
+    }
+
+    fn credit_due(&self) -> bool {
+        !self.draining()
+            && self
+                .credit
+                .as_ref()
+                .is_some_and(|p| p.written - p.announced >= self.capacity.div_ceil(2) as u64)
+    }
+
     pub fn has_output(&self) -> bool {
-        self.outbound.is_some()
+        self.outbound.is_some() || self.credit_due()
     }
 
     pub fn take_output(&mut self) -> Option<Reply> {
-        self.outbound.take().map(Reply::Data)
+        if self.credit_due()
+            && (self.outbound.is_none() || !self.credit.as_ref().unwrap().last_was_credit)
+        {
+            let progress = self.credit.as_mut().unwrap();
+            progress.announced = progress.written;
+            progress.last_was_credit = true;
+            return Some(Reply::Written(progress.written));
+        }
+        let data = self.outbound.take()?;
+        if let Some(progress) = &mut self.credit {
+            progress.last_was_credit = false;
+        }
+        Some(Reply::Data(data))
     }
 
     /// True on normal close. Alternate directions and touch one chunk per
@@ -204,6 +253,9 @@ impl Relay {
             }
         };
         self.buffer.drain(..n);
+        if let Some(progress) = &mut self.credit {
+            progress.written += n as u64;
+        }
         self.deadline = (!self.buffer.is_empty()).then(|| Instant::now() + self.stall);
         Poll::Ready(Ok(false))
     }
@@ -229,7 +281,7 @@ mod tests {
         let mut target = listener.accept().await.unwrap().0;
         target.shutdown().await.unwrap();
         stream.readable().await.unwrap();
-        let mut relay = Relay::new(Socket::new(stream), crate::Limits::default());
+        let mut relay = Relay::new(Socket::new(stream), crate::Limits::default(), false);
         let upload = Bytes::from(vec![37; CHUNK * 3 + 13]);
         relay.buffer.extend(upload.as_ref());
         let mut scratch = vec![0; CHUNK];

@@ -2,15 +2,18 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>Simple Tunnel</string>
-    <key>CFBundleDisplayName</key><string>Simple Tunnel</string>
-    <key>CFBundleIdentifier</key><string>local.simple-tunnel.console</string>
-    <key>CFBundleExecutable</key><string>SimpleTunnel</string>
+    <key>CFBundleName</key><string>TwinFerry</string>
+    <key>CFBundleDisplayName</key><string>TwinFerry</string>
+    <key>CFBundleIdentifier</key><string>local.twinferry.app</string>
+    <key>CFBundleExecutable</key><string>TwinFerry</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
     <key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>TwinFerryDataDirectory</key><string>TwinFerry</string>
+    <key>TwinFerryNetworkProvisioned</key><false/>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSLocalNetworkUsageDescription</key><string>连接同一局域网内的出口设备，包括与 UU 设备直接连接。</string>
 </dict>

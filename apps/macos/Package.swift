@@ -2,11 +2,19 @@
 import PackageDescription
 
 let package = Package(
-    name: "SimpleTunnel",
+    name: "TwinFerry",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "SimpleTunnel", targets: ["SimpleTunnel"])],
+    products: [
+        .executable(name: "TwinFerry", targets: ["TwinFerry"]),
+        .executable(name: "TwinFerryNetwork", targets: ["TwinFerryNetwork"]),
+    ],
     targets: [
-        .executableTarget(name: "SimpleTunnel", resources: [.process("Resources")]),
-        .testTarget(name: "SimpleTunnelTests", dependencies: ["SimpleTunnel"]),
+        .executableTarget(name: "TwinFerry", resources: [.process("Resources")]),
+        .executableTarget(
+            name: "TwinFerryNetwork", path: "Extensions",
+            exclude: ["Info.plist", "App.entitlements", "Network.entitlements"]
+        ),
+        .testTarget(name: "TwinFerryTests", dependencies: ["TwinFerry"]),
+        .testTarget(name: "TwinFerryNetworkTests", dependencies: ["TwinFerryNetwork"]),
     ]
 )

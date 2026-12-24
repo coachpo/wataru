@@ -49,8 +49,8 @@ final class UUAccount {
             return try await control.call(ControlRequest(action: .uu, uu: UUCommand(command: command)),
                                           using: runtime, progress: progress)
         } catch let error as DesktopError where error.code == "ERR_CONTROL" {
-            // 旧版项目不认识这项操作。
-            throw DesktopError(code: "ERR_PROJECT", message: "当前项目不支持内置 UU，请在「设置 → 高级」中选择配套项目。",
+            // 安装不完整的控制组件可能不认识这项操作。
+            throw DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套，请重新安装 TwinFerry。",
                                field: "projectPath")
         }
     }

@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import SwiftUI
 import Testing
-@testable import SimpleTunnel
+@testable import TwinFerry
 
 @MainActor
 @Suite(.timeLimit(.minutes(1)))

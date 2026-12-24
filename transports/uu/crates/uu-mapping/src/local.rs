@@ -14,11 +14,21 @@ use uu_wire::Reason;
 /// 一个积压帧除载荷外大致占用的内存。
 const OVERHEAD: usize = 64;
 
+/// Only bytes accepted by the host's target socket replenish this window.
+/// The legacy protocol has no per-flow acknowledgements at all.
+struct Upload {
+    window: u64,
+    sent: u64,
+    written: u64,
+    replied: bool,
+}
+
 pub(crate) struct Local {
     socket: Socket,
     backlog: VecDeque<Bytes>,
     queued: usize,
     outbound: Option<Bytes>,
+    upload: Option<Upload>,
     read_first: bool,
     pub ended: bool,
     pub host_ended: bool,
@@ -27,12 +37,18 @@ pub(crate) struct Local {
 }
 
 impl Local {
-    pub fn new(socket: Socket) -> Self {
+    pub fn new(socket: Socket, window: Option<u64>) -> Self {
         Self {
             socket,
             backlog: VecDeque::new(),
             queued: 0,
             outbound: None,
+            upload: window.map(|window| Upload {
+                window,
+                sent: 0,
+                written: 0,
+                replied: false,
+            }),
             read_first: true,
             ended: false,
             host_ended: false,
@@ -54,7 +70,20 @@ impl Local {
     }
 
     pub fn take_output(&mut self) -> Option<Bytes> {
-        self.outbound.take()
+        let data = self.outbound.take()?;
+        if let Some(upload) = &mut self.upload {
+            upload.sent += data.len() as u64;
+        }
+        Some(data)
+    }
+
+    pub fn written(&mut self, total: u64) -> Result<(), Reason> {
+        let upload = self.upload.as_mut().ok_or(Reason::Protocol)?;
+        if self.host_ended || total < upload.written || total > upload.sent {
+            return Err(Reason::Protocol);
+        }
+        upload.written = total;
+        Ok(())
     }
 
     fn touch(&mut self) {
@@ -67,16 +96,33 @@ impl Local {
         if self.host_ended || data.is_empty() {
             return;
         }
+        if let Some(upload) = &mut self.upload {
+            upload.replied = true;
+        }
         self.touch();
         self.queued += data.len();
         self.backlog.push_back(data);
     }
 
-    /// 主机已移除这条流，再发上行只会换来一个 FIN。
-    pub fn finish(&mut self) {
+    /// A response and the end of an upload can cross (including TLS shutdown).
+    /// Never discard a target's reply merely to reset late writes. Report any
+    /// unconfirmed bytes separately: TCP EOF is not an application receipt.
+    pub fn finish(&mut self, result: Option<Result<u64, Reason>>) -> Result<u64, Reason> {
+        let unconfirmed = match (&self.upload, result) {
+            (None, None) => 0,
+            (Some(upload), Some(Ok(n))) if (upload.written..=upload.sent).contains(&n) => {
+                if !upload.replied && (n != upload.sent || self.outbound.is_some()) {
+                    return Err(Reason::Io);
+                }
+                upload.sent - n
+            }
+            (Some(_), Some(Err(error))) => return Err(error),
+            _ => return Err(Reason::Protocol),
+        };
         self.touch();
         self.host_ended = true;
         self.outbound = None;
+        Ok(unconfirmed)
     }
 
     /// 两侧都已正常结束时返回 true。每次只推进一个方向的一块数据。
@@ -106,10 +152,20 @@ impl Local {
         if self.ended || self.outbound.is_some() {
             return Poll::Pending;
         }
+        let mut size = scratch.len();
+        if let Some(upload) = &self.upload
+            && !self.host_ended
+        {
+            let remaining = upload.window - (upload.sent - upload.written);
+            if remaining == 0 {
+                return Poll::Pending;
+            }
+            size = remaining.min(size as u64) as usize;
+        }
         let stream = &self.socket.stream;
         let n = loop {
             ready!(stream.poll_read_ready(cx)).map_err(|_| Reason::Cancelled)?;
-            match stream.try_read(scratch) {
+            match stream.try_read(&mut scratch[..size]) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(_) => return Poll::Ready(Err(Reason::Cancelled)),
                 Ok(n) => break n,

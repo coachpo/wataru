@@ -1,82 +1,55 @@
-name: Release Linux host
+name: TwinFerry CI
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  checks:
-    uses: ./.github/workflows/ci.yml
+  core:
+    uses: ./.github/workflows/core.yml
+  uu:
+    uses: ./.github/workflows/uu.yml
+  integration:
+    uses: ./.github/workflows/integration.yml
+  networking:
+    uses: ./.github/workflows/networking.yml
+  macos:
+    uses: ./.github/workflows/macos.yml
+  linux:
+    uses: ./.github/workflows/linux.yml
 
-  package:
-    needs: checks
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            arch: amd64
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    container: rust:1.100.1-bookworm
+  checksums:
+    if: github.event_name == 'workflow_dispatch'
+    needs: [core, uu, integration, networking, macos, linux]
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build and verify the fixed-issuer host
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          cargo fetch --locked --target "$TARGET"
-          bash scripts/package.sh "$TARGET" "$GITHUB_REF_NAME"
-      - name: Smoke-test the packaged host without signing in
-        run: |
-          mkdir "$RUNNER_TEMP/smoke"
-          tar -xzf dist/uu-host-*-linux-${{ matrix.arch }}.tar.gz -C "$RUNNER_TEMP/smoke"
-          cd "$RUNNER_TEMP/smoke"
-          export XDG_STATE_HOME="$PWD/state"
-          test "$(./uu-host version)" = "uu-host ${GITHUB_REF_NAME#v}"
-          ./uu-host check-config
-          ./uu-host status
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: linux-${{ matrix.arch }}
-          path: dist/uu-host-*-linux-${{ matrix.arch }}.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
-  publish:
-    needs: package
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: linux-*
+          pattern: candidate-*
           merge-multiple: true
           path: dist
-      - name: Publish both architectures and checksums
+      - name: Verify all six test artifacts without publishing a release
         working-directory: dist
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          packages=("uu-host-$GITHUB_REF_NAME-linux-amd64.tar.gz" "uu-host-$GITHUB_REF_NAME-linux-arm64.tar.gz")
+          version=$(cat ../VERSION)
+          packages=("twinferry-v$version-linux-"{amd64,arm64}.tar.gz
+                    "TwinFerry-local-v$version-macos-"{arm64,x64}.dmg
+                    "TwinFerry-Loopback-v$version-macos-"{arm64,x64}.dmg)
+          for package in "${packages[@]}"; do
+            sha256sum "$package" | cmp - "$package.sha256"
+          done
           sha256sum "${packages[@]}" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --title "UU Transport $GITHUB_REF_NAME" --generate-notes \
-            --notes "Linux 无头 TCP 端口映射被控端。选择 amd64 或 arm64 包，用 SHA256SUMS 校验后解压，运行 \`./uu-host\` 扫码登录。详见[安装说明]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/install.md)。" \
-            "${packages[@]}" SHA256SUMS
-      - name: Download and verify published assets
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir published
-          cmp SHA256SUMS published/SHA256SUMS
-          cd published
           sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-checksums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1

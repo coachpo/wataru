@@ -54,7 +54,14 @@ extension ProbeProgress {
             return code.flatMap(UUProblem.init(rawValue:))?.finding
                 ?? ProbeFinding("UU 会话不可用", "请查看日志了解原因。")
         case .transport:
+            if let message = CloudflareIssue.message(for: code) {
+                return ProbeFinding(message, "检查 Tunnel 主机名、Access 登录状态和出口连接器。", .route)
+            }
             switch code {
+            case "ERR_TUNNEL_CAPABILITY":
+                return ProbeFinding("出口不支持请求的协议", "检查 Linux 端版本及 UDP、IP 隧道能力。", .route)
+            case "ERR_TUN_DEVICE":
+                return ProbeFinding("出口虚拟接口未就绪", "请在 Linux 端检查 TUN 设备权限和转发设置。")
             case "ERR_SELF":
                 return ProbeFinding("转发地址指向本地入口", "请将线路改为出口 TLS 服务或其独立映射端口。", .route)
             case "ECONNREFUSED":

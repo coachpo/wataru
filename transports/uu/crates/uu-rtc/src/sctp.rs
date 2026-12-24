@@ -22,7 +22,10 @@ use crc::{CRC_32_ISCSI, Crc};
 use std::{
     any::Any,
     net::SocketAddr,
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use webrtc_util::{Conn, Result};
@@ -35,6 +38,8 @@ const IMMEDIATE: u8 = 8;
 const SACK: u8 = 3;
 /// Payload of a full packet.
 const PACKET: u32 = 1163;
+const QUEUE_GRANULARITY: Duration = Duration::from_millis(6);
+pub(crate) const MAX_QUEUED: usize = Window::MAX as usize;
 
 fn after(a: u32, b: u32) -> bool {
     a.wrapping_sub(b) as i32 > 0
@@ -130,6 +135,26 @@ impl Shortest {
     }
 }
 
+/// One FILE channel per association. Do not pace it until the host has
+/// accepted a stream without upload credit. Never change the wire format.
+#[derive(Clone, Default)]
+pub(crate) struct LegacyUpload(Arc<AtomicUsize>);
+
+impl LegacyUpload {
+    pub fn negotiated(&self, credit: bool) {
+        // A subsequent SYN_ACK cannot reset a learned bandwidth estimate.
+        let initial = if credit { MAX_QUEUED } else { uu_wire::CHUNK };
+        self.0.fetch_max(initial, Ordering::Relaxed);
+    }
+
+    pub fn high(&self) -> usize {
+        match self.0.load(Ordering::Relaxed) {
+            0 => MAX_QUEUED,
+            limit => limit,
+        }
+    }
+}
+
 /// Both directions share the path and with it the shortest round trip.
 struct Path {
     base: Shortest,
@@ -142,6 +167,8 @@ struct Path {
     /// the acknowledgement that allowed it left.
     awaited: Option<(u64, Instant)>,
     received: u64,
+    legacy: LegacyUpload,
+    sample: Option<(u32, Instant)>,
 }
 
 impl Path {
@@ -157,12 +184,37 @@ impl Path {
             sent: None,
             awaited: None,
             received: 0,
+            legacy: LegacyUpload::default(),
+            sample: None,
         }
     }
 
     fn queues(&self, elapsed: Duration) -> bool {
         let base = self.base.get();
-        elapsed > base + (base / 6).max(Duration::from_millis(6))
+        elapsed > base + (base / 6).max(QUEUE_GRANULARITY)
+    }
+
+    /// Bound bursts into a legacy host without imposing a fixed upload rate.
+    /// SACKs measure transport delivery, not bytes consumed by the TCP target.
+    /// Average at least one RTT and avoid treating compressed local ACKs as
+    /// sustained bandwidth. A high/low pair of 2 BDP / 1 BDP allows refilling
+    /// the channel while a round trip's worth of bytes is still in flight.
+    fn sample_upload(&mut self, cumulative: u32, now: Instant) {
+        if self.legacy.high() == MAX_QUEUED {
+            return;
+        }
+        let (previous, since) = *self.sample.get_or_insert((cumulative, now));
+        let rtt = self.base.get();
+        let elapsed = now - since;
+        if elapsed < rtt.max(QUEUE_GRANULARITY) || !after(cumulative, previous) {
+            return;
+        }
+        self.sample = Some((cumulative, now));
+        let bytes = u128::from(cumulative.wrapping_sub(previous)) * u128::from(PACKET);
+        let burst = 2 * bytes * rtt.as_micros() / elapsed.as_micros();
+        self.legacy
+            .0
+            .fetch_max(burst.min(MAX_QUEUED as u128) as usize, Ordering::Relaxed);
     }
 
     fn data(&mut self, number: u32, size: usize, outgoing: bool, now: Instant) {
@@ -207,6 +259,7 @@ impl Path {
             return self.download.limit;
         }
         self.upload.acknowledged(cumulative, highest);
+        self.sample_upload(cumulative, now);
         if self.upload.missing_any() {
             // The answer to a repaired packet says nothing about the path.
             self.sent = None;
@@ -276,11 +329,14 @@ pub(crate) struct Tuned {
 }
 
 impl Tuned {
-    pub fn new(transport: Transport) -> Self {
-        Self {
+    pub fn with_upload_queue(transport: Transport) -> (Self, LegacyUpload) {
+        let path = Path::new(Instant::now());
+        let legacy = path.legacy.clone();
+        let tuned = Self {
             transport,
-            path: Mutex::new(Path::new(Instant::now())),
-        }
+            path: Mutex::new(path),
+        };
+        (tuned, legacy)
     }
 }
 
@@ -427,6 +483,47 @@ mod tests {
             (quiet.upload.limit, quiet.download.limit),
             (Window::START, Window::START)
         );
+    }
+
+    #[test]
+    fn only_a_plain_ack_enables_burst_control_for_this_association() {
+        let now = Instant::now();
+        let mut path = Path::new(now);
+        let queue = path.legacy.clone();
+        let start = u32::MAX - 10;
+        let ack = |path: &mut Path, count: u32, at| {
+            let n = start.wrapping_add(count);
+            path.acknowledgement(n, n, false, at);
+        };
+        assert_eq!(queue.high(), MAX_QUEUED);
+        queue.negotiated(false);
+        path.base.add(Duration::from_micros(20), now);
+        ack(&mut path, 0, now);
+        // A compressed batch of SACKs spans only a few microseconds and
+        // must not be extrapolated to a sustained delivery rate.
+        ack(&mut path, 90, now + Duration::from_micros(20));
+        ack(&mut path, 100, now + QUEUE_GRANULARITY);
+        assert_eq!(queue.high(), uu_wire::CHUNK);
+
+        let mut long = Path::new(now);
+        let distant = long.legacy.clone();
+        distant.negotiated(false);
+        long.base.add(TRIP, now);
+        ack(&mut long, 0, now);
+        ack(&mut long, 64, now + TRIP);
+        assert!(distant.high() >= Window::START as usize);
+        let estimate = distant.high();
+        distant.negotiated(false);
+        ack(&mut long, 63, now + 2 * TRIP);
+        ack(&mut long, 64, now + 2 * TRIP);
+        assert_eq!(distant.high(), estimate);
+        ack(&mut long, 4096, now + 3 * TRIP);
+        assert_eq!(distant.high(), MAX_QUEUED);
+        assert_eq!(queue.high(), uu_wire::CHUNK);
+
+        let credited = LegacyUpload::default();
+        credited.negotiated(true);
+        assert_eq!(credited.high(), MAX_QUEUED);
     }
 
     #[test]

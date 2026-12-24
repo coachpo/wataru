@@ -73,6 +73,10 @@ pub struct Snapshot {
     pub active: usize,
     pub draining: usize,
     pub opened: u64,
+    /// Connections in `opened` that negotiated per-target upload credit.
+    pub credited: u64,
+    /// Viewer DATA that crossed a clean target close without a matching write.
+    pub unconfirmed_bytes: u64,
     pub failed: u64,
     /// 最近结束的失败流，仅包含错误类别。会话退出时取消的在途连接计作 Cancelled。
     pub last_failure: Option<Reason>,

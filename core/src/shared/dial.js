@@ -1,7 +1,7 @@
 'use strict';
 
 const net = require('node:net');
-const { KEEPALIVE_INITIAL_DELAY_MS } = require('../shared/config.js');
+const { KEEPALIVE_INITIAL_DELAY_MS } = require('./config.js');
 
 /**
  * 连接一个 TCP 目标，超时后销毁并抛出带 code='ETIMEDOUT' 的错误。
@@ -17,6 +17,7 @@ function dial({ host, port, timeoutMs, lookup, signal }) {
 
     let socket;
     let lookupController;
+    let resolving = false;
     try {
       socket = net.connect({
         host,
@@ -26,7 +27,11 @@ function dial({ host, port, timeoutMs, lookup, signal }) {
         lookup: lookup && ((hostname, options, callback) => {
           // 共享解析器使用第四个参数解除单次等待，其他查询仍能继续。
           lookupController = new AbortController();
-          return lookup(hostname, options, callback, lookupController.signal);
+          resolving = true;
+          return lookup(hostname, options, (...args) => {
+            resolving = false;
+            callback(...args);
+          }, lookupController.signal);
         }),
         // 对端 FIN 只关闭它那一半：不自动 end 我们的写侧，否则后续写入会变成 EPIPE 销毁。
         allowHalfOpen: true,
@@ -62,6 +67,7 @@ function dial({ host, port, timeoutMs, lookup, signal }) {
     const timer = setTimeout(() => {
       const err = new Error(`${host}:${port} 连接超时（${timeoutMs}ms）`);
       err.code = 'ETIMEDOUT';
+      if (resolving) err.stage = 'DNS';
       onError(err);
     }, timeoutMs);
 

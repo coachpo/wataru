@@ -68,10 +68,18 @@ function createDesktopClient() {
     if (process.connected) process.send(packet, () => {});
   };
 
-  function listening({ address, port }, target) {
+  function listening({ address, port }, target, network) {
     const host = localHost(address);
-    process.on('message', async ({ type, id, probe }) => {
-      if (type === 'sample') return send({ type: 'metrics', id, metrics: metrics.sample() });
+    process.on('message', async ({ type, id, probe, networkID }) => {
+      if (type === 'sample') return send({ type: 'metrics', id, metrics: { ...metrics.sample(), ...network?.sample() } });
+      if (network && ['networkChanged', 'clearLearning', 'reloadRules'].includes(type)) {
+        try {
+          network[type](networkID);
+          return send({ type: 'updated', id, data: {} });
+        } catch (error) {
+          return send({ type: 'updated', id, error: { code: error.code ?? 'ERR_POLICY', message: error.message } });
+        }
+      }
       if (type === 'cancelProbe') return active.get(id)?.abort();
       if (type !== 'probe') return;
       const controller = new AbortController();

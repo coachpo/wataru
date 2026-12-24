@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# 管理员显式安装出口规则；服务和 helper 均不调用本脚本。
+set -euo pipefail
+umask 077
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+usage() { fail "用法: twinferry-tun-network up <出网接口> | down | status"; }
+
+case "${1:-}" in
+    up) [[ $# == 2 ]] || usage ;;
+    down|status) [[ $# == 1 ]] || usage ;;
+    *) usage ;;
+esac
+v4=$(< /proc/sys/net/ipv4/ip_forward)
+v6=$(< /proc/sys/net/ipv6/conf/all/forwarding)
+state="/run/twinferry-tun.$(stat -Lc %i /proc/self/ns/net)"
+snapshot() { nft -asn list table inet twinferry; }
+
+if [[ $1 == status ]]; then
+    printf 'net.ipv4.ip_forward=%s\nnet.ipv6.conf.all.forwarding=%s\n' "$v4" "$v6"
+    if [[ -d /sys/class/net/twinferry0 ]]; then
+        printf 'twinferry0: MTU %s\n' "$(< /sys/class/net/twinferry0/mtu)"
+    else
+        printf 'twinferry0: 无活动会话\n'
+    fi
+    nft list table inet twinferry
+    exit
+fi
+
+[[ $EUID == 0 ]] || fail "请由出口管理员执行网络配置，不要以 root 运行代理服务。"
+[[ ! -e /sys/class/net/twinferry0 ]] || fail "twinferry0 正在使用，先停止 IP 会话。"
+mkdir -p -m 700 "$state"
+exec 9>"$state/lock"
+flock -n 9 || fail "另一个配置操作正在执行。"
+
+if [[ $1 == down ]]; then
+    [[ -s $state/table ]] || fail "没有本网络空间的规则快照，不删除任何表。"
+    tables=$(nft list tables inet)
+    if ! grep -Fxq 'table inet twinferry' <<< "$tables"; then
+        # 防火墙重载已经移除了该表，只需释放旧快照。
+        unlink "$state/table"
+        exit
+    fi
+    current=$(snapshot)
+    [[ $current == "$(< "$state/table")" ]] || fail "规则已被修改，保留现状。"
+    # 只删除原对象，即便同名表在核对后被替换。
+    [[ $current =~ ^table\ inet\ twinferry\ \{[[:space:]]*#\ handle\ ([0-9]+) ]] ||
+        fail "无法确定表的 handle，保留现状。"
+    nft delete table inet handle "${BASH_REMATCH[1]}"
+    unlink "$state/table"
+    exit
+fi
+
+wan=$2
+[[ $wan =~ ^[a-zA-Z0-9._:-]{1,15}$ && $wan != lo && $wan != twinferry0 &&
+    -f /sys/class/net/$wan/ifindex ]] || fail "需要有效的出网接口。"
+[[ $v4 == 1 && $v6 == 1 ]] ||
+    fail "请先在专用出口网络空间启用 IPv4 和 IPv6 转发，参见 linux-tun.md。"
+# create table 在重名时整笔失败。仅当表已经消失并成功重建时才覆盖旧快照。
+nft -f - <<RULES
+create table inet twinferry
+add chain inet twinferry transit { type filter hook forward priority filter; policy accept; }
+add rule inet twinferry transit iifname "twinferry0" oifname "$wan" ip saddr 10.77.0.2 counter accept
+add rule inet twinferry transit iifname "twinferry0" oifname "$wan" ip6 saddr fd77:7477:696e::2 counter accept
+add rule inet twinferry transit iifname "twinferry0" counter drop
+add rule inet twinferry transit iifname "$wan" oifname "twinferry0" ct state established,related counter accept
+add rule inet twinferry transit oifname "twinferry0" counter drop
+add chain inet twinferry egress { type nat hook postrouting priority srcnat; policy accept; }
+add rule inet twinferry egress iifname "twinferry0" oifname "$wan" ip saddr 10.77.0.2 counter masquerade
+add rule inet twinferry egress iifname "twinferry0" oifname "$wan" ip6 saddr fd77:7477:696e::2 counter masquerade
+RULES
+snapshot > "$state/table"

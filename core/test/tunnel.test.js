@@ -16,7 +16,7 @@ const { finished } = require('node:stream/promises');
 const { STATUS, encodeTarget, AUTH_VERSION, AUTH_OK } = require('../src/tunnel/protocol.js');
 const { serverHandshake, clientHandshake } = require('../src/tunnel/handshake.js');
 const { relay } = require('../src/shared/relay.js');
-const { dial } = require('../src/server/dial.js');
+const { dial } = require('../src/shared/dial.js');
 const { SocketReader } = require('../src/shared/socket-reader.js');
 
 const { TOKEN, WRONG_TOKEN, serverOptions, connectTls } = require('./fixtures/tls.js');

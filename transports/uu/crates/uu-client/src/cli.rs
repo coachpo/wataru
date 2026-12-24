@@ -302,12 +302,13 @@ async fn serve(
     let listen = listener.local_addr()?;
     let target = shown(&options.target);
     eprintln!("listening on {listen} for {target} behind the selected device");
-    let state = State::new(
+    let mut state = State::new(
         listen,
         account.status()?.state,
         options.device.clone(),
         target,
     );
+    state.outside.insert(account.issuer_host().to_owned());
     let (writer, state) = watch::channel(state);
     let stats = Arc::<Stats>::default();
     let stop = CancellationToken::new();

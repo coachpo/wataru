@@ -4,7 +4,7 @@ const { timingSafeEqual } = require('node:crypto');
 const { DEFAULT_HEARTBEAT_TIMEOUT_MS, TOKEN_LENGTH } = require('../shared/config.js');
 const { SocketReader } = require('../shared/socket-reader.js');
 const { FramedSocket, assertTlsChannel } = require('./framed-socket.js');
-const { AUTH_VERSION, AUTH_OK, AUTH_REJECTED } = require('./protocol.js');
+const { ALPN_PROTOCOL, AUTH_VERSION, PACKET_ALPN, PACKET_AUTH_VERSION, AUTH_OK, AUTH_REJECTED } = require('./protocol.js');
 
 const guarded = new WeakSet();
 function guardRaw(raw) {
@@ -32,21 +32,21 @@ async function readTimeout(reader) {
   return ms;
 }
 
-function framed(raw, reader, heartbeatMs, peerMs) {
-  const stream = new FramedSocket(raw, takeLeftover(reader), heartbeatMs, peerMs);
+function framed(raw, reader, heartbeatMs, peerMs, alpn) {
+  const stream = new FramedSocket(raw, takeLeftover(reader), heartbeatMs, peerMs, alpn);
   if (stream.destroyed) throw stream.failure;
   return stream;
 }
 
 /** 只在 TLS 1.3 通道中验证凭据；成功前不交付 OPEN，也不连接目标。 */
-async function serverHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEOUT_MS) {
+async function serverHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEOUT_MS, alpn = ALPN_PROTOCOL) {
   guardRaw(raw);
-  assertTlsChannel(raw);
+  assertTlsChannel(raw, false, alpn);
   assertToken(token);
   const reader = new SocketReader(raw);
   try {
     const [version] = await reader.read(1);
-    if (version !== AUTH_VERSION) throw new Error('不支持的隧道认证版本');
+    if (version !== (alpn === PACKET_ALPN ? PACKET_AUTH_VERSION : AUTH_VERSION)) throw new Error('不支持的隧道认证版本');
     const received = await reader.read(TOKEN_LENGTH);
     if (!timingSafeEqual(received, token)) {
       raw.end(Buffer.from([AUTH_REJECTED]), () => raw.destroy());
@@ -56,7 +56,7 @@ async function serverHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEO
     }
     const peerMs = await readTimeout(reader);
     raw.write(Buffer.concat([Buffer.from([AUTH_OK]), encodeTimeout(heartbeatMs)]));
-    return framed(raw, reader, heartbeatMs, peerMs);
+    return framed(raw, reader, heartbeatMs, peerMs, alpn);
   } catch (err) {
     reader.release();
     throw err;
@@ -64,13 +64,14 @@ async function serverHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEO
 }
 
 /** 证书身份及 ALPN 检查必须先于凭据发送。 */
-async function clientHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEOUT_MS) {
+async function clientHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEOUT_MS, alpn = ALPN_PROTOCOL) {
   guardRaw(raw);
-  assertTlsChannel(raw, true);
+  assertTlsChannel(raw, true, alpn);
   assertToken(token);
   const reader = new SocketReader(raw);
   try {
-    raw.write(Buffer.concat([Buffer.from([AUTH_VERSION]), token, encodeTimeout(heartbeatMs)]));
+    const version = alpn === PACKET_ALPN ? PACKET_AUTH_VERSION : AUTH_VERSION;
+    raw.write(Buffer.concat([Buffer.from([version]), token, encodeTimeout(heartbeatMs)]));
     const [status] = await reader.read(1);
     if (status !== AUTH_OK) {
       const error = new Error('客户端凭据认证失败');
@@ -78,7 +79,7 @@ async function clientHandshake(raw, token, heartbeatMs = DEFAULT_HEARTBEAT_TIMEO
       throw error;
     }
     const peerMs = await readTimeout(reader);
-    return framed(raw, reader, heartbeatMs, peerMs);
+    return framed(raw, reader, heartbeatMs, peerMs, alpn);
   } catch (err) {
     reader.release();
     throw err;

@@ -9,7 +9,7 @@ struct SetupSidebar: View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(spacing: 8) {
                 BrandIcon(size: 48)
-                Text("Simple Tunnel")
+                Text("TwinFerry")
                     .font(.system(size: 16, weight: .semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)

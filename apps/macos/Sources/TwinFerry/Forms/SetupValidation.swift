@@ -88,10 +88,12 @@ extension WizardDraft {
 
     /// 固定模式不使用代理检查选项。代理模式检查目标留空表示只保存配置。
     var routeErrors: [String: String] {
-        let candidate = Configuration(proxy: proxy, endpoints: [endpoint])
+        let candidate = Configuration(proxy: proxy, endpoints: [endpoint], routes: [route],
+                                      selectedRouteID: route.id, capture: capture)
         var result = candidate.errors(for: route)
         result.merge(proxy.errors, uniquingKeysWith: { first, _ in first })
         if proxy.isFixed { return result }
+        result["capture"] = capture.validationError ?? candidate.tunnelDNSRequirement
         let target = probes.connect
         if !target.url.isEmpty { result["url"] = target.urlError(for: .connect) }
         result["expectedStatus"] = target.statusError

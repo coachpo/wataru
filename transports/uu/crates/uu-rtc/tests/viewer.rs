@@ -31,9 +31,26 @@ fn key() -> Key {
     Key::numeric(9, 1, 1)
 }
 
+#[tokio::test]
+async fn routing_hints_only_include_permitted_servers_without_credentials() {
+    let config = json!({"iceServers":[
+        {"urls":"stun:127.0.0.2:3478"},
+        {"urls":"turn:127.0.0.3:3478?transport=tcp","username":"user","credential":"private"}
+    ]});
+    let viewer = Viewer::new(Network::Loopback, &config, None).await.unwrap();
+    assert_eq!(&*viewer.outside().borrow(), &["127.0.0.2", "127.0.0.3"]);
+    viewer.close().await.unwrap();
+    let relay = json!({"iceServers":config["iceServers"],"force_relay":true});
+    let viewer = Viewer::new(Network::Loopback, &relay, None).await.unwrap();
+    assert_eq!(&*viewer.outside().borrow(), &["127.0.0.3"]);
+    viewer.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn carries_mapping_frames_between_both_roles_over_one_data_section() {
     let (mut viewer, mut host) = endpoints().await;
+    let outside = viewer.outside();
+    assert!(outside.borrow().is_empty());
     let offer = viewer.offer().await.unwrap();
     assert_eq!((offer.mid.as_str(), offer.index), ("0", 0));
     let media: Vec<_> = offer.sdp.lines().filter(|l| l.starts_with("m=")).collect();
@@ -49,6 +66,7 @@ async fn carries_mapping_frames_between_both_roles_over_one_data_section() {
     .unwrap();
     assert_eq!((a.unwrap(), b.unwrap()), (Route::Direct, Route::Direct));
     assert_eq!(*viewer.route().borrow(), Route::Direct);
+    assert_eq!(&*outside.borrow(), &["127.0.0.1"]);
 
     let stop = CancellationToken::new();
     let (to_host, commands) = mpsc::channel::<Frame<Command>>(4);
@@ -103,6 +121,92 @@ async fn carries_mapping_frames_between_both_roles_over_one_data_section() {
         viewing.unwrap();
         hosting.unwrap();
     }
+    let (a, b) = tokio::join!(viewer.close(), host.close());
+    a.unwrap();
+    b.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_upload_wakes_after_split_messages_and_cancels_both_drivers() {
+    let (mut viewer, mut host) = endpoints().await;
+    let offer = viewer.offer().await.unwrap();
+    let answer = host.answer(&offer.sdp).await.unwrap();
+    let limit = 4096;
+    let sdp = answer.sdp.replace(
+        &format!("a=max-message-size:{}", uu_wire::MAX_MESSAGE),
+        &format!("a=max-message-size:{limit}"),
+    );
+    trickle(offer.candidates, host.candidate_sink());
+    trickle(answer.candidates, viewer.candidate_sink());
+    let (a, b) = timeout(LIMIT, async {
+        tokio::join!(viewer.connect(&sdp), host.connect())
+    })
+    .await
+    .unwrap();
+    assert_eq!((a.unwrap(), b.unwrap()), (Route::Direct, Route::Direct));
+    let stop = CancellationToken::new();
+    let (write, commands) = mpsc::channel::<Frame<Command>>(1);
+    let (replies, mut read) = mpsc::channel::<Frame<Reply>>(1);
+    let (reply, out) = mpsc::channel::<Frame<Reply>>(1);
+    let (requests, mut incoming) = mpsc::channel::<Frame<Request>>(1);
+    let scenario = async {
+        let target = Target {
+            host: "127.0.0.1".into(),
+            port: 57723,
+        };
+        let send = |kind| write.send(Frame { key: key(), kind });
+        send(Command::SynWithCredit(target)).await.unwrap();
+        assert!(matches!(
+            incoming.recv().await.unwrap().kind,
+            Request::SynWithCredit(_)
+        ));
+        reply
+            .send(Frame {
+                key: key(),
+                kind: Reply::SynAck(Ok(())),
+            })
+            .await
+            .unwrap();
+        assert_eq!(read.recv().await.unwrap().kind, Reply::SynAck(Ok(())));
+
+        let bytes = 64 * uu_wire::CHUNK;
+        let source: Vec<_> = (0..bytes).map(|i| (i % 251) as u8).collect();
+        let sender = async {
+            for block in source.chunks(uu_wire::CHUNK) {
+                send(Command::Data(Bytes::copy_from_slice(block)))
+                    .await
+                    .unwrap();
+            }
+            send(Command::Fin).await.unwrap();
+        };
+        let receiver = async {
+            let mut actual = Vec::new();
+            loop {
+                match incoming.recv().await.unwrap().kind {
+                    Request::Data(data) => {
+                        assert!(!data.is_empty() && data.len() < limit);
+                        actual.extend_from_slice(&data);
+                    }
+                    Request::Fin => break,
+                    _ => panic!("unexpected second SYN"),
+                }
+            }
+            assert!(actual == source);
+        };
+        tokio::join!(sender, receiver);
+        stop.cancel();
+    };
+    timeout(LIMIT, async {
+        let ((), view, peer) = tokio::join!(
+            scenario,
+            viewer.drive(replies, commands, stop.clone()),
+            host.drive(requests, out, stop.clone()),
+        );
+        view.unwrap();
+        peer.unwrap();
+    })
+    .await
+    .unwrap();
     let (a, b) = tokio::join!(viewer.close(), host.close());
     a.unwrap();
     b.unwrap();

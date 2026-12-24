@@ -31,11 +31,11 @@ extension AppModel {
             }
         )
         guard snapshot.instance == owner else { throw CancellationError() }
-        guard usesUU else {
+        guard usesUU || config.selectedRoute?.transport == .cloudflare else {
             refresh()
             return reply
         }
-        // 检查可能跨越会话建立。先读到它完成后的状态再交出结果，此后的会话变化才会使结果失效。
+        // 首次检查可能等候组件就绪。在交付结果前重新采样，避免把新会话的成功归到启动时的代次。
         generation += 1
         let ticket = generation
         refreshingGeneration = ticket
@@ -46,6 +46,12 @@ extension AppModel {
             throw CancellationError()
         }
         ingest(latest)
+        // 回执与采样之间也可能掉线；不能在明确已失效的组件上留下通过标记。
+        if let routes = latest.metrics?.routes, routes.first(where: { $0.id == owner.routeID })?.state != "ready",
+           !reply.results.isEmpty, reply.results.allSatisfy({ $0.outcome == .succeeded }) {
+            probe.invalidate()
+            throw CancellationError()
+        }
         return reply
     }
 

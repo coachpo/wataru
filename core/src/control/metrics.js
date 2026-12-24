@@ -5,8 +5,9 @@ const { formatTarget } = require('../shared/address.js');
 const { STATUS, STATUS_LABEL } = require('../tunnel/protocol.js');
 
 function phase(tunnel) {
-  if (tunnel.destroyed || (tunnel.receivedEnd && tunnel.writableEnded)) return 'draining';
-  if (tunnel.receivedEnd || tunnel.writableEnded) return 'halfClosed';
+  const ended = tunnel.receivedEnd || tunnel.readableEnded;
+  if (tunnel.destroyed || (ended && tunnel.writableEnded)) return 'draining';
+  if (ended || tunnel.writableEnded) return 'halfClosed';
   return 'forwarding';
 }
 
@@ -19,6 +20,8 @@ function createMetrics(publish, probes) {
   const active = new Map();
   let closedUp = 0;
   let closedDown = 0;
+  let closedDirectUp = 0;
+  let closedDirectDown = 0;
   let seq = 0;
 
   function sample() {
@@ -26,12 +29,19 @@ function createMetrics(publish, probes) {
     const tunnels = [];
     let upBytes = closedUp;
     let downBytes = closedDown;
+    let directUpBytes = closedDirectUp;
+    let directDownBytes = closedDirectDown;
     for (const { tunnel, row, opened, traffic } of active.values()) {
       upBytes += traffic.upBytes;
       downBytes += traffic.downBytes;
+      if (row.action === 'direct') {
+        directUpBytes += traffic.upBytes;
+        directDownBytes += traffic.downBytes;
+      }
       tunnels.push({ ...row, ...traffic, elapsedMs: Math.round(now - opened), phase: phase(tunnel) });
     }
-    return { seq: ++seq, sampleTimeMs: Math.floor(now), upBytes, downBytes, activeCount: tunnels.length, tunnels };
+    return { seq: ++seq, sampleTimeMs: Math.floor(now), upBytes, downBytes, activeCount: tunnels.length, tunnels,
+      directUpBytes, directDownBytes, proxyUpBytes: upBytes - directUpBytes, proxyDownBytes: downBytes - directDownBytes };
   }
 
   function begin(client, target, protocol) {
@@ -61,15 +71,20 @@ function createMetrics(publish, probes) {
         elapsedMs: Math.round(performance.now() - start),
       });
     };
-    const handoff = (tunnel) => {
+    let path;
+    const handoff = (tunnel, counters) => {
       const opened = performance.now();
       const row = {
-        tunnelID, protocol, host: target.host, port: target.port,
+        tunnelID, protocol, host: target.host, port: target.port, ...path,
         openedAt: new Date().toISOString(), openMs: Math.round(opened - start),
       };
-      const traffic = tunnel.measureTraffic();
+      const traffic = counters ?? tunnel.measureTraffic?.() ?? {
+        get upBytes() { return tunnel.bytesWritten; },
+        get downBytes() { return tunnel.bytesRead; },
+      };
       active.set(tunnelID, { tunnel, row, opened, traffic });
-      publish({ ...meta, level: 'INFO', kind: 'tunnel.opened', message: '隧道已建立', elapsedMs: row.openMs });
+      publish({ ...meta, level: 'INFO', kind: 'tunnel.opened',
+        message: row.action === 'direct' ? '已直连' : '隧道已建立', elapsedMs: row.openMs });
       // TLS 和本地写队列可以按任意顺序排空。HTTP 复用本地连接，等待的是本次请求而非整个 socket。
       let pending = 2;
       let relayError;
@@ -78,6 +93,10 @@ function createMetrics(publish, probes) {
         active.delete(tunnelID);
         closedUp += traffic.upBytes;
         closedDown += traffic.downBytes;
+        if (row.action === 'direct') {
+          closedDirectUp += traffic.upBytes;
+          closedDirectDown += traffic.downBytes;
+        }
         // HTTP 已向应用返回网关错误时，release() 可能只做普通 destroy，仍需保留原因。
         const error = relayError ?? tunnel.errored;
         const event = responseError ?? (error
@@ -101,7 +120,7 @@ function createMetrics(publish, probes) {
         message: code === 'ETIMEDOUT' ? '请求无进展' : code === 'ABORT_ERR' ? '应用已取消请求' : '响应中断',
       };
     };
-    const trace = { failed, handoff, responseFailed };
+    const trace = { failed, handoff, responseFailed, path(info) { path = info; Object.assign(meta, info); } };
     return trace;
   }
 

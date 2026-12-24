@@ -2,7 +2,7 @@ import Foundation
 
 /// 一条控制错误只拒绝本次请求里的相应输入。定位用的线路不一定是该输入的所有者。
 final class RejectedField {
-    enum Owner { case route, endpoint, settings(SettingsTab) }
+    enum Owner { case route, endpoint, routes, policy, settings(SettingsTab) }
 
     private enum Input: Equatable {
         case runtime(RuntimeConfig)
@@ -15,6 +15,10 @@ final class RejectedField {
         case bind(host: String, port: String)
         case target(String?)
         case limit(String)
+        case capture(CaptureProfile, Bool)
+        case bypass(CaptureMode, [String])
+        case dns([String])
+        case policy(PolicyProfile, CaptureMode, RoutePolicy, String?)
     }
 
     let field: String
@@ -26,17 +30,21 @@ final class RejectedField {
 
     init(_ field: String, error: DesktopError, candidate: Configuration?, routeID: String?) {
         self.field = field
-        self.routeID = candidate?.selectedRouteID ?? routeID
+        self.routeID = error.routeID ?? candidate?.selectedRouteID ?? routeID
         let support: Capability? = error.code == "ERR_FIXED_UNSUPPORTED" ? .fixed : error.capability == "uu" ? .uu : nil
         capability = support
-        input = candidate.flatMap { Self.input(field, in: $0, capability: support) }
+        var target = candidate
+        if let route = error.routeID { target?.selectedRouteID = route }
+        input = target.flatMap { Self.input(field, in: $0, capability: support) }
     }
 
     var owner: Owner? {
         switch field {
         case "tokenFile", "caFile", "serverName": .endpoint
-        case "dialPort", "dialHost", "endpointID", "device", "exitHost", "exitPort": .route
-        case "listenPort", "listenHost", "fixedTarget": .settings(.proxy)
+        case "dialPort", "dialHost", "hostname", "endpointID", "device", "exitHost", "exitPort": .route
+        case "listenPort", "listenHost", "fixedTarget", "capture", "mtu", "bypass": .settings(.proxy)
+        case "routes", "routePolicy", "selectedRouteID": .routes
+        case "policy", "dnsServers": .policy
         case "nodePath", "projectPath", "connectSeconds", "heartbeatSeconds", "stallSeconds", "maxConnections":
             .settings(.advanced)
         default: nil
@@ -68,8 +76,11 @@ final class RejectedField {
             let uu = route.uu ?? UUDestination()
             let value = field == "device" ? uu.deviceID : field == "exitHost" ? uu.host : uu.port
             return .destination(routeID: route.id, value: value)
+        case "hostname":
+            guard let route = config.selectedRoute, route.transport == .cloudflare else { return nil }
+            return .destination(routeID: route.id, value: route.cloudflareHost)
         case "dialPort", "dialHost":
-            guard let route = config.selectedRoute, route.transport != .uu else { return nil }
+            guard let route = config.selectedRoute, route.transport == .tcp else { return nil }
             return .forwarding(routeID: route.id, host: route.dialHost, port: route.dialPort,
                                listenHost: proxy.listenHost, listenPort: proxy.listenPort)
         case "endpointID":
@@ -77,6 +88,10 @@ final class RejectedField {
             return .endpointChoice(routeID: route.id, endpointID: route.endpointID)
         case "listenPort", "listenHost": return .bind(host: proxy.listenHost, port: proxy.listenPort)
         case "fixedTarget": return .target(proxy.fixedTarget)
+        case "capture", "mtu": return .capture(config.capture, proxy.isFixed)
+        case "bypass": return .bypass(config.capture.mode, config.bypass)
+        case "dnsServers": return .dns(config.dnsServers)
+        case "policy": return .policy(config.policy, config.capture.mode, config.routePolicy, config.selectedRouteID)
         case "connectSeconds": return .limit(config.limits.connectSeconds)
         case "heartbeatSeconds": return .limit(config.limits.heartbeatSeconds)
         case "stallSeconds": return .limit(config.limits.stallSeconds)
@@ -114,7 +129,7 @@ extension AppModel {
         if !rejectedField.matches(edited) { formErrors = [:] }
     }
 
-    // 原路径可能已换成新版项目。显式重新选择后，仍由下一次完整预检确认目标支持。
+    // 安装包可能已更新。重新检查后仍由下一次完整预检确认目标支持。
     func reselectRuntime() {
         if rejectedField?.requiresSupport == true { formErrors = [:] }
     }

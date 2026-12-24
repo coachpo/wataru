@@ -100,6 +100,7 @@ function startService({ host, port, maxConnections, serve, onListening, serverFa
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   if (process.env.SIMPLE_TUNNEL_SUPERVISED === '1' && process.send) {
+    if (!process.connected) return shutdown('disconnect');
     process.once('disconnect', () => shutdown('disconnect'));
   }
 

@@ -85,6 +85,11 @@ class Behavior(socketserver.StreamRequestHandler):
         self.server.release.wait(60)
         self.connection.sendall(b"released\n")
 
+    def gated(self, name, size):
+        """Stop consuming an upload until a different stream has made progress."""
+        if self.server.release.wait(TIMEOUT):
+            self.sink(name, size, 0)
+
     def sink(self, name, size, delay):
         """Take an upload, reading only after a delay in milliseconds."""
         time.sleep(delay / 1000)

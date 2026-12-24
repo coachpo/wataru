@@ -2,13 +2,13 @@ import Accessibility
 import SwiftUI
 
 enum SetupStep: Int, CaseIterable {
-    case environment = 1, identity, route, verification
+    case welcome = 1, identity, route, verification
 
     var title: String {
         switch self {
-        case .environment: "准备环境"
+        case .welcome: "开始设置"
         case .identity: "配置出口"
-        case .route: "添加线路"
+        case .route: "线路与接管"
         case .verification: "验证入口"
         }
     }
@@ -22,7 +22,7 @@ struct SetupView: View {
     @State private var editProxy = false
     @State private var editExpectation = false
 
-    private var step: SetupStep { SetupStep(rawValue: model.wizard.step) ?? .environment }
+    private var step: SetupStep { SetupStep(rawValue: model.wizard.step) ?? .welcome }
     private var locked: Bool { !model.canEditDraft || model.probe.isRunning }
     private var hasTarget: Bool { model.wizard.hasCheckTarget }
     private var verified: Bool {
@@ -32,15 +32,16 @@ struct SetupView: View {
     private var canContinue: Bool {
         let draft = model.wizard
         switch step {
-        case .environment:
+        case .welcome:
             return check.ready(runtime: draft.runtime, revision: revision)
         case .identity:
             return draft.endpoint.errors.isEmpty &&
                 check.ready(runtime: draft.runtime, endpoint: draft.endpoint, revision: revision)
         case .route:
-            return model.canEdit && draft.canSubmit(check: false) && model.formErrors.isEmpty
+            return model.canEdit && draft.canSubmit(check: false) && model.formErrors.isEmpty &&
+                model.wizardCandidate.tunnelDNSRequirement == nil
         case .verification:
-            return model.canEdit && draft.canSubmit(check: true)
+            return model.canEdit && draft.canSubmit(check: true) && model.wizardCandidate.tunnelDNSRequirement == nil
         }
     }
 
@@ -87,7 +88,7 @@ struct SetupView: View {
                 ScrollView {
                     VStack(spacing: compact ? 10 : 16) {
                         switch step {
-                        case .environment: environment(compact: compact)
+                        case .welcome: welcome(compact: compact)
                         case .identity: identity(compact: compact)
                         case .route:
                             @Bindable var model = model
@@ -100,7 +101,7 @@ struct SetupView: View {
                         }
                     }
                     .disabled(locked)
-                    .frame(maxWidth: step == .environment || step == .verification ? 600 : 680)
+                    .frame(maxWidth: step == .welcome || step == .verification ? 600 : 680)
                     .padding(.horizontal, 20)
                     .padding(.vertical, compact ? 8 : 20)
                     .frame(maxWidth: .infinity, minHeight: bounds.size.height)
@@ -125,16 +126,25 @@ struct SetupView: View {
         }
     }
 
-    @ViewBuilder private func environment(compact: Bool) -> some View {
-        @Bindable var model = model
+    @ViewBuilder private func welcome(compact: Bool) -> some View {
         SetupPathArt(compact: compact)
             .padding(.bottom, compact ? 4 : 20)
-        SetupHeading(title: "欢迎使用 Simple Tunnel", subtitle: "先检查这台 Mac 的运行环境。")
+        SetupHeading(title: "欢迎使用 TwinFerry 双渡", subtitle: "连接自己的 Linux 出口，选择线路和流量接管方式。")
             .padding(.bottom, compact ? 4 : 12)
-        RuntimeFields(runtime: $model.wizard.runtime, version: check.version, checking: check.checking,
-                      errors: fileErrors(model.wizard.runtime.errors), onReselect: reselect)
-            .checkFiles(runtime: model.wizard.runtime, revision: revision, state: $check)
-        FieldNote("请提前准备好出口证书名称和客户端凭据文件。")
+        VStack(alignment: .leading, spacing: 12) {
+            Label("准备出口的证书名称、信任证书和客户端凭据文件。", systemImage: "checkmark.seal")
+            Label("添加 UU 远程、Cloudflare 或通用 TCP 线路。", systemImage: "arrow.triangle.branch")
+            Label("默认手动接入，也可选择系统代理、透明代理或 TUN。", systemImage: "point.3.connected.trianglepath.dotted")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Palette.group, in: .rect(cornerRadius: 12))
+        .checkFiles(runtime: model.wizard.runtime, revision: revision, state: $check)
+        let errors = fileErrors(model.wizard.runtime.errors)
+        if errors["nodePath"] != nil || errors["projectPath"] != nil {
+            ComponentCheck(check: check, errors: errors, retry: reselect)
+        }
+        if model.canImportLegacy { Button("从 Simple Tunnel 导入…", action: model.requestLegacyImport) }
     }
 
     @ViewBuilder private func identity(compact: Bool) -> some View {
@@ -149,7 +159,7 @@ struct SetupView: View {
                         revision: revision, state: $check)
         if let message = check.errors["nodePath"] ?? check.errors["projectPath"] {
             FieldNote(message, warning: true)
-            Button("返回准备环境") { move(.environment) }
+            Button("返回检查组件") { move(.welcome) }
         }
         if model.snapshot.state == .listening {
             Toggle("重新加载身份文件（同路径替换文件后需重启）", isOn: $model.reloadWizardIdentity)
@@ -162,7 +172,7 @@ struct SetupView: View {
     }
 
     private func reselect() {
-        if step == .environment { model.reselectRuntime() }
+        if step == .welcome { model.reselectRuntime() }
         revision += 1
     }
 
@@ -206,7 +216,7 @@ struct SetupView: View {
                     Button("取消启动") { model.cancelStart() }
                 } else if model.probe.isRunning {
                     Button("取消检查") { model.probe.cancel() }
-                } else if model.busy || ((step == .environment || step == .identity) && check.checking) {
+                } else if model.busy || ((step == .welcome || step == .identity) && check.checking) {
                     ProgressView().controlSize(.small)
                     Text(model.busy ? model.operationTitle : "正在检查…")
                 } else {
@@ -221,9 +231,9 @@ struct SetupView: View {
 
     @ViewBuilder private var next: some View {
         switch step {
-        case .environment, .identity:
+        case .welcome, .identity:
             Button {
-                move(step == .environment ? .identity : .route)
+                move(step == .welcome ? .identity : .route)
             } label: {
                 Text("继续").frame(minWidth: 76)
             }

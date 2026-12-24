@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# 在已预取锁文件依赖的一次性 Linux 容器内运行。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+unset UU_SIGN_KEY UU_TRANSPORT_APPLICATION
+export CARGO_NET_OFFLINE=true
+CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-transports/uu/target}")
+export CARGO_TARGET_DIR
+cd transports/uu
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
+cargo build --locked --workspace --bins --examples
+target=$(rustc -vV | sed -n 's/^host: //p')
+for program in uu-host uu-client; do
+  bash tests/network-only.sh "$target" "$CARGO_TARGET_DIR/debug" "$program"
+done

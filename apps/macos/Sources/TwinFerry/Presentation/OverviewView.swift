@@ -41,6 +41,7 @@ struct OverviewView: View {
                                                    description: Text("配置出口和线路后，即可启动本地入口。"))
                             CheckSummary()
                         } else {
+                            NetworkSummary()
                             path(narrow: geo.size.width < 540)
                         }
                         statistics(narrow: geo.size.width < 420)
@@ -55,8 +56,39 @@ struct OverviewView: View {
     }
 
     private func path(narrow: Bool) -> some View {
-        let warning = model.probe.passed == false || model.visibleState == .backoff || model.uuNeedsAttention
+        let warning = model.probe.passed == false || model.visibleState == .backoff ||
+            model.uuNeedsAttention || model.selectedHealth?.healthy == false
         return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("检查线路 · \(model.routeLabel)")
+                        .font(.headline)
+                        .lineLimit(1).truncationMode(.middle)
+                        .help(model.routeLabel)
+                    if let route = model.serviceConfig.selectedRoute {
+                        RouteHealthView(route: route)
+                        if route.transport == .cloudflare {
+                            CloudflareStatus(route: route)
+                        }
+                    }
+                }
+                Spacer()
+                Menu("切换线路") {
+                    ForEach(model.serviceConfig.endpoints) { endpoint in
+                        Section(endpoint.name) {
+                            ForEach(model.serviceConfig.routes.filter { $0.endpointID == endpoint.id }) { route in
+                                Button(route.name) { model.selectRoute(route) }
+                                    .disabled(model.serviceConfig.selectedRouteID == route.id)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("管理线路…") { model.navigate(.routes) }
+                }
+                .disabled(!model.canEdit)
+                .fixedSize()
+            }
+            .padding(.horizontal, 12).padding(.top, 12)
             TunnelPath(vertical: narrow)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 16)
@@ -83,13 +115,39 @@ struct OverviewView: View {
                 }
             }
             layout {
-                stat("活跃隧道", "link", metrics.map { String($0.activeCount) })
+                stat("活跃连接", "link", metrics.map { String($0.activeCount) })
                 Divider()
                 stat("本次上传", "square.and.arrow.up", metrics.map { ActivityFormat.bytes($0.upBytes) })
                 Divider()
                 stat("本次下载", "square.and.arrow.down", metrics.map { ActivityFormat.bytes($0.downBytes) })
             }
+            if model.visibleState == .listening {
+                HStack(spacing: 18) {
+                    RateGraph(samples: model.activity.frame.rates, upload: false, compact: true)
+                    RateGraph(samples: model.activity.frame.rates, upload: true, compact: true)
+                }
+                GroupCard {
+                    totals("直连", up: metrics?.directUpBytes, down: metrics?.directDownBytes)
+                    Divider().padding(.horizontal, 12)
+                    totals("代理", up: metrics?.proxyUpBytes, down: metrics?.proxyDownBytes)
+                }
+            }
         }
+    }
+
+    private func totals(_ label: String, up: Int?, down: Int?) -> some View {
+        HStack(spacing: 14) {
+            Text(label).fontWeight(.medium)
+            Spacer()
+            Label(up.map(ActivityFormat.bytes) ?? "—", systemImage: "arrow.up")
+                .accessibilityLabel("上传 \(up.map(ActivityFormat.bytes) ?? "未知")")
+            Label(down.map(ActivityFormat.bytes) ?? "—", systemImage: "arrow.down")
+                .accessibilityLabel("下载 \(down.map(ActivityFormat.bytes) ?? "未知")")
+        }
+        .monospacedDigit()
+        .padding(.horizontal, 14)
+        .frame(minHeight: 36)
+        .accessibilityElement(children: .combine)
     }
 
     private func stat(_ label: String, _ symbol: String, _ value: String?) -> some View {
@@ -143,6 +201,7 @@ private struct TunnelPath: View {
         guard model.visibleState == .listening else { return -1 }
         // 外层会话断开或连不上隧道服务后，此前的检查结果不能继续点亮整条路径。
         if model.usesUU && model.uuStatus?.session != .connected { return 0 }
+        if model.selectedHealth?.healthy == false { return model.usesUU ? 1 : 0 }
         if model.uuTargetProblem != nil { return 1 }
         if model.probe.passed == true { return 3 }
         switch model.probe.currentStage ?? model.probe.failureStage {
@@ -186,8 +245,9 @@ private struct TunnelPath: View {
     private func connector(_ number: Int) -> some View {
         let failed = switch number {
         case 1 where model.usesUU: model.uuSummary.status == .failed
-        case 1: model.probe.failureStage == "TCP/TLS" && model.probe.failure?.code == "ECONNREFUSED"
-        case 2: model.uuTargetProblem != nil
+        case 1: model.selectedHealth?.healthy == false ||
+            (model.probe.failureStage == "TCP/TLS" && model.probe.failure?.code == "ECONNREFUSED")
+        case 2: model.uuTargetProblem != nil || (model.usesUU && model.selectedHealth?.healthy == false)
         default: model.probe.failureStage == "OPEN/RESULT"
         }
         let passed = number <= stageIndex
