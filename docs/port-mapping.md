@@ -1,6 +1,8 @@
-# 通过 UU 远程或通用 TCP 端口映射部署
+# 通过端口映射工具部署
 
 [文档导航](README.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
+
+入口是 Mac、出口是运行 `uu-host` 的 Linux 时，[Mac 控制台内置的 UU 远程](macos.md#内置-uu-远程)会自动建立这条通路，不需要按本文手动建立映射。本文用于命令行入口，以及由 UU 官方客户端或其他工具建立映射的情况。
 
 使用能把远端 TCP 服务映射到入口电脑的工具即可。两台电脑均无需 Cloudflare 账户、Tunnel 或 cloudflared。选择无需给出口配置公网入站端口的转发方式。
 
@@ -97,7 +99,13 @@ node server.js --host 127.0.0.1 --port 39821 --allow-target 127.0.0.1:8080 \
   --token-file "$D/client.token"
 ```
 
-**转发层**：需要一条已就绪的 `40512 → 39821` 通路。若用独立的 Rust `uu-transport` 组件，`uu-client` 提供 Mac 回环端口 `40512`，`uu-host` 的对应服务只连接 Linux 回环端口 `39821`，不要把外层目标设成业务端口 `8080`。这两个进程由外部管理，不随本项目安装或启动。账号模式由 Rust 进程直接登记设备和管理房间，不需要额外部署本地身份提供者。Linux 首次登录可在带 PTY 的 SSH 会话中运行 `uu-host login --config host.toml`，授权后单独运行 `uu-host run --config host.toml`，常驻不需要终端。当前交付包内置的是回环测试应用，不含真实网易应用身份；[离线四进程验证](macos-acceptance.md)不能证明官方互通。
+**转发层**：需要一条已就绪的 `40512 → 39821` 通路，外层目标是 `server.js` 的端口，不是业务端口 `8080`。可以用第 3 节的任一种映射，也可以在 Mac 终端单独运行 [uu-client](https://github.com/coachpo/uu-transport/blob/main/docs/configuration.md#uu-client) 连接 Linux 上的 `uu-host`：
+
+```bash
+uu-client login
+uu-client devices
+uu-client run --device <设备 ID> --target 127.0.0.1:39821 --listen 127.0.0.1:40512
+```
 
 **入口**：用 `--target` 指定出口连接的业务目标。`--server` 指向本地转发工具，`--server-name` 仍填写出口证书身份。
 
@@ -108,7 +116,7 @@ node client.js --host 127.0.0.1 --port 18080 --target 127.0.0.1:8080 \
   --ca-file "$D/ca.pem" --token-file "$D/client.token" --connect-timeout 45000
 ```
 
-也可在 [Mac 控制台](macos.md#首次配置)选择「固定 TCP 映射」。两种方式选一种。客户端固定目标只控制本入口如何发送 OPEN，不能替代[服务端的目标限制](security.md#身份与授权)。
+也可在 [Mac 控制台](macos.md#首次配置)选择「固定 TCP 映射」。配合「UU 远程」线路时，把出口端点设为 `127.0.0.1:39821` 即可，不需要上面的转发层命令。两种方式选一种。客户端固定目标只控制本入口如何发送 OPEN，不能替代[服务端的目标限制](security.md#身份与授权)。
 
 **验收**：以下假设目标测试服务的 `/probe/<标识>` 会回显请求标识及当前实例标识，并记录请求。先在 Linux 本机确认服务及实例标识，再在 Mac 上使用每次不同的标识：
 

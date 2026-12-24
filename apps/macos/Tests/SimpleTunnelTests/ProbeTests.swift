@@ -137,6 +137,30 @@ struct ProbeTests {
         #expect(loop.reportLine.contains("ERR_SELF"))
     }
 
+    @Test func outerSessionFailuresAreSeparateFromTLSAndOnlyTemporaryOnesAreRetried() async {
+        let probe = ProbeController()
+        func check(_ problem: UUProblem, retryable: Bool) async {
+            probe.start(options: quick) { request, _ in
+                var failure = result(request, request.cases[0], error: .uu, code: problem.rawValue)
+                failure.retryable = retryable
+                return ProbeResponse(probeID: request.probeID, results: [failure])
+            }
+            await waitForResult(probe)
+        }
+        await check(.sessionLost, retryable: true)
+        #expect(probe.detail == "UU 会话已中断" && probe.canReview)
+        #expect(probe.status(at: .local) == .passed)
+        #expect(probe.status(at: .uu) == .failed)
+        #expect(probe.status(at: .transport) == .pending)
+        await check(.loginExpired, retryable: false)
+        #expect(probe.repair == .account && !probe.canReview)
+        #expect(probe.report.contains("CONNECT · UU · failed") && probe.report.contains("ERR_UU_LOGIN_EXPIRED"))
+        await check(.targetRefused, retryable: true)
+        #expect(probe.repair == .route && probe.canReview)
+        #expect(ProbeStage.steps(fixed: false, managed: true) == ProbeStage.allCases)
+        #expect(!ProbeStage.steps(fixed: false).contains(.uu) && !ProbeStage.steps(fixed: true).contains(.uu))
+    }
+
     @Test func certificateAttributionAndRedaction() throws {
         let request = try #require(ProbeRequest(quick))
         var failure = result(request, request.cases[0], error: .transport, code: "ERR_TLS_CERT_ALTNAME_INVALID")

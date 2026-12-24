@@ -7,7 +7,9 @@ struct MenuLabel: View {
         switch model.visibleState {
         case .absent: nil
         case .listening:
-            model.probe.isRetrying ? "arrow.triangle.2.circlepath" :
+            model.uuSummary.status == .checking ? "circle.dotted" :
+                model.uuNeedsAttention ? "exclamationmark.circle.fill" :
+                model.probe.isRetrying ? "arrow.triangle.2.circlepath" :
                 model.probe.passed == false ? "exclamationmark.circle.fill" : nil
         case .unknown: "questionmark.circle"
         default: "circle.dotted"
@@ -18,7 +20,8 @@ struct MenuLabel: View {
         let image = Self.template(dim: model.visibleState == .absent, badge: badge)
         Image(nsImage: image)
             .renderingMode(.template)
-            .accessibilityLabel("Simple Tunnel，\(model.serviceTitle)，\(model.probe.summary)")
+            .accessibilityLabel(["Simple Tunnel", model.serviceTitle, model.uuStatus.map { _ in "UU \(model.uuSummary.text)" },
+                                 model.probe.summary].compactMap { $0 }.joined(separator: "，"))
     }
 
     // MenuBarExtra 需要可独立着色的模板位图；状态章占据独立的右侧槽。
@@ -109,7 +112,7 @@ struct TunnelMenu: View {
                 for route in model.config.routes where route.endpointID == endpoint.id {
                     let glyph = route.transport == .cloudflare ? "cloud" : route.transport == .uu ? "link" : "network"
                     let active = route.id == model.config.selectedRouteID
-                    menu.addAction(route.name, glyph, subtitle: route.dialAddress,
+                    menu.addAction(route.name, glyph, subtitle: route.address,
                                    enabled: model.canEdit && !active && !model.showWizard, checked: active) {
                         dismiss()
                         model.selectRoute(route)

@@ -4,7 +4,7 @@
 
 ## 开发环境
 
-网络内核采用 CommonJS 和 Node.js 内置模块。运行时为 `^24.22.1 || ^26.12.1`，无需构建或安装依赖。可选的 [Mac 入口](docs/macos.md) 使用 Swift 6 与系统框架。快捷脚本和相关测试需要 Bash 与常用命令行工具。测试证书、私钥和固定凭据位于 `test/fixtures/`，均为公开测试材料，禁止用于实际部署。
+网络内核采用 CommonJS 和 Node.js 内置模块。运行时为 `^24.22.1 || ^26.12.1`，无需构建或安装依赖。可选的 [Mac 入口](docs/macos.md) 使用 Swift 6 与系统框架，并内置独立仓库 [uu-transport](https://github.com/coachpo/uu-transport) 中的 `uu-client`。快捷脚本和相关测试需要 Bash 与常用命令行工具。测试证书、私钥和固定凭据位于 `test/fixtures/`，均为公开测试材料，禁止用于实际部署。
 
 测试在一次性容器中使用源码副本，工作目录为副本根目录。默认关闭外部网络，只用回环 TCP 和 TLS。使用适用的 Docker 引擎，装有 OrbStack 时显式选择 `orbstack`，无需切换默认 context。不要挂载用户配置、凭据或状态目录。以下示例用 Bash，将 `engine` 设为实际使用的命令。
 
@@ -42,6 +42,7 @@ run_tunnel_check npm test
 | 两种 TCP 通路的身份、故障、恢复、资源和慢读行为 | `node --test test/recovery.test.js` |
 | 后台启动、状态、退出、退避与重启 | `node --test test/supervision.test.js` |
 | 本地控制桥与实例交接 | `node --test test/desktop-control.test.js test/desktop-supervision.test.js` |
+| 内置 UU 组件的预检、启动顺序、崩溃与断线恢复、失败归因、登录和停止 | `node --test test/desktop-uu.test.js` |
 | 代理及固定建链检查、事件、流量与排空 | `node --test test/desktop-probe.test.js test/desktop-metrics.test.js` |
 | 单文件语法 | `node --check client.js`、`bash -n bin/tunnel`、`bash -n tunnel.env.example` |
 
@@ -54,6 +55,8 @@ git diff --check
 
 `git diff --check` 在版本库根目录执行。直接运行脚本的测试必须使用独立的 `TUNNEL_ENV` 和 `TUNNEL_STATE_DIR`。隔离测试的 `server-dial-gate.js` 和 `path-role.js` 仅用于协调 DNS、接管、写队列与采样，不能作为运行配置。
 
+`test/desktop-uu.test.js` 使用[组件替身](test/fixtures/uu-helper.js)，只验证本项目一侧。改动监管、客户端关闭流程或组件接口时，还要用 uu-transport 的[四进程检查](https://github.com/coachpo/uu-transport/blob/main/docs/testing.md#uu-client-与主机互通)验证真实的 `uu-client`、`uu-host` 和本项目两端。
+
 ## 原生控制台
 
 Linux 容器不提供 macOS SDK。仅在获准直接进行原生验证的 Mac 上，从仓库根执行下列命令。Node 测试仍用上面的一次性容器。不要挂载真实用户配置。
@@ -64,7 +67,7 @@ bin/build-macos
 codesign --verify --strict "apps/macos/.build/Simple Tunnel.app"
 ```
 
-[bin/test-macos](bin/test-macos) 使用临时源码副本和独立的用户目录、SwiftPM 缓存、测试凭据及回环端口，附加参数传给 Swift Testing（例如 `--filter LifecycleTests`）。需要 PATH 中有受支持的 Node。仅直接运行 SwiftPM 而未提供隔离根目录时，不会自动启动回环集成用例。普通测试不注册登录项或修改系统偏好。UI 与系统交互的检查边界见[验收记录](docs/macos-acceptance.md)。
+`bin/build-macos` 从 uu-transport 源码构建组件，前提和选项见[构建和打开](docs/macos.md#构建和打开)。[bin/test-macos](bin/test-macos) 使用组件替身，不需要 uu-transport。它使用临时源码副本和独立的用户目录、SwiftPM 缓存、测试凭据及回环端口，附加参数传给 Swift Testing（例如 `--filter LifecycleTests`）。需要 PATH 中有受支持的 Node。仅直接运行 SwiftPM 而未提供隔离根目录时，不会自动启动回环集成用例。默认 SDK 缺少 SwiftUI 宏插件时，两个脚本都可以用 `SDKROOT` 指定其他 SDK。普通测试不注册登录项或修改系统偏好。UI 与系统交互的检查边界见[验收记录](docs/macos-acceptance.md)。
 
 ## 持续运行检查
 

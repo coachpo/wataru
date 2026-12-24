@@ -38,6 +38,7 @@ struct DiagnosticsView: View {
                         VStack(alignment: .leading, spacing: compact ? 8 : 16) {
                             statusPanel(compact: compact)
                             routeBar(compact: compact)
+                            if model.usesUU && model.snapshot.state == .listening { UUStatusLine() }
                             if let request = probe.request, request.mode == .full {
                                 caseSelector(request)
                             }
@@ -100,8 +101,8 @@ struct DiagnosticsView: View {
     private func suggestion(for finding: ProbeFinding?) -> String {
         if probe.isRunning { return probe.detail ?? "正在等待本地入口。" }
         if probe.selectedResult?.stage == .transport, probe.selectedResult?.code == "ECONNREFUSED",
-           let route = model.config.selectedRoute {
-            return "无法连接 \(route.dialAddress)，请核对转发地址和线路状态。"
+           let route = model.config.selectedRoute, route.transport != .uu {
+            return "无法连接 \(route.address)，请核对转发地址和线路状态。"
         }
         if let finding { return finding.suggestion }
         if probe.failure != nil && probe.selectedResult?.outcome == .succeeded {
@@ -180,7 +181,7 @@ struct DiagnosticsView: View {
             }
             .padding(.bottom, 10)
             Divider()
-            ForEach(ProbeStage.steps(fixed: model.config.proxy.isFixed), id: \.self) { stage in
+            ForEach(ProbeStage.steps(fixed: model.config.proxy.isFixed, managed: model.usesUU), id: \.self) { stage in
                 ProbeStepRow(stage: stage, compact: compact, status: probe.status(at: stage), result: probe.selectedResult,
                              item: probe.selectedItem, expanded: $expandedStage, repair: repair)
             }
@@ -189,7 +190,7 @@ struct DiagnosticsView: View {
 
     private func repair(_ kind: ProbeRepair) {
         switch kind {
-        case .route: model.repairRoute()
+        case .route, .account: model.repairRoute()
         case .identity: model.repairIdentity()
         case .proxy: model.repairProxy()
         case .target: model.showProbeOptions = true
@@ -203,9 +204,9 @@ struct DiagnosticsView: View {
                 model.showLogs(probeID: probe.request?.probeID, caseID: probe.selectedID)
             }
             .disabled(probe.selectedResult == nil)
-            Button("复制诊断报告", systemImage: "doc.on.doc") { model.copy(probe.report) }
-                .help("复制所有分项的脱敏摘要，不包括地址和文件路径。")
-                .disabled(probe.request == nil || probe.isRunning)
+            Button("复制诊断报告", systemImage: "doc.on.doc") { model.copy(model.diagnosticReport) }
+                .help("复制所有分项的脱敏摘要，不包括地址、设备和文件路径。")
+                .disabled(probe.isRunning || (probe.request == nil && model.snapshot.transport == nil))
         }
         .controlSize(.large)
     }

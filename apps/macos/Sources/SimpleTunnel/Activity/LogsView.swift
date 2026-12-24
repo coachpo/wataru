@@ -78,6 +78,7 @@ struct LogsView: View {
                     Text("客户端").tag("client")
                     Text("监管").tag("daemon")
                     Text("诊断").tag("probe")
+                    Text("UU").tag("uu")
                 }
                 .labelsHidden()
                 .frame(width: 114)

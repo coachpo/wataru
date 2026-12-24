@@ -15,7 +15,7 @@ struct SetupRouteFields: View {
     var body: some View {
         SetupHeading(title: "添加第一条线路", subtitle: "选择这台 Mac 连接\(draft.endpoint.name)的方式。")
         TransportPicker(selection: $draft.route.transport)
-        ForwardFields(route: $draft.route, errors: errors, includeName: true)
+        ForwardFields(route: $draft.route, runtime: draft.runtime, errors: errors, includeName: true)
         EntryModeFields(proxy: $draft.proxy, errors: errors)
         if !draft.proxy.isFixed { checkFields }
         HStack(spacing: 8) {

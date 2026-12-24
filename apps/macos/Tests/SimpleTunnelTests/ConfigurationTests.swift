@@ -25,7 +25,8 @@ struct ConfigurationTests {
         config.endpoints[0].name = "新出口名"
         config.preferences.showMenuBar.toggle()
         config.probes.connect.url = "https://example.test/"
-        config.upsert(Route(name: "另一条线路", endpointID: config.endpoints[0].id, transport: .uu, dialPort: "40512"))
+        config.upsert(Route(name: "另一条线路", endpointID: config.endpoints[0].id, transport: .uu,
+                            uu: UUDestination(deviceID: "linux-1")))
         #expect(config.launchConfig == initial)
         config.endpoints[0].caFile = "/fixture/ca.pem"
         #expect(config.launchConfig?.caFile == "/fixture/ca.pem")
@@ -57,7 +58,7 @@ struct ConfigurationTests {
         config.proxy = try JSONDecoder().decode(ProxyConfig.self, from: legacy)
         let proxy = try #require(config.launchConfig)
         #expect(proxy.fixedTarget == nil)
-        for transport in Transport.allCases {
+        for transport in [Transport.cloudflare, .tcp] {
             config.routes[0].transport = transport
             // 同一个回环地址在出口和入口并不指向同一台机器。
             config.proxy.fixedTarget = "127.0.0.1:18080"
@@ -70,6 +71,37 @@ struct ConfigurationTests {
             config.proxy.fixedTarget = nil
             #expect(config.launchConfig == proxy)
         }
+    }
+
+    @Test func managedRouteLaunchesByDeviceAndExitEndpointOnly() throws {
+        var config = configured()
+        config.routes[0].transport = .uu
+        #expect(Set(config.errors.keys) == ["device"])
+        #expect(config.launchConfig == nil)
+        config.routes[0].uu = UUDestination(deviceID: "linux-1", deviceName: "书房 Linux")
+        let managed = try #require(config.launchConfig)
+        #expect(managed.uu == .init(deviceID: "linux-1", exitHost: "127.0.0.1", exitPort: 57723))
+        #expect(managed.dialHost == nil && managed.dialPort == nil)
+        #expect(config.routes[0].address == "书房 Linux · 127.0.0.1:57723")
+
+        // 名称和未使用的转发地址不改变运行参数。
+        config.routes[0].uu?.deviceName = "新名称"
+        config.routes[0].dialPort = "1"
+        #expect(config.launchConfig == managed)
+        // 出口端点在另一台设备上，与本地监听同端口也不冲突。
+        config.proxy.listenPort = "57723"
+        config.routes[0].dialPort = "57723"
+        #expect(config.errors.isEmpty)
+
+        for (host, port) in [("::1", "4443"), ("tls.internal", "57723")] {
+            config.routes[0].uu?.host = host
+            config.routes[0].uu?.port = port
+            #expect(config.launchConfig?.uu == .init(deviceID: "linux-1", exitHost: host, exitPort: Int(port)!))
+        }
+        config.routes[0].uu?.host = "tls.internal:57723"
+        config.routes[0].uu?.port = "0"
+        #expect(Set(config.errors.keys) == ["exitHost", "exitPort"])
+        #expect(try JSONDecoder().decode(Configuration.self, from: JSONEncoder().encode(config)) == config)
     }
 
     @Test func fixedTargetsRequireExplicitSupportedAuthority() {
@@ -159,6 +191,45 @@ struct ConfigurationTests {
             #expect(reopened.current.runtime.projectPath == "/fixture/app")
             #expect(reopened.pending?.config.runtime.projectPath == "/fixture/new-app")
             #expect(reopened.wizard?.endpoint.id == reopened.wizard?.route.endpointID)
+        }
+    }
+
+    /// 旧版的 UU 线路指向其他工具建立的本地映射。升级后继续使用原地址，不能指向某台设备，也不能让配置无法读取。
+    @Test func externalMappingsFromEarlierVersionsKeepTheirAddress() throws {
+        try withStore { store in
+            var legacy = configured()
+            legacy.routes[0].transport = .tcp
+            legacy.routes[0].dialHost = "localhost"
+            let expected = legacy
+            var record = ConfigRecord(current: legacy, configRevision: "active")
+            record.previous = legacy
+            record.pending = PendingChange(requestID: "change", supervisorID: "s", phase: .stopping,
+                                           configRevision: "new", config: legacy)
+            record.wizard = WizardDraft(step: 3, endpoint: legacy.endpoints[0], route: legacy.routes[0])
+            _ = try store.save(record)
+            let path = store.directory.appending(path: "config.json")
+            let written = try String(contentsOf: path, encoding: .utf8)
+            let old = written.replacing(#""transport" : "tcp""#, with: #""transport" : "uu""#)
+            #expect(old.ranges(of: #""uu""#).count == 4)
+            try Data(old.utf8).write(to: path)
+
+            let loaded = try store.load()
+            for config in [loaded.current, loaded.previous, loaded.pending?.config] {
+                #expect(config == expected)
+                #expect(config?.launchConfig == expected.launchConfig)
+            }
+            #expect(loaded.wizard?.route == expected.routes[0])
+            #expect(loaded.configRevision == "active")
+        }
+    }
+
+    @Test func unfinishedManagedRouteStaysManagedAfterReopen() throws {
+        try withStore { store in
+            let draft = WizardDraft(step: 3, route: Route(name: "新线路", endpointID: "e", transport: .uu))
+            var record = try store.load()
+            record.wizard = draft
+            _ = try store.save(record)
+            #expect(try store.load().wizard?.route.transport == .uu)
         }
     }
 

@@ -59,7 +59,12 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
 
     var id: String { "\(supervisorID):\(seq)" }
     var localTime: String { ActivityFormat.localTime(at) }
-    var displayMessage: String { resultByte == 4 ? "目标主机不可达" : message }
+    var displayMessage: String {
+        if resultByte == 4 { return "目标主机不可达" }
+        // 外层会话造成的失败附上原因，与本机连接失败区分。
+        guard let problem = code.flatMap(UUProblem.init(rawValue:)), problem.title != message else { return message }
+        return "\(message)：\(problem.title)"
+    }
     var stageLabel: String {
         if let stage { return stage }
         if let name = self.protocol { return name }
@@ -71,6 +76,7 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
         case "daemon": "监管"
         case "probe": "诊断"
         case "client": "客户端"
+        case "uu": "UU"
         default: "未知来源"
         }
     }
@@ -86,7 +92,7 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
         if ["INFO", "WARN", "ERROR"].contains(level) { items.append(level) }
         if Self.exportableKinds.contains(kind) { items.append(kind) }
         if let name = self.protocol, ProbeProtocol(rawValue: name) != nil { items.append(name) }
-        if let stage, ["LOCAL", "TCP/TLS", "AUTH", "OPEN/RESULT", "RESPONSE"].contains(stage) {
+        if let stage, ProbeStage(rawValue: stage) != nil {
             items.append(stage)
         }
         if let code, ActivityFormat.exportableCodes.contains(code) { items.append(code) }
@@ -103,11 +109,12 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
         "service.stopped", "service.failed", "tunnel.opened", "tunnel.closed", "tunnel.interrupted",
         "tunnel.failed", "http.failed", "client.rejected", "client.dropped", "probe.stage", "probe.succeeded",
         "probe.failed", "probe.cancelled", "probe.summary", "event.gap", "log.gap",
+        "uu.connected", "uu.route", "uu.lost", "uu.unavailable", "uu.exited",
     ]
 }
 
 enum ActivityFormat {
-    static let exportableCodes: Set<String> = [
+    static let exportableCodes = Set(UUProblem.allCases.map(\.rawValue)).union([
         "ECONNREFUSED", "ETIMEDOUT", "ECONNRESET", "ENETUNREACH", "EHOSTUNREACH", "EADDRINUSE",
         "ENOTFOUND", "EAI_AGAIN", "EPIPE", "ERR_TLS_CERT_ALTNAME_INVALID", "CERT_HAS_EXPIRED",
         "ERR_TUNNEL_CERTIFICATE", "ERR_TUNNEL_ALPN", "ERR_TUNNEL_TLS_VERSION", "ERR_TUNNEL_AUTH",
@@ -116,7 +123,7 @@ enum ActivityFormat {
         "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "CERT_NOT_YET_VALID", "SELF_SIGNED_CERT_IN_CHAIN",
         "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
         "UNABLE_TO_GET_ISSUER_CERT", "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL",
-    ]
+    ])
 
     static func bytes(_ count: Int) -> String {
         size(Double(count))

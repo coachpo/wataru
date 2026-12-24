@@ -75,6 +75,7 @@ struct ProbeStepRow: View {
         case .passed:
             switch stage {
             case .local: return model.address ?? "已监听"
+            case .uu: return "会话可用"
             case .transport: return "身份验证通过"
             case .response: return result?.httpStatus.map { "HTTP \($0)" } ?? "通过"
             default: return "通过"
@@ -110,9 +111,14 @@ struct ProbeStepRow: View {
             switch stage {
             case .local:
                 Text("通过本机实际监听地址发起检查，不使用直连例外。")
+            case .uu:
+                if let uu = model.config.selectedRoute?.uu {
+                    Text("UU 设备：\(uu.label)")
+                    Text("出口端点：\(uu.address)（在该设备上访问）")
+                }
             case .transport:
-                if let route = model.config.selectedRoute {
-                    Text("转发地址：\(route.dialAddress)")
+                if let route = model.config.selectedRoute, route.transport != .uu {
+                    Text("转发地址：\(route.address)")
                 }
                 if let endpoint = model.config.selectedEndpoint {
                     Text("出口证书名称：\(endpoint.serverName)")

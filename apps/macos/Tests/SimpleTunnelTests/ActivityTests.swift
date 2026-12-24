@@ -153,6 +153,17 @@ struct ActivityTests {
         #expect(try JSONDecoder().decode(LogEvent.self, from: data).caseID == "secret")
     }
 
+    @Test func outerSessionEventsNameTheCauseAndExportOnlyKnownCodes() {
+        var entry = LogEvent(supervisorID: "s", seq: 1, at: time, source: "uu", level: "WARN", kind: "uu.unavailable",
+                             message: "尚未建立 UU 会话", code: "ERR_UU_DEVICE_OFFLINE")
+        #expect(entry.sourceLabel == "UU")
+        #expect(entry.displayMessage == "尚未建立 UU 会话：UU 设备离线")
+        #expect(entry.redactedSummary.hasSuffix("WARN · uu.unavailable · ERR_UU_DEVICE_OFFLINE"))
+        entry.code = "ERR_UU_PRIVATE"
+        #expect(entry.displayMessage == "尚未建立 UU 会话")
+        #expect(!entry.redactedSummary.contains("PRIVATE"))
+    }
+
     @Test func rawLogIsTailOnlyWithoutReinterpretingText() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

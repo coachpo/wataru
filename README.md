@@ -8,12 +8,13 @@
        127.0.0.1:57724                                  127.0.0.1:57723
 ```
 
-两种部署方式可以独立使用，都无需在出口开放公网入站端口。转发工具无需隧道服务器私钥、客户端凭据或应用明文。
+几种转发方式可以独立使用，都无需在出口开放公网入站端口。转发工具无需隧道服务器私钥、客户端凭据或应用明文。
 
 | 选择 | 客户端连接的位置 | 操作说明 |
 | --- | --- | --- |
+| Mac 控制台内置的 UU 远程 | 由控制台自动建立，不需要官方客户端或端口映射 | [在 Mac 上登录并选择 Linux 设备](docs/macos.md#内置-uu-远程) |
 | Cloudflare Tunnel | 入口电脑的 `cloudflared access tcp` 监听端口 | [配置两端 cloudflared、隧道与应用](docs/cloudflare.md) |
-| 网易 UU 远程或通用 TCP 端口映射 | 映射工具提供的本地地址和端口 | [设置映射关系、启动并验证](docs/port-mapping.md) |
+| UU 官方客户端或其他 TCP 端口映射 | 映射工具提供的本地地址和端口 | [设置映射关系、启动并验证](docs/port-mapping.md) |
 
 ## 开始使用
 
@@ -25,14 +26,14 @@
 
 ### Mac 入口
 
-使用 macOS 14 或更高版本时，可用原生控制台代替手动启动 `client.js`。需要 Swift 6 工具链。不要另外启动占用同一端口的客户端。
+使用 macOS 14 或更高版本时，可用原生控制台代替手动启动 `client.js`。构建需要 Swift 6 工具链、Rust，以及同级目录中的 [uu-transport](https://github.com/coachpo/uu-transport) 源码。不要另外启动占用同一端口的客户端。
 
 ```bash
 bin/build-macos
 open "apps/macos/.build/Simple Tunnel.app"
 ```
 
-按[首次配置](docs/macos.md#首次配置)选择本地 Node、项目、出口身份、线路和入口模式。菜单栏可启停本地入口、切换线路、检查链路和复制应用配置。控制台不接管转发工具或系统代理，出口仍运行 `server.js`。
+按[首次配置](docs/macos.md#首次配置)选择本地 Node、项目、出口身份、线路和入口模式。菜单栏可启停本地入口、切换线路、检查链路和复制应用配置。控制台管理内置的 UU 连接，不接管 cloudflared 等外部转发工具或系统代理。出口仍运行 `server.js`；使用 UU 线路时，Linux 上另外运行 `uu-host`。
 
 ### 命令行入口
 

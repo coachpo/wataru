@@ -44,6 +44,15 @@ extension Route {
             result["name"] = "请填写线路名称。"
         }
         if endpointID.isEmpty { result["endpointID"] = "请选择所属出口。" }
+        if transport == .uu {
+            let uu = uu ?? UUDestination()
+            if uu.deviceID.isEmpty { result["device"] = "请选择 UU 设备。" }
+            if !validHost(uu.host) { result["exitHost"] = "请填写出口端点的主机，不要包含协议或端口。" }
+            if decimal(uu.port, in: 1...65535) == nil {
+                result["exitPort"] = "出口端点的端口必须为 1–65535 的整数。"
+            }
+            return result
+        }
         if !validHost(dialHost) { result["dialHost"] = "请填写转发主机，不要包含协议或端口。" }
         if decimal(dialPort, in: 1...65535) == nil {
             result["dialPort"] = "转发端口必须为 1–65535 的整数。"
@@ -85,7 +94,8 @@ extension ProxyConfig {
 
     /// 表单不进行网络查询。动态端口、别名等在获得实际监听地址后另行核对。
     func conflicts(with route: Route) -> Bool {
-        guard let port = decimal(listenPort, in: 1...65535),
+        // 内置 UU 的本机端点由系统分配，出口端点又在另一台设备上，都不会与本地监听冲突。
+        guard route.transport != .uu, let port = decimal(listenPort, in: 1...65535),
               port == decimal(route.dialPort, in: 1...65535) else { return false }
         if listenHost.lowercased() == route.dialHost.lowercased() { return true }
         if let source = IPv6Address(listenHost), let target = IPv6Address(route.dialHost) {
@@ -156,13 +166,18 @@ extension Configuration {
 
     var launchConfig: LaunchConfig? {
         guard errors.isEmpty, let endpoint = selectedEndpoint, let route = selectedRoute,
-              let local = Int(proxy.listenPort), let remote = Int(route.dialPort),
+              let local = Int(proxy.listenPort),
               let connect = Limits.milliseconds(limits.connectSeconds),
               let heartbeat = Limits.milliseconds(limits.heartbeatSeconds),
               let stall = Limits.milliseconds(limits.stallSeconds),
               let count = Int(limits.maxConnections) else { return nil }
+        let managed = route.transport == .uu
+        let uu = route.uu.flatMap { uu in
+            Int(uu.port).map { LaunchConfig.UU(deviceID: uu.deviceID, exitHost: uu.host, exitPort: $0) }
+        }
         return LaunchConfig(
-            listenHost: proxy.listenHost, listenPort: local, dialHost: route.dialHost, dialPort: remote,
+            listenHost: proxy.listenHost, listenPort: local, dialHost: managed ? nil : route.dialHost,
+            dialPort: managed ? nil : Int(route.dialPort), uu: managed ? uu : nil,
             serverName: endpoint.serverName, tokenFile: endpoint.tokenFile,
             caFile: endpoint.caFile.isEmpty ? nil : endpoint.caFile, connectTimeoutMs: connect,
             heartbeatTimeoutMs: heartbeat, stallTimeoutMs: stall, maxConnections: count,

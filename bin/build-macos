@@ -1,24 +1,71 @@
 #!/usr/bin/env bash
-# 在项目内生成个人使用的 macOS 应用。Node 与项目入口仍由用户独立选择。
+# 在项目内生成个人使用的 macOS 应用，并内置从 uu-transport 源码构建的 uu-client。
+# Node 与项目入口仍由用户独立选择。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 project="$PWD/apps/macos"
-app="$project/.build/Simple Tunnel.app"
+name="Simple Tunnel"
+identifier=local.simple-tunnel.console
+application=service
+loopback=""
+case "${1:-}" in
+  "") ;;
+  --loopback)
+    # 只能连接本机合成服务的测试应用。名称、标识和数据目录都不同，不会读写正式应用的数据。
+    name="Simple Tunnel Loopback"
+    identifier=local.simple-tunnel.loopback
+    application=loopback
+    loopback=1
+    ;;
+  *) echo "用法: bin/build-macos [--loopback]" >&2; exit 2 ;;
+esac
+app="$project/.build/$name.app"
 version=$(plutil -extract version raw package.json)
+transport=${UU_TRANSPORT_DIR:-"$PWD/../uu-transport"}
+if [ ! -f "$transport/scripts/package-macos.sh" ]; then
+  echo "找不到 uu-transport 源码: ${transport}。请放在本项目的同级目录，或用 UU_TRANSPORT_DIR 指定。" >&2
+  exit 1
+fi
 
 swift build --package-path "$project" -c release
 products=$(swift build --package-path "$project" -c release --show-bin-path)
 work=$(mktemp -d "$project/.build/assemble.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
 
+# 只有构建需要 Cargo 和已锁定的 crate。组件与应用使用相同的架构。
+helper="$work/uu-client"
+read -r -a archs <<<"$(lipo -archs "$products/SimpleTunnel")"
+(
+  cd "$transport"
+  cargo fetch --locked
+  bash scripts/package-macos.sh ${loopback:+--loopback} "$helper" "${archs[@]}"
+)
+facts=$("$helper" version --json)
+fact() { plutil -extract "data.$1" raw - <<<"$facts"; }
+control=$(sed -n 's/^const CONTROL = \([0-9]*\);$/\1/p' src/control/uu.js)
+if [ "$(fact name)" != uu-client ] || [ "$(fact application)" != "$application" ] ||
+  [ "$(fact control)" != "$control" ]; then
+  echo "uu-client 与本项目不配套: $facts" >&2
+  exit 1
+fi
+
 icons="$work/AppIcon.iconset"
-contents="$work/Simple Tunnel.app/Contents"
-mkdir -p "$icons" "$contents/MacOS" "$contents/Resources"
+bundle="$work/$name.app"
+contents="$bundle/Contents"
+mkdir -p "$icons" "$contents/MacOS" "$contents/Helpers" "$contents/Resources"
 cp "$project/Info.plist" "$contents/"
 plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
 plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+if [ -n "$loopback" ]; then
+  plutil -replace CFBundleName -string "$name" "$contents/Info.plist"
+  plutil -replace CFBundleDisplayName -string "$name" "$contents/Info.plist"
+  plutil -replace CFBundleIdentifier -string "$identifier" "$contents/Info.plist"
+  plutil -insert SimpleTunnelDataDirectory -string "$name" "$contents/Info.plist"
+fi
 cp "$products/SimpleTunnel" "$contents/MacOS/"
+cp "$helper" "$contents/Helpers/"
+cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
 cp -R "$products/SimpleTunnel_SimpleTunnel.bundle" "$contents/Resources/"
 
 for pt in 16 32 128 256 512; do
@@ -31,13 +78,16 @@ for pt in 16 32 128 256 512; do
   done
 done
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
-codesign --sign - --timestamp=none "$work/Simple Tunnel.app"
+# 应用的签名包含组件的签名，因此先签组件。
+codesign --force --sign - --timestamp=none --identifier "$identifier.uu-client" "$contents/Helpers/uu-client"
+codesign --sign - --timestamp=none "$bundle"
+codesign --verify --deep --strict "$bundle"
 if [ -e "$app" ]; then
   # 仅替换本脚本生成的同一应用，不覆盖其他目标或用户放入的文件。
   [ ! -L "$app" ] && [ -f "$app/Contents/Info.plist" ] &&
-    [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = local.simple-tunnel.console ] ||
+    [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = "$identifier" ] ||
     { echo "构建位置已被占用: $app" >&2; exit 1; }
   mv "$app" "$work/previous.app"
 fi
-mv "$work/Simple Tunnel.app" "$app"
-printf '已构建：%s\n' "$app"
+mv "$bundle" "$app"
+printf '已构建：%s（uu-client %s，%s）\n' "$app" "$(fact version)" "${archs[*]}"

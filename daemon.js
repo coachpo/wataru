@@ -9,6 +9,7 @@ const { log: writeLog, fail } = require('./src/shared/log.js');
 const { parseTimeout } = require('./src/shared/cli.js');
 const { readPid, clearStale, controlAddress, connectControl } = require('./src/control/channel.js');
 const { DesktopSession } = require('./src/control/session.js');
+const { UUTransport } = require('./src/control/uu.js');
 
 const DEFAULT_ENTRY = path.join(__dirname, 'server.js');
 const ROLE_ENTRIES = new Set([DEFAULT_ENTRY, path.join(__dirname, 'client.js')]);
@@ -186,9 +187,12 @@ function supervise(config, desktop) {
   let session;
   let startingDetached = config.action === '--detach';
   let child;
+  let transport;
   let ready;
   let stopping = false;
-  let restart;
+  let startedAt;
+  let exitCode = 0;
+  let restart = null;
   let backoffSteps = 0;
   let restarts = 0;
   let stopReply;
@@ -233,9 +237,30 @@ function supervise(config, desktop) {
     }
   };
 
+  /** 受管 UU 先交出本地端点，客户端才知道拨向哪里。只有客户端退出时，沿用仍在运行的传输。 */
   function start() {
-    const startedAt = performance.now();
-    const worker = spawn(process.execPath, [config.entry, ...config.proxyArgs], {
+    restart = null;
+    startedAt = performance.now();
+    if (!desktop?.uu) return startWorker([]);
+    session.starting();
+    if (transport) return startWorker(transport.endpoint);
+    transport = new UUTransport(desktop.uu, {
+      onReady() { if (!stopping) startWorker(transport.endpoint); },
+      onChange(previous, state) { session.transportChanged(previous, state); },
+      onExit(code, error) {
+        log(stopping ? 'UU 传输已停止' : `UU 传输退出（${error?.message ?? code}）`);
+        transport = undefined;
+        session.transportExited(code);
+        // 客户端仍拨向已经失效的端点，随传输一起重新启动。
+        if (child && !stopping) child.kill('SIGTERM');
+        else ended();
+      },
+    });
+    session.transport = transport;
+  }
+
+  function startWorker(endpoint) {
+    const worker = spawn(process.execPath, [config.entry, ...config.proxyArgs, ...endpoint], {
       cwd,
       env: role ? {
         ...process.env, SIMPLE_TUNNEL_SUPERVISED: '1',
@@ -281,19 +306,28 @@ function supervise(config, desktop) {
       child = undefined;
       ready = undefined;
       session?.exited(code, signal);
-      const lifetimeMs = performance.now() - startedAt;
-      log(`子进程退出（code=${code} signal=${signal} 存活 ${(lifetimeMs / 1000).toFixed(1)}s）`);
-      if (stopping || startingDetached) {
-        process.exitCode = startingDetached ? 1 : (code ?? 0);
-        cleanUp();
-        return;
-      }
-      backoffSteps = lifetimeMs < FAST_EXIT_MS ? Math.min(backoffSteps + 1, MAX_BACKOFF_STEPS) : 0;
-      const delay = Math.min(config.restartDelayMs * 2 ** backoffSteps, config.maxDelayMs);
-      log(`${delay}ms 后拉起（累计第 ${++restarts} 次重启）`);
-      session?.retry(delay, restarts);
-      restart = setTimeout(start, delay);
+      log(`子进程退出（code=${code} signal=${signal} 存活 ${((performance.now() - startedAt) / 1000).toFixed(1)}s）`);
+      exitCode = code ?? 0;
+      ended();
     });
+  }
+
+  /** 任一子进程退出后决定下一步。停止和启动失败都要等两个子进程退出才清理、应答。 */
+  function ended() {
+    if (startingDetached) exitCode = 1;
+    if (stopping || startingDetached) {
+      if (transport && !stopping) return shutdown('启动失败');
+      if (child || transport) return;
+      process.exitCode = exitCode;
+      return cleanUp();
+    }
+    if (restart) return;
+    const lifetimeMs = performance.now() - startedAt;
+    backoffSteps = lifetimeMs < FAST_EXIT_MS ? Math.min(backoffSteps + 1, MAX_BACKOFF_STEPS) : 0;
+    const delay = Math.min(config.restartDelayMs * 2 ** backoffSteps, config.maxDelayMs);
+    log(`${delay}ms 后拉起（累计第 ${++restarts} 次重启）`);
+    session?.retry(delay, restarts);
+    restart = setTimeout(start, delay);
   }
 
   function shutdown(signal) {
@@ -302,13 +336,15 @@ function supervise(config, desktop) {
     session?.stopping();
     ready = undefined;
     clearTimeout(restart);
-    if (!child) return cleanUp();
+    if (!child && !transport) return cleanUp();
     log(`收到 ${signal}，转发给子进程并等待退出（不会再拉起）`);
-    child.kill(signal);
+    child?.kill(signal);
+    transport?.stop();
     setTimeout(() => {
-      if (!child) return;
+      if (!child && !transport) return;
       log(`子进程 ${SHUTDOWN_GRACE_MS}ms 内没有退出，强制结束`);
-      child.kill('SIGKILL');
+      child?.kill('SIGKILL');
+      transport?.kill();
     }, SHUTDOWN_GRACE_MS).unref();
   }
 
@@ -330,7 +366,9 @@ function supervise(config, desktop) {
     process.on('SIGTERM', () => shutdown('SIGTERM'));
     if (desktop) session = new DesktopSession(config, desktop);
     if (startingDetached && !process.connected) return cleanUp();
-    if (startingDetached) process.once('disconnect', () => { if (startingDetached && child) shutdown('SIGTERM'); });
+    if (startingDetached) {
+      process.once('disconnect', () => { if (startingDetached && (child || transport)) shutdown('SIGTERM'); });
+    }
     log(`守护启动 pid=${process.pid}，监控 ${config.entry}（pid 文件 ${config.pidFile}）`);
     start();
   });

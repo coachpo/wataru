@@ -57,6 +57,10 @@ struct SetupVerification: View {
             }
         GroupCard {
             listener
+            if model.usesUU && model.snapshot.state == .listening {
+                Divider().padding(.horizontal, 12)
+                CheckRow("UU 连接", model.uuSummary.status, model.uuSummary.text)
+            }
             if current && model.probe.failure?.stage == .local {
                 stage(.local, title: "本地接入")
             }

@@ -3,7 +3,7 @@ import Foundation
 extension Configuration {
     func routeSummary(_ route: Route) -> String {
         let endpoint = endpoints.first { $0.id == route.endpointID }?.name ?? "出口"
-        return "\(endpoint) · \(route.name) · \(route.dialAddress)"
+        return "\(endpoint) · \(route.name) · \(route.address)"
     }
 
     /// 恢复最近一次监听所需的参数，不用历史列表覆盖其后保存的其他线路、名称和偏好。
@@ -13,6 +13,7 @@ extension Configuration {
               let currentEndpoint = endpoints.first(where: { $0.id == endpoint.id }) else { return nil }
         var merged = self
         route.name = currentRoute.name
+        if let device = currentRoute.uu, device.deviceID == route.uu?.deviceID { route.uu?.deviceName = device.deviceName }
         endpoint.name = currentEndpoint.name
         merged.upsert(route)
         merged.upsert(endpoint)
@@ -28,8 +29,19 @@ extension Configuration {
         func change(_ title: String, _ before: String?, _ after: String?) {
             if let before, let after, before != after { lines.append("\(title)：\(before) → \(after)") }
         }
-        change("转发地址", old.selectedRoute?.dialHost, selectedRoute?.dialHost)
-        change("转发端口", old.selectedRoute?.dialPort, selectedRoute?.dialPort)
+        let (before, after) = (old.selectedRoute, selectedRoute)
+        change("转发方式", before?.transport.title, after?.transport.title)
+        if before?.transport == .uu && after?.transport == .uu {
+            if before?.uu?.deviceID != after?.uu?.deviceID {
+                lines.append("UU 设备：\(before?.uu?.label ?? "未选择") → \(after?.uu?.label ?? "未选择")")
+            }
+            change("出口端点", before?.uu?.address, after?.uu?.address)
+        } else if before?.transport == .uu || after?.transport == .uu {
+            change("连接到", before?.address, after?.address)
+        } else {
+            change("转发地址", before?.dialHost, after?.dialHost)
+            change("转发端口", before?.dialPort, after?.dialPort)
+        }
         change("证书名称", old.selectedEndpoint?.serverName, selectedEndpoint?.serverName)
         if reload || old.selectedEndpoint?.tokenFile != selectedEndpoint?.tokenFile ||
             old.selectedEndpoint?.caFile != selectedEndpoint?.caFile {
@@ -160,9 +172,16 @@ extension AppModel {
     }
 
     private func preflight(_ args: LaunchConfig, using runtime: RuntimeConfig) async throws {
-        let accepted: Validated = try await control.send(
-            ControlRequest(action: .preflight, config: args), using: runtime
-        )
+        let unsupported = DesktopError(code: "ERR_PROJECT", message: "当前项目不支持内置 UU，请选择配套项目。",
+                                       field: "projectPath")
+        let accepted: Validated
+        do {
+            accepted = try await control.send(ControlRequest(action: .preflight, config: args), using: runtime)
+        } catch let error as DesktopError where args.uu != nil && error.code == "ERR_CONTROL" {
+            // 旧版项目只认识拨号地址，会因为缺少它而拒绝这份配置。
+            throw unsupported
+        }
+        guard accepted.uu == args.uu else { throw unsupported }
         // 旧版 desktop.js 会忽略未知字段并启动代理，固定映射绝不能静默退回代理模式。
         guard accepted.fixedTarget == args.fixedTarget else {
             throw DesktopError(code: "ERR_PROJECT", message: "当前项目未确认固定 TCP 目标，请选择支持固定映射的项目。",

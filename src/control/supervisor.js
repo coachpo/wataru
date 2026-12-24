@@ -35,7 +35,7 @@ if (require.main === module) {
 }
 
 /** 创建本次独占的监管进程。仅在监听交接成功后解除进程关系。 */
-async function launch({ stateDir, requestID, routeID, configRevision, args, signal }) {
+async function launch({ stateDir, requestID, routeID, configRevision, args, uu, signal }) {
   if (signal?.aborted) throw cancelled();
   if (![requestID, routeID, configRevision].every((id) => typeof id === 'string' && id)) {
     throw failure('ERR_CONFIG', '缺少启动请求、线路或配置标识');
@@ -78,7 +78,8 @@ async function launch({ stateDir, requestID, routeID, configRevision, args, sign
     const receive = ({ error, data, offer: proposal }) => {
       if (cause) return;
       if (error) {
-        cause = failure(error.code, error.code === 'EADDRINUSE' ? '本地监听端口已被占用' : '后台启动失败，请查看日志', error.unknown);
+        cause = failure(error.code, error.code === 'EADDRINUSE' ? '本地监听端口已被占用'
+          : error.code.startsWith('ERR_UU_') ? '内置 UU 组件启动失败' : '后台启动失败，请查看日志', error.unknown);
         return;
       }
       if (!offer && proposal?.requestID === requestID) {
@@ -103,7 +104,7 @@ async function launch({ stateDir, requestID, routeID, configRevision, args, sign
       reject(failure('ERR_STARTUP', '无法启动监管进程', true));
     });
     signal?.addEventListener('abort', abort, { once: true });
-    child.send({ stateDir, requestID, routeID, configRevision, args }, (err) => {
+    child.send({ stateDir, requestID, routeID, configRevision, args, uu }, (err) => {
       if (err) cancel(failure('ERR_STARTUP', '无法提交启动请求', true));
     });
   });

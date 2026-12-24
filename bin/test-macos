@@ -21,7 +21,7 @@ if [ "$developer" = /Library/Developer/CommandLineTools ]; then
     -Xlinker "-F$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
     -Xlinker -rpath -Xlinker "$developer/Library/Developer/usr/lib")
 fi
-env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 \
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$SDKROOT"} \
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" \
   CLANG_MODULE_CACHE_PATH="$work/cache/modules" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
   SIMPLE_TUNNEL_FIXTURE_ROOT="$work/project" SIMPLE_TUNNEL_TEST_NODE="$node_bin" \

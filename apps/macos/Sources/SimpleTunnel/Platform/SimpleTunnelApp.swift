@@ -116,7 +116,9 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
     private var lastPath: NWPath?
 
     override init() {
-        let directory = URL.applicationSupportDirectory.appending(path: "Simple Tunnel", directoryHint: .isDirectory)
+        // 回环测试构建使用另一个目录名，不能读写正式应用的配置、后台实例和 UU 登录。
+        let name = Bundle.main.object(forInfoDictionaryKey: "SimpleTunnelDataDirectory") as? String ?? "Simple Tunnel"
+        let directory = URL.applicationSupportDirectory.appending(path: name, directoryHint: .isDirectory)
         model = AppModel(store: ConfigStore(directory: directory))
         super.init()
     }

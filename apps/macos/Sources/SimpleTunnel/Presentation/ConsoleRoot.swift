@@ -215,7 +215,9 @@ private struct ConsoleFeedback: View {
                 Button("检查配置") {
                     if model.formErrors["listenPort"] != nil { model.repairProxy() }
                     else if model.formErrors["tokenFile"] != nil || model.formErrors["caFile"] != nil { model.repairIdentity() }
-                    else if model.formErrors["dialPort"] != nil { model.repairRoute() }
+                    else if ["dialHost", "dialPort", "device", "exitHost", "exitPort"].contains(where: { model.formErrors[$0] != nil }) {
+                        model.repairRoute()
+                    }
                     else {
                         model.navigate(.settings)
                         model.settingsTab = .advanced

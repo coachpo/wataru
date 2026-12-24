@@ -118,6 +118,9 @@ struct SetupView: View {
                 .onChange(of: editProxy) {
                     if editProxy { reader.scrollTo("listenHost", anchor: .center) }
                 }
+                .onChange(of: model.uu.isSigningIn) {
+                    if model.uu.isSigningIn { reader.scrollTo("login", anchor: .center) }
+                }
             }
         }
     }

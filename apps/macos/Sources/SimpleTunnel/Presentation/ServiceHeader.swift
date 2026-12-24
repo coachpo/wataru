@@ -28,18 +28,59 @@ extension AppModel {
         return authority(proxy.listenHost, port)
     }
 
-    /// 线路类型只说明配置来源。使用上一轮检查的分段回执，不额外连接映射端口。
-    var uuForwardSummary: String? {
-        guard let route = config.selectedRoute, route.transport == .uu else { return nil }
-        let tls = switch probe.status(at: .transport) {
-        case .pending: "出口 TLS 未检查"
-        case .checking: "正在检查出口 TLS"
-        case .passed: "出口 TLS 检查通过"
-        case .failed: "出口 TLS 检查失败"
-        case .cancelled: "出口 TLS 检查已取消"
-        case .unknown: "出口 TLS 状态未知"
+    /// 外层会话此刻的状态，来自运行中的组件，不由检查结果、设备在线与否或监听状态推断。
+    var uuSummary: (status: ProbeStepStatus, text: String) {
+        guard usesUU else { return (.unknown, "") }
+        guard let live = uuStatus else {
+            return switch snapshot.state {
+            case .listening, .starting: (.checking, "组件正在启动")
+            case .backoff: (.checking, "等待组件重启")
+            case .loading: (.checking, "正在读取状态")
+            case .unknown: (.unknown, "状态未知")
+            default: (.pending, "未启动")
+            }
         }
-        return "UU 转发 \(route.dialAddress) · \(tls)"
+        let problem = live.problem.flatMap(UUProblem.init(rawValue:))
+        switch live.session {
+        case .connected:
+            let path = switch live.route {
+            case .p2p: "P2P 直连"
+            case .relay: "TURN 中继"
+            case .unknown: "路径未知"
+            }
+            return (.passed, "已连接 · \(path)")
+        case .waitingLogin:
+            return (.failed, problem?.title ?? "需要登录")
+        case .connecting, .reconnecting:
+            let title = live.session == .connecting ? "正在连接" : "正在重连"
+            guard let problem, problem != .connecting else { return (.checking, title) }
+            return (problem == .deviceMissing ? .failed : .checking, "\(title) · \(problem.title)")
+        case .unknown:
+            return (.unknown, "状态未知")
+        }
+    }
+
+    /// 会话连通时，组件报告的问题来自设备上的隧道服务，是最近一次真实连接的结果。
+    var uuTargetProblem: UUProblem? {
+        guard let live = uuStatus, live.session == .connected else { return nil }
+        return live.problem.flatMap(UUProblem.init(rawValue:))
+    }
+
+    var uuNeedsAttention: Bool { uuSummary.status == .failed || uuTargetProblem != nil }
+
+    /// 出口 TLS 与隧道认证只有链路检查能确认，注明它发生的时间。连不上隧道服务时不再沿用旧结果。
+    func checkedSummary(_ stage: ProbeStage) -> (status: ProbeStepStatus, text: String) {
+        if stage == .transport, let problem = uuTargetProblem { return (.failed, problem.title) }
+        let status = probe.status(at: stage)
+        let text = switch status {
+        case .pending: "未检查"
+        case .checking: "正在检查"
+        case .passed: "通过" + (probe.timeText.map { " · 检查于 \($0)" } ?? "")
+        case .failed: probe.selectedResult?.finding?.title ?? "未通过"
+        case .cancelled: "检查已取消"
+        case .unknown: "未知"
+        }
+        return (status, text)
     }
 
     var canStart: Bool {
@@ -112,13 +153,7 @@ struct ServiceHeader: View {
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1).truncationMode(.middle).help(target)
             }
-            if let summary = model.uuForwardSummary {
-                Text(summary)
-                    .font(.callout)
-                    .foregroundStyle(Palette.secondary)
-                    .lineLimit(2).truncationMode(.middle)
-                    .help("\(summary)\n此处不读取 UU 进程或网络路径状态。")
-            }
+            if model.usesUU { UUStatusLines(compact: compact) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -136,6 +171,74 @@ struct ServiceHeader: View {
             if reduceMotion { Image(systemName: "hourglass").foregroundStyle(Palette.accent) }
             else { ProgressView().controlSize(.small) }
         }
+    }
+}
+
+/// 四件互不代替的事：选了哪台设备、会话此刻是否连通、出口身份与隧道认证最近一次检查的结果。
+private struct UUStatusLines: View {
+    @Environment(AppModel.self) private var model
+    let compact: Bool
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+            line("UU 设备", nil, device)
+            line("UU 连接", model.uuSummary.status, model.uuSummary.text)
+            if model.snapshot.state == .listening {
+                let tls = model.checkedSummary(.transport)
+                line("出口 TLS", tls.status, tls.text)
+                let auth = model.checkedSummary(.authentication)
+                line("隧道认证", auth.status, auth.text)
+            }
+        }
+        .font(.callout)
+        .padding(.top, 2)
+        // 引导进行时，菜单栏面板用「继续配置」回到其中的登录，不在引导后面打开线路编辑。
+        if model.uuStatus?.session == .waitingLogin && !model.showWizard {
+            Button("登录 UU…") {
+                model.openConsole()
+                model.guardChanges { model.repairRoute() }
+            }
+            .controlSize(compact ? .regular : .large)
+            .disabled(!model.canEdit)
+        }
+    }
+
+    private var device: String {
+        let label = model.config.selectedRoute?.uu?.label ?? "未选择"
+        return model.uuStatus?.deviceOnline.map { "\(label) · \($0 ? "在线" : "离线")" } ?? label
+    }
+
+    private func line(_ title: String, _ status: ProbeStepStatus?, _ value: String) -> some View {
+        // 用于 GridRow 的修饰符会分别作用到每个单元格，因此由值单元格读出整行。
+        GridRow {
+            Text(title).foregroundStyle(Palette.secondary).fixedSize().accessibilityHidden(true)
+            Text(value)
+                .foregroundStyle(status == .failed ? Palette.failure : Palette.text)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(value)
+                .accessibilityLabel("\(title)，\(value)")
+        }
+    }
+}
+
+/// 诊断页只需要会话本身，身份与认证在下方的检查步骤里。
+struct UUStatusLine: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let summary = model.uuSummary
+        HStack(spacing: 10) {
+            ProbeStatusIcon(status: summary.status).font(.system(size: 18)).frame(width: 20)
+            Text("UU 连接（当前）").fontWeight(.medium)
+            Spacer(minLength: 0)
+            Text(summary.text)
+                .foregroundStyle(summary.status == .failed ? Palette.failure : Palette.secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.horizontal, 16)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -214,8 +317,8 @@ struct CheckSummary: View {
 
     private var detail: String? {
         if probe.failure?.code == "ECONNREFUSED", probe.failure?.stage == .transport,
-           let route = model.config.selectedRoute {
-            return "无法连接 \(route.dialAddress)"
+           let route = model.config.selectedRoute, route.transport != .uu {
+            return "无法连接 \(route.address)"
         }
         return probe.detail
     }

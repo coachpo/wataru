@@ -1,7 +1,8 @@
 import Foundation
 import Observation
 
-typealias ProbeRunner = @MainActor (ProbeRequest, @escaping ProgressHandler) async throws -> ProbeResponse
+typealias ProbeProgressHandler = @MainActor @Sendable (ProbeProgress) -> Void
+typealias ProbeRunner = @MainActor (ProbeRequest, @escaping ProbeProgressHandler) async throws -> ProbeResponse
 
 enum ProbeStepStatus {
     case pending, checking, passed, failed, cancelled, unknown
@@ -45,7 +46,12 @@ final class ProbeController {
     }
 
     var canReview: Bool {
-        request?.mode == .quick && failure?.stage == .transport && failure?.retryable == true && retryAttempt == nil
+        request?.mode == .quick && retryAttempt == nil && canRetry
+    }
+
+    /// 只有到达出口之前的临时故障会自行恢复，之后的失败重试也不会改变结果。
+    private var canRetry: Bool {
+        failure?.retryable == true && (failure?.stage == .uu || failure?.stage == .transport)
     }
 
     var failureStage: String? { failure?.stage.rawValue }
@@ -193,8 +199,7 @@ final class ProbeController {
                 }
                 try Task.checkCancellation()
                 finish(response, for: request)
-                if let retry, retry < Self.delays.count, failure?.retryable == true, failure?.stage == .transport,
-                   let usedOptions, let next = ProbeRequest(usedOptions) {
+                if let retry, retry < Self.delays.count, canRetry, let usedOptions, let next = ProbeRequest(usedOptions) {
                     begin(next, retry: retry + 1, run: run)
                     return
                 }

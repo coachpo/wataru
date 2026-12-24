@@ -73,32 +73,41 @@ struct TransportPicker: View {
 
 struct ForwardFields: View {
     @Binding var route: Route
+    let runtime: RuntimeConfig
     let errors: [String: String]
     var includeName = false
 
     private var hint: String {
-        switch route.transport {
-        case .cloudflare: "请先启动 cloudflared，再填写它在本机监听的地址和端口。"
-        case .uu: "请先运行 uu-client 或在 UU 远程中建立映射。这里填写映射到出口 TLS 服务的本地地址和端口。"
-        case .tcp: "填写 TCP 转发地址和端口；直连时填写出口服务的地址和端口。"
-        }
+        route.transport == .cloudflare
+            ? "请先启动 cloudflared，再填写它在本机监听的地址和端口。"
+            : "填写 TCP 转发地址和端口；直连时填写出口服务的地址和端口。由 UU 官方客户端或其他工具建立的本地映射也填在这里。"
     }
 
     var body: some View {
+        let managed = route.transport == .uu
         VStack(alignment: .leading, spacing: 8) {
-            GroupCard {
-                if includeName {
-                    TextSetting("线路名称", field: "name", value: $route.name,
-                                placeholder: "输入线路名称", errors: errors)
-                    Divider().padding(.horizontal, 12)
+            if includeName || !managed {
+                GroupCard {
+                    // 切换方式时保持同一个视图。空的名称框一旦重建就会抢走方式卡片的键盘焦点。
+                    if includeName {
+                        TextSetting("线路名称", field: "name", value: $route.name,
+                                    placeholder: "输入线路名称", errors: errors)
+                    }
+                    if includeName && !managed { Divider().padding(.horizontal, 12) }
+                    if !managed {
+                        TextSetting("转发地址", field: "dialHost", value: $route.dialHost,
+                                    placeholder: "输入主机名或 IP 地址", errors: errors)
+                        Divider().padding(.horizontal, 12)
+                        TextSetting("转发端口", field: "dialPort", value: $route.dialPort,
+                                    placeholder: "输入端口", errors: errors)
+                    }
                 }
-                TextSetting("转发地址", field: "dialHost", value: $route.dialHost,
-                            placeholder: "输入主机名或 IP 地址", errors: errors)
-                Divider().padding(.horizontal, 12)
-                TextSetting("转发端口", field: "dialPort", value: $route.dialPort,
-                            placeholder: "输入端口", errors: errors)
             }
-            FieldNote(hint)
+            if managed {
+                UURouteFields(destination: $route.uu, runtime: runtime, errors: errors)
+            } else {
+                FieldNote(hint)
+            }
         }
     }
 }

@@ -9,7 +9,17 @@ struct Endpoint: Codable, Equatable, Identifiable, Sendable {
 }
 
 enum Transport: String, Codable, CaseIterable, Sendable {
-    case cloudflare, uu, tcp
+    case cloudflare, uu = "uuRemote", tcp
+
+    /// 值为 "uu" 的旧线路保存的是其他工具建立的本地映射，没有设备信息，按通用 TCP 沿用原地址。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let value = try container.decode(String.self)
+        guard let transport = value == "uu" ? .tcp : Self(rawValue: value) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "未知转发方式")
+        }
+        self = transport
+    }
 
     var title: String {
         switch self {
@@ -20,6 +30,18 @@ enum Transport: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// 内置 UU 要连接的设备，以及那台设备上的隧道服务。它既不是本机监听地址，也不是业务目标。
+struct UUDestination: Codable, Equatable, Sendable {
+    var deviceID = ""
+    /// 仅供展示，在选择设备时记下。
+    var deviceName = ""
+    var host = "127.0.0.1"
+    var port = "57723"
+
+    var label: String { UUDevice.label(id: deviceID, name: deviceName) }
+    var address: String { host.contains(":") ? "[\(host)]:\(port)" : "\(host):\(port)" }
+}
+
 struct Route: Codable, Equatable, Identifiable, Sendable {
     var id = UUID().uuidString
     var name = ""
@@ -27,8 +49,11 @@ struct Route: Codable, Equatable, Identifiable, Sendable {
     var transport = Transport.cloudflare
     var dialHost = "127.0.0.1"
     var dialPort = ""
+    var uu: UUDestination?
 
-    var dialAddress: String {
+    /// 转发去向。UU 线路显示设备与它的出口端点，其余显示本机拨向的地址。
+    var address: String {
+        if transport == .uu, let uu { return "\(uu.label) · \(uu.address)" }
         let host = dialHost.contains(":") ? "[\(dialHost)]" : dialHost
         return "\(host):\(dialPort)"
     }
@@ -157,10 +182,20 @@ struct WizardDraft: Codable, Equatable, Sendable {
 
 /// 只包含会影响客户端进程的参数。修改名称、其他线路或检查偏好不需要重启。
 struct LaunchConfig: Codable, Equatable, Sendable {
+    struct UU: Codable, Equatable, Sendable {
+        var deviceID: String
+        var exitHost: String
+        var exitPort: Int
+        /// 组件和账号目录随应用位置变化，发送时才补入，不参与配置比较。
+        var helper: String?
+        var stateDir: String?
+    }
+
     var listenHost: String
     var listenPort: Int
-    var dialHost: String
-    var dialPort: Int
+    var dialHost: String?
+    var dialPort: Int?
+    var uu: UU?
     var serverName: String
     var tokenFile: String
     var caFile: String?

@@ -17,6 +17,41 @@ struct Instance: Codable, Equatable, Sendable {
     var configRevision: String
 }
 
+/// 状态值用于展示。组件或项目升级后可能出现新的取值，不能让整份快照因此无法读取。
+protocol LenientValue: RawRepresentable, Decodable, Equatable, Sendable where RawValue == String {
+    static var unknown: Self { get }
+}
+
+extension LenientValue {
+    init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
+}
+
+/// 内置 UU 的实时状态，全部来自运行中的组件。只在使用 UU 线路时存在。
+struct UUStatus: Decodable, Equatable, Sendable {
+    enum Session: String, LenientValue {
+        case waitingLogin = "waiting_login", connecting, connected, reconnecting, unknown
+    }
+
+    enum Identity: String, LenientValue {
+        case authorized, loginRequired = "login_required", expired, unknown
+    }
+
+    enum Path: String, LenientValue {
+        case p2p, relay, unknown
+    }
+
+    var session: Session
+    var identity: Identity
+    var generation: Int
+    var route: Path
+    var deviceOnline: Bool?
+    var problem: String?
+    var retryAt: String?
+    var version: String?
+}
+
 struct ServiceSnapshot: Decodable, Equatable, Sendable {
     struct Exit: Decodable, Equatable {
         var code: Int?
@@ -39,6 +74,7 @@ struct ServiceSnapshot: Decodable, Equatable, Sendable {
     var retryAt: String?
     var lastExit: Exit?
     var metrics: Metrics?
+    var transport: UUStatus?
     var events: [LogEvent] = []
     var cursor: EventCursor?
     var gap = false
@@ -67,7 +103,7 @@ struct DesktopError: LocalizedError, Decodable, Equatable, Sendable {
 }
 
 struct ControlRequest: Encodable, Sendable {
-    enum Action: String, Encodable { case runtime, identity, preflight, start, snapshot, stop, probe, cancel }
+    enum Action: String, Encodable { case runtime, identity, preflight, start, snapshot, stop, probe, cancel, uu }
 
     var requestID = UUID().uuidString
     var action: Action
@@ -78,14 +114,38 @@ struct ControlRequest: Encodable, Sendable {
     var expected: Instance?
     var cursor: EventCursor?
     var probe: ProbeRequest?
+    var uu: UUCommand?
+}
+
+/// 内置组件的一次性操作。
+struct UUCommand: Encodable, Equatable, Sendable {
+    enum Name: String, Encodable { case login, devices, logout, status }
+
+    var command: Name
+    var helper: String?
+    var stateDir: String?
 }
 
 struct RuntimeInfo: Decodable, Sendable { let version: String }
 struct Validated: Decodable, Sendable {
     var fixedTarget: String?
+    var uu: LaunchConfig.UU?
 }
 
-typealias ProgressHandler = @MainActor @Sendable (ProbeProgress) -> Void
+/// 最终应答之前的消息：链路检查的阶段，或扫码登录的进展。
+enum ControlProgress: Decodable, Sendable {
+    case probe(ProbeProgress)
+    case login(UULoginEvent)
+
+    private enum Key: CodingKey { case event }
+
+    init(from decoder: Decoder) throws {
+        let isLogin = try decoder.container(keyedBy: Key.self).contains(.event)
+        self = isLogin ? .login(try UULoginEvent(from: decoder)) : .probe(try ProbeProgress(from: decoder))
+    }
+}
+
+typealias ProgressHandler = @MainActor @Sendable (ControlProgress) -> Void
 
 /// 仅本机的控制请求。检查与刷新可并行，进程操作由 AppModel 串行化。
 @MainActor

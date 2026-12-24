@@ -4,21 +4,57 @@ import Foundation
 @MainActor
 final class NodeControl: DesktopControlling {
     private let stateDirectory: URL
+    private let uuDirectory: URL
+    private let helper: URL
     private var channel: ControlChannel?
 
-    init(stateDirectory: URL) {
-        self.stateDirectory = stateDirectory
+    init(store: ConfigStore, helper: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/uu-client")) {
+        stateDirectory = store.stateDirectory
+        uuDirectory = store.uuDirectory
+        self.helper = helper
     }
 
     func call<T: Decodable & Sendable>(
         _ request: ControlRequest, using runtime: RuntimeConfig,
         progress: ProgressHandler?
     ) async throws -> T {
-        if channel?.runtime != runtime || channel?.connected != true {
+        if !serves(runtime) {
+            try await awaitAccess(toProject: runtime.projectPath)
+            try Task.checkCancellation()
+        }
+        if !serves(runtime) {
             channel = try ControlChannel(runtime: runtime, stateDirectory: stateDirectory)
         }
         guard let channel else { throw DesktopError.offline }
+        var request = request
+        request.config?.uu?.helper = helper.path
+        request.config?.uu?.stateDir = uuDirectory.path
+        request.uu?.helper = helper.path
+        request.uu?.stateDir = uuDirectory.path
         return try await channel.send(request, progress: progress)
+    }
+
+    private func serves(_ runtime: RuntimeConfig) -> Bool {
+        channel?.runtime == runtime && channel?.connected == true
+    }
+
+    /// 首次读取“文稿”等文件夹中的项目时，系统会询问用户，读取一直等到用户回答。由应用先读一次，
+    /// 等待不会算作适配器无应答，拒绝也能与其他启动失败区分。适配器沿用应用得到的权限。
+    private func awaitAccess(toProject path: String) async throws {
+        let refused = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let file = open(path + "/desktop.js", O_RDONLY | O_CLOEXEC)
+                let refused = file < 0 && errno == EPERM
+                if file >= 0 { close(file) }
+                continuation.resume(returning: refused)
+            }
+        }
+        guard refused else { return }
+        throw DesktopError(
+            code: "ERR_PROJECT",
+            message: "系统没有允许读取这个文件夹。请在“系统设置 → 隐私与安全性 → 文件与文件夹”中允许 Simple Tunnel，再重新打开应用。",
+            field: "projectPath"
+        )
     }
 }
 
@@ -26,7 +62,19 @@ private struct Response<Payload: Decodable>: Decodable {
     let outcome: String?
     let data: Payload?
     let error: DesktopError?
-    let progress: ProbeProgress?
+    let progress: ControlProgress?
+}
+
+private extension ControlRequest {
+    /// 只用于适配器无应答，长于它自己对每项操作的期限。
+    var watchdogSeconds: Int {
+        switch action {
+        case .probe: 245
+        case .start: 30
+        case .uu: uu?.command == .login ? 330 : 25
+        default: 12
+        }
+    }
 }
 
 @MainActor
@@ -140,10 +188,9 @@ private final class ControlChannel {
         try Task.checkCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                // 这些期限只用于适配器无应答。登记取消后仍等监管者确认归属和清理结果。
+                // 登记取消后仍等监管者确认归属和清理结果。不计睡眠，否则唤醒时会先于适配器自己的期限到期。
                 let watchdog = Task { [weak self] in
-                    let seconds = request.action == .probe ? 245 : (request.action == .start ? 30 : 12)
-                    try? await Task.sleep(for: .seconds(seconds))
+                    try? await Task.sleep(for: .seconds(request.watchdogSeconds), clock: .suspending)
                     if !Task.isCancelled { self?.close() }
                 }
                 pending[id] = Pending(deliver: { result in

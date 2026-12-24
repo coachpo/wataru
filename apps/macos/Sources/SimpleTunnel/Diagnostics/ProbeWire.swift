@@ -44,18 +44,21 @@ struct ProbeRequest: Encodable, Sendable {
 
 enum ProbeStage: String, CaseIterable, Codable, Sendable {
     case local = "LOCAL"
+    /// 仅内置 UU 线路有这一步：外层会话和它在出口设备上的连接。
+    case uu = "UU"
     case transport = "TCP/TLS"
     case authentication = "AUTH"
     case target = "OPEN/RESULT"
     case response = "RESPONSE"
 
-    static func steps(fixed: Bool) -> [ProbeStage] {
-        fixed ? [.local, .transport, .authentication, .target] : allCases
+    static func steps(fixed: Bool, managed: Bool = false) -> [ProbeStage] {
+        allCases.filter { ($0 != .uu || managed) && ($0 != .response || !fixed) }
     }
 
     var title: String {
         switch self {
         case .local: "本地入口"
+        case .uu: "UU 会话"
         case .transport: "TCP / TLS"
         case .authentication: "客户端认证"
         case .target: "目标连接"

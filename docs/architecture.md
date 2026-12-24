@@ -18,13 +18,21 @@ tls-transport.js → handshake.js → framed-socket.js
 server/main.js ── 目标检查 ── dial.js 通过 dns.js 解析域名并拨号 ── 目标
 ```
 
-两种部署只改变两端之间的 TCP 通路。客户端在入口本机终止隧道 TLS，向应用交付解密后的目标字节。服务端在出口终止另一端 TLS，解析目标域名。每条隧道只承载一个目标。外层映射即使共用设备会话，也要为每条隧道提供独立、有序、双向的字节流，保留背压、方向结束、尾部排空和错误传播。simple-tunnel 不池化隧道、不恢复旧流、不重放请求。
+各种部署只改变两端之间的 TCP 通路。客户端在入口本机终止隧道 TLS，向应用交付解密后的目标字节。服务端在出口终止另一端 TLS，解析目标域名。每条隧道只承载一个目标。外层映射即使共用设备会话，也要为每条隧道提供独立、有序、双向的字节流，保留背压、方向结束、尾部排空和错误传播。simple-tunnel 不池化隧道、不恢复旧流、不重放请求。
 
 ## 模块职责
 
 根目录的 [client.js](../client.js) 和 [server.js](../server.js) 分别启动对应的 `main.js`。[daemon.js](../daemon.js) 和 [bin/tunnel](../bin/tunnel) 负责进程监管、就绪控制和启动配置，不处理业务字节。
 
 [macOS 控制台](../apps/macos/Package.swift) 通过 [desktop.js](../desktop.js) 和 [src/control/](../src/control/) 连接入口端的本地监管。控制请求、探测标识和指标不写入线上协议，普通客户端不启动桌面采样。[本地接口与数据口径](desktop-control.md)单独说明。
+
+控制台的 UU 线路由同一个监管者另外运行 `uu-client`。这个独立的 Rust 程序来自 [uu-transport](https://github.com/coachpo/uu-transport)，随应用打包，在本机回环地址提供到 Linux 上 `server.js` 的 TCP 通路。客户端像使用其他转发器一样以 `--server` 连接它，隧道协议、证书校验和凭据都不经过它。
+
+```text
+Mac    应用 → client.js → uu-client 的回环端点
+                              ⇅ UU 会话（P2P 或 TURN）
+Linux  目标 ← server.js 127.0.0.1:57723 ← uu-host
+```
 
 `src/client/` 和 `src/server/` 互不引用，共用 `src/tunnel/` 中的隧道协议和 `src/shared/` 中的基础模块。隧道层可以依赖基础模块，基础模块不依赖隧道层或任一端。
 

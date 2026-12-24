@@ -9,7 +9,8 @@ extension AppModel {
         guard initialRefresh else { return }
         await syncStatus()
         initialRefresh = false
-        if canEdit, snapshot.state == .absent, config.preferences.startOnOpen,
+        // 首次状态返回前就可以打开退出确认框，此时再启动会被退出打断，或留在后台。
+        if canEdit, confirmation == nil, snapshot.state == .absent, config.preferences.startOnOpen,
            !showWizard, record.wizard == nil, config.errors.isEmpty {
             start()
         }
@@ -79,7 +80,13 @@ extension AppModel {
         if old.instance != value.instance || value.state != .listening {
             probe.reset()
         }
+        // 检查通过只说明当时的会话可用。检查本身可能就在等会话建立，进行中的不能取消。
+        if !probe.isRunning, old.transport?.generation != value.transport?.generation
+            || (old.transport?.session == .connected && value.transport?.session != .connected) {
+            probe.invalidate()
+        }
         snapshot = value
+        uu.follow(value.transport)
         retryDate = value.retryAt.flatMap(ActivityFormat.timestamp)
         if let newCursor = value.cursor { cursor = newCursor }
         activity.ingest(runID: value.state == .listening ? value.runID : nil, metrics: value.metrics,

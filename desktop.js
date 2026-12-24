@@ -7,10 +7,11 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { command, launch } = require('./src/control/supervisor.js');
 const { checkIdentity, preflight } = require('./src/control/preflight.js');
+const { runCommand } = require('./src/control/uu.js');
 const { assertSupportedRuntime } = require('./src/shared/config.js');
 
 async function run(request, stateDir, signal, onProgress) {
-  const { action, requestID, routeID, configRevision, config, expected, probe, cursor } = request;
+  const { action, requestID, routeID, configRevision, config, expected, probe, cursor, uu } = request;
   switch (action) {
     case 'runtime':
       for (const file of ['client.js', 'daemon.js']) fs.accessSync(path.join(__dirname, file), fs.constants.R_OK);
@@ -19,18 +20,25 @@ async function run(request, stateDir, signal, onProgress) {
       checkIdentity(request.identity);
       return {};
     case 'preflight':
-      preflight(config);
-      // 固定入口的调用方据此确认所选项目支持该模式，不能误启动旧版代理。
-      return { fixedTarget: config.fixedTarget };
+      await preflight(config);
+      // 调用方据此确认所选项目支持固定入口和受管 UU，不能误启动旧版代理或普通转发。
+      return {
+        fixedTarget: config.fixedTarget,
+        uu: config.uu && { deviceID: config.uu.deviceID, exitHost: config.uu.exitHost, exitPort: config.uu.exitPort },
+      };
     case 'start': {
-      const args = preflight(config);
-      const snapshot = await launch({ stateDir, routeID, configRevision, requestID, args, signal });
+      const snapshot = await launch({
+        stateDir, routeID, configRevision, requestID, signal, ...await preflight(config),
+      });
       if (signal.aborted) {
         await command({ stateDir, action: 'stop', expected: snapshot });
         signal.throwIfAborted();
       }
       return snapshot;
     }
+    case 'uu':
+      if (!['login', 'devices', 'logout', 'status'].includes(uu?.command)) throw new Error('未知 UU 操作');
+      return runCommand({ ...uu, signal, onEvent: onProgress });
     case 'snapshot':
     case 'stop':
     case 'probe':

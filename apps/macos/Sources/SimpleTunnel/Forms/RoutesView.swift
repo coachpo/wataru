@@ -141,7 +141,7 @@ private struct RouteList: View {
                     ContentUnavailableView {
                         Label("暂无线路", systemImage: "arrow.triangle.branch")
                     } description: {
-                        Text("使用右上角的「添加线路」为此出口配置转发地址。")
+                        Text("使用右上角的「添加线路」选择连接此出口的方式。")
                     }
                 } else {
                     ForEach(routes) { route in
@@ -164,7 +164,7 @@ private struct RouteList: View {
     private func row(_ route: Route) -> some View {
         let selected = model.config.selectedRouteID == route.id
         let live = model.snapshot.state == .listening && model.snapshot.routeID == route.id && selected
-        let address = route.dialAddress
+        let address = route.address
         return HStack(spacing: 16) {
             TransportMark(kind: route.transport, compact: true)
                 .frame(width: 64)

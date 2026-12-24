@@ -19,13 +19,17 @@
 | 地址处理、握手读取与 TCP 排空 | `src/shared/address.js`、`src/shared/socket-reader.js`、`src/shared/relay.js` |
 | 监听管理与日志 | `src/shared/service.js`、`src/shared/log.js` |
 | 监管与脚本启动 | `daemon.js`、`bin/tunnel`、`tunnel.env.example` |
+| 桌面控制、实例归属与预检 | `desktop.js`、`src/control/supervisor.js`、`src/control/session.js`、`src/control/preflight.js` |
+| 内置 UU 组件的启动、状态与失败归因 | `src/control/uu.js`，组件本身在独立的 uu-transport 仓库 |
+| Mac 控制台与应用打包 | `apps/macos/`、`bin/build-macos`、`bin/test-macos` |
 | 行为验证与受控转发模型 | `test/*.test.js`、`test/fixtures/`、`test/soak.js`、`test/netem.js` |
 
 ## 实现约束
 
 - CommonJS，Node.js 内置模块，无第三方运行依赖。运行时范围以 manifest 和 CLI 校验为准。
-- 两条部署路径使用相同的[线上协议](docs/architecture.md#线上协议)。只接受 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、`simple-tunnel/6` 和 AUTH `0x06`。变更套件时核对记录用量和 KeyUpdate 支持。协议字段变化必须保证端点准确识别协商结果。
+- 所有部署路径使用相同的[线上协议](docs/architecture.md#线上协议)。只接受 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、`simple-tunnel/6` 和 AUTH `0x06`。变更套件时核对记录用量和 KeyUpdate 支持。协议字段变化必须保证端点准确识别协商结果。
 - 校验证书链、预期服务器身份和 ALPN 后才能发送独立客户端凭据。服务器仅在认证成功且完整解析 OPEN 后访问目标。服务端不用 mTLS，不以 TLS 的 `authorized` 判断应用认证。
+- 内置 UU 只提供本机回环上的 TCP 字节流。组件不得获得隧道凭据或私钥，断线由组件自己恢复，进程退出由监管者恢复，不另建重连循环。UU 会话、路径和本地端口的变化不改变配置版本。
 - 每条 SOCKS5 / CONNECT 连接和每个普通 HTTP 请求独立建链。目标域名交出口解析。拨号地址与证书身份独立，转发器不参与认证。不要自动重放业务数据。
 - 服务端 TLS 握手前的 FIN 要及时回收；校验完成后保留双向半关闭。解析和接管之间保留早到数据与失败状态。精确读取与流式读取互斥。双向 END 前发生的底层关闭按失败处理。END 后只允许空心跳。双向 END 后等待实际 TLS 关闭，等待期仍传播错误。
 - 心跳发送与接收计时独立。主动停读由 TCP 排空或 HTTP 进展期限约束。等待对端时，不能把本端写成功当作对端进展。心跳不能刷新业务期限。

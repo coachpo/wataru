@@ -28,7 +28,7 @@ struct ConfirmationView: View {
                     ScrollView { explanation }
                 }
                 if quit {
-                    if model.config.preferences.keepRunningOnQuit || model.snapshot.state == .unknown {
+                    if model.config.preferences.keepRunningOnQuit || !prompt.alternativeDestructive {
                         accept
                         alternative
                     } else {
@@ -86,7 +86,7 @@ struct ConfirmationView: View {
             prompt.alternativeAction?()
         } label: {
             Text(prompt.alternative ?? "")
-                .foregroundStyle(model.snapshot.state == .unknown ? Palette.text : Palette.failure)
+                .foregroundStyle(prompt.alternativeDestructive ? Palette.failure : Palette.text)
                 .frame(maxWidth: .infinity)
         }
     }

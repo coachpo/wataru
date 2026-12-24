@@ -1,13 +1,14 @@
 import Foundation
 
 enum ProbeRepair {
-    case proxy, identity, route, target
+    case proxy, identity, route, account, target
 
     var title: String {
         switch self {
         case .proxy: "修改入口设置"
         case .identity: "修改出口身份"
         case .route: "编辑线路"
+        case .account: "登录 UU"
         case .target: "检查选项"
         }
     }
@@ -36,6 +37,9 @@ extension ProbeProgress {
                 return ProbeFinding("检查参数无效", "请核对检查网址和预期状态。", .target)
             }
             return ProbeFinding("本地入口不可达", "请刷新本地状态并核对监听地址。", .proxy)
+        case .uu:
+            return code.flatMap(UUProblem.init(rawValue:))?.finding
+                ?? ProbeFinding("UU 会话不可用", "请查看日志了解原因。")
         case .transport:
             switch code {
             case "ERR_SELF":

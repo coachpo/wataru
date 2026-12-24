@@ -1,6 +1,21 @@
 import Foundation
 
 extension AppModel {
+    /// 退出登录影响使用这份授权的所有线路，不影响官方客户端和账号里的设备登记。
+    func signOutUU(using runtime: RuntimeConfig) {
+        let live = uuStatus == nil ? "" : "正在使用的 UU 连接会断开。\n"
+        let count = config.routes.count { $0.transport == .uu }
+        confirm(Confirmation(
+            symbol: "rectangle.portrait.and.arrow.right", title: "退出 UU 登录？",
+            detail: "\(live)\(count) 条 UU 线路在重新扫码前不可用，线路和设备选择会保留。\n只删除这台 Mac 上本应用的授权，不影响 UU 官方客户端，也不会从账号中移除设备。",
+            action: "退出登录", destructive: true
+        ) {
+            Task {
+                do { try await self.uu.signOut(using: runtime) } catch { self.issue = UUProblem.describe(error) }
+            }
+        })
+    }
+
     func checkRuntime(_ runtime: RuntimeConfig) async throws -> String {
         let info: RuntimeInfo = try await control.send(ControlRequest(action: .runtime), using: runtime)
         return "v" + info.version
@@ -43,8 +58,9 @@ extension AppModel {
         } else if owner.state == .listening {
             let count = snapshot.metrics.map { "当前有 \($0.activeCount) 条活跃隧道。\n" } ?? ""
             let name = config.proxy.entryName
+            let uu = usesUU ? "UU 会话会一并断开，登录状态保留。" : ""
             confirm(Confirmation(symbol: "stop.fill", title: "停止本地\(name)？",
-                                 detail: count + "停止\(name)会关闭监听并中断当前连接。",
+                                 detail: count + "停止\(name)会关闭监听并中断当前连接。" + uu,
                                  action: "停止\(name)", perform: stop))
         }
     }
@@ -103,7 +119,7 @@ extension AppModel {
     }
 
     func showError(_ error: Error) {
-        issue = error.localizedDescription
+        issue = UUProblem.describe(error)
         if let failure = error as? DesktopError, let field = failure.field {
             formErrors[field] = failure.message
             if showWizard {
@@ -119,8 +135,7 @@ extension AppModel {
     func requestQuit() {
         openConsole()
         guard !showProbeOptions, confirmation == nil else { return }
-        guard !busy, snapshot.state != .starting || snapshot.restarting,
-              snapshot.state != .stopping, snapshot.state != .loading else {
+        guard !busy, snapshot.state != .starting || snapshot.restarting, snapshot.state != .stopping else {
             issue = "请等待当前操作完成，或先取消启动。"
             return
         }
@@ -148,14 +163,16 @@ extension AppModel {
         }
         let owner = snapshot.instance
         let unknown = owner == nil
+        let loading = snapshot.state == .loading
         let retry = snapshot.restarting
         let name = config.proxy.entryName
         confirm(Confirmation(
             symbol: "rectangle.portrait.and.arrow.right", title: "退出控制台？",
-            detail: unknown ? "无法确认本地服务状态。仅退出不会发送停止命令。" :
-                (retry ? "是否保留后台监管？" : "是否让本地\(name)继续在后台运行？"),
+            detail: unknown ? "\(loading ? "仍在读取" : "无法确认")本地服务状态。仅退出不会发送停止命令。" :
+                (retry ? "是否保留后台监管？" : "是否让本地\(name)\(usesUU ? "和 UU 连接" : "")继续在后台运行？"),
             action: unknown ? "仅退出控制台" : (retry ? "仅退出控制台，保留后台监管" : "仅退出控制台，保持\(name)运行"),
-            alternative: unknown ? "重试" : "停止\(name)并退出",
+            alternative: loading ? nil : (unknown ? "重试" : "停止\(name)并退出"),
+            alternativeDestructive: !unknown,
             alternativeAction: {
                 if unknown { self.refresh(); return }
                 guard owner == self.snapshot.instance else { self.issue = DesktopError.conflict.message; return }

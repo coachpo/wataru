@@ -12,5 +12,6 @@
     <key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>连接同一局域网内的出口设备，包括与 UU 设备直接连接。</string>
 </dict>
 </plist>

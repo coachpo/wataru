@@ -40,6 +40,8 @@ enum ConfigStoreError: LocalizedError {
 struct ConfigStore: Sendable {
     let directory: URL
     var stateDirectory: URL { directory.appending(path: "state", directoryHint: .isDirectory) }
+    /// UU 登录状态。由内置组件以仅本人可访问的权限创建，不与日志放在一起。
+    var uuDirectory: URL { directory.appending(path: "uu", directoryHint: .isDirectory) }
     private var file: URL { directory.appending(path: "config.json") }
 
     func load() throws -> ConfigRecord {

@@ -35,6 +35,7 @@ struct Confirmation: Identifiable {
     var destructive = false
     var cancel = "取消"
     var alternative: String?
+    var alternativeDestructive = false
     var alternativeAction: (() -> Void)?
     var perform: () -> Void
 }
@@ -44,6 +45,7 @@ struct Confirmation: Identifiable {
 final class AppModel {
     let store: ConfigStore
     let control: any DesktopControlling
+    let uu: UUAccount
     let probe = ProbeController()
     let activity = ActivityStore()
 
@@ -92,7 +94,9 @@ final class AppModel {
 
     init(store: ConfigStore, control: (any DesktopControlling)? = nil) {
         self.store = store
-        self.control = control ?? NodeControl(stateDirectory: store.stateDirectory)
+        let control = control ?? NodeControl(store: store)
+        self.control = control
+        uu = UUAccount(control: control)
         load()
     }
 
@@ -111,6 +115,9 @@ final class AppModel {
     }
     var canProbe: Bool { !busy && snapshot.state == .listening && recovery == nil }
     var canCancelStart: Bool { phase == .starting }
+    var usesUU: Bool { config.selectedRoute?.transport == .uu }
+    /// 本次运行的 UU 会话。组件启动中或已退出时，监管者不报告它。只有客户端在重启时，会话仍然保持。
+    var uuStatus: UUStatus? { usesUU ? snapshot.transport : nil }
     var routeLabel: String {
         guard let route = config.selectedRoute, let endpoint = config.selectedEndpoint else { return "未选择线路" }
         return "\(endpoint.name) · \(route.name)"

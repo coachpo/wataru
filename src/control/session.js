@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 const { Journal } = require('./journal.js');
+const { transportEvent } = require('./uu.js');
 
 function reply(socket, data) {
   socket.end(JSON.stringify(data) + '\n');
@@ -20,6 +21,7 @@ class DesktopSession {
     this.owner = { requestID, routeID, configRevision, supervisorID: randomUUID() };
     this.journal = new Journal(path.dirname(pidFile));
     this.pending = new Map();
+    this.explained = new Map();
     this.eventSeq = 0;
     this.seq = 0;
     this.restartCount = 0;
@@ -37,26 +39,74 @@ class DesktopSession {
     return {
       ...this.owner, state: this.state, runID: this.runID, seq: ++this.seq, pid: process.pid,
       childPID: this.worker?.pid, restartCount: this.restartCount, retryAt: this.retryAt,
-      lastExit: this.lastExit, ...this.bound, metrics, ...this.journal.read(cursor),
+      lastExit: this.lastExit, ...this.bound, metrics, transport: this.transport?.snapshot(),
+      ...this.journal.read(cursor),
     };
   }
 
-  started(worker) {
-    this.worker = worker;
+  starting() {
     this.runID = randomUUID();
     this.retryAt = undefined;
     this.state = 'starting';
     this.record({ kind: 'service.starting', message: '正在启动客户端' });
+  }
+
+  started(worker) {
+    // 受管 UU 先于客户端启动，那时已经开始这一代。
+    if (this.state !== 'starting' || this.worker) this.starting();
+    this.worker = worker;
+    let handled = Promise.resolve();
     worker.on('message', (message) => {
-      if (worker !== this.worker) return;
-      if (message.type === 'event') this.record(message.event);
-      else if (message.type === 'startupError') {
-        this.startupError = message.code;
-        this.record({ kind: 'service.failed', level: 'ERROR', code: message.code, message: '本地监听启动失败' });
-      } else {
-        this.pending.get(message.id)?.(message);
-      }
+      if (!this.transport) return this.receiveWorker(worker, message);
+      // 连接失败要先问过外层会话才能归因，同一客户端的消息仍按原有顺序处理。
+      handled = handled.then(async () => this.receiveWorker(worker, await this.explain(message)));
     });
+  }
+
+  receiveWorker(worker, message) {
+    if (worker !== this.worker) return;
+    if (message.type === 'event') this.record(message.event);
+    else if (message.type === 'startupError') {
+      this.startupError = message.code;
+      this.record({ kind: 'service.failed', level: 'ERROR', code: message.code, message: '本地监听启动失败' });
+    } else {
+      this.pending.get(message.id)?.(message);
+    }
+  }
+
+  async explain(message) {
+    const { transport } = this;
+    if (!transport) return message;
+    const { type, event, data } = message;
+    if (type === 'event') return { ...message, event: await transport.explain(event) };
+    if (type === 'probeResult') {
+      // 分项只在结束时归因一次。会话此后的变化不能改写它的原因。
+      const results = this.explained.get(message.id) ?? [];
+      this.explained.delete(message.id);
+      return data ? { ...message, data: { ...data, results } } : message;
+    }
+    if (type !== 'probeProgress') return message;
+    // 会话建立之前，这一步仍在等待 UU，不能显示为正在连接出口。
+    if (!data.outcome && data.stage === 'TCP/TLS' && transport.problem()) {
+      return { ...message, data: { ...data, stage: 'UU' } };
+    }
+    const report = await transport.explain(data);
+    if (report.outcome) {
+      this.explained.set(message.id, [...this.explained.get(message.id) ?? [], report]);
+    }
+    return { ...message, data: report };
+  }
+
+  transportChanged(previous, state) {
+    const event = transportEvent(previous, state);
+    if (event) this.record({ source: 'uu', ...event });
+  }
+
+  transportExited(code) {
+    this.transport = undefined;
+    if (this.state === 'stopping') return;
+    this.startupError = code;
+    this.record({ source: 'uu', kind: 'uu.exited', level: 'ERROR', code, message: '内置 UU 组件意外退出' });
   }
 
   /** 认领前仍是 starting。收到认领后再向同代客户端取首个样本，不能把先前监听消息当作现在仍存活的证明。 */
@@ -99,6 +149,7 @@ class DesktopSession {
     }
     this.bound = undefined;
     this.worker = undefined;
+    this.explained.clear();
     // 退避时保留刚退出的一代。两次退避的状态相同，但不能接受上一代的停止请求。
   }
 

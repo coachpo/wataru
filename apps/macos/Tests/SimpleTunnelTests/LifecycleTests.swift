@@ -3,11 +3,12 @@ import Testing
 @testable import SimpleTunnel
 
 @MainActor
-private final class SimulatedControl: DesktopControlling {
+final class SimulatedControl: DesktopControlling {
     var current = ServiceSnapshot(state: .absent)
     var calls: [ControlRequest] = []
     var preflightError: DesktopError?
     var acceptsFixed = true
+    var acceptsUU = true
     var failStart = false
     var failStop = false
     var onStart: (() async throws -> Void)?
@@ -21,7 +22,8 @@ private final class SimulatedControl: DesktopControlling {
         switch request.action {
         case .preflight:
             if let preflightError { throw preflightError }
-            return try #require(Validated(fixedTarget: acceptsFixed ? request.config?.fixedTarget : nil) as? T)
+            return try #require(Validated(fixedTarget: acceptsFixed ? request.config?.fixedTarget : nil,
+                                          uu: acceptsUU ? request.config?.uu : nil) as? T)
         case .snapshot:
             let snapshot = current
             try await onSnapshot?()
@@ -282,6 +284,33 @@ struct LifecycleTests {
         }
     }
 
+    /// 首次读取项目要等用户回答系统询问。在此之前仍能退出，等待确认时也不自动启动。
+    @Test func quitBeforeTheFirstStatusStartsNothing() async throws {
+        try await withFixture { model, control in
+            var record = model.record
+            record.current.preferences.startOnOpen = true
+            _ = try model.store.save(record)
+            let (answer, question) = AsyncStream<Void>.makeStream()
+            control.onSnapshot = { for await _ in answer {} }
+            let opened = AppModel(store: model.store, control: control)
+            var exited = false
+            opened.quitApplication = { exited = true }
+            let boot = Task { await opened.bootstrap() }
+            #expect(opened.snapshot.state == .loading)
+            opened.requestQuit()
+            #expect(opened.confirmation?.action == "仅退出控制台")
+            #expect(opened.confirmation?.alternative == nil)
+            question.finish()
+            await boot.value
+            await opened.operation?.value
+            #expect(opened.snapshot.state == .absent)
+            #expect(!control.actions.contains(.start))
+            try await confirm(opened)
+            #expect(exited)
+            #expect(try opened.store.load().pending == nil)
+        }
+    }
+
     @Test func samePathReloadStillRequiresConfirmedRestart() async throws {
         try await withFixture { model, control in
             model.start()
@@ -304,7 +333,6 @@ struct LifecycleTests {
             let original = try #require(model.snapshot.instance)
             var candidate = model.config
             candidate.proxy.fixedTarget = "127.0.0.1:8080"
-            candidate.routes[0].transport = .uu
             control.acceptsFixed = false
             model.apply(candidate)
             await model.operation?.value
@@ -322,7 +350,6 @@ struct LifecycleTests {
             #expect(model.copyValue(.address) == "127.0.0.1:57724")
             for kind in CopyKind.allCases where kind != .address { #expect(model.copyValue(kind) == nil) }
             #expect(model.serviceTitle.contains("TCP"))
-            #expect(model.uuForwardSummary?.contains("未检查") == true)
             #expect(!control.actions.contains(.probe))
             #expect(try model.store.load().current.proxy.fixedTarget == candidate.proxy.fixedTarget)
             candidate.proxy.fixedTarget = "db.test:5432"
@@ -369,7 +396,6 @@ struct LifecycleTests {
         try await withFixture { model, control in
             var config = model.config
             config.proxy.fixedTarget = "127.0.0.1:8080"
-            config.routes[0].transport = .uu
             model.apply(config)
             model.start()
             await model.operation?.value
@@ -384,17 +410,16 @@ struct LifecycleTests {
                 #expect(model.probe.passed == false)
                 #expect(model.snapshot.instance == instance)
                 #expect(model.serviceTitle.contains("已监听"))
-                let tls = stage == .target ? "出口 TLS 检查通过" : "出口 TLS 检查失败"
-                #expect(model.uuForwardSummary?.contains(tls) == true)
+                #expect(model.checkedSummary(.transport).status == (stage == .target ? .passed : .failed))
             }
             model.probe.startFixed { request, update in
                 update(ProbeProgress(probeID: request.probeID, caseID: "fixed", protocol: .tcp, stage: .target))
                 return ProbeResponse(probeID: request.probeID, results: [])
             }
             while model.probe.isRunning { await Task.yield() }
-            #expect(model.uuForwardSummary?.contains("出口 TLS 状态未知") == true)
+            #expect(model.checkedSummary(.transport).status == .unknown)
             model.probe.invalidate()
-            #expect(model.uuForwardSummary?.contains("未检查") == true)
+            #expect(model.checkedSummary(.transport).text == "未检查")
             #expect(!control.actions.contains(.probe))
         }
     }

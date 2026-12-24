@@ -4,7 +4,8 @@ const { X509Certificate } = require('node:crypto');
 const { conflicts } = require('../shared/listener.js');
 const { loadConfig } = require('../client/main.js');
 const { loadToken, loadClientTrust } = require('../shared/config.js');
-const { formatTarget } = require('../shared/address.js');
+const { formatTarget, parseFixedTarget } = require('../shared/address.js');
+const { checkHelper } = require('./uu.js');
 
 function fieldError(field, message) {
   return Object.assign(new Error(message), { code: 'ERR_CONFIG', field });
@@ -32,15 +33,29 @@ function checkIdentity({ tokenFile, caFile, serverName }) {
   }
 }
 
-function preflight(config) {
-  const { listenHost, listenPort, dialHost, dialPort, tokenFile, caFile, serverName, fixedTarget,
+async function checkTransport({ helper, stateDir, deviceID, exitHost, exitPort }, listenPort) {
+  if (typeof deviceID !== 'string' || !deviceID.trim()) throw fieldError('device', '请选择 UU 设备。');
+  const target = formatTarget({ host: exitHost, port: exitPort });
+  try {
+    parseFixedTarget(target);
+  } catch {
+    throw fieldError('exitHost', '出口端点不正确，请填写 Linux 设备上隧道服务的主机和端口。');
+  }
+  await checkHelper({ helper, stateDir });
+  return { helper, stateDir, deviceID, target, listenPort };
+}
+
+/** 返回客户端参数。受管 UU 的拨号端点在启动时才分配，此时另外返回传输所需的配置。 */
+async function preflight(config) {
+  const { listenHost, listenPort, dialHost, dialPort, tokenFile, caFile, serverName, fixedTarget, uu,
     connectTimeoutMs, heartbeatTimeoutMs, stallTimeoutMs, maxConnections } = config;
-  if (conflicts({ address: listenHost, port: listenPort }, { host: dialHost, port: dialPort })) {
+  if (!uu && conflicts({ address: listenHost, port: listenPort }, { host: dialHost, port: dialPort })) {
     throw fieldError('dialPort', '转发端口与本地监听端口冲突。');
   }
+  const transport = uu && await checkTransport(uu, listenPort);
+  const server = ['--server', uu ? '127.0.0.1:1' : formatTarget({ host: dialHost, port: dialPort })];
   const args = [
     '--host', listenHost, '--port', String(listenPort),
-    '--server', formatTarget({ host: dialHost, port: dialPort }),
     '--server-name', serverName, '--token-file', tokenFile,
     '--connect-timeout', String(connectTimeoutMs), '--heartbeat-timeout', String(heartbeatTimeoutMs),
     '--stall-timeout', String(stallTimeoutMs), '--max-connections', String(maxConnections),
@@ -51,12 +66,12 @@ function preflight(config) {
     args.push('--target', fixedTarget);
   }
   try {
-    checkCA(loadConfig(args).ca);
+    checkCA(loadConfig([...args, ...server]).ca);
   } catch (error) {
     checkIdentity(config);
     throw error;
   }
-  return args;
+  return uu ? { args, uu: transport } : { args: [...args, ...server] };
 }
 
 module.exports = { checkIdentity, preflight };

@@ -43,13 +43,14 @@ struct RouteEditor: View {
         } content: {
             VStack(spacing: 12) {
                 FormScroll(field: model.formErrors.keys.sorted().first ??
-                           (draft.dialPort.isEmpty ? nil : errors["dialPort"].map { _ in "dialPort" })) {
+                           (draft.dialPort.isEmpty || errors["dialPort"] == nil ? nil : "dialPort") ??
+                           (model.uu.isSigningIn ? "login" : nil)) {
                     VStack(alignment: .leading, spacing: 20) {
                         basicInfo
                         VStack(alignment: .leading, spacing: 12) {
                             FormCaption("转发方式")
                             TransportPicker(selection: $draft.transport)
-                            ForwardFields(route: $draft, errors: errors)
+                            ForwardFields(route: $draft, runtime: model.config.runtime, errors: errors)
                             if restart {
                                 FieldNote("应用更改将重启本地服务，并中断当前连接。", warning: true)
                             }

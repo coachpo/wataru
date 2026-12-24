@@ -49,7 +49,7 @@ struct OverviewView: View {
     }
 
     private func path(narrow: Bool) -> some View {
-        let warning = model.probe.passed == false || model.visibleState == .backoff
+        let warning = model.probe.passed == false || model.visibleState == .backoff || model.uuNeedsAttention
         return VStack(spacing: 0) {
             TunnelPath(vertical: narrow)
                 .padding(.horizontal, 12)
@@ -135,11 +135,14 @@ private struct TunnelPath: View {
 
     private var stageIndex: Int {
         guard model.visibleState == .listening else { return -1 }
+        // 外层会话断开或连不上隧道服务后，此前的检查结果不能继续点亮整条路径。
+        if model.usesUU && model.uuStatus?.session != .connected { return 0 }
+        if model.uuTargetProblem != nil { return 1 }
         if model.probe.passed == true { return 3 }
         switch model.probe.currentStage ?? model.probe.failureStage {
         case "RESPONSE": return 3
         case "OPEN/RESULT", "AUTH": return 2
-        default: return 0
+        default: return model.usesUU ? 1 : 0
         }
     }
 
@@ -174,9 +177,12 @@ private struct TunnelPath: View {
     }
 
     private func connector(_ number: Int) -> some View {
-        let failed = (number == 1 && model.probe.failureStage == "TCP/TLS" &&
-                      model.probe.failure?.code == "ECONNREFUSED") ||
-            (number == 3 && model.probe.failureStage == "OPEN/RESULT")
+        let failed = switch number {
+        case 1 where model.usesUU: model.uuSummary.status == .failed
+        case 1: model.probe.failureStage == "TCP/TLS" && model.probe.failure?.code == "ECONNREFUSED"
+        case 2: model.uuTargetProblem != nil
+        default: model.probe.failureStage == "OPEN/RESULT"
+        }
         let passed = number <= stageIndex
         return ZStack {
             GeometryReader { geo in
@@ -187,7 +193,7 @@ private struct TunnelPath: View {
                 }
                 .stroke(style: StrokeStyle(lineWidth: 1.25, dash: [4, 4]))
             }
-            if failed || passed || (model.probe.isRetrying && number == 1) {
+            if failed || passed || (number == 1 && (model.probe.isRetrying || model.uuSummary.status == .checking)) {
                 Image(systemName: failed ? "xmark.circle" : passed ? "chevron.right" : "arrow.triangle.2.circlepath")
                     .rotationEffect(.degrees(vertical && passed ? 90 : 0))
                     .padding(3).background(Palette.hint)
