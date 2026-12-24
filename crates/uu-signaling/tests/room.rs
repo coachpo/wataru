@@ -186,7 +186,7 @@ async fn host_waits_for_explicit_mapping_and_checks_every_route_identity() {
     .await
     .unwrap();
     assert_eq!(s.ice(), &json!({"iceServers":[],"force_relay":false}));
-    assert_eq!(s.recv_offer().await.unwrap(), SDP);
+    assert_eq!(s.recv_description().await.unwrap(), SDP);
     assert_eq!(s.monitor().await, Err(Error::Disconnected));
 }
 
@@ -230,7 +230,7 @@ async fn binary_sdp_candidate_before_offer_and_terminal_release() {
     assert_eq!(signal.ice()["force_relay"], false);
     let mut candidates = signal.take_candidates().unwrap();
     assert_eq!(candidates.recv().await.as_deref(), Some("first"));
-    assert_eq!(signal.recv_offer().await.unwrap(), SDP);
+    assert_eq!(signal.recv_description().await.unwrap(), SDP);
     assert_eq!(signal.monitor().await, Err(Error::Released));
 }
 

@@ -112,14 +112,16 @@ impl Store {
         Self::in_user_dir(&dir, profile, binding)
     }
 
-    fn in_user_dir(dir: &Path, profile: &str, binding: String) -> Result<Self, Error> {
-        if profile != "host" {
-            return Err(Error::InvalidConfig);
-        }
+    pub fn in_user_dir(dir: &Path, profile: &str, binding: String) -> Result<Self, Error> {
+        let role = match profile {
+            "host" => "host",
+            "client" => "client",
+            _ => return Err(Error::InvalidConfig),
+        };
         Ok(Self {
-            path: dir.join("host.account.json"),
+            path: dir.join(format!("{role}.account.json")),
             binding,
-            default_role: Some("host"),
+            default_role: Some(role),
         })
     }
 
@@ -247,6 +249,22 @@ impl Store {
         Ok(())
     }
 
+    /// Forget the account on this installation. Its identifiers and device
+    /// registration stay, so a later login does not enroll another device.
+    pub fn sign_out(&self) -> Result<(), Error> {
+        if self.read()?.is_none() {
+            return Ok(());
+        }
+        let _write = self.writer()?;
+        if let Some(mut current) = self.read()? {
+            current.forget_account();
+            current.expired = false;
+            current.revision.clear();
+            self.persist(&current)?;
+        }
+        Ok(())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -347,12 +365,15 @@ mod tests {
         let root = dir.path().join("implicit");
         assert!(Store::in_user_dir(&root, "../other", "a".into()).is_err());
         let host = Store::in_user_dir(&root, "host", "a".into()).unwrap();
-        assert!(Store::in_user_dir(&root, "client", "a".into()).is_err());
+        let client = Store::in_user_dir(&root, "client", "a".into()).unwrap();
         assert_eq!(host.status().unwrap().state, State::LoginRequired);
         assert!(!root.exists());
         let first = host.begin().unwrap().default_name();
         assert!(first.starts_with("uu-host-"));
         assert_eq!(host.begin().unwrap().default_name(), first);
+        assert!(!client.path.exists());
+        let other = client.begin().unwrap().default_name();
+        assert!(other.starts_with("uu-client-") && other[10..] != first[8..]);
         assert_eq!(root.metadata().unwrap().mode() & 0o077, 0);
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
@@ -425,6 +446,31 @@ mod tests {
         assert!(matches!(store.authorized(), Err(Error::LoginRequired)));
         let retry = store.begin().unwrap();
         assert_eq!(retry.session.device_id, "device");
+    }
+
+    #[test]
+    fn signing_out_revokes_running_sessions_but_keeps_the_registered_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("id"), "test".into());
+        store.sign_out().unwrap();
+        assert!(!store.path.exists());
+        let mut login = store.begin().unwrap();
+        login.registered("device".into()).unwrap();
+        login
+            .confirm("u1".into(), "secret".into(), "claim".into(), None)
+            .unwrap();
+        let running = store.authorized().unwrap();
+        store.sign_out().unwrap();
+        assert!(matches!(store.authorized(), Err(Error::LoginRequired)));
+        assert_eq!(store.status().unwrap().state, State::LoginRequired);
+        let saved = std::fs::read_to_string(&store.path).unwrap();
+        assert!(!saved.contains("secret") && !saved.contains("claim") && !saved.contains("u1"));
+        // A late rejection of the old login cannot mark the new state expired.
+        store.expire(&running).unwrap();
+        assert_eq!(store.status().unwrap().state, State::LoginRequired);
+        let next = store.begin().unwrap().session;
+        assert_eq!(next.device_id, "device");
+        assert_eq!(next.client_id, running.client_id);
     }
 
     #[test]

@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 uu-wire.workspace = true
+async-trait.workspace = true
 bytes.workspace = true
+crc.workspace = true
 dtls.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
@@ -23,6 +25,7 @@ webrtc-util.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 turn.workspace = true
 tokio-rustls.workspace = true
 tempfile.workspace = true

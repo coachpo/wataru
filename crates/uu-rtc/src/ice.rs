@@ -8,11 +8,15 @@ use std::{
     io::BufReader,
     net::IpAddr,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
-use tokio::sync::{Notify, watch};
+use tokio::{
+    sync::{Notify, watch},
+    time::timeout,
+};
 use webrtc_ice::{
     agent::{Agent, agent_config::AgentConfig},
     candidate::{CandidatePair, CandidateType},
@@ -22,6 +26,41 @@ use webrtc_ice::{
     url::{SchemeType, Url},
 };
 
+/// Nothing passes a TURN server before it has permitted the remote address.
+/// The agent asks with its first check, but gives up any write after 100 ms.
+/// Behind a longer round trip no check over a relay would ever leave, so the
+/// viewer asks for each remote address without that limit.
+#[derive(Default)]
+struct Permits {
+    relays: Vec<session::IceCandidate>,
+    remotes: Vec<session::IceCandidate>,
+}
+
+/// A STUN Binding indication, which the peer ignores.
+const INDICATION: [u8; 20] = *b"\x00\x11\x00\x00\x21\x12\xa4\x42............";
+const PERMIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a viewer waits for its peer after 5 seconds without a sign of it.
+/// One that moved to another network should start over sooner than the host.
+const GIVE_UP: Duration = Duration::from_secs(10);
+
+/// The agent reports a failure only after it has closed its candidates. A
+/// relay over TCP that is stuck in a write keeps it from getting there.
+async fn watch_peer(mut states: watch::Receiver<ConnectionState>, failed: Arc<Notify>) {
+    while states.changed().await.is_ok() {
+        if *states.borrow_and_update() == ConnectionState::Disconnected
+            && timeout(GIVE_UP, states.changed()).await.is_err()
+        {
+            failed.notify_one();
+        }
+    }
+}
+
+fn permit(relay: session::IceCandidate, remote: session::IceCandidate) {
+    tokio::spawn(async move {
+        let _ = timeout(PERMIT_TIMEOUT, relay.write_to(&INDICATION, &*remote)).await;
+    });
+}
+
 pub(crate) struct Ice {
     pub agent: Agent,
     pub relay_only: bool,
@@ -29,6 +68,7 @@ pub(crate) struct Ice {
     pub failed: Arc<Notify>,
     pub route: watch::Receiver<Route>,
     trickle: AtomicBool,
+    permits: Option<Arc<Mutex<Permits>>>,
 }
 
 /// Bound to one signaling generation. Clones do not keep the ICE agent alive.
@@ -179,14 +219,25 @@ impl Ice {
         if relay_only {
             settings.candidate_types = vec![CandidateType::Relay];
         }
+        if controlling {
+            // The default gives up on a pair after about a second of checks,
+            // which a slow relay or a late remote candidate can exceed.
+            settings.max_binding_requests = Some(100);
+            settings.failed_timeout = Some(GIVE_UP);
+        }
         let agent = Agent::new(settings).await.map_err(|_| Error::Ice)?;
         agent.set_turn_tls_config(Some(tls));
         let failed = Arc::new(Notify::new());
         let failure = failed.clone();
+        let (states, seen) = watch::channel(ConnectionState::New);
+        if controlling {
+            tokio::spawn(watch_peer(seen, failed.clone()));
+        }
         agent.on_connection_state_change(Box::new(move |state| {
             if matches!(state, ConnectionState::Failed | ConnectionState::Closed) {
                 failure.notify_one();
             }
+            states.send_replace(state);
             Box::pin(async {})
         }));
         let (route_tx, route) = watch::channel(Route::Unknown);
@@ -201,6 +252,7 @@ impl Ice {
             failed,
             route,
             trickle: AtomicBool::new(false),
+            permits: controlling.then(Arc::default),
         })
     }
 
@@ -218,6 +270,13 @@ impl Ice {
     }
 
     pub fn submit(&self, candidate: &session::IceCandidate) -> Result<(), Error> {
+        if let Some(permits) = &self.permits {
+            let mut permits = permits.lock().unwrap();
+            for relay in &permits.relays {
+                permit(relay.clone(), candidate.clone());
+            }
+            permits.remotes.push(candidate.clone());
+        }
         // AgentInternal deduplicates both sources by Candidate::equal before
         // forming pairs, including equivalent candidates with different IDs.
         self.agent
@@ -230,9 +289,19 @@ impl Ice {
     pub fn gather(&self) -> Result<tokio::sync::mpsc::Receiver<String>, Error> {
         let (sender, rx) = tokio::sync::mpsc::channel(64);
         let mut sender = Some(sender);
+        let permits = self.permits.clone();
         self.agent.on_candidate(Box::new(move |candidate| {
             if candidate.is_none() {
                 sender.take();
+            }
+            if let (Some(permits), Some(relay)) = (&permits, &candidate)
+                && relay.candidate_type() == CandidateType::Relay
+            {
+                let mut permits = permits.lock().unwrap();
+                for remote in &permits.remotes {
+                    permit(relay.clone(), remote.clone());
+                }
+                permits.relays.push(relay.clone());
             }
             let tx = sender.clone();
             Box::pin(async move {

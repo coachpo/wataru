@@ -15,7 +15,7 @@ import threading
 import urllib.parse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from direct import CARD_REPORT, CARD_TOKEN, Accounts, LO, TIMEOUT, login, require, stop, wait_until
+from direct import CARD_REPORT, CARD_TOKEN, OTHER, Accounts, LO, TIMEOUT, login, require, stop, wait_until
 
 
 class Echo(socketserver.BaseRequestHandler):
@@ -157,7 +157,7 @@ def exercise(args, root, stack):
     login(command("login"), accounts, denied=True, override="wrong-key", environment=env)
     proc = login(command(), accounts, environment=env, foreground=stack)
     wait_until(online, "automatic login and publication")
-    require(cli("devices") == [{"id": "host", "online": True}], "not listed online")
+    require(cli("devices") == [{"id": OTHER["id"], "online": True}], "the other devices of the account")
     account = root / "state/uu-transport/host.account.json"
     require(account.stat().st_mode & 0o777 == 0o600, "account permissions")
     saved = account.read_bytes()

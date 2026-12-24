@@ -1,23 +1,23 @@
+//! A private status socket next to an account file. It also claims that file
+//! for one running instance.
+
 use serde::Serialize;
 use std::{
     fs::{self, File},
     io::{self, Write},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::watch,
     time::timeout,
 };
-use uu_mapping::Stats;
 use uu_rtc::Route;
 
 #[derive(Clone, Serialize)]
-pub struct State {
+pub(crate) struct State {
     role: &'static str,
     pub generation: u64,
     pub identity: &'static str,
@@ -41,11 +41,15 @@ impl State {
     }
 
     pub fn route(&mut self, route: Route) {
-        self.route = match route {
-            Route::Unknown => "unknown",
-            Route::Direct => "p2p",
-            Route::Relay => "relay",
-        };
+        self.route = route_name(route);
+    }
+}
+
+pub fn route_name(route: Route) -> &'static str {
+    match route {
+        Route::Unknown => "unknown",
+        Route::Direct => "p2p",
+        Route::Relay => "relay",
     }
 }
 
@@ -56,10 +60,10 @@ pub fn path(state_file: &Path) -> PathBuf {
 }
 
 #[derive(Serialize)]
-struct Record<'a> {
+pub(crate) struct Record<'a> {
     #[serde(flatten)]
-    state: &'a State,
-    streams: uu_mapping::Snapshot,
+    pub state: &'a State,
+    pub streams: uu_mapping::Snapshot,
 }
 
 /// Read-only: clients send no commands and never receive identity tickets or SDP.
@@ -120,7 +124,9 @@ impl Monitor {
             guard,
         };
         if path.try_exists()? {
-            if owner(&path)? != registered {
+            // A volume can get another device number when it is mounted again.
+            let inode = |owner: &str| owner.rsplit(':').next().map(str::to_owned);
+            if inode(&owner(&path)?) != inode(&registered) {
                 return Err(io::ErrorKind::AddrInUse.into());
             }
             fs::remove_file(&path)?;
@@ -138,13 +144,10 @@ impl Monitor {
         Ok(monitor)
     }
 
-    pub async fn serve(&self, state: watch::Receiver<State>, stats: Arc<Stats>) -> io::Result<()> {
+    pub async fn serve(&self, record: impl Fn() -> serde_json::Value) -> io::Result<()> {
         loop {
             let (mut client, _) = self.listener.accept().await?;
-            let reply = serde_json::to_vec(&Record {
-                state: &state.borrow(),
-                streams: stats.snapshot(),
-            })?;
+            let reply = record().to_string().into_bytes();
             let _ = timeout(Duration::from_secs(2), client.write_all(&reply)).await;
         }
     }
@@ -188,6 +191,14 @@ mod tests {
         assert!(UnixStream::connect(&sock).await.is_ok());
         drop(live);
         assert!(!marker.exists() && !sock.exists());
+
+        // Killed with the machine, and started again from a remounted volume.
+        let left = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let inode = fs::metadata(&sock).unwrap().ino();
+        fs::write(&marker, format!("uu-status:1:{}", inode + 1)).unwrap();
+        assert!(Monitor::bind(sock.clone()).is_err());
+        fs::write(&marker, format!("uu-status:1:{inode}")).unwrap();
+        drop((left, Monitor::bind(sock.clone()).unwrap()));
 
         fs::write(&marker, "").unwrap();
         assert!(Monitor::bind(sock.clone()).is_err());

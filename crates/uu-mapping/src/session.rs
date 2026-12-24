@@ -32,7 +32,7 @@ struct Work {
 }
 
 impl Snapshot {
-    fn record_failure(&mut self, reason: Reason) {
+    pub(crate) fn record_failure(&mut self, reason: Reason) {
         self.failed += 1;
         self.last_failure = Some(reason);
     }
@@ -205,14 +205,14 @@ impl Drop for Session {
     }
 }
 
-fn rotation(cursor: &Key) -> [impl std::ops::RangeBounds<Key> + use<>; 2] {
+pub(crate) fn rotation(cursor: &Key) -> [impl std::ops::RangeBounds<Key> + use<>; 2] {
     [
         (Excluded(cursor.clone()), Unbounded),
         (Unbounded, Included(cursor.clone())),
     ]
 }
 
-async fn wait_until(deadline: Option<Instant>) {
+pub(crate) async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(instant) => sleep_until(instant).await,
         None => std::future::pending().await,

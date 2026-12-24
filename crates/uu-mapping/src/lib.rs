@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! One host session owns all TCP connections requested by its viewer.
-//! No pending dial, queued data or stream identifier survives a session.
+//! A host session owns the TCP connections its viewer requests. No pending
+//! dial, queued data or stream identifier survives it. A viewer outlives its
+//! sessions, but the streams the host still holds do not.
 
 mod flow;
+mod local;
 mod relay;
 mod session;
+mod viewer;
 
 use serde::Serialize;
 use std::io;
@@ -14,6 +17,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uu_wire::{Frame, Reason, Reply, Request};
+
+pub use viewer::{Link, ViewerLimits, viewer};
 
 /// 两个方向各一条有界 FIFO。队列满时传输层应等待容量；损坏或中断时关闭管道。
 pub struct Pipe {

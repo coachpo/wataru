@@ -145,7 +145,9 @@ async fn heartbeat_runs_without_polling_ignores_stale_releases_but_obeys_expiry(
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(signal.recv_offer().await, Err(e) if e.requires_login() && !e.disconnected()));
+    assert!(
+        matches!(signal.recv_description().await, Err(e) if e.requires_login() && !e.disconnected())
+    );
     let err = signal.monitor().await.unwrap_err();
     assert!(!format!("{err} {err:?}").contains("test-secret"));
     task.await.unwrap();

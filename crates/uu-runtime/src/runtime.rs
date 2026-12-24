@@ -197,14 +197,19 @@ impl Daemon {
         });
         // A room is not a peer. Do not initialize ICE until a mapping request
         // has been acknowledged for this pair.
-        let mut peer =
-            match Peer::new(self.cfg.network(), signal.ice(), self.turn_ca.as_deref()).await {
-                Ok(peer) => peer,
-                Err(error) => {
-                    Self::close_signal(&mut signal).await?;
-                    return Err(error.into());
-                }
-            };
+        let mut peer = match Peer::new(
+            self.cfg.session.network(),
+            signal.ice(),
+            self.turn_ca.as_deref(),
+        )
+        .await
+        {
+            Ok(peer) => peer,
+            Err(error) => {
+                Self::close_signal(&mut signal).await?;
+                return Err(error.into());
+            }
+        };
         let session = async {
             timeout(SETUP_TIMEOUT, self.negotiate(&mut signal, &mut peer))
                 .await
@@ -239,8 +244,8 @@ impl Daemon {
     }
 
     async fn negotiate(&self, signal: &mut Signal, peer: &mut Peer) -> Result<(), Error> {
-        let offer = signal.recv_offer().await?;
-        let uu_rtc::Answer {
+        let offer = signal.recv_description().await?;
+        let uu_rtc::Description {
             sdp,
             mid,
             index,
@@ -251,7 +256,7 @@ impl Daemon {
             answer=peer.answer(&offer)=>answer?,
         };
         signal
-            .send_answer(uu_signaling::Answer {
+            .send_description(uu_signaling::Description {
                 sdp,
                 mid,
                 index,

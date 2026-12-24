@@ -4,13 +4,13 @@
 //! installation needs the hardware summary. No display or background sign-in.
 
 use crate::{
-    Error, LoginEvent, Status,
+    Error, LoginEvent, Progress, Status,
     api::{Api, field},
     registration,
     store::{Session, Store},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use qrcode::{QrCode, render::unicode::Dense1x2};
+use qrcode::{Color, QrCode, render::unicode::Dense1x2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -66,14 +66,34 @@ impl<'a> Challenge<'a> {
         })
     }
 
-    fn render(&self) -> Result<String, Error> {
+    fn code(&self) -> Result<Qr, Error> {
         let code = QrCode::new(self.url.as_bytes()).map_err(|_| Error::InvalidResponse)?;
-        Ok(code
+        Ok(Qr(code))
+    }
+}
+
+/// A login challenge for the operator's screen. Whoever scans it can sign in,
+/// so it must not reach a log, a file or a command line.
+pub struct Qr(QrCode);
+
+impl Qr {
+    /// Unicode blocks with a quiet zone, for light text on a dark terminal.
+    pub fn terminal(&self) -> String {
+        self.0
             .render::<Dense1x2>()
             .quiet_zone(true)
             .dark_color(Dense1x2::Light)
             .light_color(Dense1x2::Dark)
-            .build())
+            .build()
+    }
+
+    pub fn width(&self) -> usize {
+        self.0.width()
+    }
+
+    /// Row-major modules without a quiet zone. True is dark.
+    pub fn modules(&self) -> impl Iterator<Item = bool> {
+        self.0.to_colors().into_iter().map(|c| c == Color::Dark)
     }
 }
 
@@ -93,13 +113,6 @@ fn next(reply: &Value) -> Result<Next, Error> {
         Some(4) => Ok(Next::Confirm),
         _ => Err(Error::InvalidResponse),
     }
-}
-
-fn notice(
-    event: &mut (dyn FnMut(LoginEvent<'_>) -> Result<(), Error> + Send),
-    text: &'static str,
-) -> Result<(), Error> {
-    event(LoginEvent::Notice(text))
 }
 
 /// Show only a rendered QR and fixed progress notices to the invoking user.
@@ -144,8 +157,7 @@ async fn flow(
     loop {
         let data = post("/api/v1/qrcode/gen/login", None, session).await?;
         let qr = Challenge::parse(&data)?;
-        let rendered = qr.render()?;
-        event(LoginEvent::Qr(&rendered))?;
+        event(LoginEvent::Qr(&qr.code()?))?;
         let mut status = 1;
         let mut regenerate = false;
         while !regenerate {
@@ -155,7 +167,7 @@ async fn flow(
             let reply = match post("/api/v1/qrcode/login/status", Some(query), session).await {
                 Ok(reply) => reply,
                 Err(Error::Api(QR_EXPIRED)) => {
-                    notice(event, "QR code expired; generating a new one")?;
+                    event(LoginEvent::Progress(Progress::Expired))?;
                     regenerate = true;
                     continue;
                 }
@@ -164,7 +176,7 @@ async fn flow(
                 // client refreshes the challenge instead of signing in or
                 // failing the active login attempt.
                 Err(Error::Timeout) | Err(Error::Unavailable) => {
-                    notice(event, "QR status check interrupted; refreshing the QR code")?;
+                    event(LoginEvent::Progress(Progress::Interrupted))?;
                     tokio::time::sleep(REFRESH_DELAY).await;
                     regenerate = true;
                     continue;
@@ -174,22 +186,22 @@ async fn flow(
             match next(&reply)? {
                 Next::Poll(new) => {
                     if new == 2 && status != 2 {
-                        notice(event, "Scanned. Confirm on your phone.")?;
+                        event(LoginEvent::Progress(Progress::Scanned))?;
                     } else if new == 1 && status != 1 {
-                        notice(event, "Waiting for scan...")?;
+                        event(LoginEvent::Progress(Progress::Waiting))?;
                     }
                     status = new;
                 }
                 Next::Renew(delay) => {
                     if delay.is_zero() {
-                        notice(event, "QR code expired; generating a new one")?;
+                        event(LoginEvent::Progress(Progress::Expired))?;
                     } else {
                         tokio::time::sleep(delay).await;
                     }
                     regenerate = true;
                 }
                 Next::Confirm => {
-                    notice(event, "Confirmed. Completing sign-in...")?;
+                    event(LoginEvent::Progress(Progress::Confirmed))?;
                     let body = json!({"token":qr.ticket,"qrcode_jump_url":qr.url});
                     let result = post("/api/v1/login/by_qrcode", Some(body), session).await?;
                     let user = field(&result, "user_id")?;
@@ -208,8 +220,8 @@ mod tests {
 
     fn terminal_event(event: LoginEvent<'_>, shown: &mut Vec<String>) -> Result<(), Error> {
         match event {
-            LoginEvent::Qr(qr) => shown.push(qr.to_owned()),
-            LoginEvent::Notice(_) => {}
+            LoginEvent::Qr(qr) => shown.push(qr.terminal()),
+            LoginEvent::Progress(_) => {}
         }
         Ok(())
     }
@@ -238,9 +250,19 @@ mod tests {
         });
         let qr = Challenge::parse(&response).unwrap();
         assert_eq!(qr.ticket, "poll-only");
-        let text = qr.render().unwrap();
+        let code = qr.code().unwrap();
+        let text = code.terminal();
         assert!(text.lines().count() > 10);
         assert!(!text.contains(qr.url) && !text.contains(qr.ticket));
+        // The same modules a terminal shows, without its quiet zone: the
+        // finder pattern's outer row, then the light separator.
+        let modules = code.modules().collect::<Vec<_>>();
+        assert_eq!(modules.len(), code.width() * code.width());
+        assert_eq!(
+            modules[..8],
+            [true, true, true, true, true, true, true, false]
+        );
+        assert!(modules[code.width()] && !modules[code.width() + 1]);
         response["status_query_ticket"] = Value::Null;
         assert!(matches!(
             Challenge::parse(&response),
@@ -371,7 +393,7 @@ mod tests {
             Some("test"),
             &mut |event| match event {
                 LoginEvent::Qr(_) => Err(Error::Cancelled),
-                LoginEvent::Notice(_) => Ok(()),
+                LoginEvent::Progress(_) => Ok(()),
             },
         )
         .await;
@@ -523,8 +545,8 @@ mod tests {
             "/enroll",
             Some("test"),
             &mut |event| {
-                if let LoginEvent::Notice(text) = event {
-                    notices.push(text.to_owned());
+                if let LoginEvent::Progress(progress) = event {
+                    notices.push(progress);
                 }
                 Ok(())
             },
@@ -533,7 +555,7 @@ mod tests {
         assert_eq!(result, Err(Error::Timeout));
         assert_eq!(generation, 2);
         assert_eq!(status_calls, 1);
-        assert!(notices.iter().any(|n| n.contains("expired")));
+        assert_eq!(notices, [Progress::Expired]);
         assert_eq!(store.status().unwrap().state, crate::State::LoginRequired);
     }
 }

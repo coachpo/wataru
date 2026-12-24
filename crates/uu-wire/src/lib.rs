@@ -8,14 +8,20 @@ use protobuf::{WireValue, bytes, decode_wire, int, unique};
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use control::{echo_reply, initialization, is_mapping_request, metrics};
+pub use control::{
+    connect_options, echo_reply, echo_request, initialization, is_mapping_request, metrics,
+};
 /// Local receive limit, including the protobuf envelope.
 pub const MAX_MESSAGE: usize = 262_144;
 /// Preferred TCP read size, not a limit on incoming DATA.
 pub const CHUNK: usize = 16 * 1024;
 const MAPPING: u32 = 27;
+const SYN: u64 = 0;
+const FIN: u64 = 1;
+const DATA: u64 = 2;
+const SYN_ACK: u64 = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     InvalidTarget,
@@ -76,7 +82,7 @@ impl Key {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     #[serde(rename = "target_host", alias = "targetHost")]
     pub host: String,
@@ -101,12 +107,37 @@ fn target(payload: &[u8]) -> Result<Target, Reason> {
     Ok(target)
 }
 
+/// The host's answer to a SYN. A host may word a refusal in its own way.
+fn acknowledgement(payload: &[u8]) -> Result<(), Reason> {
+    #[derive(Deserialize)]
+    struct Ack {
+        ok: bool,
+        #[serde(default)]
+        error: serde_json::Value,
+    }
+    match serde_json::from_slice::<Ack>(payload) {
+        Ok(ack) if ack.ok => Ok(()),
+        Ok(ack) => Err(serde_json::from_value(ack.error).unwrap_or(Reason::Io)),
+        Err(_) => Err(Reason::Protocol),
+    }
+}
+
+/// What a host receives from its viewer.
 pub enum Request {
     Syn(Result<Target, Reason>),
     Data(Bytes),
     Fin,
 }
 
+/// What a viewer sends. FIN ends both directions of a stream.
+pub enum Command {
+    Syn(Target),
+    Data(Bytes),
+    Fin,
+}
+
+/// What a host sends and a viewer receives.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
     SynAck(Result<(), Reason>),
     Data(Bytes),
@@ -118,9 +149,117 @@ pub struct Frame<T> {
     pub kind: T,
 }
 
-impl Frame<Request> {
+/// Frame types one side acts on. `None` skips the others, such as DATA_ACK.
+pub trait Incoming: Sized {
+    fn parse(kind: u64, payload: &[u8]) -> Option<Self>;
+}
+
+pub trait Outgoing: From<Bytes> {
+    fn kind(&self) -> u64;
+    fn payload(&self) -> Option<Bytes>;
+    /// DATA may be split to fit a smaller receive limit; other frames may not.
+    fn data(&self) -> Option<&Bytes>;
+}
+
+impl Incoming for Request {
+    fn parse(kind: u64, payload: &[u8]) -> Option<Self> {
+        match kind {
+            SYN => Some(Self::Syn(target(payload))),
+            FIN => Some(Self::Fin),
+            DATA => Some(Self::Data(Bytes::copy_from_slice(payload))),
+            _ => None,
+        }
+    }
+}
+
+impl Incoming for Reply {
+    fn parse(kind: u64, payload: &[u8]) -> Option<Self> {
+        match kind {
+            SYN_ACK => Some(Self::SynAck(acknowledgement(payload))),
+            FIN => Some(Self::Fin),
+            DATA => Some(Self::Data(Bytes::copy_from_slice(payload))),
+            _ => None,
+        }
+    }
+}
+
+impl From<Bytes> for Command {
+    fn from(data: Bytes) -> Self {
+        Self::Data(data)
+    }
+}
+
+impl Outgoing for Command {
+    fn kind(&self) -> u64 {
+        match self {
+            Self::Syn(_) => SYN,
+            Self::Data(_) => DATA,
+            Self::Fin => FIN,
+        }
+    }
+
+    fn payload(&self) -> Option<Bytes> {
+        match self {
+            Self::Syn(target) => Some(
+                serde_json::json!({
+                    "version":1, "target_host":target.host, "target_port":target.port
+                })
+                .to_string()
+                .into(),
+            ),
+            Self::Data(data) => Some(data.clone()),
+            Self::Fin => None,
+        }
+    }
+
+    fn data(&self) -> Option<&Bytes> {
+        match self {
+            Self::Data(data) => Some(data),
+            _ => None,
+        }
+    }
+}
+
+impl From<Bytes> for Reply {
+    fn from(data: Bytes) -> Self {
+        Self::Data(data)
+    }
+}
+
+impl Outgoing for Reply {
+    fn kind(&self) -> u64 {
+        match self {
+            Self::SynAck(_) => SYN_ACK,
+            Self::Data(_) => DATA,
+            Self::Fin => FIN,
+        }
+    }
+
+    fn payload(&self) -> Option<Bytes> {
+        match self {
+            Self::SynAck(result) => {
+                let mut value = serde_json::json!({"version":1,"ok":result.is_ok()});
+                if let Err(reason) = result {
+                    value["error"] = serde_json::json!(reason);
+                }
+                Some(value.to_string().into())
+            }
+            Self::Data(data) => Some(data.clone()),
+            Self::Fin => None,
+        }
+    }
+
+    fn data(&self) -> Option<&Bytes> {
+        match self {
+            Self::Data(data) => Some(data),
+            _ => None,
+        }
+    }
+}
+
+impl<T: Incoming> Frame<T> {
     /// Decode FILE messages. Unrelated RPCs and DATA_ACK are not mapping
-    /// requests. A bad SYN target gets its own negative acknowledgment.
+    /// frames. A bad SYN target gets its own negative acknowledgment.
     pub fn decode(input: &[u8]) -> Result<Option<Self>, Invalid> {
         if input.len() > MAX_MESSAGE {
             return Err(Invalid);
@@ -139,13 +278,11 @@ impl Frame<Request> {
             _ => return Err(Invalid),
         };
         let kind = match unique(&fields, 4)? {
-            None | Some(WireValue::Varint(0)) => Request::Syn(target(payload)),
-            Some(WireValue::Varint(1)) => Request::Fin,
-            Some(WireValue::Varint(2)) => Request::Data(Bytes::copy_from_slice(payload)),
-            Some(WireValue::Varint(_)) => return Ok(None),
+            None => SYN,
+            Some(WireValue::Varint(kind)) => kind,
             _ => return Err(Invalid),
         };
-        Ok(Some(Self { key, kind }))
+        Ok(T::parse(kind, payload).map(|kind| Self { key, kind }))
     }
 }
 
@@ -157,24 +294,17 @@ fn message(seq: u64, field: u32, payload: &[u8]) -> Bytes {
     protobuf::envelope(seq, now.as_secs(), field, payload).into()
 }
 
-impl Frame<Reply> {
+impl<T: Outgoing> Frame<T> {
     pub fn encode(&self, seq: u64) -> Bytes {
         let mut frame = Vec::new();
         self.key.write(&mut frame);
-        match &self.kind {
-            Reply::SynAck(result) => {
-                int(4, 3, &mut frame);
-                let mut value = serde_json::json!({"version":1,"ok":result.is_ok()});
-                if let Err(reason) = result {
-                    value["error"] = serde_json::json!(reason);
-                }
-                bytes(5, value.to_string().as_bytes(), &mut frame);
-            }
-            Reply::Fin => int(4, 1, &mut frame),
-            Reply::Data(data) => {
-                int(4, 2, &mut frame);
-                bytes(5, data, &mut frame);
-            }
+        // Viewers rely on the proto3 default for SYN, so an absent type is SYN.
+        let kind = self.kind.kind();
+        if kind != SYN {
+            int(4, kind, &mut frame);
+        }
+        if let Some(payload) = self.kind.payload() {
+            bytes(5, &payload, &mut frame);
         }
         message(seq, MAPPING, &frame)
     }
@@ -221,18 +351,73 @@ mod tests {
         assert!(matches!(request.kind, Request::Data(data) if data.len()==128*1024));
         for kind in [3, 4, 99] {
             assert!(
-                Frame::decode(&envelope(1, 0, 27, &[32, kind]))
+                Frame::<Request>::decode(&envelope(1, 0, 27, &[32, kind]))
                     .unwrap()
                     .is_none()
             );
         }
         assert!(
-            Frame::decode(&envelope(1, 0, 21, b"unrelated"))
+            Frame::<Request>::decode(&envelope(1, 0, 21, b"unrelated"))
                 .unwrap()
                 .is_none()
         );
-        assert!(Frame::decode(&envelope(1, 0, 27, &[32, 0, 32, 2])).is_err());
-        assert!(Frame::decode(&[0x80; 12]).is_err());
+        assert!(Frame::<Request>::decode(&envelope(1, 0, 27, &[32, 0, 32, 2])).is_err());
+        assert!(Frame::<Request>::decode(&[0x80; 12]).is_err());
+    }
+
+    #[test]
+    fn a_viewer_opens_with_the_default_type_and_reads_each_kind_of_reply() {
+        // Field 4 is absent for SYN, as in the frames official viewers send.
+        let syn = Frame {
+            key: Key::numeric(7, 1, 300),
+            kind: Command::Syn(Target {
+                host: "127.0.0.1".into(),
+                port: 57723,
+            }),
+        }
+        .encode(5);
+        let outer = decode_wire(&syn).unwrap();
+        let WireValue::Bytes(frame) = outer.last().unwrap().value else {
+            panic!()
+        };
+        let body = br#"{"target_host":"127.0.0.1","target_port":57723,"version":1}"#;
+        let mut expected = vec![8, 7, 16, 1, 24, 0xac, 2, 42, body.len() as u8];
+        expected.extend_from_slice(body);
+        assert_eq!(frame, expected);
+
+        let reply = |bytes: &[u8]| {
+            Frame::<Reply>::decode(&envelope(3, 9, 27, bytes))
+                .unwrap()
+                .map(|frame| frame.kind)
+        };
+        let with = |kind: u8, payload: &[u8]| {
+            let mut frame = vec![8, 7, 16, 1, 24, 1, 32, kind];
+            bytes(5, payload, &mut frame);
+            reply(&frame)
+        };
+        assert_eq!(
+            with(3, br#"{"version":1,"ok":true}"#),
+            Some(Reply::SynAck(Ok(())))
+        );
+        for (body, reason) in [
+            (
+                &br#"{"version":1,"ok":false,"error":"refused"}"#[..],
+                Reason::Refused,
+            ),
+            (br#"{"ok":false,"error":"worded differently"}"#, Reason::Io),
+            (br#"{"ok":false}"#, Reason::Io),
+            (b"{", Reason::Protocol),
+        ] {
+            assert_eq!(with(3, body), Some(Reply::SynAck(Err(reason))));
+        }
+        assert_eq!(
+            with(2, b"\x00\xff"),
+            Some(Reply::Data(Bytes::from_static(b"\x00\xff")))
+        );
+        assert_eq!(reply(&[8, 7, 16, 1, 24, 1, 32, 1]), Some(Reply::Fin));
+        // A viewer never accepts a SYN or acts on DATA_ACK.
+        assert_eq!(reply(&[8, 7, 16, 1, 24, 1]), None);
+        assert_eq!(with(4, b""), None);
     }
 
     #[test]

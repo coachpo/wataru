@@ -6,12 +6,32 @@ use crate::{
 };
 use bytes::Bytes;
 
+/// A viewer on macOS.
+const PLATFORM: u64 = 4;
+
+/// ConnectOptions asking a host for the port mapping tool. No desktop,
+/// terminal, clipboard or media capability is advertised.
+pub fn connect_options(device: &str, version: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    int(1, 9, &mut out);
+    int(8, PLATFORM, &mut out);
+    bytes(9, device.as_bytes(), &mut out);
+    int(10, 1, &mut out);
+    bytes(12, version.as_bytes(), &mut out);
+    out
+}
+
 /// ConnectOptions.capture_type must select the port mapping tool unambiguously.
 pub fn is_mapping_request(input: &[u8]) -> bool {
     matches!(
         decode_wire(input).and_then(|fields| unique(&fields, 1)),
         Ok(Some(WireValue::Varint(9)))
     )
+}
+
+/// SimpleAction.echoRequest, which a host answers whatever else it is doing.
+pub fn echo_request(seq: u64) -> Bytes {
+    message(seq, 3, &[8, 0])
 }
 
 /// SimpleAction.echoRequest (enum zero may be omitted). Never reflect caller
@@ -103,11 +123,20 @@ mod tests {
     }
 
     #[test]
+    fn connect_options_request_only_the_mapping_tool() {
+        let payload = connect_options("test", "1");
+        assert_eq!(payload, b"\x08\x09\x40\x04\x4a\x04test\x50\x01\x62\x011");
+        assert!(is_mapping_request(&payload));
+    }
+
+    #[test]
     fn echo_correlates_request_without_enabling_other_tools() {
         for body in [&[][..], &[8, 0, 34, 2, 48, 2]] {
             let reply = echo_reply(&envelope(142, 0, 3, body), 3).unwrap();
             assert!(reply.ends_with(b"\x08\x01\x12\x0b{\"seq\":142}\x22\x00"));
         }
+        let reply = echo_reply(&echo_request(7), 3).unwrap();
+        assert!(reply.ends_with(b"\x08\x01\x12\x09{\"seq\":7}\x22\x00"));
         for action in [1, 4, 15, 23] {
             assert!(echo_reply(&envelope(1, 0, 3, &[8, action]), 2).is_none());
         }

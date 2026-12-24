@@ -17,10 +17,10 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use uu_identity::Room;
+use uu_identity::{Controller, Room};
 
-/// Answer SDP and candidate events for the negotiated BUNDLE transport.
-pub struct Answer {
+/// Local SDP, then its candidate events for the BUNDLE transport it names.
+pub struct Description {
     pub sdp: String,
     pub mid: String,
     pub index: usize,
@@ -37,6 +37,8 @@ pub enum Error {
     RoomExpired,
     #[error("signaling authorization denied")]
     Denied,
+    #[error("control request rejected (code {0})")]
+    Rejected(i64),
     #[error("signaling TLS verification failed")]
     Tls,
     #[error("signaling protocol error")]
@@ -60,10 +62,10 @@ impl Error {
     }
 }
 
-type SendRequest = (Answer, oneshot::Sender<()>);
+type SendRequest = (Description, oneshot::Sender<()>);
 
 enum Event {
-    Offer(String),
+    Description(String),
     Candidate(String),
 }
 
@@ -88,8 +90,20 @@ impl Signal {
         loopback_only: bool,
         published: impl FnOnce(),
     ) -> Result<Self, Error> {
-        let direct = room::pair(room, ca_file, loopback_only, published).await?;
-        Ok(Self::start(direct))
+        let engine = room::enter(&room, ca_file, loopback_only).await?;
+        Ok(Self::start(room::host(engine, published).await?))
+    }
+
+    /// Ask the host in a joined room for the port mapping tool. ICE policy is
+    /// available once the host's side of the room has granted the request.
+    pub async fn control_room(
+        room: Room,
+        controller: &Controller,
+        ca_file: Option<&Path>,
+        loopback_only: bool,
+    ) -> Result<Self, Error> {
+        let engine = room::enter(&room, ca_file, loopback_only).await?;
+        Ok(Self::start(room::viewer(engine, controller).await?))
     }
 
     /// May contain temporary relay credentials. Do not log or persist the value.
@@ -108,6 +122,7 @@ impl Signal {
             route,
             ice,
             renew,
+            early,
         }: Direct,
     ) -> Self {
         let (send, requests) = oneshot::channel();
@@ -121,7 +136,7 @@ impl Signal {
             description: Some(responses),
         };
         let task = tokio::spawn(async move {
-            let result = run(&mut engine, session, requests, stopped).await;
+            let result = run(&mut engine, session, early, requests, stopped).await;
             result.err().unwrap_or(Error::Released)
         });
         Self {
@@ -136,7 +151,7 @@ impl Signal {
     }
 
     /// 仅在本地 WSS 写入完成后返回；不表示对端已接受该会话。
-    pub async fn send_answer(&mut self, local: Answer) -> Result<(), Error> {
+    pub async fn send_description(&mut self, local: Description) -> Result<(), Error> {
         let send = self.send.take().ok_or(Error::Protocol)?;
         let (tx, rx) = oneshot::channel();
         if send.send((local, tx)).is_err() || rx.await.is_err() {
@@ -146,7 +161,7 @@ impl Signal {
     }
 
     /// 只接受本次配对的描述。证书与实际 DTLS 对端的绑定由 RTC 层检查。
-    pub async fn recv_offer(&mut self) -> Result<String, Error> {
+    pub async fn recv_description(&mut self) -> Result<String, Error> {
         let receive = self.receive.as_mut().ok_or(Error::Protocol)?;
         let result = receive.await;
         self.receive.take();
@@ -192,7 +207,8 @@ impl Drop for Signal {
 
 struct Session {
     route: Route,
-    renew: Renewal,
+    /// Only a published room is renewed. A viewer's admission is not.
+    renew: Option<Renewal>,
     candidate_tx: mpsc::Sender<String>,
     description: Option<oneshot::Sender<String>>,
 }
@@ -200,11 +216,16 @@ struct Session {
 impl Session {
     fn dispatch(&mut self, packet: Packet) -> Result<(), Error> {
         let name = match &packet.kind {
-            Kind::Ack(id) => return self.renew.ack(*id, &packet),
+            Kind::Ack(id) => {
+                return match &mut self.renew {
+                    Some(renew) => renew.ack(*id, &packet),
+                    None => Ok(()),
+                };
+            }
             Kind::Event(name) => name,
         };
         match self.route.receive(name, &packet)? {
-            Some(Event::Offer(desc)) => {
+            Some(Event::Description(desc)) => {
                 self.description
                     .take()
                     .ok_or(Error::Protocol)?
@@ -228,11 +249,15 @@ impl Session {
 async fn run(
     engine: &mut Engine,
     mut session: Session,
+    early: Vec<Packet>,
     mut send: oneshot::Receiver<SendRequest>,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), Error> {
+    for packet in early {
+        session.dispatch(packet)?;
+    }
     let mut sent = false;
-    let mut local: Option<Answer> = None;
+    let mut local: Option<Description> = None;
     loop {
         tokio::select! {
             biased;
@@ -249,18 +274,18 @@ async fn run(
             }
             candidate = async {
                 match &mut local {
-                    Some(answer) => answer.candidates.recv().await,
+                    Some(description) => description.candidates.recv().await,
                     None => std::future::pending().await,
                 }
             } => {
-                if let (Some(answer), Some(line)) = (&local, candidate) {
-                    session.route.candidate(engine, answer, line).await?;
+                if let (Some(description), Some(line)) = (&local, candidate) {
+                    session.route.candidate(engine, description, line).await?;
                 } else {
                     local = None;
                 }
             }
-            _=session.renew.wait()=>{
-                session.renew.refresh(engine).await?;
+            _=Renewal::wait(session.renew.as_ref())=>{
+                if let Some(renew)=&mut session.renew {renew.refresh(engine).await?;}
             }
             message = engine.read() => {
                 if let Some(packet)=engine.handle(message?).await? {session.dispatch(packet)?;}

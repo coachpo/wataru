@@ -68,11 +68,8 @@ struct Section {
     rejected: String,
 }
 
-pub(crate) struct Offer {
-    sections: Vec<Section>,
-    index: usize,
-    bundled: bool,
-    anchor: Option<(usize, String)>,
+/// The peer's transport, as stated by its offer or answer.
+pub(crate) struct Remote {
     pub fingerprint: [u8; 32],
     pub ufrag: String,
     pub password: String,
@@ -81,7 +78,16 @@ pub(crate) struct Offer {
     pub send_limit: usize,
 }
 
-pub struct Answer {
+pub(crate) struct Offer {
+    sections: Vec<Section>,
+    index: usize,
+    bundled: bool,
+    anchor: Option<(usize, String)>,
+    pub remote: Remote,
+}
+
+/// A local offer or answer.
+pub struct Description {
     pub sdp: String,
     /// BUNDLE transport tag and m-line index used by local ICE events.
     pub mid: String,
@@ -99,19 +105,142 @@ fn one<'a>(lines: &[&'a str], prefix: &str) -> Result<Option<&'a str>, Error> {
     Ok(first)
 }
 
+type Lines<'a> = Vec<&'a str>;
+
+/// Session lines, then the lines of each media section.
+fn split(sdp: &str) -> Result<(Lines<'_>, Vec<Lines<'_>>), Error> {
+    let mut session = Vec::new();
+    let mut media: Vec<Lines> = Vec::new();
+    for line in sdp.lines() {
+        if line.contains('\r') {
+            return Err(Error::Description);
+        }
+        if line.starts_with("m=") {
+            media.push(Vec::new());
+        }
+        media.last_mut().unwrap_or(&mut session).push(line);
+    }
+    Ok((session, media))
+}
+
+fn is_data(parts: &[&str]) -> bool {
+    parts[2..] == ["UDP/DTLS/SCTP", "webrtc-datachannel"]
+}
+
+/// `data` or, for shared transport attributes, the session level. Further
+/// candidate lines may come from the section heading the BUNDLE.
+fn remote(
+    data: &[&str],
+    session: &[&str],
+    bundled: &[&str],
+    setup: &[&str],
+    scope: Network,
+) -> Result<Remote, Error> {
+    let inherited = |prefix: &str| {
+        one(data, prefix)?
+            .or(one(session, prefix)?)
+            .ok_or(Error::Description)
+    };
+    if !setup.contains(&inherited("a=setup:")?) {
+        return Err(Error::Description);
+    }
+    let port = one(data, "a=sctp-port:")?
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .ok_or(Error::Description)?;
+    let max = one(data, "a=max-message-size:")?
+        .unwrap_or("65536")
+        .parse::<u64>()
+        .map_err(|_| Error::Description)?;
+    let send_limit = if max == 0 {
+        uu_wire::MAX_MESSAGE
+    } else {
+        max.min(uu_wire::MAX_MESSAGE as u64) as usize
+    };
+    let mut candidates = Vec::new();
+    for line in data
+        .iter()
+        .chain(bundled)
+        .filter_map(|s| s.strip_prefix("a=candidate:"))
+    {
+        if let Some(c) = parse_candidate(line, scope)? {
+            candidates.push(c);
+        }
+    }
+    Ok(Remote {
+        fingerprint: parse_digest(inherited("a=fingerprint:")?)?,
+        ufrag: inherited("a=ice-ufrag:")?.into(),
+        password: inherited("a=ice-pwd:")?.into(),
+        candidates,
+        port,
+        send_limit,
+    })
+}
+
+fn transport(cert: &[u8], ufrag: &str, password: &str, setup: &str) -> String {
+    format!(
+        "a=ice-ufrag:{ufrag}\r\na=ice-pwd:{password}\r\na=ice-options:trickle\r\na=fingerprint:sha-256 {}\r\na=setup:{setup}\r\n",
+        fingerprint(cert)
+    )
+}
+
+fn header(cert: &[u8]) -> String {
+    let id = u64::from_be_bytes(Sha256::digest(cert)[..8].try_into().unwrap()) >> 1;
+    format!("v=0\r\no=- {id} 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n")
+}
+
+fn data_section(mid: &str, transport: &str) -> String {
+    format!(
+        "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\n\
+        {transport}a=sctp-port:5000\r\na=max-message-size:{}\r\n",
+        uu_wire::MAX_MESSAGE
+    )
+}
+
+/// The viewer's only m-line.
+const MID: &str = "0";
+
+pub(crate) fn offer(
+    cert: &[u8],
+    ufrag: &str,
+    password: &str,
+    candidates: tokio::sync::mpsc::Receiver<String>,
+) -> Description {
+    let transport = transport(cert, ufrag, password, "actpass");
+    Description {
+        sdp: format!(
+            "{}a=group:BUNDLE {MID}\r\n{}",
+            header(cert),
+            data_section(MID, &transport)
+        ),
+        mid: MID.into(),
+        index: 0,
+        candidates,
+    }
+}
+
+/// Accept only an answer to [offer]: its single data section, with the host
+/// as the DTLS server.
+pub(crate) fn answered(sdp: &str, scope: Network) -> Result<Remote, Error> {
+    let (session, media) = split(sdp)?;
+    let [data] = media.as_slice() else {
+        return Err(Error::Description);
+    };
+    let parts: Vec<_> = data[0][2..].split_ascii_whitespace().collect();
+    if parts.len() < 4
+        || parts[0] != "application"
+        || parts[1] == "0"
+        || !is_data(&parts)
+        || one(data, "a=mid:")? != Some(MID)
+    {
+        return Err(Error::Description);
+    }
+    remote(data, &session, &[], &["passive"], scope)
+}
+
 impl Offer {
     pub fn parse(sdp: &str, scope: Network) -> Result<Self, Error> {
-        let mut session = Vec::new();
-        let mut media: Vec<Vec<&str>> = Vec::new();
-        for line in sdp.lines() {
-            if line.contains('\r') {
-                return Err(Error::Description);
-            }
-            if line.starts_with("m=") {
-                media.push(Vec::new());
-            }
-            media.last_mut().unwrap_or(&mut session).push(line);
-        }
+        let (session, media) = split(sdp)?;
         let mut sections = Vec::new();
         let mut application = None;
         for (i, lines) in media.iter().enumerate() {
@@ -127,7 +256,7 @@ impl Offer {
             if parts[0] == "application"
                 && (application.replace(i).is_some()
                     || (parts[1] == "0" && !lines.contains(&"a=bundle-only"))
-                    || parts[2..] != ["UDP/DTLS/SCTP", "webrtc-datachannel"])
+                    || !is_data(&parts))
             {
                 return Err(Error::Description);
             }
@@ -186,44 +315,14 @@ impl Offer {
                 }
             }
         }
-        if !matches!(inherited("a=setup:")?, "actpass" | "active") {
-            return Err(Error::Description);
-        }
-        let port = one(data, "a=sctp-port:")?
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|p| *p > 0)
-            .ok_or(Error::Description)?;
-        let max = one(data, "a=max-message-size:")?
-            .unwrap_or("65536")
-            .parse::<u64>()
-            .map_err(|_| Error::Description)?;
-        let send_limit = if max == 0 {
-            uu_wire::MAX_MESSAGE
-        } else {
-            max.min(uu_wire::MAX_MESSAGE as u64) as usize
-        };
-        let mut candidates = Vec::new();
-        let bundled_lines = anchor.iter().flat_map(|(i, _)| &media[*i]);
-        for line in data
-            .iter()
-            .chain(bundled_lines)
-            .filter_map(|s| s.strip_prefix("a=candidate:"))
-        {
-            if let Some(c) = parse_candidate(line, scope)? {
-                candidates.push(c);
-            }
-        }
+        let heading = anchor.as_ref().map_or(&[][..], |(i, _)| &media[*i]);
+        let remote = remote(data, &session, heading, &["actpass", "active"], scope)?;
         Ok(Self {
             anchor,
             index,
             sections,
             bundled,
-            fingerprint: parse_digest(inherited("a=fingerprint:")?)?,
-            ufrag: inherited("a=ice-ufrag:")?.into(),
-            password: inherited("a=ice-pwd:")?.into(),
-            candidates,
-            port,
-            send_limit,
+            remote,
         })
     }
 
@@ -233,10 +332,9 @@ impl Offer {
         ufrag: &str,
         password: &str,
         candidates: tokio::sync::mpsc::Receiver<String>,
-    ) -> Answer {
+    ) -> Description {
         let mid = &self.sections[self.index].mid;
-        let id = u64::from_be_bytes(Sha256::digest(cert)[..8].try_into().unwrap()) >> 1;
-        let mut sdp = format!("v=0\r\no=- {id} 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n");
+        let mut sdp = header(cert);
         let index = self.anchor.as_ref().map_or(self.index, |(i, _)| *i);
         let tag = &self.sections[index].mid;
         if self.bundled {
@@ -247,10 +345,7 @@ impl Offer {
             };
             sdp.push_str(&format!("a=group:BUNDLE {mids}\r\n"));
         }
-        let transport = format!(
-            "a=ice-ufrag:{ufrag}\r\na=ice-pwd:{password}\r\na=ice-options:trickle\r\na=fingerprint:sha-256 {}\r\na=setup:passive\r\n",
-            fingerprint(cert)
-        );
+        let transport = transport(cert, ufrag, password, "passive");
         for (i, section) in self.sections.iter().enumerate() {
             if let Some((j, head)) = &self.anchor
                 && *j == i
@@ -263,12 +358,9 @@ impl Offer {
                 sdp.push_str(&section.rejected);
                 continue;
             }
-            sdp.push_str(&format!(
-                "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:{mid}\r\n\
-                {transport}a=sctp-port:5000\r\na=max-message-size:{}\r\n",uu_wire::MAX_MESSAGE
-            ));
+            sdp.push_str(&data_section(mid, &transport));
         }
-        Answer {
+        Description {
             sdp,
             mid: tag.clone(),
             index,

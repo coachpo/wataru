@@ -4,7 +4,8 @@
 mod card;
 
 use crate::{
-    Device, Error, LOGIN_EXPIRED, LOGIN_TIMEOUT, LoginEvent, MAX_REPLY, RPC_TIMEOUT, Room, Status,
+    Controller, Device, Error, LOGIN_EXPIRED, LOGIN_TIMEOUT, LoginEvent, MAX_REPLY, RPC_TIMEOUT,
+    Room, Status,
     application::{Application, DirectConfig},
     enrollment,
     store::{Session, Store},
@@ -25,7 +26,7 @@ use std::{
 };
 use tokio::time::timeout;
 
-fn http(roots_file: Option<&Path>, bundled_ca: Option<&str>) -> Result<Client, Error> {
+fn http(roots_file: Option<&Path>, bundled_ca: Option<&str>, idle: usize) -> Result<Client, Error> {
     let mut roots = rustls::RootCertStore::empty();
     let file = roots_file
         .map(fs::read)
@@ -69,6 +70,7 @@ fn http(roots_file: Option<&Path>, bundled_ca: Option<&str>) -> Result<Client, E
         .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(idle)
         .timeout(RPC_TIMEOUT)
         .build()
         .map_err(|_| Error::InvalidConfig)
@@ -300,11 +302,15 @@ impl Direct {
         }
         let (app, origin) = config.application(loopback_only)?;
         let binding = json!([origin.as_str(), profile, app.app_id, app.platform]).to_string();
-        let store = match config.state_file {
-            Some(path) => Store::new(path, binding),
-            None => Store::for_user(profile, binding)?,
+        let store = match (config.state_file, config.state_dir) {
+            (Some(path), _) => Store::new(path, binding),
+            (None, Some(dir)) => Store::in_user_dir(&dir, profile, binding)?,
+            (None, None) => Store::for_user(profile, binding)?,
         };
-        let client = http(config.api_ca.as_deref(), app.api_ca_pem.as_deref())?;
+        // A viewer's machine sleeps and changes networks. A connection kept from
+        // before is dead, and the limit on idle time does not count the sleep.
+        let idle = if profile == "client" { 0 } else { usize::MAX };
+        let client = http(config.api_ca.as_deref(), app.api_ca_pem.as_deref(), idle)?;
         Ok(Self {
             api: Api {
                 app,
@@ -358,13 +364,28 @@ impl Direct {
         result
     }
 
-    /// List bound and shared devices visible to the current account.
+    /// List bound and shared devices visible to the current account, without this one.
     pub async fn devices(&self) -> Result<Vec<Device>, Error> {
         let session = self.store.authorized()?;
         let data = self
             .account(&session, Method::GET, "/api/v1/device/list", None)
             .await?;
         devices(&data)
+    }
+
+    /// The current login, to notice when it ends or another one replaces it.
+    pub fn lease(&self) -> Result<LoginLease<'_>, Error> {
+        Ok(LoginLease {
+            store: &self.store,
+            revision: self.store.authorized()?.revision,
+        })
+    }
+
+    /// Drop the login saved by this installation. Running sessions end once
+    /// they check their lease. Nothing is sent to the account service, and
+    /// the device stays registered with the account.
+    pub fn sign_out(&self) -> Result<(), Error> {
+        self.store.sign_out()
     }
 
     /// Path of this installation's account record, even before first login.
@@ -377,16 +398,39 @@ impl Direct {
         self.store.prepare()
     }
 
-    /// Keep the returned login lease under observation until the room is closed.
+    /// Create this host's room. Keep the returned login lease under
+    /// observation until the room is closed.
     pub async fn room(&self) -> Result<(Room, LoginLease<'_>), Error> {
         let session = self.store.authorized()?;
+        self.admission(&session, "/api/v1/room/create", json!({}))
+            .await
+    }
+
+    /// Join the room of another device as its viewer. The service refuses
+    /// while that device is offline or has not published its room yet.
+    pub async fn join(&self, device: &str) -> Result<(Room, Controller, LoginLease<'_>), Error> {
+        let session = self.store.authorized()?;
+        if device == session.device_id {
+            return Err(Error::InvalidRequest);
+        }
+        let (room, lease) = self
+            .admission(&session, &join_path(device)?, json!({"force_join":false}))
+            .await?;
+        let controller = Controller {
+            device_id: session.device_id,
+            version: self.api.app.version.clone(),
+        };
+        Ok((room, controller, lease))
+    }
+
+    async fn admission(
+        &self,
+        session: &Session,
+        path: &str,
+        body: Value,
+    ) -> Result<(Room, LoginLease<'_>), Error> {
         let data = self
-            .account(
-                &session,
-                Method::POST,
-                "/api/v1/room/create",
-                Some(json!({})),
-            )
+            .account(session, Method::POST, path, Some(body))
             .await?;
         let token = data["token"]
             .as_str()
@@ -413,7 +457,7 @@ impl Direct {
         }
         let lease = LoginLease {
             store: &self.store,
-            revision: session.revision,
+            revision: session.revision.clone(),
         };
         lease.check()?;
         Ok((
@@ -425,6 +469,22 @@ impl Direct {
             lease,
         ))
     }
+}
+
+// The ID is opaque account data and must stay a single path segment.
+fn join_path(id: &str) -> Result<String, Error> {
+    if matches!(id, "" | "." | "..") {
+        return Err(Error::InvalidRequest);
+    }
+    let mut path = String::from("/api/v1/room/join/by_device/");
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            path.push(b as char);
+        } else {
+            path.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(path)
 }
 
 fn devices(data: &Value) -> Result<Vec<Device>, Error> {
@@ -440,8 +500,15 @@ fn devices(data: &Value) -> Result<Vec<Device>, Error> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or(Error::InvalidResponse)?;
+            // The name is free text from the account, not an identity.
+            let name = entry["alias"]
+                .as_str()
+                .map(|name| name.chars().filter(|c| !c.is_control()).take(64).collect())
+                .map(|name: String| name.trim().to_owned())
+                .filter(|name| !name.is_empty());
             out.push(Device {
                 id: id.to_owned(),
+                name,
                 online: entry["status"].as_str() == Some("CONNECTED"),
             });
         }
@@ -456,17 +523,17 @@ fn devices(data: &Value) -> Result<Vec<Device>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use tokio_rustls::TlsAcceptor;
 
-    #[tokio::test]
-    async fn only_a_trusted_origin_receives_the_request_and_redirects_are_not_followed() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("ca.pem");
+    /// An HTTPS endpoint whose own certificate, written to `root`, is its only trust.
+    async fn endpoint(root: &Path) -> (TlsAcceptor, TcpListener, Url) {
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
-        fs::write(&root, cert.cert.pem()).unwrap();
+        fs::write(root, cert.cert.pem()).unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -478,9 +545,68 @@ mod tests {
             rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
         )
         .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = Url::parse(&format!("https://{}", listener.local_addr().unwrap())).unwrap();
+        (TlsAcceptor::from(Arc::new(tls)), listener, origin)
+    }
+
+    #[tokio::test]
+    async fn only_the_host_keeps_an_account_connection_for_its_next_request() {
+        for (profile, expected) in [("host", 1), ("client", 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("ca.pem");
+            let (acceptor, listener, origin) = endpoint(&root).await;
+            let config = json!({
+                "api_base": origin.as_str(),
+                "api_ca": root,
+                "state_file": dir.path().join("state"),
+            });
+            let config = serde_json::from_value(config).unwrap();
+            let direct = Direct::new(config, profile, true).unwrap();
+            let login = direct.store.begin().unwrap();
+            let connections = AtomicUsize::new(0);
+            // Leaves every connection open, as HTTP/1.1 does by default.
+            let server = async {
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    connections.fetch_add(1, Ordering::Relaxed);
+                    let mut socket = acceptor.accept(socket).await.unwrap();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        while let Ok(byte) = socket.read_u8().await {
+                            request.push(byte);
+                            if request.ends_with(b"\r\n\r\n") {
+                                request.clear();
+                                let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"code\":0,\"data\":{}}";
+                                socket.write_all(reply).await.unwrap();
+                                socket.flush().await.unwrap();
+                            }
+                        }
+                    });
+                }
+            };
+            let requests = async {
+                for _ in 0..2 {
+                    let reply = direct.api.post("/enroll", None, &login.session).await;
+                    assert_eq!(reply, Ok(json!({})));
+                    // The pool takes the connection back in the background.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::select! { _ = server => unreachable!(), _ = requests => {} }
+            })
+            .await
+            .unwrap();
+            assert_eq!(connections.load(Ordering::Relaxed), expected, "{profile}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_trusted_origin_receives_the_request_and_redirects_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ca.pem");
+        let (acceptor, listener, origin) = endpoint(&root).await;
         let store = Store::new(dir.path().join("state"), "test".into());
         let login = store.begin().unwrap();
         let server = async {
@@ -504,7 +630,7 @@ mod tests {
                 let api = Api {
                     app: serde_json::from_str(include_str!("loopback.json")).unwrap(),
                     origin: origin.clone(),
-                    client: http(ca, None).unwrap(),
+                    client: http(ca, None, 0).unwrap(),
                 };
                 assert_eq!(
                     api.post("/enroll", None, &login.session).await,
@@ -529,7 +655,7 @@ mod tests {
         let api = Api {
             app,
             origin,
-            client: http(None, None).unwrap(),
+            client: http(None, None, 0).unwrap(),
         };
         let body = br#"{"name":"test"}"#;
         let headers = api
@@ -588,15 +714,32 @@ mod tests {
     }
 
     #[test]
+    fn device_id_is_exactly_one_opaque_path_segment() {
+        for id in ["", ".", ".."] {
+            assert_eq!(join_path(id), Err(Error::InvalidRequest));
+        }
+        let path = join_path("a/b%?#猫").unwrap();
+        assert_eq!(path, "/api/v1/room/join/by_device/a%2Fb%25%3F%23%E7%8C%AB");
+        let mut url = Url::parse("https://issuer.invalid/").unwrap();
+        url.set_path(&path);
+        assert_eq!(url.path(), path);
+        assert!(url.query().is_none() && url.fragment().is_none());
+    }
+
+    #[test]
     fn discover_bound_and_shared_devices_without_exposing_other_metadata() {
         let data = json!({
             "my_binded_devices":[{"device_id":"private","status":"DISCONNECTED","user_name":"hidden"}],
-            "others_shared_devices":[{"device_id":"shared","status":"CONNECTED","token":"hidden"}]
+            "others_shared_devices":[
+                {"device_id":"shared","status":"CONNECTED","token":"hidden","alias":"  "},
+                {"device_id":"named","status":"CONNECTED","alias":" Linux\n\u{1b}[31mHome "}
+            ]
         });
         let result = serde_json::to_value(devices(&data).unwrap()).unwrap();
         assert_eq!(
             result,
-            json!([{"id":"private","online":false},{"id":"shared","online":true}])
+            json!([{"id":"private","online":false},{"id":"shared","online":true},
+                   {"id":"named","name":"Linux[31mHome","online":true}])
         );
         assert!(
             devices(&json!({"my_binded_devices":[]}))

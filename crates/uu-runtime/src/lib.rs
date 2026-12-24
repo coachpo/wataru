@@ -1,8 +1,9 @@
-//! Linux port mapping host.
+//! Linux port mapping host. The viewer shares the terminal login, the status
+//! socket and the trust settings.
 mod account;
 mod config;
 mod runtime;
-mod status;
+pub mod status;
 
 use clap::{Parser, ValueEnum};
 use config::Config;
@@ -14,6 +15,9 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uu_identity::{Direct, State};
+
+pub use account::sign_in;
+pub use config::Session;
 
 #[derive(Clone, ValueEnum)]
 enum Action {
@@ -79,6 +83,15 @@ async fn start(
     let monitor = status::Monitor::bind(path)?;
     let (writer, reader) = watch::channel(status::State::new());
     let stats = Arc::new(uu_mapping::Stats::default());
+    let record = {
+        let stats = stats.clone();
+        move || {
+            json!(status::Record {
+                state: &reader.borrow(),
+                streams: stats.snapshot(),
+            })
+        }
+    };
     if interactive && account.status()?.state != State::Authorized {
         writer.send_modify(|s| {
             s.session = "waiting_login";
@@ -86,16 +99,16 @@ async fn start(
         });
         tokio::select! {
             result=account::login(&account)=>{result?;}
-            result=monitor.serve(reader.clone(),stats.clone())=>return Ok(result?),
+            result=monitor.serve(&record)=>return Ok(result?),
             _=quit.recv()=>return Ok(()),
         }
     }
-    let daemon = runtime::Daemon::new(config, account, writer, stats.clone(), stop.clone())?;
+    let daemon = runtime::Daemon::new(config, account, writer, stats, stop.clone())?;
     let service = daemon.serve();
     tokio::pin!(service);
     let status_result = tokio::select! {
         result=&mut service=>return result,
-        result=monitor.serve(reader,stats)=>result,
+        result=monitor.serve(&record)=>result,
         _=quit.recv()=>Ok(()),
         _=interrupt.recv()=>Ok(()),
     };
@@ -117,7 +130,12 @@ async fn main_for(cli: Cli) -> Result<(), Error> {
             return start(config, account, path, cli.action.is_none()).await;
         }
         Some(Action::Login) => json!(account::login(&account).await?),
-        Some(Action::Devices) => json!(account.devices().await?),
+        Some(Action::Devices) => {
+            let devices = account.devices().await?.into_iter();
+            devices
+                .map(|d| json!({"id":d.id,"online":d.online}))
+                .collect()
+        }
         Some(Action::CheckConfig) => json!({"valid":true,"role":"host"}),
         Some(Action::Status) => match status::query(&path).await {
             Ok(value) if value["role"] == "host" => value,

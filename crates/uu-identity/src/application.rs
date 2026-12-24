@@ -12,8 +12,17 @@ use std::{
 
 const DEFAULT_APPLICATION: &str = include_str!(env!("UU_BUNDLED_APPLICATION"));
 
+/// Whether this build signs in to an account service, rather than only to an
+/// isolated issuer on this machine.
+pub fn serves_accounts() -> bool {
+    serde_json::from_str::<Application>(DEFAULT_APPLICATION).is_ok_and(|app| match app.issuer {
+        Issuer::Https(url) => https_url(&url, true).is_none(),
+        Issuer::Loopback => false,
+    })
+}
+
 /// Per-installation settings. The default uses the packaged application and
-/// private, per-user state for the host profile.
+/// private, per-user state for the host or client profile.
 /// No Debug or Serialize: an explicit override may contain signing material.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,11 +30,24 @@ pub struct DirectConfig {
     api_base: Option<String>,
     pub(crate) api_ca: Option<PathBuf>,
     pub(crate) state_file: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) state_dir: Option<PathBuf>,
     pub(crate) device_name: Option<String>,
     sign_key: Option<String>,
 }
 
 impl DirectConfig {
+    /// Keep the profile's default files in this private directory instead of
+    /// the per-user state directory. An explicit `state_file` still wins.
+    pub fn in_directory(&mut self, dir: PathBuf) {
+        self.state_dir = Some(dir);
+    }
+
+    /// Whether the account record has a place of its own.
+    pub fn has_state_file(&self) -> bool {
+        self.state_file.is_some()
+    }
+
     /// Resolve file paths relative to the containing configuration file.
     pub fn resolve(&mut self, base: &Path) -> Result<(), Error> {
         for path in self.state_file.iter_mut().chain(self.api_ca.iter_mut()) {

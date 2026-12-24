@@ -5,16 +5,19 @@
 
 use super::{
     Error,
-    engine::Engine,
+    engine::{Engine, MAX_MESSAGE},
     packet::{Kind, Packet},
-    soac::{Route, room_departure},
+    soac::{Route, Side, room_departure},
 };
 use serde_json::{Value, json};
 use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::time::{Instant, sleep_until, timeout};
-use uu_identity::Room;
+use tokio_tungstenite::tungstenite::Message;
+use uu_identity::{Controller, Room};
+use uuid::Uuid;
 
 const INITIAL_ACK: u64 = 11;
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(12);
 const RENEW_IDLE: Duration = Duration::from_secs(900);
 const RETRY: Duration = Duration::from_secs(30);
 const REFRESH: Duration = Duration::from_secs(300);
@@ -36,8 +39,11 @@ impl Renewal {
         }
     }
 
-    pub async fn wait(&self) {
-        sleep_until(self.next).await
+    pub async fn wait(renew: Option<&Self>) {
+        match renew {
+            Some(renew) => sleep_until(renew.next).await,
+            None => std::future::pending().await,
+        }
     }
 
     pub async fn refresh(&mut self, engine: &mut Engine) -> Result<(), Error> {
@@ -78,15 +84,18 @@ pub(super) struct Direct {
     pub engine: Engine,
     pub route: Route,
     pub ice: Value,
-    pub renew: Renewal,
+    pub renew: Option<Renewal>,
+    /// Events for this session that overtook the control acknowledgement.
+    pub early: Vec<Packet>,
 }
 
-pub(super) async fn pair(
-    room: Room,
+/// Only try another address before entering a room. A control request that
+/// may have arrived is never repeated elsewhere.
+pub(super) async fn enter(
+    room: &Room,
     ca: Option<&Path>,
     loopback_only: bool,
-    published: impl FnOnce(),
-) -> Result<Direct, Error> {
+) -> Result<Engine, Error> {
     let limit = (room.ws_connect_timeout_ms != 0)
         .then(|| Duration::from_millis(room.ws_connect_timeout_ms));
     let mut last_error = Error::InvalidTicket;
@@ -102,17 +111,10 @@ pub(super) async fn pair(
             return Err(Error::InvalidTicket);
         }
         let url = format!("{base}/socket.io/?transport=websocket&EIO=4");
-        let engine = match Engine::open(&url, &room.token, ca, limit).await {
-            Ok(engine) => engine,
-            Err(e) if e.disconnected() => {
-                last_error = e;
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        return timeout(RENEW_IDLE, host(engine, published))
-            .await
-            .map_err(|_| Error::Timeout)?;
+        match Engine::open(&url, &room.token, ca, limit).await {
+            Err(e) if e.disconnected() => last_error = e,
+            result => return result,
+        }
     }
     Err(last_error)
 }
@@ -144,7 +146,87 @@ fn confirms_publication(data: &Value) -> bool {
             && first["publisher"].is_object())
 }
 
-async fn host(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Error> {
+pub(super) async fn viewer(engine: Engine, controller: &Controller) -> Result<Direct, Error> {
+    timeout(CONTROL_TIMEOUT, control(engine, controller))
+        .await
+        .map_err(|_| Error::Timeout)?
+}
+
+async fn control(mut engine: Engine, controller: &Controller) -> Result<Direct, Error> {
+    let id = Uuid::new_v4().to_string();
+    let streamer = json!({
+        "control_id":id,
+        "device_capability":{"display_info":[],"ice_id":"","video_codec_capability":[]}
+    });
+    let request = json!(["control", {
+        "app_control_id":id,
+        "app_data":{"_placeholder":true,"num":0},
+        "streamer_data":streamer.to_string()
+    }]);
+    engine.text(format!("451-{INITIAL_ACK}{request}")).await?;
+    let mut options = vec![4];
+    options.extend(uu_wire::connect_options(
+        &controller.device_id,
+        &controller.version,
+    ));
+    engine.write(Message::binary(options)).await?;
+
+    let mut early = Vec::new();
+    let mut size = 0;
+    loop {
+        let message = engine.read().await?;
+        let Some(packet) = engine.handle(message).await? else {
+            continue;
+        };
+        match &packet.kind {
+            Kind::Ack(INITIAL_ACK) => {
+                let grant = &packet.data[1];
+                if packet.data[0] != "success" {
+                    return Err(match grant["code"].as_i64() {
+                        Some(1120) => Error::LoginRequired,
+                        Some(code) => Error::Rejected(code),
+                        None => Error::Protocol,
+                    });
+                }
+                // The acknowledgement names the host and this ICE session but
+                // may leave out the control ID this request introduced.
+                let mut header = grant.as_object().ok_or(Error::Protocol)?.clone();
+                let stated = header.entry("app_control_id").or_insert_with(|| json!(id));
+                if *stated != id.as_str() {
+                    return Err(Error::Protocol);
+                }
+                let route = Route::new(Side::Viewer, &header.into())?;
+                let ice = configuration(grant)?;
+                return Ok(Direct {
+                    engine,
+                    route,
+                    ice,
+                    renew: None,
+                    early,
+                });
+            }
+            Kind::Event(name) if name == "expired" => return Err(Error::LoginRequired),
+            Kind::Event(name)
+                if matches!(name.as_str(), "soac" | "released" | "leave" | "left") =>
+            {
+                size += packet.size;
+                if size > MAX_MESSAGE {
+                    return Err(Error::Protocol);
+                }
+                early.push(packet);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) async fn host(engine: Engine, published: impl FnOnce()) -> Result<Direct, Error> {
+    timeout(RENEW_IDLE, publish(engine, published))
+        .await
+        .map_err(|_| Error::Timeout)?
+}
+
+async fn publish(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Error> {
     engine
         .text(format!("42{INITIAL_ACK}[\"room_info\"]"))
         .await?;
@@ -153,7 +235,7 @@ async fn host(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Er
     loop {
         let message = tokio::select! {
             biased;
-            _=renew.wait()=>{
+            _=Renewal::wait(Some(&renew))=>{
                 renew.refresh(&mut engine).await?;
                 continue;
             }
@@ -184,13 +266,14 @@ async fn host(mut engine: Engine, published: impl FnOnce()) -> Result<Direct, Er
                 if !uu_wire::is_mapping_request(payload) {
                     continue;
                 }
-                let route = Route::new(header)?;
+                let route = Route::new(Side::Host, header)?;
                 let ice = configuration(header)?;
                 return Ok(Direct {
                     engine,
                     route,
                     ice,
-                    renew,
+                    renew: Some(renew),
+                    early: Vec::new(),
                 });
             }
             Kind::Event(name) if name == "expired" => return Err(Error::LoginRequired),

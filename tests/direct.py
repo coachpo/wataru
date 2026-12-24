@@ -21,6 +21,8 @@ import time
 
 LO="127.0.0.1"
 TIMEOUT=25
+NAME="书房 Linux"
+OTHER={"id":"mac","name":"办公室 Mac","online":True}
 
 
 def require(condition, note):
@@ -59,6 +61,14 @@ def netease_profile():
     return json.loads((Path(__file__).resolve().parent.parent / NETEASE_PROFILE).read_text())
 
 
+def system_names(role):
+    """What a program may call this system. The v0.1.0 host knows Linux only."""
+    if sys.platform != "darwin":
+        return {platform.freedesktop_os_release()["PRETTY_NAME"]}
+    version = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
+    return {"macOS " + version} | ({"Linux"} if role == "host" else set())
+
+
 class Accounts:
     """Independent HTTPS verifier for the closed set of test devices and operations."""
 
@@ -89,12 +99,15 @@ class Accounts:
             self.fixed_user_agent = None
         self.registration_op = self.registration_path.removeprefix("/api/v1/")
         self.key = key
+        self.names = {"uu-host": "host", "uu-client": "client"}
         self.count = collections.Counter()
         self.installs = {}
         self.challenges = {}
         self.tokens = {}
         self.errors = []
-        self.expire = False
+        self.expired = set()
+        self.listed = True
+        self.patient = False
         self.file_token = None
         self.card_image = None
         self.wallpaper = None
@@ -111,8 +124,9 @@ class Accounts:
         body = json.loads(raw) if raw else None
         role = params.get("x-param-device-id") or (body or {}).get("name")
         if path == self.registration_path:
-            require(body["name"] == "uu-host-" + body["client_id"][:8], "unexpected default name")
-            role = "host"
+            name, _, suffix = body["name"].rpartition("-")
+            require(name in self.names and suffix == body["client_id"][:8], "unexpected default name")
+            role = self.names[name]
         expected = hmac.new(self.key.encode(), (method+path+signed).encode()+raw,
                             hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, headers.get("x-param-sign", "")):
@@ -121,7 +135,7 @@ class Accounts:
         for name, value in self.meta.items():
             require(params["x-param-" + name] == value, "wrong application metadata: " + name)
         require(abs(time.time() - int(params["x-param-ts"])) < 60, "stale timestamp")
-        os_name = "linux"
+        os_name = "macos" if sys.platform == "darwin" else "linux"
         if self.fixed_user_agent is not None:
             require(headers["User-Agent"] == self.fixed_user_agent,
                     "wrong application identity")
@@ -138,15 +152,14 @@ class Accounts:
             fields = {"name","client_id","system_id","machine_guid","os","base_board",
                       "cpu","video","mac","memory","screen"}
             require(set(body) == fields, "unexpected device information")
-            require(role == "host" and role not in self.installs, "duplicate registration")
+            require(role not in self.installs, "duplicate registration")
             require("x-param-device-id" not in params, "device already registered")
             require(install == (body["client_id"], body["system_id"]) and body["machine_guid"],
                     "device registration mismatch")
             for name in ("name", "os", "base_board", "cpu", "screen"):
                 require(isinstance(body[name], str) and body[name].strip(),
                         "missing registration field: " + name)
-            require(body["os"] == platform.freedesktop_os_release()["PRETTY_NAME"],
-                    "registration platform mismatch")
+            require(body["os"] in system_names(role), "registration platform mismatch")
             require(isinstance(body["video"], list) and body["video"] and
                     all(isinstance(v, str) and v.strip() for v in body["video"]),
                     "invalid registration video inventory")
@@ -162,7 +175,7 @@ class Accounts:
 
         if op == "qrcode/gen/login":
             require(body is None and not headers.get("Authorization"), "unexpected QR request")
-            ticket = secrets.token_hex(16)
+            ticket = self.last_ticket = secrets.token_hex(16)
             challenge = {"token": ticket, "qrcode_jump_url": "https://qr.invalid/" + ticket}
             self.challenges[role] = (challenge, 1)
             return 200, 0, {**challenge, "status_query_ticket": ticket, "token": "not-a-status-ticket"}
@@ -173,7 +186,13 @@ class Accounts:
             if state == 1:
                 self.challenges[role] = (challenge, 2)
                 return 200, 0, {"status": 2}
-            require(state == 2 and self.confirm.wait(4), "QR not presented in the terminal")
+            require(state == 2, "unknown QR state")
+            confirmed = self.confirm.wait(4)
+            if self.patient and self.challenges[role][0] is not challenge:
+                return 200, 1190, {}
+            if not confirmed:
+                require(self.patient, "QR not presented in the terminal")
+                return 200, 0, {"status": 2}
             self.challenges[role] = (challenge, 4)
             return 200, 0, {"status": 4}
 
@@ -194,14 +213,18 @@ class Accounts:
                 and params["x-param-user-id"] == "test-user", "missing account authorization")
         require(headers["Cookie"] == f"nrd_access_token={token}; nrd_csrf_access_token={csrf}",
                 "missing authenticated cookies")
-        if self.expire:
+        if role in self.expired:
             return 422, 1120, {}
         if op == "device/list":
             require(body is None, "device listing should have no body")
             online = any(self.base.glob("online-*"))
-            devices = [{"device_id": "host", "status": "CONNECTED" if online else "DISCONNECTED",
-                        "wallpaper_url": self.wallpaper}]
-            return 200, 0, {"my_binded_devices": devices, "others_shared_devices": []}
+            host = {"device_id": "host", "status": "CONNECTED" if online else "DISCONNECTED",
+                    "alias": NAME, "wallpaper_url": self.wallpaper}
+            # The service describes the asking device apart from the others.
+            own = host if role == "host" else {"device_id": role, "status": "CONNECTED", "alias": role}
+            others = [host] if role != "host" and self.listed else []
+            others.append({"device_id": OTHER["id"], "status": "CONNECTED", "alias": OTHER["name"]})
+            return 200, 0, {"current_device": own, "my_binded_devices": others, "others_shared_devices": []}
 
         if op == CARD_TOKEN:
             require(role == "host" and not raw, "only the host may request a card upload")
@@ -216,13 +239,19 @@ class Accounts:
             self.wallpaper = body["wallpaper_url"]
             return 200, 0, None
 
-        require(op == "room/create" and body == {}, "host must create a room")
-        if self.count[op] == 1:
-            self.interrupted = time.monotonic()
-            return 503, None, None
-        require(time.monotonic() - self.interrupted >= 0.9, "no backoff after 503")
+        if role == "host":
+            require(op == "room/create" and body == {}, "host must create a room")
+            if self.count[op] == 1:
+                self.interrupted = time.monotonic()
+                return 503, None, None
+            require(time.monotonic() - self.interrupted >= 0.9, "no backoff after 503")
+        else:
+            require(op == "room/join/by_device/host" and body == {"force_join": False},
+                    "client must join the selected device")
+            if not self.listed or not any(self.base.glob("online-*")):
+                return 200, 2001, {}
         grant = secrets.token_hex(24)
-        (self.base / "host.grant").write_text(grant)
+        (self.base / f"{role}.grant").write_text(grant)
         room = {"token": grant, "ws_connect_timeout_ms": 5000}
         if self.count[op] % 2:
             room["signaling_list"] = [self.ws]
@@ -268,8 +297,9 @@ class Accounts:
                 handler.send_response(status)
                 handler.send_header("Content-Type", "text/plain" if status == 503 else "application/json")
                 handler.send_header("Content-Length", str(len(body)))
-                handler.end_headers()
-                handler.wfile.write(body)
+                with contextlib.suppress(OSError):  # A cancelled login does not wait
+                    handler.end_headers()
+                    handler.wfile.write(body)
 
             do_POST = do_GET = answer
 

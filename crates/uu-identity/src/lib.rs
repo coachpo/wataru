@@ -1,4 +1,4 @@
-//! Device enrollment, interactive sign-in and host room creation.
+//! Device enrollment, interactive sign-in and account room admission.
 
 mod api;
 mod application;
@@ -6,7 +6,8 @@ mod enrollment;
 mod registration;
 mod store;
 pub use api::{Direct, LoginLease};
-pub use application::DirectConfig;
+pub use application::{DirectConfig, serves_accounts};
+pub use enrollment::Qr;
 
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -16,14 +17,38 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_REPLY: u64 = 1024 * 1024;
 const LOGIN_EXPIRED: i32 = 1120;
 
-/// Show these events only on the controlling terminal. The rendered QR
-/// encodes a login challenge and must not be logged or persisted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What an interactive login shows to the operator who started it.
+#[derive(Clone, Copy)]
 pub enum LoginEvent<'a> {
-    /// Rendered Unicode QR code for the current login challenge.
-    Qr(&'a str),
-    /// Fixed progress text with no account material.
-    Notice(&'a str),
+    /// The current challenge. Never log or persist it.
+    Qr(&'a Qr),
+    Progress(Progress),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Progress {
+    /// Back to waiting for a scan of the same code.
+    Waiting,
+    Scanned,
+    /// A new code follows.
+    Expired,
+    /// The status check failed without an answer. A new code follows.
+    Interrupted,
+    Confirmed,
+}
+
+impl Progress {
+    /// Fixed text with no account material.
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::Waiting => "Waiting for scan...",
+            Self::Scanned => "Scanned. Confirm on your phone.",
+            Self::Expired => "QR code expired; generating a new one",
+            Self::Interrupted => "QR status check interrupted; refreshing the QR code",
+            Self::Confirmed => "Confirmed. Completing sign-in...",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -40,9 +65,12 @@ pub struct Status {
     pub state: State,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
+    /// Chosen by whoever registered or shared the device. Display it only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub online: bool,
 }
 
@@ -51,6 +79,12 @@ pub struct Room {
     pub signaling_list: Vec<String>,
     pub token: String,
     pub ws_connect_timeout_ms: u64,
+}
+
+/// How a viewer introduces itself in the tool request of a joined room.
+pub struct Controller {
+    pub device_id: String,
+    pub version: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]

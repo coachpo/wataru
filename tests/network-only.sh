@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# 在已构建的源码副本根目录运行：bash tests/network-only.sh <rust-target> <binary-directory>
+# 在已构建的源码副本根目录运行：bash tests/network-only.sh <rust-target> <binary-directory> [uu-host|uu-client]
 set -euo pipefail
 
 target=${1:?missing Rust target}
 dir=${2:?missing binary directory}
+program=${3:-uu-host}
 case "$target" in
   aarch64-unknown-linux-gnu|x86_64-unknown-linux-gnu) ;;
   *) echo "Unsupported check target: $target" >&2; exit 2 ;;
 esac
-executable="$dir/uu-host"
-packages=$(cargo tree --locked --offline --prefix none --target "$target" -p uu-host -e normal,build | awk '{print $1}' | sort -u)
+executable="$dir/$program"
+packages=$(cargo tree --locked --offline --prefix none --target "$target" -p "$program" -e normal,build | awk '{print $1}' | sort -u)
 for layer in dtls turn stun webrtc-data webrtc-ice webrtc-sctp webrtc-util; do
   grep -Fx "$layer" <<<"$packages"
 done
@@ -30,4 +31,4 @@ if grep -Eiq 'lib(X11|Xext|Xtst|Xfixes|wayland|gtk|SDL|pulse|pipewire|asound|avc
   echo 'Unexpected GUI/media dependency' >&2
   exit 1
 fi
-echo "Checked $target: $(wc -l <<<"$packages") distinct runtime and build dependencies (including root)"
+echo "Checked $program for $target: $(wc -l <<<"$packages") distinct runtime and build dependencies (including root)"

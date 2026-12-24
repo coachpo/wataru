@@ -46,6 +46,19 @@ impl Socket {
     pub fn failed(&mut self, cx: &mut Context<'_>) -> bool {
         self.error.as_mut().poll(cx).is_ready()
     }
+
+    /// 只在已交付全部字节后调用；此后丢弃该连接不再复位对端。
+    pub fn finish(&mut self) -> Result<(), Reason> {
+        SockRef::from(self.stream.as_ref())
+            .shutdown(Shutdown::Write)
+            .map_err(|_| Reason::Io)?;
+        self.shutdown = true;
+        Ok(())
+    }
+
+    pub fn finished(&self) -> bool {
+        self.shutdown
+    }
 }
 
 impl Drop for Socket {
@@ -173,17 +186,14 @@ impl Relay {
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, Reason>> {
-        let stream = &self.socket.stream;
         if self.buffer.is_empty() {
             if !self.draining() {
                 return Poll::Pending;
             }
-            SockRef::from(stream.as_ref())
-                .shutdown(Shutdown::Write)
-                .map_err(|_| Reason::Io)?;
-            self.socket.shutdown = true;
+            self.socket.finish()?;
             return Poll::Ready(Ok(true));
         }
+        let stream = &self.socket.stream;
         let (front, _) = self.buffer.as_slices();
         let n = loop {
             ready!(stream.poll_write_ready(cx)).map_err(|_| Reason::Io)?;

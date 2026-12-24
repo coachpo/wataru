@@ -10,7 +10,7 @@ use uu_rtc::Network;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Config {
+pub(crate) struct Config {
     pub session: Session,
     limits: Options,
     identity: Identity,
@@ -32,12 +32,37 @@ impl Default for Identity {
     }
 }
 
+/// Trust and network scope of a session, the same for both roles.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Session {
     pub signaling_ca: Option<PathBuf>,
     pub turn_ca: Option<PathBuf>,
     pub loopback_only: bool,
+}
+
+impl Session {
+    /// Make the CA paths relative to `base` and check that they exist.
+    pub fn resolve(&mut self, base: &Path) -> Result<(), &'static str> {
+        for file in [&mut self.signaling_ca, &mut self.turn_ca]
+            .into_iter()
+            .flatten()
+        {
+            *file = base.join(&*file);
+            if !file.is_file() {
+                return Err("missing CA file");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn network(&self) -> Network {
+        if self.loopback_only {
+            Network::Loopback
+        } else {
+            Network::System
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -64,15 +89,7 @@ impl Config {
             let base = path.parent().unwrap_or(Path::new("."));
             cfg.identity.direct.resolve(base)?;
             if run {
-                for file in [&mut cfg.session.signaling_ca, &mut cfg.session.turn_ca]
-                    .into_iter()
-                    .flatten()
-                {
-                    *file = base.join(&*file);
-                    if !file.is_file() {
-                        return Err(Error::Config("missing CA file"));
-                    }
-                }
+                cfg.session.resolve(base).map_err(Error::Config)?;
             }
         }
         let limits = cfg.limits();
@@ -84,6 +101,10 @@ impl Config {
             return Err(Error::Config("invalid stream limits"));
         }
         let identity = std::mem::take(&mut cfg.identity);
+        // Only this name owns the host's record in the default directory.
+        if identity.profile != "host" && !identity.direct.has_state_file() {
+            return Err(uu_identity::Error::InvalidConfig.into());
+        }
         let account = Direct::new(
             identity.direct,
             &identity.profile,
@@ -107,14 +128,6 @@ impl Config {
                 .stall_timeout_ms
                 .map(|n| Duration::from_millis(n.into()))
                 .unwrap_or(defaults.stall_timeout),
-        }
-    }
-
-    pub fn network(&self) -> Network {
-        if self.session.loopback_only {
-            Network::Loopback
-        } else {
-            Network::System
         }
     }
 }
@@ -147,7 +160,7 @@ mod tests {
         std::fs::write(&path, body).unwrap();
         let (config, account) = Config::load(Some(&path), true).unwrap();
         assert_eq!(account.state_file(), dir.path().join("state/host.json"));
-        assert!(config.network() == Network::Loopback);
+        assert!(config.session.network() == Network::Loopback);
         std::fs::write(&path, format!("{body}signaling_ca='missing.pem'")).unwrap();
         assert!(Config::load(Some(&path), false).is_ok());
         assert!(matches!(

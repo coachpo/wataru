@@ -2,7 +2,7 @@
 
 //! One SOAC route per authorized port mapping request.
 
-use super::{Answer, Error, Event, engine::Engine, packet::Packet};
+use super::{Description, Error, Event, engine::Engine, packet::Packet};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
@@ -37,14 +37,37 @@ pub(super) fn room_departure(name: &str, header: &Value) -> bool {
         })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Side {
+    Host,
+    Viewer,
+}
+
+impl Side {
+    fn sends(self) -> &'static str {
+        match self {
+            Self::Host => "answer",
+            Self::Viewer => "offer",
+        }
+    }
+
+    fn receives(self) -> &'static str {
+        match self {
+            Self::Host => "offer",
+            Self::Viewer => "answer",
+        }
+    }
+}
+
 pub(super) struct Route {
+    side: Side,
     peer: String,
     ice: String,
     app: String,
 }
 
 impl Route {
-    pub fn new(data: &Value) -> Result<Self, Error> {
+    pub fn new(side: Side, data: &Value) -> Result<Self, Error> {
         let peer = id(field(data, "client_id").ok_or(Error::Protocol)?)?.to_owned();
         let ice = id(ice_id(data).ok_or(Error::Protocol)?)?.to_owned();
         let stated = field(data, "app_control_id").map(id).transpose()?;
@@ -55,7 +78,12 @@ impl Route {
                 serde_json::from_str(id(&data["streamer_data"])?).map_err(|_| Error::Protocol)?;
             id(&streamer["control_id"])?.to_owned()
         };
-        let route = Self { peer, ice, app };
+        let route = Self {
+            side,
+            peer,
+            ice,
+            app,
+        };
         if !route.matches(data, true) {
             return Err(Error::Protocol);
         }
@@ -88,7 +116,9 @@ impl Route {
         let data = header.get("data").unwrap_or(header);
         let kind = id(&data["type"])?;
         match kind {
-            "offer" => Ok(Some(Event::Offer(description(data, packet)?))),
+            _ if kind == self.side.receives() => {
+                Ok(Some(Event::Description(description(data, packet)?)))
+            }
             "candidate" => {
                 let raw = &data["candidate"];
                 if raw.is_null() {
@@ -118,18 +148,21 @@ impl Route {
         engine.text(format!("42{message}")).await
     }
 
-    pub async fn send(&self, engine: &mut Engine, local: &Answer) -> Result<(), Error> {
+    pub async fn send(&self, engine: &mut Engine, local: &Description) -> Result<(), Error> {
         if local.sdp.len() > MAX_SDP {
             return Err(Error::Protocol);
         }
-        let data = json!({"type":"answer","sdp":local.sdp});
+        let mut data = json!({"type":self.side.sends(),"sdp":local.sdp});
+        if self.side == Side::Viewer {
+            data["ice_network_type"] = json!(3);
+        }
         self.emit(engine, data).await
     }
 
     pub async fn candidate(
         &self,
         engine: &mut Engine,
-        local: &Answer,
+        local: &Description,
         line: String,
     ) -> Result<(), Error> {
         let candidate = json!({"candidate":format!("candidate:{line}"),"sdpMid":local.mid,"sdpMLineIndex":local.index});

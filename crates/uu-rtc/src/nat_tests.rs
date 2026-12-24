@@ -1,8 +1,8 @@
 //! Two disjoint virtual LANs, a virtual WAN and a local STUN/TURN server.
 //! No host sockets, public STUN defaults, system routes or privileged operations.
 use super::*;
-use std::collections::BTreeMap;
-use tokio::sync::Mutex;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tokio::{sync::Mutex, time::timeout};
 use turn::{
     auth::StaticAuthHandler,
     relay::relay_static::RelayAddressGeneratorStatic,
@@ -11,10 +11,13 @@ use turn::{
         config::{ConnConfig, ServerConfig},
     },
 };
-use webrtc_util::vnet::{
-    nat::{EndpointDependencyType, NatType},
-    net::{Net, NetConfig},
-    router::{Nic, Router, RouterConfig},
+use webrtc_util::{
+    Conn,
+    vnet::{
+        nat::{EndpointDependencyType, NatType},
+        net::{Net, NetConfig},
+        router::{Nic, Router, RouterConfig},
+    },
 };
 
 type Gateway = Arc<Mutex<Router>>;
