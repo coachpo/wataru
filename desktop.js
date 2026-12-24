@@ -4,18 +4,49 @@
 // 只用控制台创建的匿名管道收发请求，不监听网络端口，不加载 Bash 配置。
 const { createInterface } = require('node:readline');
 const path = require('node:path');
-const fs = require('node:fs');
-const { command, launch } = require('./src/control/supervisor.js');
-const { checkIdentity, preflight } = require('./src/control/preflight.js');
-const { runCommand } = require('./src/control/uu.js');
-const { assertSupportedRuntime } = require('./src/shared/config.js');
+const { promisify } = require('node:util');
+const execFile = promisify(require('node:child_process').execFile);
+
+// 只预加载实际入口及其依赖，不执行 main、创建监管者或拨号。普通轮询与停机继续走已有通道。
+const preload = ['desktop.js', 'client.js', 'src/control/client.js', 'src/control/supervisor.js', 'src/control/preflight.js']
+  .flatMap((file) => ['--require', path.join(__dirname, file)]);
+
+async function project(action, signal) {
+  let version = process.versions.node;
+  try {
+    // 可执行文件可能被原位替换，常驻适配器的版本和 require 缓存都不能代表下一次 fork。
+    if (action === 'runtime' || action === 'preflight' || action === 'start') {
+      const { stdout } = await execFile(process.execPath, [...preload, '--print', 'process.versions.node'], { signal });
+      version = stdout.trim();
+    }
+    return {
+      ...require('./src/control/supervisor.js'),
+      ...require('./src/control/preflight.js'),
+      runCommand: require('./src/control/uu.js').runCommand,
+      assertSupportedRuntime: require('./src/shared/config.js').assertSupportedRuntime,
+      version,
+    };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    if (error.syscall?.startsWith('spawn')) {
+      throw Object.assign(new Error('无法启动 Node.js，请重新选择可执行文件。'), { code: 'ERR_NODE', field: 'nodePath' });
+    }
+    throw Object.assign(new Error('项目入口不完整或不可读，请检查项目目录。'), { code: 'ERR_PROJECT', field: 'projectPath' });
+  }
+}
 
 async function run(request, stateDir, signal, onProgress) {
   const { action, requestID, routeID, configRevision, config, expected, probe, cursor, uu } = request;
+  const { assertSupportedRuntime, version, checkIdentity, preflight, launch, command, runCommand } = await project(action, signal);
+  try {
+    assertSupportedRuntime();
+    if (version !== process.versions.node) assertSupportedRuntime(version);
+  } catch (error) {
+    throw Object.assign(error, { code: 'ERR_NODE', field: 'nodePath' });
+  }
   switch (action) {
     case 'runtime':
-      for (const file of ['client.js', 'daemon.js']) fs.accessSync(path.join(__dirname, file), fs.constants.R_OK);
-      return { version: process.versions.node };
+      return { version };
     case 'identity':
       checkIdentity(request.identity);
       return {};
@@ -60,6 +91,7 @@ function main() {
   }
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const pending = new Map();
+  const waiting = new Set();
   let closed = false;
   function close() {
     closed = true;
@@ -68,9 +100,26 @@ function main() {
     process.stdin.destroy();
   }
   function send(packet) {
-    if (!closed && !process.stdout.write(JSON.stringify(packet) + '\n')) input.pause();
+    if (closed) return;
+    process.stdout.write(JSON.stringify(packet) + '\n');
+    resumeNext();
   }
-  process.stdout.on('drain', () => { if (!closed) input.resume(); });
+  // 一次只唤醒一个等候者，避免积压的大快照在第一次 drain 时全部涌入输出缓冲区。
+  function resumeNext() {
+    if (!process.stdout.writableNeedDrain) waiting.values().next().value?.();
+  }
+  function waitForOutput(signal) {
+    return new Promise((resolve) => {
+      const resume = () => {
+        waiting.delete(resume);
+        signal.removeEventListener('abort', resume);
+        resolve();
+      };
+      waiting.add(resume);
+      signal.addEventListener('abort', resume);
+    });
+  }
+  process.stdout.on('drain', resumeNext);
   process.stdout.on('error', close);
   input.once('close', close);
   input.on('line', async (line) => {
@@ -91,24 +140,32 @@ function main() {
     const controller = new AbortController();
     pending.set(requestID, controller);
     try {
-      try {
-        assertSupportedRuntime();
-      } catch (error) {
-        throw Object.assign(error, { code: 'ERR_NODE', field: 'nodePath' });
+      // 输出背压只延后新任务。输入还承载 EOF、取消和停机，停读会使未认领的启动越过撤销。
+      if (action !== 'stop' && (process.stdout.writableNeedDrain || waiting.size)) {
+        await waitForOutput(controller.signal);
+        controller.signal.throwIfAborted();
       }
       const data = await run(request, stateDir, controller.signal, (progress) => send({ requestID, progress }));
       send({ requestID, outcome: 'succeeded', data });
     } catch (error) {
       const outcome = error.unknown ? 'unknown' : controller.signal.aborted ? 'cancelled' : 'failed';
-      const code = error.code || 'ERR_CONTROL';
-      const problem = code === 'EADDRINUSE' ? { message: '端口已被占用，请修改本地监听端口。', field: 'listenPort' }
-        : code === 'ERR_SELF' ? { message: '转发地址指向本地监听，请修改转发端口。', field: 'dialPort' }
-          : { message: error.message, field: error.field };
-      send({ requestID, outcome, error: { code, ...problem } });
+      const code = outcome === 'cancelled' ? 'ABORT_ERR' : error.code || 'ERR_CONTROL';
+      const problem = (action === 'start' && startupProblems[code]) || { message: error.message, field: error.field };
+      send({ requestID, outcome, error: { code, ...problem, capability: error.capability } });
     } finally {
       pending.delete(requestID);
     }
   });
 }
+
+const unresolvedListener = { message: '无法解析本地监听地址，请检查监听地址。', field: 'listenHost' };
+const startupProblems = {
+  EADDRINUSE: { message: '端口已被占用，请修改本地监听端口。', field: 'listenPort' },
+  EADDRNOTAVAIL: { message: '本机无法绑定此地址，请修改监听地址。', field: 'listenHost' },
+  ENOTFOUND: unresolvedListener,
+  EAI_AGAIN: unresolvedListener,
+  EAI_FAIL: unresolvedListener,
+  ERR_SELF: { message: '转发地址指向本地监听，请修改转发端口。', field: 'dialPort' },
+};
 
 if (require.main === module) main();

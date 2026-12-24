@@ -104,7 +104,8 @@ async function checkHelper({ helper, stateDir }) {
     throw failure('ERR_UU_HELPER', '内置 UU 组件无法运行，请重新安装应用。');
   }
   if (version.name !== 'uu-client' || version.control !== CONTROL) {
-    throw failure('ERR_PROJECT', '所选项目与应用内置的 UU 组件不配套，请选择配套项目。', 'projectPath');
+    throw Object.assign(failure('ERR_PROJECT', '所选项目与应用内置的 UU 组件不配套，请选择配套项目。', 'projectPath'),
+      { capability: 'uu' });
   }
 }
 

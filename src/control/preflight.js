@@ -13,10 +13,25 @@ function fieldError(field, message) {
 
 function checkCA(bytes) {
   if (!bytes) return;
-  // OpenSSL 配置信任集合时可能直接忽略无法解析的 PEM，表单要能立即指出错误文件。
-  const certs = bytes.toString('ascii').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
-  if (!certs) throw fieldError('caFile', '请选择 PEM 格式的信任证书。');
-  for (const cert of certs) new X509Certificate(cert);
+  // 用单字节文本配对边界（含 UTF-8 BOM），以免漏掉证书束中途或末尾截断的证书。
+  // 每段都从上一张证书结束处交给 OpenSSL，保留前缀、缩进和行尾的原始字节。
+  const text = bytes.toString('latin1');
+  const boundary = /^(?:\xef\xbb\xbf)?[ \t]*-----(BEGIN|END) (?:X509 |TRUSTED )?CERTIFICATE-----[^\n]*(?:\n|$)/gm;
+  const invalid = () => fieldError('caFile', '请选择 PEM 格式的信任证书。');
+  let start = 0;
+  let expected = 'BEGIN';
+  for (const match of text.matchAll(boundary)) {
+    if (match[1] !== expected) throw invalid();
+    if (expected === 'BEGIN') {
+      expected = 'END';
+      continue;
+    }
+    const end = match.index + match[0].length;
+    new X509Certificate(bytes.subarray(start, end));
+    start = end;
+    expected = 'BEGIN';
+  }
+  if (!start || expected === 'END') throw invalid();
 }
 
 function checkIdentity({ tokenFile, caFile, serverName }) {

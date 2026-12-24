@@ -1,6 +1,6 @@
 import Foundation
 
-/// 同一运行环境共用一个 stdio 适配器，不在每次刷新时拉起 Node 或另设监管者。
+/// 轮询、停机和检查复用已接通的适配器。环境校验和启动始终从用户选择的路径进入。
 @MainActor
 final class NodeControl: DesktopControlling {
     private let stateDirectory: URL
@@ -18,24 +18,29 @@ final class NodeControl: DesktopControlling {
         _ request: ControlRequest, using runtime: RuntimeConfig,
         progress: ProgressHandler?
     ) async throws -> T {
-        if !serves(runtime) {
-            try await awaitAccess(toProject: runtime.projectPath)
-            try Task.checkCancellation()
-        }
-        if !serves(runtime) {
-            channel = try ControlChannel(runtime: runtime, stateDirectory: stateDirectory)
-        }
-        guard let channel else { throw DesktopError.offline }
         var request = request
         request.config?.uu?.helper = helper.path
         request.config?.uu?.stateDir = uuDirectory.path
         request.uu?.helper = helper.path
         request.uu?.stateDir = uuDirectory.path
-        return try await channel.send(request, progress: progress)
-    }
-
-    private func serves(_ runtime: RuntimeConfig) -> Bool {
-        channel?.runtime == runtime && channel?.connected == true
+        let previous = channel
+        if let previous, previous.connected, previous.runtime == runtime,
+           [.snapshot, .probe, .stop].contains(request.action) {
+            return try await previous.send(request, progress: progress)
+        }
+        try await awaitAccess(toProject: runtime.projectPath)
+        try Task.checkCancellation()
+        // execPath 不一定是用户选择的路径：版本管理器的链接或启动脚本可能已改指其他版本。
+        // 新环境校验失败时仍须能用已有通道查询和停止原实例。
+        guard FileManager.default.isExecutableFile(atPath: runtime.nodePath) else {
+            throw DesktopError(code: "ERR_NODE", message: "找不到可执行的 Node.js。", field: "nodePath")
+        }
+        let fresh = try ControlChannel(runtime: runtime, stateDirectory: stateDirectory)
+        let result: T = try await fresh.send(request, progress: progress)
+        if request.action == .start || (request.action == .snapshot && channel === previous) {
+            channel = fresh
+        }
+        return result
     }
 
     /// 首次读取“文稿”等文件夹中的项目时，系统会询问用户，读取一直等到用户回答。由应用先读一次，
@@ -97,9 +102,6 @@ private final class ControlChannel {
         let project = URL(fileURLWithPath: runtime.projectPath, isDirectory: true)
         let script = project.appendingPathComponent("desktop.js")
         let fs = FileManager.default
-        guard fs.isExecutableFile(atPath: runtime.nodePath) else {
-            throw DesktopError(code: "ERR_NODE", message: "找不到可执行的 Node.js。", field: "nodePath")
-        }
         guard fs.isReadableFile(atPath: script.path) else {
             throw DesktopError(code: "ERR_PROJECT", message: "请选择包含 desktop.js 的项目目录。", field: "projectPath")
         }
