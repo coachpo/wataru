@@ -7,6 +7,7 @@ struct OverviewView: View {
         ConsolePage("概览") {
             Button("刷新状态", systemImage: "arrow.clockwise") { model.refresh() }
                 .labelStyle(.iconOnly)
+                .buttonBorderShape(.circle)
                 .help("刷新本地状态，不检查线路")
                 .disabled(model.busy || model.isRefreshing)
             Menu {
@@ -20,6 +21,8 @@ struct OverviewView: View {
                 Image(systemName: "ellipsis")
             }
             .menuIndicator(.hidden)
+            .buttonBorderShape(.circle)
+            .controlSize(.large)
             .help("更多操作")
             .accessibilityLabel("更多操作")
             .disabled(!model.canNavigate)

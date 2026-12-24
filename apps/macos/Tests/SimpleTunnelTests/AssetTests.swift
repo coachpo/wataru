@@ -98,6 +98,31 @@ struct AssetTests {
         }
     }
 
+    @Test func overviewMenuStaysCompactBesideRefreshWhenResized() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(store: ConfigStore(directory: directory))
+        model.snapshot = ServiceSnapshot(state: .absent)
+        let host = NSHostingView(rootView: OverviewView().environment(model).environment(\.accessibilityEnabled, true))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 550, height: 640),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = host
+        defer { window.contentView = nil }
+        for width in [550, 1200] {
+            window.setContentSize(NSSize(width: width, height: 640))
+            host.layoutSubtreeIfNeeded()
+            let items = (host.accessibilityChildren() ?? []).map { $0 as AnyObject }
+            let menu = try #require(items.first { $0.accessibilityRole?() == .menuButton })
+            let refresh = try #require(items.first { $0.accessibilityLabel?() == "刷新状态" })
+            let frame = try #require(menu.accessibilityFrame?())
+            let adjacent = try #require(refresh.accessibilityFrame?())
+            // 原生菜单的命中区域略宽于可见圆形，但不应呈现普通下拉框的长条比例。
+            #expect(frame.width > 0 && frame.width < frame.height * 1.5)
+            #expect(abs(frame.midY - adjacent.midY) <= 1)
+        }
+    }
+
     @Test func menuRequestsRoomForItsControlsEvenWhenMeasuredFromZero() throws {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
