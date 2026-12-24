@@ -19,6 +19,9 @@ class Journal {
     this.load(this.previous);
     this.load(this.file);
     this.entries = this.entries.slice(-WINDOW);
+    // 新监管者的实时窗口可能在首次刷盘前已完全换代。保留加载时的磁盘边界，
+    // 无需依赖墙钟，也无需记住窗口淘汰过的每个监管者。
+    this.previousSupervisorID = this.entries.at(-1)?.supervisorID;
   }
 
   load(file) {
@@ -73,17 +76,25 @@ class Journal {
   }
 
   read(cursor) {
-    const index = cursor ? this.entries.findIndex(
-      (row) => row.supervisorID === cursor.supervisorID && row.seq === cursor.seq,
+    const index = cursor ? this.entries.findLastIndex(
+      (row) => row.supervisorID === cursor.previousSupervisorID ||
+        (row.supervisorID === cursor.supervisorID && row.seq <= cursor.seq),
     ) : -1;
-    const first = this.entries[0];
-    const last = this.entries.at(-1);
-    const missing = cursor && index < 0 && first?.supervisorID === cursor.supervisorID
+    const exact = index >= 0 && this.entries[index].supervisorID === cursor.supervisorID &&
+      this.entries[index].seq === cursor.seq;
+    const events = this.entries.slice(index + 1);
+    const first = events[0];
+    const last = events.at(-1);
+    const missing = cursor && !exact && first?.supervisorID === cursor.supervisorID
       ? first.seq - cursor.seq - 1 : undefined;
+    const next = last ? { supervisorID: last.supervisorID, seq: last.seq } : cursor;
+    if (last && this.previousSupervisorID && last.supervisorID !== this.previousSupervisorID) {
+      next.previousSupervisorID = this.previousSupervisorID;
+    }
     return {
-      events: this.entries.slice(index + 1),
-      cursor: last && { supervisorID: last.supervisorID, seq: last.seq },
-      gap: !!cursor && index < 0 && missing !== 0,
+      events,
+      cursor: next,
+      gap: !!cursor && !exact && missing !== 0,
       gapCount: missing > 0 ? missing : undefined,
       journalError: this.error,
     };

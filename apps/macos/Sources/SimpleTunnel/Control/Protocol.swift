@@ -7,6 +7,7 @@ enum ServiceState: String, Codable, Sendable {
 struct EventCursor: Codable, Equatable, Sendable {
     var supervisorID: String
     var seq: Int
+    var previousSupervisorID: String?
 }
 
 struct Instance: Codable, Equatable, Sendable {

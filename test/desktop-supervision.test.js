@@ -10,13 +10,14 @@ const { once, EventEmitter } = require('node:events');
 const { fork, execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { launch, command } = require('../src/control/supervisor.js');
+const { clearStale, connectControl, controlAddress } = require('../src/control/channel.js');
 const { Journal } = require('../src/control/journal.js');
 const { DesktopSession } = require('../src/control/session.js');
 const { TOKEN_TEXT, clientArgs } = require('./fixtures/tls.js');
 
-function fixture(t) {
+function fixture(t, directory = 'state directory '.repeat(8).trim()) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tunnel-desktop-'));
-  const stateDir = path.join(root, 'state directory '.repeat(8).trim());
+  const stateDir = path.join(root, directory);
   const credentials = path.join(root, 'test.token');
   fs.writeFileSync(credentials, TOKEN_TEXT);
   const snapshot = (cursor) => command({ stateDir, action: 'snapshot', cursor });
@@ -45,6 +46,207 @@ async function until(snapshot, ready) {
     await delay(20);
   }
 }
+
+function gatedSupervisor(pidFile, args = [], cwd) {
+  const worker = fork(pidFile ? require.resolve('../daemon.js') : require.resolve('../src/control/supervisor.js'),
+    pidFile ? ['--entry', require.resolve('../client.js'), '--pid-file', pidFile, ...args] : [], {
+      cwd,
+      execArgv: ['--require', require.resolve('./fixtures/desktop-pid-gate.js')],
+      env: { ...process.env, TMPDIR: cwd ?? process.env.TMPDIR, TUNNEL_TEST_PID_FILE: pidFile },
+      stdio: ['pipe', 'ignore', 'ignore', 'ipc', 'pipe'],
+    });
+  return { worker, paused: once(worker.stdio[4], 'data'), exit: once(worker, 'exit') };
+}
+
+test('桌面监管：超过 512 字节的状态路径可以清理失效 PID 并接管', { timeout: 10000 }, async (t) => {
+  const nested = path.join(...Array(5).fill('state directory '.repeat(7).trim()));
+  const { stateDir, options, snapshot, stop } = fixture(t, nested);
+  fs.mkdirSync(stateDir, { recursive: true });
+  const pidFile = path.join(stateDir, 'client.pid');
+  fs.writeFileSync(pidFile, String(process.pid));
+  execFileSync(process.execPath, ['daemon.js', '--entry', 'client.js', '--pid-file', pidFile, '--stop']);
+  assert.deepEqual(fs.readdirSync(stateDir), []);
+
+  fs.writeFileSync(pidFile, String(process.pid));
+  const live = await launch(options());
+  assert.equal((await snapshot()).supervisorID, live.supervisorID);
+  assert.equal((await stop(live)).state, 'absent');
+});
+
+test('桌面监管：并发清理失效 PID 不覆盖新实例，清理者退出或崩溃后可重新启动', { timeout: 15000 }, async (t) => {
+  for (const crash of [false, true]) {
+    const { stateDir, options, stop, snapshot } = fixture(t);
+    fs.mkdirSync(stateDir);
+    const pidFile = path.join(stateDir, 'client.pid');
+    fs.writeFileSync(pidFile, String(process.pid));
+    // 命令行和桌面监管者可以从不同的工作目录和临时目录管理同一个 PID 文件。
+    const { worker, paused, exit } = gatedSupervisor(pidFile, ['--stop'], stateDir);
+    let unexpected;
+    try {
+      await paused;
+      await assert.rejects(async () => { unexpected = await launch(options()); }, { unknown: true });
+    } finally {
+      if (unexpected) await stop(unexpected);
+      if (crash) worker.kill('SIGKILL');
+      else worker.stdin.end();
+      await exit;
+    }
+    assert.ok(!fs.readdirSync(stateDir).some((file) => file.endsWith('.lock')));
+    const live = await launch(options());
+    assert.equal((await snapshot()).supervisorID, live.supervisorID);
+    assert.equal((await stop(live)).state, 'absent');
+  }
+});
+
+test('桌面监管：正常停机删 PID 前控制通道不能被当成失效', { timeout: 10000 }, async (t) => {
+  const { stateDir, options } = fixture(t);
+  fs.mkdirSync(stateDir);
+  const pidFile = path.join(stateDir, 'client.pid');
+  const { worker, paused, exit } = gatedSupervisor(pidFile, ['--detach', '--', ...options().args]);
+  try {
+    const [{ status }] = await once(worker, 'message');
+    assert.match(status, /运行中/);
+    worker.kill('SIGTERM');
+    await paused;
+    const socket = connectControl(pidFile, worker.pid);
+    try {
+      await once(socket, 'connect');
+    } finally {
+      socket.destroy();
+    }
+  } finally {
+    worker.stdin.end();
+    if (worker.connected) worker.disconnect();
+    await exit;
+  }
+  assert.ok(!fs.existsSync(pidFile));
+});
+
+async function claim(owner, options) {
+  owner.send(options);
+  const [{ offer }] = await once(owner, 'message');
+  owner.send({ accept: offer });
+  const [{ data }] = await once(owner, 'message');
+  assert.equal(data.state, 'listening');
+  return data;
+}
+
+test('桌面监管：失效查询返回前 PID 被另一监管者复用，不能删除新控制通道', { timeout: 10000 }, async (t) => {
+  const { stateDir, options, snapshot } = fixture(t);
+  fs.mkdirSync(stateDir);
+  const owner = fork(require.resolve('../src/control/supervisor.js'), [], { stdio: 'ignore' });
+  const stopped = once(owner, 'exit');
+  fs.writeFileSync(path.join(stateDir, 'client.pid'), String(owner.pid));
+  const { worker, paused, exit } = gatedSupervisor();
+  try {
+    worker.send(options());
+    await paused;
+    const data = await claim(owner, { ...options(), requestID: 'owner' });
+    worker.send({ release: true });
+    const [{ error }] = await once(worker, 'message');
+    assert.equal(error?.unknown, true);
+    assert.equal((await snapshot()).supervisorID, data.supervisorID);
+  } finally {
+    if (worker.connected) worker.disconnect();
+    await exit;
+    owner.kill('SIGTERM');
+    await stopped;
+  }
+});
+
+function leaveStaleSocket(stateDir, pid) {
+  const address = controlAddress(pid);
+  // 退出时不执行 server.close()，模拟监管者中断后遗留的 Unix socket。
+  execFileSync(process.execPath, ['-e', `
+    require('node:net').createServer().listen(process.argv[1], () => process.exit(0));
+  `, address], { cwd: stateDir });
+  const file = path.join(stateDir, address);
+  assert.ok(fs.lstatSync(file).isSocket());
+  return file;
+}
+
+for (const existed of process.platform === 'win32' ? [false] : [false, true]) {
+  test(`跨角色监管：失效通道${existed ? '被替换' : '原本不存在'}时保留复用 PID 的新客户端`, { timeout: 10000 }, async (t) => {
+    const { stateDir, options, snapshot, stop } = fixture(t);
+    fs.mkdirSync(stateDir);
+    const owner = fork(require.resolve('../src/control/supervisor.js'), [], { stdio: 'ignore' });
+    const stopped = once(owner, 'exit');
+    try {
+      const file = path.join(stateDir, 'server.pid');
+      fs.writeFileSync(file, String(owner.pid));
+      const socket = existed && leaveStaleSocket(stateDir, owner.pid);
+      let live;
+      await clearStale(file, owner.pid, async () => {
+        await assert.rejects(once(connectControl(file, owner.pid), 'connect'), {
+          code: existed ? 'ECONNREFUSED' : 'ENOENT',
+        });
+        // 旧查询完成后、清理前，另一角色已在同目录的 client.pid 中完成认领。
+        if (existed) fs.renameSync(socket, socket + '.old');
+        live = await claim(owner, options());
+        return null;
+      });
+      assert.ok(!fs.existsSync(file));
+      assert.equal((await snapshot()).supervisorID, live.supervisorID);
+      assert.equal((await stop(live)).state, 'absent');
+    } finally {
+      if (owner.exitCode === null && owner.signalCode === null) owner.kill('SIGTERM');
+      await stopped;
+    }
+  });
+}
+
+if (process.platform !== 'win32') {
+  test('跨角色监管：两个失效记录不能同时清理同一个 Unix socket', async (t) => {
+    const { stateDir } = fixture(t);
+    fs.mkdirSync(stateDir);
+    const client = path.join(stateDir, 'client.pid');
+    const server = path.join(stateDir, 'server.pid');
+    for (const file of [client, server]) fs.writeFileSync(file, String(process.pid));
+    const socket = leaveStaleSocket(stateDir, process.pid);
+    await clearStale(server, process.pid, async () => {
+      await assert.rejects(clearStale(client, process.pid, () => null), /正在清理/);
+      assert.ok(fs.lstatSync(socket).isSocket());
+      return null;
+    });
+    assert.deepEqual(fs.readdirSync(stateDir), ['client.pid']);
+    await clearStale(client, process.pid, () => null);
+    assert.deepEqual(fs.readdirSync(stateDir), []);
+  });
+}
+
+test('桌面监管：最后一次通道复核期间替换文件或更新 PID，保留新记录', async (t) => {
+  const { stateDir } = fixture(t);
+  fs.mkdirSync(stateDir);
+  const file = path.join(stateDir, 'client.pid');
+  for (const next of [process.pid, process.pid + 1]) {
+    fs.writeFileSync(file, String(process.pid));
+    await assert.rejects(clearStale(file, process.pid, () => {
+      if (next === process.pid) fs.unlinkSync(file);
+      fs.writeFileSync(file, String(next));
+      return null;
+    }), /监管状态已变化/);
+    assert.equal(fs.readFileSync(file, 'utf8'), String(next));
+    assert.deepEqual(fs.readdirSync(stateDir), ['client.pid']);
+  }
+});
+
+test('桌面监管：失效查询期间父 IPC 断开不能转为独立的 CLI 监听', { timeout: 10000 }, async (t) => {
+  const { stateDir, options, snapshot } = fixture(t);
+  fs.mkdirSync(stateDir);
+  const pidFile = path.join(stateDir, 'client.pid');
+  fs.writeFileSync(pidFile, String(process.pid));
+  const { worker, paused, exit } = gatedSupervisor();
+  worker.send(options());
+  await paused;
+  worker.disconnect();
+  const [code] = await exit;
+  try {
+    assert.notEqual(code, 0);
+    assert.equal((await snapshot()).state, 'absent');
+  } finally {
+    execFileSync(process.execPath, ['daemon.js', '--entry', 'client.js', '--pid-file', pidFile, '--stop']);
+  }
+});
 
 test('桌面监管：并发查询长路径不串实例，停止核对版本，事件支持增量和停机后查看', async (t) => {
   const cwd = process.cwd();
@@ -311,4 +513,50 @@ test('桌面日志：意外中断写入的尾行不覆盖有效记录，不吞�
   const recovered = new Journal(dir).read();
   assert.ok(recovered.journalError);
   assert.deepEqual(recovered.events, [old, fresh]);
+});
+
+test('桌面日志：整窗实时记录尚未刷盘时，停机查询不回退游标，下一监管者仍从首条接收', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunnel-journal-'));
+  t.after(() => fs.rmSync(dir, { recursive: true }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const disk = new Journal(dir);
+  for (let seq = 1; seq <= 1024; seq++) disk.append({ supervisorID: 'A', seq });
+  disk.flush();
+  const live = new Journal(dir);
+  for (let seq = 1; seq <= 1024; seq++) live.append({ supervisorID: 'B', seq });
+  const { cursor, events } = live.read();
+  assert.equal(events.length, 1024);
+  assert.ok(events.every((row) => row.supervisorID === 'B'));
+
+  // B 在下一次批量写入前退出，所有已落盘事件都来自更早的 A。
+  const stopped = await command({ stateDir: dir, action: 'snapshot', cursor });
+  assert.equal(stopped.events.length, 0);
+  assert.deepEqual(stopped.cursor, cursor);
+  assert.deepEqual(cursor, { supervisorID: 'B', seq: 1024, previousSupervisorID: 'A' });
+  assert.equal(stopped.gap, true);
+  const next = new Journal(dir);
+  const fresh = { supervisorID: 'C', seq: 1 };
+  next.append(fresh);
+  const recovered = next.read(stopped.cursor);
+  assert.deepEqual(recovered.events, [fresh]);
+  assert.deepEqual(recovered.cursor, { supervisorID: 'C', seq: 1, previousSupervisorID: 'A' });
+  assert.deepEqual(next.read(recovered.cursor).events, []);
+});
+
+test('桌面日志：同一监管者仅丢最后一批时，保留实时游标和后续新监管者的记录', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tunnel-journal-'));
+  t.after(() => fs.rmSync(dir, { recursive: true }));
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const live = new Journal(dir);
+  live.append({ supervisorID: 'same', seq: 1 });
+  live.flush();
+  live.append({ supervisorID: 'same', seq: 2 });
+  const { cursor } = live.read();
+  const stopped = await command({ stateDir: dir, action: 'snapshot', cursor });
+  assert.deepEqual(stopped.events, []);
+  assert.deepEqual(stopped.cursor, cursor);
+  const next = new Journal(dir);
+  const fresh = { supervisorID: 'next', seq: 1 };
+  next.append(fresh);
+  assert.deepEqual(next.read(cursor).events, [fresh]);
 });

@@ -221,13 +221,15 @@ function supervise(config, desktop) {
     });
   });
   const cleanUp = () => {
-    server.close();
+    stopping = true;
     session?.stopped();
     try {
       if (fs.readFileSync(config.pidFile, 'utf8').trim() === String(process.pid)) fs.unlinkSync(config.pidFile);
     } catch (err) {
       if (err.code !== 'ENOENT') log(`无法清理 pid 文件: ${err.message}`);
     }
+    // PID 仍可见时保持控制通道可连接，避免并发启动者误作失效记录接管。
+    server.close();
     stopReply?.();
     if (startingDetached && process.connected) {
       if (session) {
@@ -377,10 +379,14 @@ function supervise(config, desktop) {
 async function main(argv = process.argv.slice(2), desktop) {
   const config = parseArgs(argv);
   if (config.help) return process.stdout.write(HELP);
+  // 查询旧实例期间父 IPC 可能断开，不能将失去认领者的子进程误作 CLI 启动器。
+  const launcher = config.action === '--detach' && !desktop && !process.channel;
   const pid = readPid(config.pidFile);
   const managing = config.action === '--status' || config.action === '--stop';
   const reply = pid === null ? null : await control(config, pid, managing ? config.action : '--status');
-  if (pid !== null && !reply && config.action !== '--status') clearStale(config.pidFile, pid);
+  if (pid !== null && !reply && config.action !== '--status') {
+    await clearStale(config.pidFile, pid, () => control(config, pid, '--status'));
+  }
   if (managing) {
     process.stdout.write(`${path.basename(config.entry, '.js')} ${reply?.text ?? '未运行'}\n`);
     process.exitCode = reply?.code ?? (config.action === '--status' ? 3 : 0);
@@ -389,7 +395,8 @@ async function main(argv = process.argv.slice(2), desktop) {
   if (reply) throw new Error(`已有守护进程在运行（pid=${pid}）。请先停止它`);
   if (!fs.existsSync(config.entry)) throw new Error(`找不到要守护的脚本: ${config.entry}`);
   // 后台进程保留原始参数，通过 IPC 确认启动；“--”后的 --detach 仍属于被监管脚本。
-  if (config.action === '--detach' && !process.channel) return detachSelf(config, argv);
+  if (launcher) return detachSelf(config, argv);
+  if (config.action === '--detach' && !process.connected) throw new Error('监管启动已撤销');
   supervise(config, desktop);
 }
 
