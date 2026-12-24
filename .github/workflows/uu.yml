@@ -1,0 +1,113 @@
+name: Check host and client
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check and build the loopback host and test fixtures
+        run: |
+          mkdir -p "$RUNNER_TEMP/fixture/examples"
+          docker run --rm -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/fixture:/out" \
+            -e CARGO_TARGET_DIR=/build -e CARGO_PROFILE_DEV_DEBUG=0 \
+            rust:1.100.1-bookworm bash -ec '
+              rustup component add rustfmt clippy
+              cargo fetch --locked --target x86_64-unknown-linux-gnu
+              export CARGO_NET_OFFLINE=true
+              cargo fmt --all -- --check
+              cargo clippy --locked --workspace --all-targets -- -D warnings
+              cargo test --locked --workspace --all-targets
+              cargo build --locked --workspace --bins --examples
+              install /build/debug/uu-host /out/
+              install /build/debug/examples/{direct-fixture,relay-fixture} /out/examples/
+            '
+      - name: Verify direct and TURN transport with an independent WebRTC peer
+        run: |
+          # Chromium's sandbox needs user namespaces. Keep the rest of the
+          # Docker seccomp profile, run unprivileged and isolate the network.
+          curl -fsSL https://raw.githubusercontent.com/moby/profiles/8c7b0d245fcc96dcb12ded02e1c2a976933cda90/seccomp/default.json \
+            | jq '.syscalls += [{"names":["clone","setns","unshare"],"action":"SCMP_ACT_ALLOW"}]' \
+            > "$RUNNER_TEMP/chromium.json"
+          docker run --rm --init --network none --user pwuser --shm-size=512m \
+            --security-opt "seccomp=$RUNNER_TEMP/chromium.json" \
+            -v "$PWD/crates/uu-identity/assets:/crates/uu-identity/assets:ro" \
+            -v "$PWD/tests:/tests:ro" -v "$RUNNER_TEMP/fixture:/bin-test:ro" \
+            mcr.microsoft.com/playwright:v1.65.0-noble bash -ec '
+              for route in direct udp tcp tls; do
+                options=()
+                if [[ "$route" == direct ]]; then options+=(--retry-card); fi
+                python3 -IB /tests/acceptance.py /bin-test --route "$route" "${options[@]}" \
+                  --chromium /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell
+              done
+            '
+
+  client:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Hosts already installed must not need an update for a new client.
+          ref: v0.1.0
+          path: released
+          persist-credentials: false
+      - name: Build the client, both hosts and the relay
+        run: |
+          mkdir "$RUNNER_TEMP/lab"
+          docker run --rm -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/out" \
+            rust:1.100.1-bookworm bash -ec '
+              cargo build --locked --release --target-dir /build -p uu-client -p uu-host
+              cargo build --locked --release --target-dir /build -p uu-rtc --example relay-fixture
+              cargo build --locked --release --target-dir /released -p uu-host --manifest-path released/Cargo.toml
+              install /build/release/uu-client /build/release/examples/relay-fixture /out/
+              install -D /build/release/uu-host /out/current/uu-host
+              install -D /released/release/uu-host /out/released/uu-host
+            '
+      - name: Verify sign-in, direct and TURN traffic and recovery
+        run: |
+          # The last group needs small send buffers to block a write.
+          docker run --rm --init --network none --sysctl net.ipv4.tcp_wmem="4096 16384 65536" \
+            -v "$PWD/tests:/lab/tests:ro" -v "$RUNNER_TEMP/lab:/bin-test:ro" \
+            -v "$PWD/crates/uu-identity:/lab/crates/uu-identity:ro" \
+            rust:1.100.1-bookworm bash -ec '
+              for host in released current; do
+                for group in login "traffic --route direct" "traffic --route udp" "traffic --route tcp" \
+                  "traffic --route tls" "far --route udp" faults "frozen --route tcp"; do
+                  echo "== $host host: $group"
+                  python3 -IB /lab/tests/client.py $group --client /bin-test/uu-client \
+                    --host "/bin-test/$host/uu-host" --relay /bin-test/relay-fixture
+                done
+              done
+            '
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the client and package it for both Mac architectures
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy,rust-src --target x86_64-apple-darwin
+          rustup default 1.100.1
+          cargo fetch --locked
+          export CARGO_NET_OFFLINE=true
+          cargo clippy --locked -p uu-client --all-targets -- -D warnings
+          cargo test --locked -p uu-client -p uu-identity -p uu-mapping -p uu-rtc -p uu-signaling
+          bash scripts/package-macos.sh "$RUNNER_TEMP/uu-client" arm64 x86_64
+      - name: Smoke-test the packaged client without signing in
+        run: |
+          "$RUNNER_TEMP/uu-client" version
+          "$RUNNER_TEMP/uu-client" --state-dir "$RUNNER_TEMP/state" status | grep -F '"login_required"'

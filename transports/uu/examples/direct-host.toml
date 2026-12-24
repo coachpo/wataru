@@ -1,0 +1,7 @@
+# Isolated test issuer only. Release packages do not need a configuration file.
+[identity.direct]
+api_base = "https://127.0.0.1:18443"
+state_file = ".uu-state/host.account.json"
+
+[session]
+loopback_only = true

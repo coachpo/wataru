@@ -1,0 +1,9 @@
+[package]
+name = "uu-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+uu-runtime.workspace = true
+tokio.workspace = true

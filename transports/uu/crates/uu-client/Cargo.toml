@@ -1,0 +1,24 @@
+[package]
+name = "uu-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+uu-identity.workspace = true
+uu-mapping.workspace = true
+uu-rtc.workspace = true
+uu-runtime.workspace = true
+uu-signaling.workspace = true
+uu-wire.workspace = true
+clap.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

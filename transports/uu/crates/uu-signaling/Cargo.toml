@@ -1,0 +1,27 @@
+[package]
+name = "uu-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+flate2.workspace = true
+uu-wire.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uu-identity.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+rcgen.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true

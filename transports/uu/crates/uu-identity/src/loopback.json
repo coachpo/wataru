@@ -1,0 +1,12 @@
+{
+  "issuer": "loopback",
+  "sign_key": "uu-transport-loopback-fixture-v1",
+  "registration_path": "/api/v1/device/test/init",
+  "app_id": "test.uu.transport",
+  "platform": 91,
+  "version": "1.0.0",
+  "version_code": "100",
+  "channel": "test",
+  "language": "zh-CN",
+  "country": "CN"
+}

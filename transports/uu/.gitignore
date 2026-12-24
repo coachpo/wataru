@@ -1,0 +1,11 @@
+/target/
+/dist/
+*.sock
+*.status.lock
+*.login.lock
+*.write.lock
+*.card.sha256
+.uu-state/
+*.account.json
+*.log
+.DS_Store

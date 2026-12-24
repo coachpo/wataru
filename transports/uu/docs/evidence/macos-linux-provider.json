@@ -1,0 +1,102 @@
+{
+  "instance": "685175d304dda3bc3dfdd0c7372b5ced",
+  "mapping": 61145,
+  "requests": [
+    "/probe/736e90ad81feab8c0243a8d8",
+    "/hold/a7e9fb6bb5faa08ca0242de3",
+    "/probe/f630db5b9636a395f6e4ec21"
+  ],
+  "offline": "/offline/bf47b159de0d0491a07780cd",
+  "interrupted_closed": [
+    "/hold/a7e9fb6bb5faa08ca0242de3"
+  ],
+  "failed_at_outage": [
+    1,
+    1
+  ],
+  "inflight_error": "ConnectionResetError",
+  "offline_error": "ConnectionResetError",
+  "before": {
+    "generation": [
+      1,
+      1
+    ],
+    "streams": [
+      {
+        "connecting": 0,
+        "active": 0,
+        "draining": 0
+      },
+      {
+        "connecting": 0,
+        "active": 0,
+        "draining": 0
+      }
+    ],
+    "fds": [
+      15,
+      14,
+      19,
+      13
+    ],
+    "pids": [
+      71570,
+      71532,
+      12,
+      39
+    ],
+    "opened": 1,
+    "failed": [
+      0,
+      0
+    ]
+  },
+  "after": {
+    "generation": [
+      2,
+      2
+    ],
+    "streams": [
+      {
+        "connecting": 0,
+        "active": 0,
+        "draining": 0
+      },
+      {
+        "connecting": 0,
+        "active": 0,
+        "draining": 0
+      }
+    ],
+    "fds": [
+      15,
+      14,
+      19,
+      13
+    ],
+    "pids": [
+      71570,
+      71532,
+      12,
+      39
+    ],
+    "opened": 3,
+    "failed": [
+      1,
+      1
+    ]
+  },
+  "node": [
+    "v24.24.0",
+    "v24.24.0"
+  ],
+  "interruption_s": 5.002,
+  "pause_s": 29.523,
+  "resume_to_http_s": 3.777,
+  "client": "macOS:18080",
+  "host": "Linux:8080",
+  "relay": "local TURN/TLS",
+  "four_process": true,
+  "direct_account": false,
+  "passed": true
+}
