@@ -172,7 +172,8 @@ struct WizardDraft: Codable, Equatable, Sendable {
     /// “稍后配置”允许保存尚未通过表单校验的草稿，但不能把误填的 URL 凭据写入磁盘。
     var persistable: WizardDraft {
         var copy = self
-        if let url = URLComponents(string: probes.connect.url), url.user != nil || url.password != nil {
+        // 缺协议或端口未填完时 URLComponents 不一定能提取用户信息。只检查主机段，保留路径、查询中的 @。
+        if probes.connect.url.range(of: #"^(?:[^:/?#]+:/*|//)?[^/?#]*@"#, options: .regularExpression) != nil {
             copy.probes.connect.url = ""
         }
         if proxy.fixedTarget?.contains("@") == true { copy.proxy.fixedTarget = "" }

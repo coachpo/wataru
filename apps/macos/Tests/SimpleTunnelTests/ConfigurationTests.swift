@@ -98,6 +98,13 @@ struct ConfigurationTests {
             config.routes[0].uu?.port = port
             #expect(config.launchConfig?.uu == .init(deviceID: "linux-1", exitHost: host, exitPort: Int(port)!))
         }
+        let hostLimit = String(repeating: "端", count: 85)
+        config.routes[0].uu?.host = hostLimit
+        #expect(config.launchConfig?.uu?.exitHost == hostLimit)
+        for host in [hostLimit + "x", "fe80::a%lo0", "::ffff:127.0.0.1", "tls\u{FEFF}.internal"] {
+            config.routes[0].uu?.host = host
+            #expect(config.errors["exitHost"] != nil && config.launchConfig == nil)
+        }
         config.routes[0].uu?.host = "tls.internal:57723"
         config.routes[0].uu?.port = "0"
         #expect(Set(config.errors.keys) == ["exitHost", "exitPort"])
@@ -141,6 +148,24 @@ struct ConfigurationTests {
         #expect(removedUnused)
     }
 
+    @Test func knownListenerAliasesAgreeWithPreflight() {
+        let pairs = [
+            ("localhost", "127.0.0.1"), ("127.0.0.1", "LOCALHOST."), ("localhost.", "::1"),
+            ("::", "127.0.0.2"), ("0.0.0.0", "127.0.0.2"), ("::", "::1"),
+            ("::ffff:7f00:1", "127.0.0.1"), ("127.0.0.1", "::ffff:0.0.0.0"), ("::1", "::"),
+        ]
+        for (host, dial) in pairs {
+            let proxy = ProxyConfig(listenHost: host, listenPort: "40512")
+            var route = Route(dialHost: dial, dialPort: "40512")
+            #expect(proxy.conflicts(with: route), "\(host) → \(dial)")
+            route.dialPort = "57725"
+            #expect(!proxy.conflicts(with: route))
+        }
+        for (host, dial) in [("127.0.0.1", "::1"), ("127.0.0.1", "127.0.0.2"), ("::", "192.0.2.1")] {
+            #expect(!ProxyConfig(listenHost: host).conflicts(with: Route(dialHost: dial, dialPort: "57724")))
+        }
+    }
+
     @Test func fieldErrorsAndSelfReference() {
         var config = configured()
         config.routes[0].dialPort = "57724"
@@ -169,6 +194,27 @@ struct ConfigurationTests {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: directory) }
         try body(ConfigStore(directory: directory))
+    }
+
+    @Test @MainActor func copyUsesLoopbackOnlyForWildcardAddresses() throws {
+        try withStore { store in
+            _ = try store.save(ConfigRecord(current: configured()))
+            let model = AppModel(store: store)
+            for (host, expected) in [
+                ("0.0.0.0", "127.0.0.1"), ("::", "[::1]"), ("0:0:0:0:0:0:0:0", "[::1]"),
+                ("::ffff:0:0", "[::ffff:127.0.0.1]"), ("::ffff:0.0.0.0", "[::ffff:127.0.0.1]"),
+                ("::ffff:192.0.2.1", "[::ffff:192.0.2.1]"), ("2001:db8::1", "[2001:db8::1]"),
+                ("entry.test", "entry.test"),
+            ] {
+                model.record.current.proxy = ProxyConfig(listenHost: host)
+                model.snapshot = ServiceSnapshot(state: .absent)
+                #expect(model.copyValue(.http) == "http://\(expected):57724", "配置地址：\(host)")
+                model.record.current.proxy = ProxyConfig(listenPort: "0", fixedTarget: "db.test:80")
+                model.snapshot = ServiceSnapshot(state: .listening, boundAddress: host, boundPort: 49178)
+                #expect(model.copyValue(.address) == "\(expected):49178", "实际监听：\(host)")
+                #expect(model.copyValue(.http) == nil)
+            }
+        }
     }
 
     @Test func restartCandidatesAndDraftSurviveReopen() throws {
