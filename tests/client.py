@@ -201,7 +201,8 @@ def traffic(lab, stack):
     step("slow reader")
     with client.dial("sink upload 25165824 0") as connection:
         connection.sendall(pattern(24 << 20, 7))
-        require(everything(connection) == b"25165824\n", "upload")
+        answer = everything(connection)
+        require(answer == b"25165824\n", (answer, lab.host_status()["streams"]))
     step("upload")
     client.idle()
     require(client.state["streams"]["failed"] == 0, client.state)

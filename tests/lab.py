@@ -313,7 +313,10 @@ class Lab:
         # socket address below the long temporary directory of macOS.
         self.host_state = root / "host.json"
         self.host_config = root / "host.toml"
-        self.host_config.write_text(f'[identity.direct]\nstate_file="{self.host_state.name}"\n' + settings)
+        # The host ends an upload that is more than this ahead of its target. By
+        # default a busy machine gets there, which says nothing about the client.
+        limits = "[limits]\nbuffer_bytes=33554432\n"
+        self.host_config.write_text(f'[identity.direct]\nstate_file="{self.host_state.name}"\n' + settings + limits)
         self.accounts.names["uu-transport"] = "host"
 
     def client(self, *arguments, directory=None):
