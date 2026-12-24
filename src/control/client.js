@@ -1,5 +1,6 @@
 'use strict';
 
+const { localHost } = require('../shared/listener.js');
 const { fail } = require('../shared/log.js');
 const { runProbe } = require('./probe.js');
 const { createProbeRegistry } = require('./client-probes.js');
@@ -68,7 +69,7 @@ function createDesktopClient() {
   };
 
   function listening({ address, port }, target) {
-    const host = address === '0.0.0.0' ? '127.0.0.1' : address === '::' ? '::1' : address;
+    const host = localHost(address);
     process.on('message', async ({ type, id, probe }) => {
       if (type === 'sample') return send({ type: 'metrics', id, metrics: metrics.sample() });
       if (type === 'cancelProbe') return active.get(id)?.abort();
@@ -76,8 +77,8 @@ function createDesktopClient() {
       const controller = new AbortController();
       active.set(id, controller);
       const onProgress = (data) => {
-        publish(probeEvent(data));
-        send({ type: 'probeProgress', id, data });
+        // 确定性分项进度随应答通道交付，监管者按同一份外层状态归因进度与日志。
+        send({ type: 'probeProgress', id, data, event: probeEvent(data) });
       };
       try {
         const data = await runProbe({

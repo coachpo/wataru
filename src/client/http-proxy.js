@@ -1,10 +1,11 @@
 'use strict';
 
 const http = require('node:http');
+const { duplexPair } = require('node:stream');
 const { parseAuthority, formatTarget } = require('../shared/address.js');
 const { DEFAULT_STALL_TIMEOUT_MS } = require('../shared/config.js');
 const { log } = require('../shared/log.js');
-const { endSoon, writeTo, relay, rejectSocket } = require('../shared/relay.js');
+const { endSoon, writeTo, relay, rejectSocket, watchPausedReads } = require('../shared/relay.js');
 const { STATUS } = require('../tunnel/protocol.js');
 const { openTunnel, claimTunnel } = require('./open-tunnel.js');
 
@@ -43,15 +44,36 @@ function gatewayStatus(status) {
   return status === STATUS.TTL_EXPIRED ? 504 : 502;
 }
 
+// Node 的 HTTP 解析器在响应错误或 EOF 时可直接 destroy() 连接。单项检查独占隧道，
+// 让解析器只销毁自己的流，实际隧道仍通过 END 收尾，等待和取消由检查登记器负责。
+function probeConnection(tunnel) {
+  const [socket, bridge] = duplexPair();
+  socket.on('error', () => {});
+  bridge.on('error', (err) => socket.destroy(err));
+  tunnel.once('close', () => {
+    if (tunnel.errored || !tunnel.readableEnded) socket.destroy(tunnel.errored);
+  });
+  socket.once('close', () => {
+    tunnel.unpipe(bridge);
+    bridge.destroy();
+    if (!tunnel.destroyed) tunnel.resume().end();
+  });
+  bridge.pipe(tunnel, { end: false });
+  tunnel.pipe(bridge);
+  return socket;
+}
+
 /** 同一代理连接上的每个请求独立选择目标并建立隧道。 */
 function createHttpProxy(config) {
   const sessions = new WeakMap();
   const idleMs = config.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
 
   function attach(client) {
+    // 排队中的请求或 CONNECT 会让整个入口停读，即使当前没有正在建链的请求。
+    watchPausedReads(client);
     const session = {
       active: new Set(), waiting: [], exclusive: false, closing: false,
-      paused: false, upgrade: null, idle: null,
+      paused: false, upgrade: null, idle: null, receivedHeader: false,
     };
     sessions.set(client, session);
     // 解析器可能同批交付多条请求，也会在上一条正文读完时自动 resume。
@@ -85,6 +107,7 @@ function createHttpProxy(config) {
   function beginRequest(client) {
     client.setTimeout(0);
     const session = sessions.get(client);
+    session.receivedHeader = true;
     clearTimeout(session.idle);
     session.idle = null;
     return session;
@@ -126,6 +149,7 @@ function createHttpProxy(config) {
     entry.trace = result.trace;
     const headers = forwardHeaders(request.headers);
     headers.host = target.authority;
+    const connection = entry.trace?.isProbe ? probeConnection(tunnel) : tunnel;
     let outgoing;
     try {
       outgoing = http.request({
@@ -135,10 +159,10 @@ function createHttpProxy(config) {
         // 请求首部限额不适用于源站响应。
         maxHeaderSize: Number.MAX_SAFE_INTEGER,
         // agent:false 会创建默认 Agent，忽略此处的隧道连接工厂。
-        createConnection: () => tunnel,
+        createConnection: () => connection,
       });
     } catch (err) {
-      tunnel.destroy();
+      connection.destroy();
       throw err;
     }
     outgoing.maxHeadersCount = 0;
@@ -150,7 +174,7 @@ function createHttpProxy(config) {
       tunnel.off('data', progress);
       outgoing.off('drain', progress);
       outgoing.destroy();
-      tunnel.destroy();
+      connection.destroy();
       if (response.writableEnded && !client.destroyed && !request.destroyed) request.resume();
     };
     const fail = (code = 'ERR_INCOMPLETE_RESPONSE') => {
@@ -265,6 +289,7 @@ function createHttpProxy(config) {
       response.off('finish', onResponseEnd);
       response.off('close', onResponseClose);
       entry.release?.();
+      entry.trace?.requestFinished?.();
       session.exclusive = false;
       advance(client, session);
     };
@@ -335,7 +360,7 @@ function createHttpProxy(config) {
     writeTo(client, 'HTTP/1.1 200 Connection Established\r\n\r\n');
     if (head.length > 0) writeTo(tunnel, head);
     log(`隧道 [CONNECT] ${peer} → ${formatTarget(target)}`);
-    relay(tunnel, client, config.stallTimeoutMs);
+    relay(tunnel, client, config.stallTimeoutMs, result.trace?.relayFailed);
   }
 
   const server = http.createServer({
@@ -360,9 +385,16 @@ function createHttpProxy(config) {
     advance(client, session);
   });
   server.on('clientError', (err, client) => {
+    const session = sessions.get(client);
+    // 首部尚未收全的连接还没有业务请求承接错误。在途请求由 close 收尾，复用空闲期的复位不是新的拒绝。
+    if (client.errored === err) {
+      if (!session?.receivedHeader) config.metrics?.reject(client, 'HTTP', err.code ?? 'ERR_HTTP_REQUEST');
+      log(`中断 [HTTP]: ${err.message}`);
+      client.destroy();
+      return;
+    }
     config.metrics?.reject(client, 'HTTP', err.code ?? 'ERR_HTTP_REQUEST');
     log(`拒绝 [HTTP]: ${err.message}`);
-    const session = sessions.get(client);
     if (session?.active.size) {
       session.closing = true;
       rejectSocket(client);

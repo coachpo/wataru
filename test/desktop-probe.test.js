@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const http = require('node:http');
 const https = require('node:https');
+const net = require('node:net');
 const tls = require('node:tls');
 const { runProbe } = require('../src/control/probe.js');
 const { createProbeRegistry } = require('../src/control/client-probes.js');
@@ -113,6 +114,22 @@ test('桌面检查：不跟随重定向，校验预期内容，已命中但正�
   assert.equal(await check('/different', 'expected'), 'ERR_BODY_MISMATCH');
   assert.equal(await check('/truncated', 'received'), 'ERR_INCOMPLETE_RESPONSE');
   assert.deepEqual(hits, ['/redirect', '/different', '/truncated']);
+});
+
+test('桌面检查：检查客户端响应头超限仍应保留本地解析错误码和阶段', { timeout: 10000 }, async (t) => {
+  const route = await createPath('B');
+  t.after(() => route.close());
+  const secure = await serve(t, https.createServer({ cert: CERT, key: KEY }, (_, response) => {
+    response.setHeader('X-Extra', 'a'.repeat(http.maxHeaderSize + 1));
+    response.end('ok');
+  }));
+  const { client, receive } = await startDesktopClient(t, route.entry.port, { NODE_EXTRA_CA_CERTS: CA_FILE });
+  const { probe } = options(route.proxy, `https://${HOST}:${secure}/large`);
+  client.send({ type: 'probe', id: probe.probeID, probe });
+  const { data } = await receive('probeResult');
+  const [result] = data.results;
+  assert.deepEqual([result.outcome, result.stage, result.code], ['failed', 'RESPONSE', 'HPE_HEADER_OVERFLOW']);
+  assert.equal(result.retryable, false);
 });
 
 test('桌面检查：关联合适的失败阶段，不把代理 502 当作站点响应', async (t) => {
@@ -225,6 +242,155 @@ test('固定检查：真实出口只建立一次 TCP，目标读到无正文的�
   await route.drained();
   assert.equal(count, 1);
   assert.equal((await sample()).downBytes, 0);
+});
+
+async function singleSlotProbe(t) {
+  const route = await createPath('B', { max: 1 });
+  t.after(() => route.close());
+  const hits = [];
+  function answer(req, res) {
+    hits.push(req.url);
+    res.end('ok');
+  }
+  const secure = await serve(t, https.createServer({ cert: CERT, key: KEY }, answer));
+  const plain = await serve(t, http.createServer(answer));
+  const desktop = await startDesktopClient(t, route.entry.port, {
+    NODE_EXTRA_CA_CERTS: CA_FILE,
+  }, ['--max-connections', '1']);
+  const probe = {
+    probeID: 'serial', mode: 'full', deadlineMs: 3000,
+    cases: [
+      { caseID: 'socks', protocol: 'SOCKS5', url: `https://${HOST}:${secure}/socks` },
+      { caseID: 'http', protocol: 'HTTP', url: `http://${HOST}:${plain}/plain` },
+      { caseID: 'connect', protocol: 'CONNECT', url: `https://${HOST}:${secure}/connect` },
+    ],
+  };
+  return { ...desktop, probe, route, hits, secure };
+}
+
+test('检查目标：按规范化主机名校验 OPEN 长度，不计端口、路径或原始转义长度', async (t) => {
+  let accepts = 0;
+  const proxy = await listen((socket) => {
+    accepts++;
+    socket.resume();
+    socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+  });
+  t.after(() => proxy.close());
+  const valid = [
+    'test.'.repeat(51), '%61.'.repeat(96) + 'a', '[::1]',
+    '%C3%A9.'.repeat(31) + 'a', '%65%CC%81.'.repeat(31) + 'a', '%EF%BD%81.'.repeat(80) + 'a',
+    '%C3%A9.'.repeat(31) + 'aaaaaaa', 'xn--9ca.'.repeat(31) + 'aaaaaaa', 'é.'.repeat(31) + 'aaaaaaa',
+  ];
+  for (const host of valid) {
+    const { results } = await runProbe(options(proxy.port, `https://${host}:12345/${'x'.repeat(1024)}`));
+    assert.equal(results[0].code, 'ERR_PROXY_CONNECT');
+  }
+  assert.equal(accepts, valid.length);
+  for (const host of [
+    'test.'.repeat(51) + 'a', 'é.'.repeat(32) + 'a', '%C3%A9.'.repeat(32) + 'a', '%65%CC%81.'.repeat(32) + 'a',
+    '%C3%A9.'.repeat(31) + 'aaaaaaaa', 'xn--9ca.'.repeat(31) + 'aaaaaaaa', 'é.'.repeat(31) + 'aaaaaaaa',
+  ]) {
+    await assert.rejects(runProbe(options(proxy.port, `https://${host}/`)), { code: 'ERR_PROBE_CONFIG' });
+  }
+  assert.equal(accepts, valid.length);
+});
+
+for (const [index, protocol] of ['SOCKS5', 'HTTP', 'CONNECT'].entries()) {
+  test(`完整检查：${protocol} 的主机过长时整轮零请求、零进度`, { timeout: 10000 }, async (t) => {
+    const { client, receive, sample, progress, events, probe, route, hits } = await singleSlotProbe(t);
+    const host = index === 0 ? 'test.'.repeat(51) + 'a' : 'é.'.repeat(32) + 'a';
+    probe.cases[index].url = probe.cases[index].url.replace(HOST, host);
+    client.send({ type: 'probe', id: probe.probeID, probe });
+    const { error } = await receive('probeResult');
+    await route.drained();
+    const metrics = await sample();
+    assert.deepEqual(hits, []);
+    assert.deepEqual(progress, []);
+    assert.deepEqual(events, []);
+    assert.equal(error?.code, 'ERR_PROBE_CONFIG');
+    assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [0, 0, 0]);
+  });
+}
+
+test('完整检查：入口和出口仅一个名额时，三项各到达目标一次且正常关闭', { timeout: 10000 }, async (t) => {
+  const { client, receive, sample, probe, route, hits } = await singleSlotProbe(t);
+  client.send({ type: 'probe', id: probe.probeID, probe });
+  const { data } = await receive('probeResult');
+  assert.deepEqual(data.results.map((r) => r.outcome), ['succeeded', 'succeeded', 'succeeded']);
+  assert.deepEqual(hits, ['/socks', probe.cases[1].url, '/connect']);
+  await route.drained();
+  assert.doesNotMatch(route.exit.output(), /中断 \[出口\]/);
+  const metrics = await sample();
+  assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [0, 0, 0]);
+});
+
+test('完整检查：普通 HTTP 网址过长在本地拒绝，不误报为目标响应头超限', { timeout: 10000 }, async (t) => {
+  const { client, receive, probe, hits } = await singleSlotProbe(t);
+  probe.cases[1].url += 'a'.repeat(http.maxHeaderSize + 1);
+  client.send({ type: 'probe', id: probe.probeID, probe });
+  const { data } = await receive('probeResult');
+  const [socks, failure, connect] = data.results;
+  assert.deepEqual([failure.outcome, failure.stage, failure.code], ['failed', 'LOCAL', 'HPE_HEADER_OVERFLOW']);
+  assert.deepEqual([socks.outcome, connect.outcome], ['succeeded', 'succeeded']);
+  assert.deepEqual(hits, ['/socks', '/connect']);
+});
+
+test('完整检查：目标 TLS 失败后等待已交接隧道关闭，后续两项独立通过', { timeout: 10000 }, async (t) => {
+  const { client, receive, progress, sample, probe, route, hits, secure } = await singleSlotProbe(t);
+  // 透传目标 TLS，但扣住目标发回的 FIN。证书校验已失败，出口的唯一名额仍在使用。
+  const ending = Promise.withResolvers();
+  const gate = await listen((target, track) => {
+    const origin = track(net.connect({ host: HOST, port: secure }));
+    target.pipe(origin);
+    origin.pipe(target, { end: false });
+    target.once('end', () => ending.resolve(target));
+    target.once('close', () => {
+      origin.destroy();
+      ending.resolve(target);
+    });
+  });
+  t.after(() => gate.close());
+  probe.cases[0].url = `https://${EXIT_NAME}:${gate.port}/socks`;
+  client.send({ type: 'probe', id: probe.probeID, probe });
+  const target = await ending.promise;
+  assert.equal(target.readableEnded, true, '目标应收到检查的 EOF 而非复位');
+  const metrics = await sample();
+  assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [0, 0, 0]);
+  assert.equal(progress.at(-1).caseID, 'socks');
+  assert.equal(progress.at(-1).outcome, undefined);
+  target.end();
+  const { data } = await receive('probeResult');
+  const [socks, httpResult, connect] = data.results;
+  assert.deepEqual([socks.outcome, socks.stage, socks.code], ['failed', 'RESPONSE', 'ERR_TLS_CERT_ALTNAME_INVALID']);
+  assert.deepEqual([httpResult.outcome, connect.outcome], ['succeeded', 'succeeded']);
+  assert.deepEqual(hits, [probe.cases[1].url, '/connect']);
+  await route.drained();
+  assert.doesNotMatch(route.exit.output(), /中断 \[出口\]/);
+});
+
+test('完整检查：普通 HTTP 正文截断时保留该项失败，释放出口后再检查 CONNECT', { timeout: 10000 }, async (t) => {
+  const { client, receive, probe, route, hits } = await singleSlotProbe(t);
+  const closed = Promise.withResolvers();
+  const origin = await listen((target) => {
+    target.once('data', () => {
+      hits.push('/truncated');
+      target.end('HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nprefix');
+    });
+    target.once('close', () => closed.resolve(target.readableEnded));
+  });
+  t.after(() => origin.close());
+  probe.cases[1].url = `http://${HOST}:${origin.port}/truncated`;
+  probe.cases[1].expectedText = 'prefix';
+  client.send({ type: 'probe', id: probe.probeID, probe });
+  const { data } = await receive('probeResult');
+  const [socks, httpResult, connect] = data.results;
+  assert.deepEqual([httpResult.outcome, httpResult.stage, httpResult.code],
+    ['failed', 'RESPONSE', 'ERR_INCOMPLETE_RESPONSE']);
+  assert.equal(await closed.promise, true, 'HTTP 解析失败不应截断已接通的隧道');
+  assert.deepEqual([socks.outcome, connect.outcome], ['succeeded', 'succeeded']);
+  assert.deepEqual(hits, ['/socks', '/truncated', '/connect']);
+  await route.drained();
+  assert.doesNotMatch(route.exit.output(), /中断 \[出口\]/);
 });
 
 test('桌面入口：分项关联 IPC 进度与事件，区分目标响应和入口生成的 502', { timeout: 15000 }, async (t) => {

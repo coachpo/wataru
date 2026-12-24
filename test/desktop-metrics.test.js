@@ -9,10 +9,13 @@ const tls = require('node:tls');
 const { serverHandshake } = require('../src/tunnel/handshake.js');
 const { STATUS } = require('../src/tunnel/protocol.js');
 const { SocketReader } = require('../src/shared/socket-reader.js');
+const { fixedForward } = require('../src/client/fixed-forward.js');
+const { createHttpProxy } = require('../src/client/http-proxy.js');
+const { acceptSocks } = require('../src/client/socks5.js');
 const { openTunnel, claimTunnel } = require('../src/client/open-tunnel.js');
 const { createMetrics } = require('../src/control/metrics.js');
 const { createProbeRegistry } = require('../src/control/client-probes.js');
-const { HOST, EXIT_NAME, application, open } = require('./fixtures/path.js');
+const { HOST, EXIT_NAME, application, listen, open, until } = require('./fixtures/path.js');
 const { TOKEN, TOKEN_TEXT, clientConfig, serverOptions } = require('./fixtures/tls.js');
 const { startDesktopClient } = require('./fixtures/desktop-client.js');
 
@@ -42,6 +45,221 @@ async function controlledExit(t) {
   return { port: server.address().port, next };
 }
 
+async function localPair(t) {
+  const accepted = Promise.withResolvers();
+  const entry = await listen(accepted.resolve);
+  t.after(() => entry.close());
+  const app = await application(entry.port);
+  t.after(() => app.socket.destroy());
+  return { app, client: await accepted.promise };
+}
+
+test('桌面固定 TCP：应用 FIN 后停止观察读取队列，保留反向响应', { timeout: 10000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const { app, client } = await localPair(t);
+  const watching = () => ['pause', 'resume'].map((event) => client.listenerCount(event));
+  const baseline = watching();
+  const opening = fixedForward(client, { ...clientConfig(exit.port), target: TARGET }, 'local');
+  const peer = await exit.next();
+  peer.write(Buffer.from([STATUS.OK]));
+  await opening;
+  const finishedUpload = once(peer, 'end');
+  peer.resume();
+  app.socket.end('upload');
+  await finishedUpload;
+  assert.ok(client.readableEnded && !client.writableEnded);
+  assert.deepEqual(watching(), baseline);
+  peer.end('ok');
+  assert.equal(await app.closed, false);
+  assert.equal(app.reader.buffered().toString(), 'ok');
+});
+
+// 首个 GET 已交接，下一项尚未获准建链。此时没有 openTunnel 在等待。
+for (const queued of ['CONNECT', 'PUT']) {
+  for (const reset of [true, false]) {
+    const outcome = reset ? '复位释放活动隧道，不拨排队目标' : '正常 FIN 不丢后续正文';
+    test(`桌面 HTTP：排队 ${queued} 的早到数据填满读取队列，${outcome}`, { timeout: 10000 }, async (t) => {
+      const exit = await controlledExit(t);
+      const { app, client } = await localPair(t);
+      const events = [];
+      const metrics = createMetrics((event) => events.push(event), createProbeRegistry());
+      const config = clientConfig(exit.port, 5000, { metrics, stallTimeoutMs: 10000 });
+      createHttpProxy(config)(client, new SocketReader(client));
+      const authority = EXIT_NAME + ':443';
+      app.socket.write(`GET http://${authority}/first HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+      const first = await exit.next();
+      first.write(Buffer.from([STATUS.OK]));
+      const request = new SocketReader(first);
+      await request.waitFor(() => request.buffered().includes('\r\n\r\n') ? true : null);
+      const payload = Buffer.alloc(client.readableHighWaterMark * 4, 97);
+      app.socket.write(queued === 'CONNECT'
+        ? `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`
+        : `PUT http://${authority}/second HTTP/1.1\r\nHost: ${authority}\r\nContent-Length: ${payload.length}\r\n\r\n`);
+      await until(() => client.isPaused(), '未等待前序响应');
+      app.socket.write(payload);
+      await until(() => client.readableLength >= client.readableHighWaterMark, '读取队列未满');
+      assert.equal(metrics.sample().activeCount, 1);
+      if (reset) {
+        app.socket.resetAndDestroy();
+        await app.closed;
+        await until(() => client.closed && first.closed && !metrics.sample().activeCount,
+          '应用复位后仍保留已交接的 HTTP 请求', 2500);
+        assert.deepEqual(events.map((e) => e.kind), ['tunnel.opened', 'tunnel.interrupted']);
+        assert.equal(events[1].code, 'ABORT_ERR');
+        return;
+      }
+
+      app.socket.end();
+      first.end('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+      const second = await exit.next();
+      second.write(Buffer.from([STATUS.OK]));
+      const incoming = new SocketReader(second);
+      if (queued === 'PUT') {
+        await incoming.waitFor(() => {
+          const index = incoming.buffered().indexOf('\r\n\r\n');
+          return index < 0 ? null : incoming.take(index + 4);
+        });
+      }
+      assert.deepEqual(await incoming.read(payload.length), payload);
+      second.end(queued === 'PUT' ? 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok' : 'ok');
+      assert.equal(await app.closed, false);
+      assert.equal(app.reader.buffered().subarray(-2).toString(), 'ok');
+      await until(() => !metrics.sample().activeCount, '仍有未排空的请求');
+      assert.equal(events.filter((e) => e.kind === 'tunnel.closed').length, 2);
+    });
+  }
+}
+
+for (const protocol of ['TCP', 'HTTP']) {
+  test(`桌面 ${protocol}：隧道已交接，上传背压停读时应用复位仍能回收`, { timeout: 10000 }, async (t) => {
+    const exit = await controlledExit(t);
+    const { app, client } = await localPair(t);
+    const events = [];
+    const metrics = createMetrics((event) => events.push(event), createProbeRegistry());
+    const begin = metrics.begin;
+    // 仅阻塞已交接的 TLS 写队列，不依赖平台 TCP 发送缓冲区大小。
+    t.mock.method(metrics, 'begin', (...args) => {
+      const trace = begin(...args);
+      const handoff = trace.handoff;
+      trace.handoff = (tunnel) => {
+        handoff(tunnel);
+        tunnel.raw.cork();
+      };
+      return trace;
+    });
+    const config = clientConfig(exit.port, 5000, { metrics, stallTimeoutMs: 10000 });
+    const payload = Buffer.alloc(client.readableHighWaterMark * 8, 97);
+    if (protocol === 'TCP') {
+      const pending = fixedForward(client, { ...config, target: TARGET }, 'local');
+      const peer = await exit.next();
+      peer.write(Buffer.from([STATUS.OK]));
+      await pending;
+    } else {
+      createHttpProxy(config)(client, new SocketReader(client));
+      app.socket.write(`POST http://${EXIT_NAME}:443/ HTTP/1.1\r\nHost: ${EXIT_NAME}:443\r\nContent-Length: ${payload.length}\r\n\r\n`);
+      const peer = await exit.next();
+      peer.write(Buffer.from([STATUS.OK]));
+      await until(() => metrics.sample().activeCount === 1, '未交接上传');
+    }
+    app.socket.write(payload);
+    await until(() => client.isPaused() && client.readableLength >= client.readableHighWaterMark, '上传未停读');
+    app.socket.resetAndDestroy();
+    await app.closed;
+    await until(() => client.closed && !metrics.sample().activeCount, '上传取消未回收', 2500);
+    assert.deepEqual(events.map((e) => e.kind), ['tunnel.opened', 'tunnel.interrupted']);
+  });
+}
+
+// 后序请求已停读，但前序响应仍占用同一条本地 TCP 的写队列。
+for (const stage of ['AUTH', 'RESULT', 'RST']) {
+  test('桌面普通 HTTP：共享写队列背压不占用后序建链期限 · ' + stage, { timeout: 15000 }, async (t) => {
+    const exit = await controlledExit(t);
+    const accepted = Promise.withResolvers();
+    const entry = await listen(accepted.resolve);
+    t.after(() => entry.close());
+    const app = await application(entry.port);
+    t.after(() => app.socket.destroy());
+    const client = await accepted.promise;
+    const events = [];
+    const metrics = createMetrics((event) => events.push(event), createProbeRegistry());
+    const config = clientConfig(exit.port, 2000, { metrics, stallTimeoutMs: 10000 });
+    createHttpProxy(config)(client, new SocketReader(client));
+    app.socket.pause();
+    const authority = EXIT_NAME + ':443';
+    app.socket.write('GET http://' + authority + '/first HTTP/1.1\r\nHost: ' + authority + '\r\n\r\n');
+    const first = await exit.next();
+    const reader = new SocketReader(first);
+    first.write(Buffer.from([STATUS.OK]));
+    await reader.waitFor(() => reader.buffered().includes('\r\n\r\n') ? true : null);
+    reader.release();
+
+    const payload = Buffer.alloc(client.readableHighWaterMark * 4, 83);
+    app.socket.write('GET http://' + authority + '/second HTTP/1.1\r\nHost: ' + authority +
+      '\r\nContent-Length: ' + payload.length + '\r\nConnection: close\r\n\r\n');
+    let second;
+    if (stage !== 'AUTH') second = await exit.next();
+    app.socket.write(payload);
+    await until(() => client.isPaused() && client.readableLength >= client.readableHighWaterMark, '入口未停读');
+    const big = Buffer.alloc(10 * 1024 * 1024, 65);
+    first.write('HTTP/1.1 200 OK\r\nContent-Length: ' + big.length + '\r\n\r\n');
+    first.end(big);
+    await until(() => client.writableLength > 0 && client.writableNeedDrain, '前序响应未遇到背压');
+
+    if (stage === 'AUTH') second = await exit.next();
+    if (stage === 'RST') {
+      app.socket.resetAndDestroy();
+      await app.closed;
+      if (!second.destroyed) second.write(Buffer.from([STATUS.OK]));
+      await assert.rejects(second.readExactly(1));
+      await until(() => metrics.sample().activeCount === 0, '取消未收尾');
+      assert.equal(events.filter((event) => event.kind === 'tunnel.opened').length, 1);
+      assert.equal(events.filter((event) => event.kind === 'tunnel.failed').length, 1);
+      return;
+    }
+    const upload = new SocketReader(second);
+    second.write(Buffer.from([STATUS.OK]));
+    // 应用尚未恢复读取时，第二个独立目标就应该收到完整请求。
+    await upload.waitFor(() => {
+      const offset = upload.buffered().indexOf('\r\n\r\n');
+      return offset < 0 ? null : upload.take(offset + 4);
+    });
+    assert.ok((await upload.read(payload.length)).equals(payload));
+    second.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+    app.socket.once('end', () => app.socket.end());
+    app.socket.resume();
+    assert.equal(await app.closed, false);
+    const bytes = app.reader.buffered();
+    const start = bytes.indexOf('\r\n\r\n') + 4;
+    assert.ok(start > 3 && bytes.subarray(start, start + big.length).equals(big));
+    assert.match(bytes.subarray(start + big.length).toString(), /^HTTP\/1\.1 200 [\s\S]*\r\n\r\nok$/);
+    await until(() => metrics.sample().activeCount === 0, '两个响应未收尾');
+    assert.equal(events.filter((event) => event.kind === 'tunnel.closed').length, 2);
+  });
+}
+
+for (const reason of ['close', 'reset', 'malformed']) {
+  test('桌面 SOCKS5：握手中途关闭不重复报告协议拒绝 · ' + reason, { timeout: 5000 }, async (t) => {
+    const accepted = Promise.withResolvers();
+    const entry = await listen(accepted.resolve);
+    t.after(() => entry.close());
+    const app = await application(entry.port);
+    t.after(() => app.socket.destroy());
+    const client = await accepted.promise;
+    const events = [];
+    const metrics = createMetrics((event) => events.push(event), createProbeRegistry());
+    const pending = acceptSocks(client, new SocketReader(client), { metrics }, 'local');
+    app.socket.write(Buffer.from([5, 1, 0]));
+    assert.deepEqual(await app.reader.read(2), Buffer.from([5, 0]));
+    if (reason === 'close') client.destroy(); // 握手期限的处理方负责报告超时。
+    if (reason === 'reset') app.socket.resetAndDestroy();
+    if (reason === 'malformed') app.socket.end(Buffer.from([4, 1, 0, 1]));
+    await pending;
+    const rejected = events.map(({ kind, stage, code }) => [kind, stage, code]);
+    assert.deepEqual(rejected, reason === 'malformed' ? [['client.rejected', 'LOCAL', 'ERR_SOCKS_REQUEST']] : []);
+    assert.equal(metrics.sample().activeCount, 0);
+  });
+}
+
 function probeRequest() {
   return {
     type: 'probe', id: 'check',
@@ -51,6 +269,85 @@ function probeRequest() {
     },
   };
 }
+
+function fullProbe() {
+  const request = probeRequest();
+  request.probe.mode = 'full';
+  const url = `http://${EXIT_NAME}:443/`;
+  request.probe.cases.unshift(
+    { caseID: 'socks', protocol: 'SOCKS5', url, expectedText: 'other' },
+    { caseID: 'http', protocol: 'HTTP', url, expectedStatus: 404 },
+  );
+  return request;
+}
+
+// 交付完整响应，但保留出口的 END。检查应先关闭自己的写侧，不能直接截断 TLS。
+async function holdProbeEnd(exit) {
+  const peer = await exit.next();
+  const reader = new SocketReader(peer);
+  peer.write(Buffer.from([STATUS.OK]));
+  const get = await reader.waitFor(() => reader.buffered().includes('\r\n\r\n') ? reader.buffered() : null);
+  reader.release();
+  assert.match(get.toString(), /^GET /);
+  const ended = once(peer, 'end');
+  peer.write('HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok');
+  await ended;
+  return peer;
+}
+
+test('完整检查：即使预期不匹配，也要等前项隧道排空再开始下一项', { timeout: 10000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const { client, sample, receive, progress } = await startDesktopClient(t, exit.port, {}, ['--max-connections', '1']);
+  client.send(fullProbe());
+  for (const protocol of ['SOCKS5', 'HTTP']) {
+    const peer = await holdProbeEnd(exit);
+    // 采样应答排在已发进度之后。出口尚未交付 END，下一项不能开始抢占入口或出口名额。
+    const metrics = await sample();
+    assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [0, 0, 0]);
+    assert.equal(progress.at(-1).protocol, protocol);
+    const closed = once(peer, 'close');
+    peer.end();
+    await closed;
+    assert.equal(peer.errored, null);
+  }
+  const final = await exit.next();
+  final.end(Buffer.from([STATUS.NOT_ALLOWED]));
+  const { data } = await receive('probeResult');
+  assert.deepEqual(data.results.map((r) => r.code), ['ERR_BODY_MISMATCH', 'ERR_HTTP_STATUS', 'ERR_TARGET']);
+});
+
+test('完整检查：排空时撤销立即回收检查隧道，不发送下一项', { timeout: 5000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const { client, sample, receive, progress } = await startDesktopClient(t, exit.port);
+  client.send(fullProbe());
+  // SOCKS5 透传时，出口收到 END 说明检查端已经读完响应并发出了 FIN。
+  const peer = await holdProbeEnd(exit);
+  const closed = new Promise((resolve) => peer.once('close', resolve));
+  client.send({ type: 'cancelProbe', id: 'check' });
+  const { data } = await receive('probeResult');
+  assert.deepEqual(data.results.map((r) => [r.outcome, r.httpStatus, r.code]), [['cancelled', 200, 'ABORT_ERR']]);
+  assert.ok(progress.every((item) => item.protocol === 'SOCKS5'));
+  await closed;
+  assert.equal((await sample()).activeCount, 0);
+});
+
+test('完整检查：源站不回 FIN 时有界回收，不改变完整响应的检查结论', { timeout: 5000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const { client, receive } = await startDesktopClient(t, exit.port);
+  const request = fullProbe();
+  request.probe.deadlineMs = 75_000;
+  request.probe.cases[1].expectedStatus = 200;
+  client.send(request);
+  const first = await holdProbeEnd(exit);
+  first.end();
+  const peer = await holdProbeEnd(exit);
+  await new Promise((resolve) => peer.once('close', resolve));
+  const final = await exit.next();
+  final.end(Buffer.from([STATUS.NOT_ALLOWED]));
+  const { data } = await receive('probeResult');
+  assert.equal(data.results[1].outcome, 'succeeded');
+  assert.equal(data.results[1].httpStatus, 200);
+});
 
 function fixedProbe(id = 'fixed') {
   return {
@@ -100,6 +397,23 @@ test('固定建链检查：只等映射的真实目标应答，不发送应用�
     assert.equal(events.some((e) => e.kind.startsWith('tunnel.')), false);
     const metrics = await sample();
     assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [0, 0, 0]);
+  }
+});
+
+test('通配监听：固定检查匹配实际接入地址，目标欢迎语不计入业务', { timeout: 10000 }, async (t) => {
+  const exit = await controlledExit(t);
+  for (const host of ['0.0.0.0', '::', '::ffff:0:0']) {
+    const { client, sample, receive, events } = await startDesktopClient(t, exit.port, {},
+      ['--host', host, '--target', `${TARGET.host}:${TARGET.port}`]);
+    client.send(fixedProbe());
+    const peer = await exit.next();
+    peer.resume();
+    peer.end(Buffer.concat([Buffer.from([STATUS.OK]), Buffer.from('welcome')]));
+    const { data } = await receive('probeResult');
+    const [result] = data.results;
+    const metrics = await sample();
+    assert.deepEqual([result.outcome, result.stage, metrics.downBytes], ['succeeded', 'OPEN/RESULT', 0], host);
+    assert.equal(events.some((e) => e.kind.startsWith('tunnel.')), false, host);
   }
 });
 
@@ -318,6 +632,78 @@ test('桌面普通 HTTP：同一 socket 上的两条请求各自占用隧道，�
   assert.deepEqual([total.activeCount, total.upBytes, total.downBytes], [0, uploads[0] + uploads[1], 2 * response.length]);
 });
 
+test('桌面普通 HTTP：后序响应等候写回时仍占一行，取消不先报正常关闭', { timeout: 10000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const { port, sample, receive, events } = await startDesktopClient(t, exit.port);
+  const app = await application(port);
+  t.after(() => app.socket.destroy());
+  async function send(n) {
+    app.socket.write(`GET http://${EXIT_NAME}:443/${n} HTTP/1.1\r\nHost: ${EXIT_NAME}:443\r\n\r\n`);
+    const peer = await exit.next();
+    const reader = new SocketReader(peer);
+    peer.write(Buffer.from([STATUS.OK]));
+    await reader.waitFor(() => reader.buffered().includes('\r\n\r\n') ? true : null);
+    reader.release();
+    return peer;
+  }
+  await send(1);
+  const second = await send(2);
+  const closed = once(second, 'close');
+  const response = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok';
+  second.end(response);
+  await closed;
+  const held = await sample();
+  assert.equal(held.activeCount, 2);
+  assert.equal(held.tunnels.find((row) => row.downBytes === response.length).phase, 'draining');
+  assert.equal(app.reader.length, 0);
+  app.socket.resetAndDestroy();
+  for (let i = 0; i < 2; i++) await receive('event', ({ event }) => event.kind === 'tunnel.interrupted');
+  const total = await sample();
+  assert.deepEqual([total.activeCount, total.downBytes], [0, response.length]);
+  assert.equal(events.some((e) => e.kind === 'client.rejected'), false);
+  for (const { tunnelID } of held.tunnels) {
+    assert.deepEqual(events.filter((e) => e.tunnelID === tunnelID).map((e) => [e.kind, e.code]),
+      [['tunnel.opened', undefined], ['tunnel.interrupted', 'ABORT_ERR']]);
+  }
+});
+
+test('桌面普通 HTTP：空闲连接复位不算新请求被拒，解析失败仍记录拒绝', { timeout: 5000 }, async (t) => {
+  const exit = await controlledExit(t);
+  const events = [];
+  const completed = Promise.withResolvers();
+  const metrics = createMetrics((event) => {
+    events.push(event);
+    if (event.kind === 'tunnel.closed') completed.resolve();
+  }, createProbeRegistry());
+  const accept = createHttpProxy(clientConfig(exit.port, 5000, { metrics }));
+  const closed = Promise.withResolvers();
+  const entry = await listen((client) => {
+    client.once('close', closed.resolve);
+    accept(client, new SocketReader(client));
+  });
+  t.after(() => entry.close());
+
+  const app = await application(entry.port);
+  t.after(() => app.socket.destroy());
+  app.socket.write(`GET http://${EXIT_NAME}:443/ HTTP/1.1\r\nHost: ${EXIT_NAME}:443\r\n\r\n`);
+  const peer = await exit.next();
+  peer.write(Buffer.from([STATUS.OK]));
+  await once(peer, 'data');
+  peer.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok');
+  await app.reader.waitFor(() => app.reader.buffered().includes('\r\n\r\nok') ? true : null);
+  await completed.promise;
+  app.socket.resetAndDestroy();
+  await closed.promise;
+  assert.deepEqual(events.map((e) => e.kind), ['tunnel.opened', 'tunnel.closed']);
+
+  const malformed = await application(entry.port);
+  t.after(() => malformed.socket.destroy());
+  malformed.socket.write('GET / HTTP/1.1\r\nX-Long: ' + 'x'.repeat(16 * 1024) + '\r\n\r\n');
+  assert.equal((await malformed.reader.read(12)).toString(), 'HTTP/1.1 400');
+  assert.deepEqual(events.slice(2).map((e) => [e.kind, e.stage, e.code]),
+    [['client.rejected', 'LOCAL', 'HPE_HEADER_OVERFLOW']]);
+});
+
 test('桌面 HTTP 无响应：网关 504 不算下载流量，终态保留无进展原因', { timeout: 5000 }, async (t) => {
   const exit = await controlledExit(t);
   const { port, sample, receive } = await startDesktopClient(t, exit.port, { TUNNEL_STALL_TIMEOUT_MS: '100' });
@@ -375,6 +761,64 @@ test('桌面 HTTP 请求方取消、源站提前响应与转发失败保留各�
   }
 });
 
+// 让 TLS 先关闭，本地 TCP 最后一块停在低于高水位的写队列内。
+for (const protocol of ['TCP', 'SOCKS5', 'CONNECT']) {
+  for (const timeout of [false, true]) {
+    const outcome = timeout ? '超时复位' : '正常排空';
+    test(`桌面 ${protocol}：TLS 先关闭时，保留本地 TCP 尾块至${outcome}`, { timeout: 10000 }, async (t) => {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const exit = await controlledExit(t);
+      const events = [];
+      const metrics = createMetrics((event) => events.push(event), createProbeRegistry());
+      const config = clientConfig(exit.port, 5000, { metrics, stallTimeoutMs: 1000 });
+      const accepted = Promise.withResolvers();
+      const entry = await listen(accepted.resolve);
+      t.after(() => entry.close());
+      const pending = protocol === 'TCP' ? application(entry.port) : open(entry.port, TARGET.port, protocol);
+      const client = await accepted.promise;
+      const piped = once(client, 'pipe');
+      let handoff;
+      if (protocol === 'TCP') handoff = fixedForward(client, { ...config, target: TARGET }, 'local');
+      else if (protocol === 'SOCKS5') handoff = acceptSocks(client, new SocketReader(client), config, 'local');
+      else createHttpProxy(config)(client, new SocketReader(client));
+      const peer = await exit.next();
+      peer.write(Buffer.from([STATUS.OK]));
+      const app = await pending;
+      t.after(() => app.socket.destroy());
+      await handoff;
+      const [tunnel] = await piped;
+      const closed = once(tunnel, 'close');
+      client.cork();
+      app.socket.end('go');
+      assert.equal((await peer.readExactly(2)).toString(), 'go');
+      const ended = once(peer, 'end');
+      peer.resume();
+      await ended;
+      peer.end('tail');
+      await closed;
+      assert.equal(client.writableLength, 4);
+      assert.equal(app.reader.length, 0);
+      const held = metrics.sample();
+      assert.deepEqual([held.activeCount, held.upBytes, held.downBytes], [1, 2, 4]);
+      const [row] = held.tunnels;
+      assert.deepEqual([row.protocol, row.phase, row.tunnelID], [protocol, 'draining', events[0].tunnelID]);
+      assert.deepEqual(events.map((e) => e.kind), ['tunnel.opened']);
+
+      const localClosed = once(client, 'close');
+      if (timeout) t.mock.timers.tick(config.stallTimeoutMs);
+      else client.uncork();
+      await localClosed;
+      assert.equal(await app.closed, timeout);
+      assert.equal(app.reader.error?.code, timeout ? 'ECONNRESET' : undefined);
+      assert.equal(app.reader.buffered().toString(), timeout ? '' : 'tail');
+      const total = metrics.sample();
+      assert.deepEqual([total.activeCount, total.upBytes, total.downBytes], [0, 2, 4]);
+      assert.deepEqual(events.slice(1).map((e) => [e.tunnelID, e.kind, e.code]),
+        [[row.tunnelID, timeout ? 'tunnel.interrupted' : 'tunnel.closed', timeout ? 'ETIMEDOUT' : undefined]]);
+    });
+  }
+}
+
 test('桌面计数在双向 END 后仍保留排空行，直至真实 TLS 关闭完成', { timeout: 5000 }, async (t) => {
   const exit = await controlledExit(t);
   const metrics = createMetrics(() => {}, createProbeRegistry());
@@ -391,6 +835,9 @@ test('桌面计数在双向 END 后仍保留排空行，直至真实 TLS 关闭�
   tunnel.resume();
   tunnel.end();
   await ends;
+  const localClosed = once(client, 'close');
+  client.destroy();
+  await localClosed;
   assert.equal(metrics.sample().tunnels[0].phase, 'draining');
   peer.resume();
   peer.raw.resume();
@@ -417,6 +864,9 @@ test('桌面上传背压：只累计 TLS 已接受的 DATA，取消丢弃后续�
     const partial = metrics.sample().upBytes;
     assert.ok(partial > 0 && partial < payload.length);
     assert.equal(tunnel.raw.writableNeedDrain, true);
+    const localClosed = once(client, 'close');
+    client.destroy();
+    await localClosed;
     if (cancel) {
       const closed = once(tunnel, 'close');
       tunnel.destroy();

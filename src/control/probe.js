@@ -9,6 +9,8 @@ const { SocketReader } = require('../shared/socket-reader.js');
 const { encodeTarget } = require('../tunnel/protocol.js');
 
 const TEMPORARY = new Set(['ECONNREFUSED', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EAI_AGAIN', 'ECONNRESET']);
+// 代理检查结束后只留短暂的关闭窗口，不能因源站不关连接等满整项期限。
+const PROXY_DRAIN_MS = 2_000;
 
 function failure(code) {
   return Object.assign(new Error(code), { code });
@@ -39,7 +41,8 @@ function checkCases({ mode, cases, probeID }, fixed) {
     // WHATWG URL 会自动修正缺少 // 的输入；诊断仅接受明确的完整检查网址。
     if (typeof url !== 'string' || !/^https?:\/\/[^/]/i.test(url) || /[\s\\]/.test(url)) throw invalid();
     const target = URL.parse(url);
-    if (!target || target.username || target.password || target.port === '0' ||
+    // OPEN 用一个字节记录域名长度。整轮先核对 URL 规范化后的主机名，不计端口、路径或查询。
+    if (!target || Buffer.byteLength(target.hostname) > 255 || target.username || target.password || target.port === '0' ||
         (protocol === 'HTTP' && target.protocol !== 'http:') ||
         (protocol === 'CONNECT' && target.protocol !== 'https:')) throw invalid();
     target.hash = '';
@@ -184,8 +187,11 @@ async function runCase({ host, port, register, onProgress, probe, signal: parent
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener('abort', close);
-    if (fixed && !code && !gatewayFailure && !signal.aborted) {
-      unregister(Math.max(1, budgetMs - (performance.now() - started)));
+    if (unregister && !signal.aborted) {
+      const remaining = Math.max(1, budgetMs - (performance.now() - started));
+      const draining = unregister({ socket, remainingMs: fixed ? remaining : Math.min(remaining, PROXY_DRAIN_MS) });
+      // 固定检查不等目标发言；代理检查则要让前一项有机会释放出口名额再发下一项。
+      if (!fixed) await draining;
     } else {
       // 排队中的 TCP 连接在本端 close 后仍可能被 accept。此前取消只发 FIN，保持四元组
       // 登记到接入方看到取消并销毁它，否则迟到的检查会被固定入口当成业务发起拨号。

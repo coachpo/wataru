@@ -4,8 +4,60 @@ const net = require('node:net');
 const { DEFAULT_STALL_TIMEOUT_MS } = require('./config.js');
 const { log } = require('./log.js');
 
+const pausedReaders = new WeakSet();
+const PAUSED_READ_CHECK_MS = 250;
+
 function isWritable(socket) {
   return !socket.destroyed && !socket.writableEnded;
+}
+
+function inputFull(socket) {
+  return socket.isPaused() && socket.readableLength >= socket.readableHighWaterMark;
+}
+
+/**
+ * 停读到达高水位后，读侧可能收不到对端的复位。仅在普通 TCP 写侧空闲时以空写促使
+ * 本机交付已有错误，不消费数据、不判断 FIN、不刷新进展期限。HTTP 多个请求共用一个
+ * 观察者；只有最先登记的调用方负责提前释放，否则随 socket 收尾。
+ */
+function watchPausedReads(socket) {
+  if (!(socket instanceof net.Socket) || socket.encrypted || !isWritable(socket) ||
+      socket.readableEnded || pausedReaders.has(socket)) return;
+  pausedReaders.add(socket);
+  let timer;
+  let pending = false;
+  const check = () => {
+    if (pending || !socket.writable || socket.writableCorked || socket.writableLength || !inputFull(socket)) return;
+    pending = true;
+    socket.write(Buffer.alloc(0), (error) => {
+      pending = false;
+      if (error) socket.destroy(error);
+    });
+  };
+  const update = () => {
+    if (socket.isPaused()) {
+      timer ??= setInterval(check, PAUSED_READ_CHECK_MS).unref();
+    } else {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  };
+  const release = () => {
+    clearInterval(timer);
+    socket.off('pause', update);
+    socket.off('resume', update);
+    socket.off('close', release);
+    socket.off('end', release);
+    socket.off('finish', release);
+    pausedReaders.delete(socket);
+  };
+  socket.on('pause', update);
+  socket.on('resume', update);
+  socket.once('close', release);
+  socket.once('end', release);
+  socket.once('finish', release);
+  update();
+  return release;
 }
 
 /** 仅用于有限的协商数据，连续正文由流的背压机制发送。 */
@@ -80,9 +132,13 @@ function pipeToPeer(source, socket, timeoutMs, abort) {
   source.pipe(socket, { end: false });
 }
 
-/** 正常结束由 pipe 排空，异常关闭清理另一侧，错误传播为失败。 */
-function relay(a, b, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS) {
+/** 正常结束由 pipe 排空，异常关闭清理另一侧。onError 观察转发错误，包括源端已关闭后的排空超时。 */
+function relay(a, b, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, onError) {
+  watchPausedReads(a);
+  watchPausedReads(b);
   const failPeer = (source, peer, err) => {
+    // 已关闭的流不再报告错误，TCP reset 也不携带触发复位的原因。
+    onError?.(err);
     source.unpipe(peer);
     peer.unpipe(source);
     if (peer.destroyed) {
@@ -119,4 +175,4 @@ function rejectSocket(socket) {
   else socket.destroy();
 }
 
-module.exports = { writeTo, endSoon, relay, rejectSocket };
+module.exports = { writeTo, endSoon, relay, rejectSocket, inputFull, watchPausedReads };

@@ -26,7 +26,7 @@ async function startDesktopClient(t, remotePort, env = {}, options = []) {
       const { value, done } = await messages.next();
       assert.equal(done, false, '客户端提前退出');
       const [packet] = value;
-      if (packet.type === 'event') events.push(packet.event);
+      if (packet.type === 'event' || packet.type === 'probeProgress') events.push(packet.event);
       if (packet.type === 'probeProgress') progress.push(packet.data);
       if (packet.type === type && matches(packet)) return packet;
     }

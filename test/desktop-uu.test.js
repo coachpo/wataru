@@ -135,7 +135,7 @@ test('受管 UU 预检：先确认组件、设备和出口端点，错误指向�
   await reject({}, { code: 'ERR_UU_HELPER' });
   fs.chmodSync(helper, 0o755);
   set({ version: { control: 2 } });
-  await assert.rejects(start(), { code: 'ERR_PROJECT', field: 'projectPath' });
+  await assert.rejects(start(), { code: 'ERR_PROJECT', field: 'projectPath', capability: 'uu' });
   // 出口端点在另一台设备上，与本地监听同端口并不冲突。
   set({ version: {} });
   await preflight({ ...config, listenPort: 57723 });
@@ -230,6 +230,36 @@ test('受管 UU：检查把外层原因归到 UU 阶段，内层 TLS 失败仍�
   const { results } = await probe(live, stateDir, `${origin}/probe`);
   assert.deepEqual(results.map((result) => result.outcome), ['succeeded', 'failed', 'succeeded'], JSON.stringify(results));
   assert.equal(results[1].code, 'ERR_TARGET');
+});
+
+test('受管 UU：固定建链的进度、日志和结论同源，重连后仍使用原入口且不计业务', async (t) => {
+  const { config, set, apply, start, snapshot, stateDir } = fixture(t);
+  const { port, origin, seen } = await exit(t);
+  config.fixedTarget = new URL(origin).host;
+  set({ forward: port, session: 'reconnecting', error: { code: 'session_lost' } });
+  const live = await start();
+  async function check(probeID) {
+    const progress = [];
+    const { results } = await command({
+      stateDir, action: 'probe', expected: live,
+      probe: { mode: 'fixed', probeID, deadlineMs: 5000, cases: [{ caseID: 'fixed', protocol: 'TCP' }] },
+      onProgress: (item) => progress.push(item),
+    });
+    const { events, metrics, runID, configRevision } = await snapshot();
+    const steps = events.filter((event) => event.probeID === probeID && event.caseID === 'fixed');
+    const stage = ({ stage, code }) => [stage, code];
+    assert.deepEqual(steps.map(stage), progress.map(stage));
+    assert.deepEqual(results, [progress.at(-1)]);
+    assert.deepEqual([runID, configRevision], [live.runID, live.configRevision]);
+    assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [0, 0, 0]);
+    return results[0];
+  }
+  const failure = await check('lost');
+  assert.deepEqual([failure.stage, failure.code], ['UU', 'ERR_UU_SESSION_LOST']);
+  await apply({ session: 'connected', error: null, route: 'relay' });
+  const recovered = await check('recovered');
+  assert.deepEqual([recovered.stage, recovered.outcome], ['OPEN/RESULT', 'succeeded']);
+  assert.deepEqual(seen, []);
 });
 
 test('受管 UU：只归因外层能造成的失败，已有结论不随会话变化改写', async (t) => {

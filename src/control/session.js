@@ -70,6 +70,10 @@ class DesktopSession {
       this.startupError = message.code;
       this.record({ kind: 'service.failed', level: 'ERROR', code: message.code, message: '本地监听启动失败' });
     } else {
+      if (message.type === 'probeProgress') {
+        const { stage, code } = message.data;
+        this.record({ ...message.event, stage, code });
+      }
       this.pending.get(message.id)?.(message);
     }
   }

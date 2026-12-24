@@ -1,8 +1,9 @@
 'use strict';
 
+const { setImmediate: yieldToIO } = require('node:timers/promises');
 const { formatTarget } = require('../shared/address.js');
 const { log } = require('../shared/log.js');
-const { writeTo } = require('../shared/relay.js');
+const { writeTo, inputFull, watchPausedReads } = require('../shared/relay.js');
 const { clientHandshake } = require('../tunnel/handshake.js');
 const { STATUS, STATUS_LABEL, encodeTarget, mapConnectError } = require('../tunnel/protocol.js');
 const { dialTls } = require('../tunnel/tls-transport.js');
@@ -23,6 +24,23 @@ function claimTunnel({ tunnel, trace }, client, response) {
   }
   trace?.handoff(tunnel);
   return tunnel;
+}
+
+// 早到数据或 HTTP 上传填满入口的读取队列后，停读可能延迟交付 RST。空写让写侧报告
+// 已有的 TCP 错误，不消耗应用字节，也不能证明对端存活。等待仍受建链总期限约束。
+function clientWriteBarrier(client, signal) {
+  // 普通 HTTP 的前序响应可能正在排空。写侧已在观察 TCP 错误，让本轮 I/O 回调先交付，
+  // 不把后序请求的建链排在前序业务写入之后。仅 cork 在内存中的数据还没有提交给 TCP。
+  if (client.writableLength > 0 && !client.writableCorked) return yieldToIO();
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    client.write(Buffer.alloc(0), (error) => {
+      signal.removeEventListener('abort', abort);
+      if (error) reject(error);
+      else resolve();
+    });
+  });
 }
 
 /**
@@ -59,6 +77,7 @@ async function openTunnel(config, target, peer, tag, client) {
     const failure = tunnel && tunnelFailure(tunnel);
     if (failure) throw failure;
   };
+  const stopWatching = watchPausedReads(client);
 
   try {
     trace?.stage?.(stage);
@@ -78,6 +97,10 @@ async function openTunnel(config, target, peer, tag, client) {
     ensureActive();
     stage = 'OPEN/RESULT';
     trace?.stage?.(stage);
+    if (inputFull(client)) {
+      await clientWriteBarrier(client, controller.signal);
+      ensureActive();
+    }
     writeTo(tunnel, encodeTarget(target.host, target.port));
     const [status] = await tunnel.readExactly(1);
     // readExactly 可能先完成，而同批后续记录已使解码流同步失败。
@@ -87,6 +110,10 @@ async function openTunnel(config, target, peer, tag, client) {
       log(`失败 [${tag}] ${peer} → ${targetText}: 服务器返回 ${STATUS_LABEL[status] ?? `0x${status.toString(16)}`}`);
       tunnel.destroy();
       return { error: status };
+    }
+    if (inputFull(client)) {
+      await clientWriteBarrier(client, controller.signal);
+      ensureActive();
     }
     tunnel.monitor();
     tunnel.once('error', (err) => log(`中断 [${tag}] ${peer} → ${targetText}: ${err.message}`));
@@ -101,6 +128,7 @@ async function openTunnel(config, target, peer, tag, client) {
     raw?.destroy();
     return { error: connectError.status };
   } finally {
+    stopWatching?.();
     clearTimeout(timer);
     client.off('close', onClose);
     controller.signal.removeEventListener('abort', onAbort);

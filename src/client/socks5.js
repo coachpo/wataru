@@ -91,7 +91,7 @@ async function connectThroughTunnel(client, reader, request, config, peer) {
 
   writeTo(client, encodeReply(REP.OK));
   log(`隧道 [SOCKS5] ${peer} → ${target}`);
-  relay(tunnel, client, config.stallTimeoutMs);
+  relay(tunnel, client, config.stallTimeoutMs, result.trace?.relayFailed);
 }
 
 async function acceptSocks(client, reader, config, peer) {
@@ -99,6 +99,8 @@ async function acceptSocks(client, reader, config, peer) {
   try {
     request = await negotiate(client, reader);
   } catch (err) {
+    // 握手超时由入口记录；已销毁的连接（包括应用复位）不是一条新的协议拒绝。
+    if (client.destroyed) return;
     const status = err instanceof SocksError ? err.status : REP.GENERAL_FAILURE;
     config.metrics?.reject(client, 'SOCKS5', 'ERR_SOCKS_REQUEST');
     log(`拒绝 [SOCKS5] ${peer}: ${err.message}`);

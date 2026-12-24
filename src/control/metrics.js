@@ -39,9 +39,13 @@ function createMetrics(publish, probes) {
     if (check) {
       // 本机检查只推进自己的进度，不占业务统计或从应用的同名目标推断结果。
       return {
+        isProbe: true,
         stage: (stage) => check.onStage({ stage }),
         failed: (stage, code, resultByte) => check.onStage({ stage, code, resultByte }),
-        handoff: () => check.onStage(protocol === 'TCP' ? { stage: 'OPEN/RESULT', connected: true } : { stage: 'RESPONSE' }),
+        handoff(tunnel) {
+          check.tunnel = tunnel;
+          check.onStage(protocol === 'TCP' ? { stage: 'OPEN/RESULT', connected: true } : { stage: 'RESPONSE' });
+        },
         responseFailed: (code) => check.onStage({ stage: 'RESPONSE', code }),
       };
     }
@@ -66,21 +70,28 @@ function createMetrics(publish, probes) {
       const traffic = tunnel.measureTraffic();
       active.set(tunnelID, { tunnel, row, opened, traffic });
       publish({ ...meta, level: 'INFO', kind: 'tunnel.opened', message: '隧道已建立', elapsedMs: row.openMs });
+      // TLS 和本地写队列可以按任意顺序排空。HTTP 复用本地连接，等待的是本次请求而非整个 socket。
+      let pending = 2;
+      let relayError;
       const finish = () => {
+        if (--pending) return;
         active.delete(tunnelID);
         closedUp += traffic.upBytes;
         closedDown += traffic.downBytes;
         // HTTP 已向应用返回网关错误时，release() 可能只做普通 destroy，仍需保留原因。
-        const event = responseError ?? (tunnel.errored
-          ? { level: 'ERROR', kind: 'tunnel.interrupted', message: '隧道中断', stage: 'RESPONSE', code: tunnel.errored.code }
+        const error = relayError ?? tunnel.errored;
+        const event = responseError ?? (error
+          ? { level: 'ERROR', kind: 'tunnel.interrupted', message: '隧道中断', stage: 'RESPONSE', code: error.code }
           : { level: 'INFO', kind: 'tunnel.closed', message: '隧道已关闭' });
         publish({ ...meta, ...event, elapsedMs: Math.round(performance.now() - opened) });
       };
-      tunnel.once('close', () => {
-        // HTTP 解析器也在同一个 close 事件里判定正文是否完整，等它报告 aborted 再发布终态。
-        if (protocol === 'HTTP') queueMicrotask(finish);
-        else finish();
-      });
+      tunnel.once('close', finish);
+      if (protocol === 'HTTP') {
+        trace.requestFinished = finish;
+      } else {
+        client.once('close', finish);
+        trace.relayFailed = (err) => { relayError ??= err; };
+      }
     };
     const responseFailed = (code) => {
       // 失败后关闭本地 socket 也会触发取消，不能覆盖最初的超时或源站失败。
@@ -89,9 +100,9 @@ function createMetrics(publish, probes) {
         level: 'WARN', kind: 'tunnel.interrupted', stage: 'RESPONSE', code,
         message: code === 'ETIMEDOUT' ? '请求无进展' : code === 'ABORT_ERR' ? '应用已取消请求' : '响应中断',
       };
-      if (!active.has(tunnelID)) publish({ ...meta, ...responseError, kind: 'http.failed' });
     };
-    return { failed, handoff, responseFailed };
+    const trace = { failed, handoff, responseFailed };
+    return trace;
   }
 
   function reject(client, protocol, code) {

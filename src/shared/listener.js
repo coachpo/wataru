@@ -11,6 +11,14 @@ function canonical(value) {
   return ip.replace(/\.$/, '');
 }
 
+/** 通配监听转为同地址族的本机回环；检查预绑定的地址必须与 accept 看到的四元组一致。 */
+function localHost(address) {
+  const ip = canonical(address);
+  if (ip === '::') return '::1';
+  if (ip === '0.0.0.0') return net.isIPv6(address) ? '::ffff:127.0.0.1' : '127.0.0.1';
+  return address;
+}
+
 // 只用已知绑定地址、字面 IP 和本机回环别名；配置预检和监听就绪检查均不提前访问 DNS。
 function conflicts({ address, port }, server) {
   if (!port || server.port !== port) return false;
@@ -44,4 +52,4 @@ function lookupWithoutListener(listener) {
   };
 }
 
-module.exports = { conflicts, lookupWithoutListener };
+module.exports = { conflicts, localHost, lookupWithoutListener };

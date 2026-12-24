@@ -13,7 +13,7 @@ async function fixedForward(client, config, peer) {
   if (!tunnel) return rejectSocket(client);
 
   log(`隧道 [TCP] ${peer} → ${formatTarget(config.target)}`);
-  relay(tunnel, client, config.stallTimeoutMs);
+  relay(tunnel, client, config.stallTimeoutMs, result.trace?.relayFailed);
 }
 
 module.exports = { fixedForward };

@@ -123,7 +123,7 @@ start_role() {
     if [ -f "$log_file" ]; then tail -n 8 "$log_file" >&2; fi
     return 1
   fi
-  if [ "$role" = client ] && [ "$LOCAL_PORT" != 0 ]; then hint; fi
+  if [ "$role" = client ] && [ "$LOCAL_PORT" -gt 0 ]; then hint; fi
 }
 
 logs() {
@@ -143,9 +143,10 @@ logs() {
 hint() {
   local host="$LOCAL_HOST"
   case "$host" in
-    0.0.0.0) host=127.0.0.1 ;;
-    ::) host='[::1]' ;;
-    *:*) host="[$host]" ;;
+    0.0.0.0|*:*)
+      host="$(node -p 'require(process.argv[1]).localHost(process.argv[2])' "$ROOT/src/shared/listener.js" "$host")" || return 1
+      if [[ "$host" == *:* ]]; then host="[$host]"; fi
+      ;;
   esac
   info ""
   if [ -n "${TUNNEL_TOKEN_FILE:-}" ]; then
