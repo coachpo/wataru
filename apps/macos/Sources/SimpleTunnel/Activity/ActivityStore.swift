@@ -7,7 +7,7 @@ struct RateSample: Equatable {
     let download: Double?
 }
 
-struct ConnectionFilter: Equatable {
+struct ConnectionFilter: Hashable {
     var method = ""
     var search = ""
 
@@ -22,7 +22,7 @@ struct ConnectionFilter: Equatable {
     }
 }
 
-struct LogFilter: Equatable {
+struct LogFilter: Hashable {
     var level = ""
     var source = ""
     var search = ""
@@ -89,27 +89,49 @@ final class ActivityStore {
     private(set) var frame = ActivityFrame()
     private(set) var recent: [LogEvent] = []
     private(set) var gapMessage: String?
+    @ObservationIgnored private(set) var cursor: EventCursor?
 
     var logFilter = LogFilter()
+    var showRawLog = false
     var selectedLogID: String?
     private(set) var pausedAt: Date?
     private var frozenLog: [LogEvent]?
     private var frozenGap: String?
+    @ObservationIgnored private var receivedWhilePaused = 0
+    @ObservationIgnored private var missedWhilePaused: Int? = 0
 
     var logRows: [LogEvent] { logFilter.apply(frozenLog ?? recent) }
     var displayedGap: String? { pausedAt == nil ? gapMessage : frozenGap }
 
-    func ingest(runID: String?, metrics: Metrics?, events: [LogEvent], gap: Bool, gapCount: Int? = nil) {
+    func ingest(runID: String?, metrics: Metrics?, events: [LogEvent], gap: Bool,
+                gapCount: Int? = nil, cursor: EventCursor? = nil) {
         frame.record(runID: runID, sample: metrics)
         if gap {
             gapMessage = gapCount.map { "部分记录缺失 · 跳过 \($0) 条" } ?? "部分记录缺失"
+            if pausedAt != nil, let missed = missedWhilePaused {
+                missedWhilePaused = gapCount.map { missed + $0 }
+            }
         }
         guard !events.isEmpty else { return }
-        // 控制台恢复订阅时可能再次收到同一段历史。按监管实例与序号去重，不按秒合并。
-        var seen = Set(recent.map(\.id))
-        let newRows = events.reversed().filter { seen.insert($0.id).inserted }
+        var seen = Set<String>()
+        let newRows = freshEvents(in: events).reversed().filter { seen.insert($0.id).inserted }
         guard !newRows.isEmpty else { return }
+        if pausedAt != nil { receivedWhilePaused += newRows.count }
         recent = Array((newRows + recent).prefix(1_024))
+        if let cursor { self.cursor = cursor }
+    }
+
+    // 启动回执带完整历史。游标记下的磁盘边界可能已完全移出实时窗口，仍属旧记录。
+    // 按日志顺序找到最后一段已知监管者，只比较同代序号；新监管者从 1 重新计数。
+    private func freshEvents(in events: [LogEvent]) -> ArraySlice<LogEvent> {
+        var known = Set(recent.map(\.supervisorID))
+        if let previous = cursor?.previousSupervisorID { known.insert(previous) }
+        guard let latest = recent.first,
+              let overlap = events.lastIndex(where: { known.contains($0.supervisorID) }),
+              let replay = events[...overlap].lastIndex(where: {
+                  $0.supervisorID != latest.supervisorID || $0.seq <= latest.seq
+              }) else { return events[...] }
+        return events[(replay + 1)...]
     }
 
     func resetRates() {
@@ -131,16 +153,18 @@ final class ActivityStore {
         pausedAt = .now
         frozenLog = recent
         frozenGap = gapMessage
+        receivedWhilePaused = 0
+        missedWhilePaused = 0
     }
 
     func resumeLogs() {
-        if let latest = frozenLog?.first, let oldest = recent.last,
-           !recent.contains(where: { $0.id == latest.id }) {
-            if latest.supervisorID != oldest.supervisorID {
-                gapMessage = "暂停期间监管者已更换，部分记录可能超出显示范围"
-            } else if oldest.seq > latest.seq + 1 {
-                gapMessage = "部分记录缺失 · 暂停期间跳过 \(oldest.seq - latest.seq - 1) 条"
-            }
+        guard pausedAt != nil else { return }
+        // 暂停时可能还没有首条记录，监管者也可能更换，不能靠序号相减推断未显示的条数。
+        if let missedWhilePaused {
+            let skipped = missedWhilePaused + max(0, receivedWhilePaused - recent.count)
+            if skipped > 0 { gapMessage = "部分记录缺失 · 暂停期间跳过 \(skipped) 条" }
+        } else {
+            gapMessage = "暂停期间部分记录缺失"
         }
         pausedAt = nil
         frozenLog = nil

@@ -12,13 +12,29 @@ extension Appearance {
     }
 }
 
+private extension ConfigRecord {
+    // 通用偏好不属于运行版本。候选待确认时，无论最后接回哪一代，都应保留最新偏好。
+    var preferences: Preferences {
+        get { current.preferences }
+        set {
+            current.preferences = newValue
+            pending?.config.preferences = newValue
+        }
+    }
+}
+
 extension AppModel {
+    // 本机配置重载和取消标记的并发合并也可能更新外观，不涉及登录项和通知权限。
+    func syncAppearance() {
+        NSApp?.appearance = record.current.preferences.appearance.native
+    }
+
     func syncPreferences() {
-        NSApp.appearance = config.preferences.appearance.native
+        syncAppearance()
         guard Bundle.main.bundleIdentifier != nil else { return }
         let status = SMAppService.mainApp.status
         loginNeedsApproval = status == .requiresApproval
-        record.current.preferences.launchAtLogin = status == .enabled
+        record.preferences.launchAtLogin = status == .enabled
         if config.preferences.notifyOnUnexpectedExit || notificationsDenied {
             Task {
                 let permissions = await UNUserNotificationCenter.current().notificationSettings()
@@ -29,7 +45,7 @@ extension AppModel {
 
     func updatePreferences(_ value: Preferences) {
         guard !busy, !loadFailed, recovery == nil else { return }
-        let old = record.current.preferences
+        let old = record.preferences
         // MenuBarExtra 会在刷新时把当前可见值反馈给绑定，不能把它当作一次用户修改。
         guard old != value else { return }
         var preferences = value
@@ -48,9 +64,8 @@ extension AppModel {
             preferences.launchAtLogin = status == .enabled
         }
         var next = record
-        next.current.preferences = preferences
+        next.preferences = preferences
         guard persist(next) else { return }
-        NSApp.appearance = preferences.appearance.native
         if !old.notifyOnUnexpectedExit && value.notifyOnUnexpectedExit {
             guard Bundle.main.bundleIdentifier != nil else {
                 notificationsDenied = true

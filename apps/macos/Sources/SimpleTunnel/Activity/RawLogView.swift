@@ -7,7 +7,18 @@ struct RawLog: Sendable {
 
     // client.log 持续追加且没有内建轮转；预览只从文件尾部读取。
     static func read(_ file: URL) throws -> RawLog {
-        let handle = try FileHandle(forReadingFrom: file)
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: file)
+        } catch {
+            // FileHandle 打开目录也可能报 fileNoSuchFile。只把确实不存在的日志视为空快照。
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: file.path)
+            } catch CocoaError.fileReadNoSuchFile {
+                return RawLog(lines: [], clipped: false)
+            }
+            throw error
+        }
         defer { try? handle.close() }
         let length = try handle.seekToEnd()
         let count = min(length, 256 * 1_024)
@@ -78,8 +89,6 @@ struct RawLogView: View {
             do {
                 let snapshot = try await Task.detached { try RawLog.read(file) }.value
                 if !Task.isCancelled { content = snapshot }
-            } catch CocoaError.fileReadNoSuchFile {
-                content = RawLog(lines: [], clipped: false)
             } catch {
                 if !Task.isCancelled { self.error = "无法读取日志，请检查访问权限或重试。" }
             }

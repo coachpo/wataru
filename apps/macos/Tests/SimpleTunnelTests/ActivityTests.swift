@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import SimpleTunnel
 
@@ -113,6 +114,55 @@ struct ActivityTests {
         #expect(store.logRows.isEmpty)
     }
 
+    @Test @MainActor func recoveringAnOlderDiskWindowDoesNotPromoteEvictedEvents() {
+        let store = ActivityStore()
+        store.ingest(runID: "r", metrics: nil, events: (2...1_025).map { event($0) }, gap: false)
+        // 监管者退出前已向控制台发送 1025，但只来得及把 1…1024 刷入磁盘。
+        store.ingest(runID: nil, metrics: nil, events: (1...1_024).map { event($0) }, gap: true)
+        #expect(store.recent.first?.seq == 1_025)
+        #expect(store.recent.last?.seq == 2)
+        #expect(store.displayedGap != nil)
+    }
+
+    @Test @MainActor func journalRecoveryKeepsNewSupervisorsAndOnlyTheirFreshSuffix() {
+        let store = ActivityStore()
+        store.ingest(runID: "r", metrics: nil, events: (2...1_025).map { event($0) }, gap: false)
+        let oldDisk = [event(8, supervisor: "earlier")] + (1...1_021).map { event($0) }
+        let fresh = [event(1, supervisor: "new"), event(2, supervisor: "new")]
+        store.ingest(runID: "r2", metrics: nil, events: oldDisk + fresh, gap: true)
+        #expect(store.recent.prefix(3).map(\.id) == ["new:2", "new:1", "s:1025"])
+        #expect(store.recent.count == 1_024)
+
+        let replay = [event(1), event(1_021)] + fresh + [event(3, supervisor: "new"), event(1, supervisor: "next")]
+        store.ingest(runID: "r3", metrics: nil, events: replay, gap: false)
+        #expect(store.recent.prefix(5).map(\.id) == ["next:1", "new:3", "new:2", "new:1", "s:1025"])
+        #expect(store.recent.last?.seq == 6)
+    }
+
+    @Test @MainActor func aDiskOnlySupervisorCannotReplaceTheEntireLiveWindowOrItsCursor() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(store: ConfigStore(directory: directory))
+        let disk = (1...1_024).map { event($0, supervisor: "A") }
+        let live = (1...1_024).map { event($0, supervisor: "B") }
+        let cursor = try JSONDecoder().decode(EventCursor.self, from: Data(
+            #"{"supervisorID":"B","seq":1024,"previousSupervisorID":"A"}"#.utf8
+        ))
+        model.ingest(ServiceSnapshot(state: .listening, runID: "r", events: live, cursor: cursor))
+        model.ingest(ServiceSnapshot(state: .absent, events: disk, cursor: .init(supervisorID: "A", seq: 1_024), gap: true))
+        #expect(model.cursor == cursor)
+        #expect(model.activity.recent.first?.id == "B:1024")
+        #expect(model.activity.recent.last?.id == "B:1")
+
+        // 启动回执带完整历史，不经过增量查询；C 的第一条不能被 A 的旧序号拦住。
+        let next = EventCursor(supervisorID: "C", seq: 1, previousSupervisorID: "A")
+        let mixed = Array(disk.dropFirst()) + [event(1, supervisor: "C")]
+        model.ingest(ServiceSnapshot(state: .listening, runID: "new", events: mixed, cursor: next))
+        #expect(model.cursor == next)
+        #expect(model.activity.recent.prefix(2).map(\.id) == ["C:1", "B:1024"])
+        #expect(model.activity.recent.last?.id == "B:2")
+    }
+
     @Test @MainActor func pausedJournalCountsOnlyEntriesThatActuallyFellOutOfTheWindow() {
         let store = ActivityStore()
         store.ingest(runID: nil, metrics: nil, events: [event(1)], gap: false)
@@ -127,11 +177,197 @@ struct ActivityTests {
         #expect(store.logRows.first?.seq == 2_050)
     }
 
+    @Test @MainActor func pausingAnEmptyJournalCountsUnseenRowsAcrossOverlappingBatches() {
+        let store = ActivityStore()
+        store.pauseLogs()
+        store.ingest(runID: nil, metrics: nil, events: (1...600).map { event($0) }, gap: false)
+        store.ingest(runID: nil, metrics: nil, events: (600...1_025).map { event($0) }, gap: false)
+        #expect(store.logRows.isEmpty)
+        #expect(store.displayedGap == nil)
+        store.resumeLogs()
+        #expect(store.logRows.last?.seq == 2)
+        #expect(store.displayedGap?.contains("1 条") == true)
+    }
+
+    @Test @MainActor func pausedJournalAccountsForSourceGapsWhenTheSupervisorChanges() {
+        let store = ActivityStore()
+        store.pauseLogs()
+        store.ingest(runID: nil, metrics: nil, events: [event(1)], gap: false)
+        let batch = (5...1_028).map { event($0) }
+        store.ingest(runID: nil, metrics: nil, events: batch, gap: true, gapCount: 3)
+        store.resumeLogs()
+        #expect(store.displayedGap?.contains("4 条") == true)
+
+        store.pauseLogs()
+        store.ingest(runID: nil, metrics: nil, events: [event(1, supervisor: "new")], gap: true)
+        store.ingest(runID: nil, metrics: nil, events: [event(3, supervisor: "new")], gap: true, gapCount: 1)
+        store.resumeLogs()
+        #expect(store.displayedGap?.contains("部分记录缺失") == true)
+        #expect(store.displayedGap?.contains("1 条") == false)
+    }
+
     @Test func displaysDecimalBytesHoursAndUnavailableRates() {
         #expect(ActivityFormat.bytes(1_240_000_000) == "1.24 GB")
         #expect(ActivityFormat.duration(3_661_250) == "1:01:01")
         #expect(ActivityFormat.rate(nil) == "—")
         #expect(ActivityFormat.rate(0) == "0 B/s")
+    }
+
+    @MainActor private func first<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let result = view as? T { return result }
+        for child in view.subviews {
+            if let result = first(type, in: child) { return result }
+        }
+        return nil
+    }
+
+    @Test @MainActor func findShortcutFollowsTheVisibleActivityPage() async throws {
+        await EditorFocus.acquire()
+        defer { EditorFocus.release() }
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(store: ConfigStore(directory: directory))
+        model.showWizard = false
+        let view = NSHostingView(rootView: ConsoleRoot().environment(model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 640),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.contentView = nil; window.close() }
+
+        for page in [Page.overview, .connections, .logs, .settings, .connections] {
+            model.navigate(page)
+            view.layoutSubtreeIfNeeded()
+            window.makeFirstResponder(nil)
+            let before = model.searchRequest
+            let find = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                                     timestamp: ProcessInfo.processInfo.systemUptime,
+                                                     windowNumber: window.windowNumber, context: nil,
+                                                     characters: "f", charactersIgnoringModifiers: "f",
+                                                     isARepeat: false, keyCode: 3))
+            // 不先展开「编辑」菜单，直接让当前窗口匹配快捷键。
+            let handled = window.performKeyEquivalent(with: find)
+            let searchable = page == .connections || page == .logs
+            #expect(handled == searchable)
+            if searchable {
+                let field = try #require(first(NSTextField.self, in: view))
+                let deadline = ContinuousClock.now + .seconds(1)
+                while field.currentEditor() == nil && ContinuousClock.now < deadline {
+                    view.layoutSubtreeIfNeeded()
+                    await Task.yield()
+                }
+                #expect(field.currentEditor() != nil)
+                #expect(field.currentEditor() === window.firstResponder)
+            } else {
+                // 上次展开菜单时缓存的可用操作也不能在新页面上生效。
+                model.findActivity()
+            }
+            #expect(model.searchRequest == before + (searchable ? 1 : 0))
+        }
+        let before = model.searchRequest
+        model.confirm(Confirmation(symbol: "stop", title: "停止？", detail: "", action: "停止", perform: {}))
+        model.findActivity()
+        #expect(!model.canFindActivity)
+        #expect(model.searchRequest == before)
+    }
+
+    @Test @MainActor func rawLogSheetPreventsFindFromReachingTheEventList() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(store: ConfigStore(directory: directory))
+        model.navigate(.logs)
+        let view = NSHostingView(rootView: LogsView().environment(model).environment(\.accessibilityEnabled, true))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 640),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.contentView = nil; window.close() }
+        view.layoutSubtreeIfNeeded()
+        @MainActor func button(_ item: AnyObject) -> AnyObject? {
+            if item.accessibilityRole?() == .button, item.accessibilityLabel?() == "原始日志" { return item }
+            for child in item.accessibilityChildren?() ?? [] {
+                if let found = button(child as AnyObject) { return found }
+            }
+            return nil
+        }
+        try #require(model.canFindActivity)
+        let open = try #require(button(view))
+        try #require(open.accessibilityPerformPress?() == true)
+        view.layoutSubtreeIfNeeded()
+        #expect(!model.canFindActivity)
+        model.findActivity()
+        #expect(model.searchRequest == 0)
+        model.activity.showRawLog = false
+        view.layoutSubtreeIfNeeded()
+        #expect(model.canFindActivity)
+        model.findActivity()
+        #expect(model.searchRequest == 1)
+    }
+
+    @Test(arguments: [Page.logs, .connections])
+    @MainActor func changingFilterShowsTheStartOfTheNewResultSet(_ page: Page) throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(store: ConfigStore(directory: directory))
+        model.showWizard = false
+        model.page = page
+        let rows = (1...135).map { i in
+            TunnelRow(tunnelID: String(i), protocol: "HTTP", host: i.isMultiple(of: 2) ? "match.test" : "other.test",
+                      port: 80, openedAt: time, elapsedMs: 1_000, openMs: 10, phase: "forwarding", upBytes: 10, downBytes: 50)
+        }
+        let events = (1...135).map { event($0, source: $0.isMultiple(of: 2) ? "probe" : "client") }
+        model.activity.ingest(runID: "r", metrics: sample(1, at: 1_000, rows: rows), events: events, gap: false)
+        let view = NSHostingView(rootView: ConsoleRoot().environment(model))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.layoutSubtreeIfNeeded()
+        let search = try #require(first(NSTextField.self, in: view))
+        @MainActor func filter(_ text: String) {
+            if page == .logs {
+                model.activity.logFilter.source = text
+            } else {
+                search.stringValue = text
+                NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: search)
+            }
+            view.layoutSubtreeIfNeeded()
+        }
+        filter(page == .logs ? "probe" : "match")
+        let filtered = try #require(first(NSTableView.self, in: view))
+        try #require(filtered.numberOfRows == 67)
+        filtered.scrollRowToVisible(65)
+        try #require(filtered.rows(in: filtered.visibleRect).location > 0)
+        filter("")
+        let all = try #require(first(NSTableView.self, in: view))
+        #expect(all.numberOfRows == 135)
+        #expect(all.rows(in: all.visibleRect).location == 0)
+    }
+
+    @Test @MainActor func narrowConnectionTableKeepsBothTrafficColumnsVisible() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = AppModel(store: ConfigStore(directory: directory))
+        let row = TunnelRow(tunnelID: "test", protocol: "CONNECT", host: "2001:db8::1", port: 443, openedAt: time,
+                            elapsedMs: 108_000, openMs: 8, phase: "forwarding", upBytes: 41_173, downBytes: 912_155)
+        model.activity.ingest(runID: "r", metrics: sample(1, at: 1_000, rows: [row]), events: [], gap: false)
+        // 760 pt 最小窗口中手动展开侧栏，按表格的实际可见区检查，不绑定各列的具体设计值。
+        let frame = NSRect(x: 0, y: 0, width: 555, height: 520)
+        let view = NSHostingView(rootView: ConnectionsView().environment(model).font(.system(size: 17))
+            .frame(width: frame.width, height: frame.height))
+        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        view.layoutSubtreeIfNeeded()
+        let list = try #require(first(NSTableView.self, in: view))
+        try #require(list.numberOfColumns == 5)
+        let visible = try #require(list.enclosingScrollView?.contentView.bounds)
+        #expect(list.rect(ofColumn: 0).minX >= visible.minX)
+        #expect(list.rect(ofColumn: 4).maxX <= visible.maxX)
     }
 
     @Test func redactionNeverCopiesFreeTextOrTargetAndDoesNotGuessDNS() throws {
@@ -162,6 +398,18 @@ struct ActivityTests {
         entry.code = "ERR_UU_PRIVATE"
         #expect(entry.displayMessage == "尚未建立 UU 会话")
         #expect(!entry.redactedSummary.contains("PRIVATE"))
+    }
+
+    @Test func missingLogIsEmptyButOtherReadErrorsAreReported() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let file = directory.appending(path: "client.log")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        #expect(try RawLog.read(file).lines.isEmpty)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        #expect(try RawLog.read(file).lines.isEmpty)
+        try "第一条记录\n".write(to: file, atomically: true, encoding: .utf8)
+        #expect(try RawLog.read(file).lines == ["第一条记录"])
+        #expect(throws: (any Error).self) { try RawLog.read(directory) }
     }
 
     @Test func rawLogIsTailOnlyWithoutReinterpretingText() throws {

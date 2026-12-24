@@ -65,7 +65,7 @@ private struct RouteList: View {
                         }
                         .frame(minHeight: 240)
                     }
-                    proxyAddress
+                    RouteAddressView()
                 }
             }
             .onChange(of: routes.map(\.id)) { old, new in
@@ -90,6 +90,7 @@ private struct RouteList: View {
                 Menu {
                     ForEach(model.config.endpoints) { item in
                         Button {
+                            if item.id != endpoint.id { model.formErrors = [:] }
                             model.browsedEndpointID = item.id
                         } label: {
                             if item.id == endpoint.id {
@@ -152,9 +153,9 @@ private struct RouteList: View {
             }
             .clipShape(.rect(cornerRadius: 12))
             if !routes.isEmpty {
-                if model.snapshot.state == .listening {
+                if model.visibleState == .listening {
                     FieldNote("切换线路会中断当前连接。")
-                } else if model.snapshot.state == .absent {
+                } else if model.visibleState == .absent {
                     FieldNote("选定线路后，启动本地服务即可使用。")
                 }
             }
@@ -163,7 +164,7 @@ private struct RouteList: View {
 
     private func row(_ route: Route) -> some View {
         let selected = model.config.selectedRouteID == route.id
-        let live = model.snapshot.state == .listening && model.snapshot.routeID == route.id && selected
+        let live = model.visibleState == .listening && model.snapshot.routeID == route.id && selected
         let address = route.address
         return HStack(spacing: 16) {
             TransportMark(kind: route.transport, compact: true)
@@ -183,7 +184,7 @@ private struct RouteList: View {
                     .foregroundStyle(Palette.text)
                     .fixedSize()
             } else {
-                Button(model.snapshot.state == .listening ? "切换" : "选用") {
+                Button(model.visibleState == .listening ? "切换" : "选用") {
                     model.selectRoute(route)
                 }
                 .controlSize(.large)
@@ -195,7 +196,7 @@ private struct RouteList: View {
                 Button("编辑线路…", systemImage: "pencil") { model.editor = .route(route) }
                 Divider()
                 Button("删除线路…", systemImage: "trash", role: .destructive) { model.deleteRoute(route) }
-                    .disabled(route.id == model.snapshot.routeID && model.snapshot.state != .absent)
+                    .disabled(route.id == model.snapshot.routeID && model.visibleState != .absent)
             } label: {
                 Image(systemName: "ellipsis").frame(width: 28, height: 28)
             }
@@ -216,15 +217,19 @@ private struct RouteList: View {
         .padding(.horizontal, 16)
         .background(selected ? Palette.select : Color.clear)
     }
+}
 
-    private var proxyAddress: some View {
+struct RouteAddressView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            FormCaption(model.config.proxy.isFixed ? "TCP 映射" : "应用代理")
+            FormCaption(model.serviceConfig.proxy.isFixed ? "TCP 映射" : "应用代理")
             GroupCard {
-                SettingRow(title: model.snapshot.state == .absent ? "配置地址，未监听" : "本地地址") {
+                SettingRow(title: model.visibleState == .absent ? "配置地址，未监听" : "本地地址") {
                     HStack(spacing: 10) {
                         Spacer(minLength: 0)
-                        Text(model.address ?? "—")
+                        Text(model.entryAddress ?? "—")
                             .monospacedDigit()
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -235,8 +240,8 @@ private struct RouteList: View {
                         .buttonStyle(.plain)
                         .foregroundStyle(Palette.accent)
                         .disabled(model.address == nil)
-                        .help("复制\(model.config.proxy.addressLabel)")
-                        .accessibilityLabel("复制\(model.config.proxy.addressLabel)")
+                        .help("复制\(model.serviceConfig.proxy.addressLabel)")
+                        .accessibilityLabel("复制\(model.serviceConfig.proxy.addressLabel)")
                     }
                 }
             }

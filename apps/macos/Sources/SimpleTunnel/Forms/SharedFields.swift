@@ -59,6 +59,16 @@ struct FieldNote: View {
     }
 }
 
+struct PendingEditNote: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if model.pendingReplacesDraft && !model.busy && model.recovery == nil {
+            FieldNote("上次变更尚未确认，请等待本地服务状态更新后再编辑。")
+        }
+    }
+}
+
 struct SettingRow<Content: View>: View {
     let title: String
     var icon: String?
@@ -112,11 +122,51 @@ struct SettingRow<Content: View>: View {
     }
 }
 
+// SwiftUI 的 TextField 会合并规范等价的字符串，使直接粘贴的不同 UTF-8 字节无法到达绑定。
+// 网址和正文交给原生单行编辑器，保留输入法标记文本与 AppKit 的正常提交、撤销和键盘导航。
+private struct LiteralTextField: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var text: Binding<String>
+        init(_ text: Binding<String>) { self.text = text }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            text.wrappedValue = field.stringValue
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator($text) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField(string: text)
+        field.delegate = context.coordinator
+        field.bezelStyle = .roundedBezel
+        field.controlSize = .large
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.text = $text
+        field.placeholderString = placeholder
+        field.isEnabled = context.environment.isEnabled
+        if field.currentEditor() == nil && !field.stringValue.utf8.elementsEqual(text.utf8) {
+            field.stringValue = text
+        }
+    }
+}
+
 struct TextSetting: View {
     let title: String
     let field: String
     @Binding var value: String
     let placeholder: String
+    let literalUTF8: Bool
     let errors: [String: String]
     let icon: String?
     let unit: String?
@@ -125,16 +175,22 @@ struct TextSetting: View {
     @FocusState private var focused: Bool
     @Environment(AppModel.self) private var model
 
-    init(_ title: String, field: String, value: Binding<String>, placeholder: String = "",
+    init(_ title: String, field: String, value: Binding<String>, placeholder: String = "", literalUTF8: Bool = false,
          errors: [String: String], icon: String? = nil, unit: String? = nil, inputWidth: CGFloat? = nil) {
         self.title = title
         self.field = field
         _value = value
         self.placeholder = placeholder
+        self.literalUTF8 = literalUTF8
         self.errors = errors
         self.icon = icon
         self.unit = unit
         self.inputWidth = inputWidth
+    }
+
+    @ViewBuilder private var editor: some View {
+        if literalUTF8 { LiteralTextField(text: $value, placeholder: placeholder) }
+        else { TextField(title, text: $value, prompt: Text(placeholder)) }
     }
 
     var body: some View {
@@ -142,7 +198,7 @@ struct TextSetting: View {
         SettingRow(title: title, icon: icon, error: error) {
             HStack(spacing: 8) {
                 if inputWidth != nil { Spacer(minLength: 0) }
-                TextField(title, text: $value, prompt: Text(placeholder))
+                editor
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.large)
@@ -182,6 +238,13 @@ struct EntryModeFields: View {
     @Binding var proxy: ProxyConfig
     let errors: [String: String]
 
+    // 移除文本框的同一轮更新中 SwiftUI 仍可能读取或提交旧绑定，不能强解包或恢复已关闭的固定模式。
+    private var target: Binding<String> {
+        Binding(get: { proxy.fixedTarget ?? "" }, set: { value in
+            if proxy.isFixed { proxy.fixedTarget = value }
+        })
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             GroupCard {
@@ -199,7 +262,7 @@ struct EntryModeFields: View {
                     .pickerStyle(.segmented)
                     .controlSize(.large)
                 }
-                if let target = Binding($proxy.fixedTarget) {
+                if proxy.isFixed {
                     Divider().padding(.horizontal, 12)
                     TextSetting("固定目标", field: "fixedTarget", value: target,
                                 placeholder: "127.0.0.1:8080", errors: errors, icon: "scope")
@@ -220,7 +283,7 @@ struct ProxyFields: View {
         VStack(alignment: .leading, spacing: 8) {
             GroupCard {
                 TextSetting("监听地址", field: "listenHost", value: $proxy.listenHost, errors: errors,
-                            icon: "display", inputWidth: 200)
+                            icon: "display")
                 Divider().padding(.horizontal, 12)
                 TextSetting("监听端口", field: "listenPort", value: $proxy.listenPort, errors: errors,
                             icon: "server.rack", inputWidth: 200)

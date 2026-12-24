@@ -73,6 +73,152 @@ struct FormsSetupTests {
     }
 
     @MainActor
+    @Test func deferredCheckRedactsUserInfoEvenInIncompleteURLs() throws {
+        let store = ConfigStore(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let model = AppModel(store: store, control: WizardControl())
+        model.wizard = configuredDraft()
+        for url in ["alice:example@test:443", "//alice@test/", "https://alice:example@test:bad/path"] {
+            model.showWizard = true
+            model.wizard.probes.connect.url = url
+            model.deferWizard()
+            #expect(try store.load().wizard?.probes.connect.url == "")
+            #expect(model.wizard.probes.connect.url == url)
+        }
+        for url in ["https://test/a@b?address=x@y", "test/a@b", "https://test:bad/path@host"] {
+            model.showWizard = true
+            model.wizard.probes.connect.url = url
+            model.deferWizard()
+            #expect(try store.load().wizard?.probes.connect.url == url)
+        }
+    }
+
+    @MainActor
+    @Test(arguments: [
+        ProbeTarget(), ProbeTarget(url: "http://example.test/"),
+        ProbeTarget(url: "https://example.test/", expectedStatus: "600")
+    ])
+    func switchingDeferredSetupBackToProxyRequiresAValidCheck(_ hidden: ProbeTarget) throws {
+        var draft = configuredDraft()
+        draft.step = 4
+        draft.proxy.fixedTarget = "127.0.0.1:8080"
+        draft.probes.connect = hidden
+        var current = Configuration(runtime: draft.runtime, proxy: draft.proxy)
+        current.upsert(draft.endpoint)
+        current.upsert(draft.route)
+        current.probes.connect.url = "https://saved.test/"
+        let store = ConfigStore(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        _ = try store.save(ConfigRecord(current: current, wizard: draft))
+        let control = WizardControl()
+        let model = AppModel(store: store, control: control)
+        defer { model.toastTimer?.cancel() }
+        model.ingest(control.snapshot)
+        current.proxy.fixedTarget = nil
+        model.apply(current)
+        #expect(try store.load().wizard?.step == 3)
+
+        model.ingest(ServiceSnapshot(state: .listening, supervisorID: "managed", runID: "existing",
+                                     routeID: draft.route.id, configRevision: "active"))
+        model.continueSetup()
+        #expect(model.wizard.probes.connect == hidden)
+        model.launchWizard(check: true)
+        #expect(try store.load().current == current)
+        #expect(model.wizard.step == 3 && !model.showProbeOptions)
+        #expect(control.requests.isEmpty)
+    }
+
+    @Test func switchingDeferredSetupKeepsValidVerificationStep() throws {
+        var draft = configuredDraft()
+        draft.step = 4
+        draft.proxy.fixedTarget = "127.0.0.1:8080"
+        draft.probes.connect.url = "https://example.test/"
+        let fixed = Configuration(proxy: draft.proxy)
+        let resumed = try #require(draft.mergingChanges(from: fixed, to: Configuration()))
+        #expect(resumed.step == 4 && !resumed.proxy.isFixed)
+        #expect(resumed.probes == draft.probes)
+    }
+
+    @Test func deferredEditsStayIndependentOfChangesToOtherFields() throws {
+        var draft = configuredDraft()
+        var original = Configuration(runtime: draft.runtime)
+        original.upsert(draft.endpoint)
+        original.upsert(draft.route)
+        draft.runtime.nodePath = "/fixture/draft-node"
+        draft.endpoint.tokenFile = "/fixture/draft-token"
+        draft.route.dialPort = "40009"
+        draft.probes.connect.url = "https://draft.test/"
+        var updated = original
+        updated.runtime.projectPath = "/fixture/new-project"
+        updated.endpoints[0].name = "新出口名称"
+        updated.routes[0].name = "新线路名称"
+        updated.probes.http.url = "http://check.test/"
+        let resumed = try #require(draft.mergingChanges(from: original, to: updated))
+        #expect(resumed.runtime.projectPath == updated.runtime.projectPath)
+        #expect(resumed.runtime.nodePath == draft.runtime.nodePath)
+        #expect(resumed.endpoint.name == updated.endpoints[0].name)
+        #expect(resumed.endpoint.tokenFile == draft.endpoint.tokenFile)
+        #expect(resumed.route.name == updated.routes[0].name)
+        #expect(resumed.route.dialPort == draft.route.dialPort)
+        #expect(resumed.probes.connect == draft.probes.connect)
+        #expect(resumed.probes.http == updated.probes.http)
+    }
+
+    @MainActor
+    @Test func applyingListenerPortKeepsDeferredEntryModeAndIndependentFields() throws {
+        let store = ConfigStore(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let model = AppModel(store: store, control: WizardControl())
+        defer { model.toastTimer?.cancel() }
+        model.ingest(ServiceSnapshot(state: .absent))
+        var draft = configuredDraft()
+        draft.proxy.listenHost = "::1"
+        draft.proxy.fixedTarget = "[::1]:8080"
+        model.wizard = draft
+        model.deferWizard()
+        var saved = model.config
+        saved.proxy.listenPort = "0"
+        model.apply(saved)
+        draft.proxy.listenPort = "0"
+        #expect(try store.load().current == saved)
+        #expect(try store.load().wizard == draft)
+        model.continueSetup()
+        #expect(model.wizard == draft)
+        model.deferWizard()
+        saved.proxy.fixedTarget = "localhost:8081"
+        model.apply(saved)
+        draft.proxy.fixedTarget = "localhost:8081"
+        #expect(try store.load().wizard == draft)
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func setupOnlySavesTheVisibleCheckFields(fixed: Bool) throws {
+        var draft = configuredDraft()
+        if fixed { draft.proxy.fixedTarget = "[::1]:8080" }
+        var config = Configuration(runtime: draft.runtime)
+        config.probes = ProbeOptions(mode: .full,
+            connect: ProbeTarget(url: "https://connect.test/"),
+            socks: ProbeTarget(url: "https://socks.test/", expectedStatus: "202", expectedText: "socks"),
+            http: ProbeTarget(url: "http://http.test/", expectedStatus: "203", expectedText: "http"))
+        let store = ConfigStore(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        _ = try store.save(ConfigRecord(current: config, wizard: draft))
+        let control = WizardControl()
+        let model = AppModel(store: store, control: control)
+        defer { model.toastTimer?.cancel() }
+        model.ingest(control.snapshot)
+        model.launchWizard(check: false)
+        let saved = try store.load()
+        #expect(saved.wizard == nil && saved.current.selectedRoute == draft.route)
+        #expect(saved.current.probes.socks == config.probes.socks)
+        #expect(saved.current.probes.http == config.probes.http)
+        #expect(saved.current.probes.connect == (fixed ? config.probes.connect : draft.probes.connect))
+        #expect(saved.current.probes.mode == (fixed ? .full : .quick))
+        #expect(control.requests.isEmpty)
+    }
+
+    @MainActor
     @Test func saveWithoutTargetDoesNotStartOrProbe() throws {
         let draft = configuredDraft()
         let store = ConfigStore(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))

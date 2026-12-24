@@ -41,7 +41,7 @@ struct SetupRouteFields: View {
         GroupCard {
             HStack(spacing: 0) {
                 TextSetting("检查目标", field: "url", value: $draft.probes.connect.url,
-                            placeholder: "https://…（可稍后填写）", errors: errors)
+                            placeholder: "https://…（可稍后填写）", literalUTF8: true, errors: errors)
                 Button(editExpectation ? "收起" : "预期…") { editExpectation.toggle() }
                     .buttonStyle(.link)
                     .padding(.trailing, 16)
@@ -53,7 +53,7 @@ struct SetupRouteFields: View {
                             placeholder: "200", errors: errors)
                 Divider().padding(.horizontal, 12)
                 TextSetting("预期正文片段", field: "expectedText", value: $draft.probes.connect.expectedText,
-                            placeholder: "可选", errors: errors)
+                                placeholder: "可选", literalUTF8: true, errors: errors)
             }
         }
     }

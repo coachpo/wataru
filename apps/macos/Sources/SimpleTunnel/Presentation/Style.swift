@@ -89,6 +89,7 @@ struct ConsolePage<Actions: View, Content: View>: View {
                         .labelStyle(.iconOnly)
                         .buttonBorderShape(.circle)
                         .help("返回")
+                        .disabled(!model.canNavigate)
                 }
                 Text(title)
                     .font(.system(size: 20, weight: .bold))

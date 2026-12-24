@@ -65,6 +65,19 @@ extension Configuration {
 extension AppModel {
     func selectRoute(_ route: Route) {
         guard canEdit, route.id != config.selectedRouteID, config.routes.contains(route) else { return }
+        // 菜单可在另一张表单上切线。未改动的编辑器不能接收或遮住候选线路的预检错误。
+        if !dirty { editor = nil }
+        // 监听设置可能在此线路未被选中时改变。先拒绝已知冲突，避免停机时保存无法启动的首选。
+        let errors = config.errors(for: route)
+        if let field = errors.keys.sorted().first, let message = errors[field] {
+            if dirty { issue = message }
+            else {
+                var rejected = config
+                rejected.selectedRouteID = route.id
+                showError(DesktopError(code: "ERR_CONFIG", message: message, field: field), candidate: rejected)
+            }
+            return
+        }
         guardChanges {
             var next = self.config
             next.selectedRouteID = route.id
@@ -123,7 +136,7 @@ extension AppModel {
                 next.current = candidate
                 if !live { next.configRevision = nil }
                 next.previous = candidate.restoring(next.previous)
-                guard persist(next) else { return }
+                guard persist(next, from: dirty ? .editor : .record) else { return }
                 if current.probes != candidate.probes || current.proxy != candidate.proxy || switching { probe.reset() }
                 notify("已保存")
             }
@@ -133,14 +146,14 @@ extension AppModel {
 
         guard let args = candidate.launchConfig else {
             if let key = candidate.errors.keys.sorted().first, let message = candidate.errors[key] {
-                showError(DesktopError(code: "ERR_CONFIG", message: message, field: key))
+                showError(DesktopError(code: "ERR_CONFIG", message: message, field: key), candidate: candidate)
             }
             return
         }
         let expected = snapshot.instance
         let originalVersion = record.version
-        serial(.validating) {
-            try await self.preflight(args, using: candidate.runtime)
+        let preserveEdit = launch && !showWizard && (dirty || editor != nil)
+        serial(.launch(candidate, args, preserveEdit ? .saved : .form)) {
             let proceed = {
                 guard self.canEdit, self.snapshot.instance == expected, self.record.version == originalVersion else {
                     self.issue = DesktopError.conflict.message
@@ -171,29 +184,10 @@ extension AppModel {
         }
     }
 
-    private func preflight(_ args: LaunchConfig, using runtime: RuntimeConfig) async throws {
-        let unsupported = DesktopError(code: "ERR_PROJECT", message: "当前项目不支持内置 UU，请选择配套项目。",
-                                       field: "projectPath")
-        let accepted: Validated
-        do {
-            accepted = try await control.send(ControlRequest(action: .preflight, config: args), using: runtime)
-        } catch let error as DesktopError where args.uu != nil && error.code == "ERR_CONTROL" {
-            // 旧版项目只认识拨号地址，会因为缺少它而拒绝这份配置。
-            throw unsupported
-        }
-        guard accepted.uu == args.uu else { throw unsupported }
-        // 旧版 desktop.js 会忽略未知字段并启动代理，固定映射绝不能静默退回代理模式。
-        guard accepted.fixedTarget == args.fixedTarget else {
-            throw DesktopError(code: "ERR_PROJECT", message: "当前项目未确认固定 TCP 目标，请选择支持固定映射的项目。",
-                               field: "projectPath")
-        }
-    }
-
     private func activate(_ candidate: Configuration, args: LaunchConfig, replacing owner: Instance?,
                           onSuccess: @escaping () -> Void) {
-        serial(.validating, {
-            // 确认弹窗可能停留很久；文件在此期间失效时不能先关掉可用的旧进程。
-            try await self.preflight(args, using: candidate.runtime)
+        // 确认弹窗可能停留很久；再次预检通过后才能停旧。
+        serial(.launch(candidate, args, .form), {
             try await self.runCandidate(candidate, args: args, replacing: owner)
         }, success: onSuccess)
     }
@@ -207,7 +201,8 @@ extension AppModel {
                                    wizardCheck: retryCheck ?? (showWizard && (candidate.proxy.isFixed ||
                                        candidate.probes.connect.error(for: .connect) == nil)))
         next.pending = change
-        guard persist(next) else { throw ConfigStoreError.write }
+        let editing = dirty && candidate != record.current && record.pending == nil
+        guard persist(next, from: editing ? .editor : .record) else { throw ConfigStoreError.write }
         if let owner {
             try await stop(owner)
             next = record
@@ -223,9 +218,9 @@ extension AppModel {
             throw DesktopError.conflict
         }
         if Task.isCancelled {
-            // 取消和首次监听交错：只回收这次启动的实例，不能把取消后的新连接交给检查器。
-            let _: ServiceSnapshot = try await Task { [control] in
-                try await control.send(ControlRequest(action: .stop, expected: started), using: candidate.runtime)
+            // 只能回收本次尚未交给界面的启动。首代在回执途中退出时，退避也属于同一启动请求。
+            try await Task {
+                try await self.stopCancelledLaunch(started, change: change)
             }.value
             throw CancellationError()
         }
@@ -233,35 +228,68 @@ extension AppModel {
         guard commitCandidate() else { throw ConfigStoreError.write }
     }
 
+    private func stopCancelledLaunch(_ started: Instance, change: PendingChange) async throws {
+        let runtime = change.config.runtime
+        var owner = started
+        while true {
+            do {
+                let result: ServiceSnapshot = try await control.send(
+                    ControlRequest(action: .stop, expected: owner), using: runtime
+                )
+                guard result.state == .absent else { throw DesktopError.offline }
+                return
+            } catch let error as DesktopError where error.code == "ERR_CONFLICT" {
+                // 只有明确被拒绝才按新快照收尾，不重发结果未知的停机操作。
+                let live: ServiceSnapshot = try await control.send(ControlRequest(action: .snapshot), using: runtime)
+                if live.state == .absent { return }
+                guard let next = live.instance, next != owner,
+                      next.supervisorID == started.supervisorID, live.requestID == change.requestID,
+                      next.routeID == started.routeID, next.configRevision == started.configRevision,
+                      live.restarting || live.state == .listening else { throw error }
+                owner = next
+            }
+        }
+    }
+
     func retryCandidate(restore: Bool) {
         guard recovery == .candidate, !busy, let change = record.pending,
               let candidate = restore ? record.current.restoring(record.previous) : change.config,
               let args = candidate.launchConfig else { return }
         let verify = !restore && change.wizardCheck
+        let independentEdit = !showWizard && change.config == record.current && (dirty || editor != nil)
+        let preserveEdit = independentEdit && candidate == record.current
         if verify && !matchesDraft(candidate) {
             issue = "引导配置已变化，请先修正配置后再检查。"
             return
         }
         let perform = {
             guard self.recovery == .candidate, self.record.pending == change else { return }
-            self.serial(.validating) {
-                try await self.preflight(args, using: candidate.runtime)
+            let feedback: LaunchFeedback = restore ? .restore : preserveEdit ? .saved : .form
+            self.serial(.launch(candidate, args, feedback)) {
                 try await self.runCandidate(candidate, args: args, replacing: nil, retryCheck: verify)
             } success: {
-                self.editor = nil
-                self.dirty = false
-                self.page = .overview
-                self.showWizard = verify
+                if !preserveEdit {
+                    self.editor = nil
+                    self.dirty = false
+                    self.formErrors = [:]
+                    self.page = .overview
+                    self.showWizard = verify
+                }
+                // 独立草稿只影响编辑器的去留，不能吞掉用户明确请求的检查。
                 if verify { self.verifyWizard() }
             }
+        }
+        let proceed = {
+            if independentEdit && !preserveEdit { self.guardChanges(perform) }
+            else { perform() }
         }
         if restore {
             let mode = candidate.proxy.fixedTarget.map { "固定 TCP 目标：\($0)" } ?? "SOCKS5 / HTTP 代理"
             confirm(Confirmation(symbol: "arrow.counterclockwise", title: "恢复上次配置并启动？",
                                  detail: "恢复最近成功监听的参数和文件引用，不还原外部文件。\n\(candidate.selectedRoute.map(candidate.routeSummary) ?? "")\n\(mode)",
-                                 action: "恢复并启动", perform: perform))
+                                 action: "恢复并启动", perform: proceed))
         } else {
-            perform()
+            proceed()
         }
     }
 }

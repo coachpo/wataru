@@ -42,6 +42,7 @@ struct RouteEditor: View {
             }
         } content: {
             VStack(spacing: 12) {
+                PendingEditNote()
                 FormScroll(field: model.formErrors.keys.sorted().first ??
                            (draft.dialPort.isEmpty || errors["dialPort"] == nil ? nil : "dialPort") ??
                            (model.uu.isSigningIn ? "login" : nil)) {
@@ -56,7 +57,7 @@ struct RouteEditor: View {
                             }
                         }
                     }
-                    .disabled(model.busy)
+                    .disabled(!model.canEditDraft)
                     .onSubmit { if canSave && !restart { save() } }
                 }
                 FormFooter(saveTitle: creating ? "添加线路" : restart ? "保存并重启" : "保存更改",
@@ -68,7 +69,7 @@ struct RouteEditor: View {
                 }
             }
             .onChange(of: draft) {
-                model.formErrors = [:]
+                model.draftChanged(to: candidate)
                 model.dirty = draft != original
             }
         }
@@ -89,7 +90,6 @@ struct RouteEditor: View {
                     }
                     .labelsHidden()
                     .controlSize(.large)
-                    .accessibilityLabel("所属出口")
                 }
             }
         }
@@ -156,12 +156,12 @@ struct EndpointEditor: View {
             }
         } content: {
             VStack(spacing: 12) {
+                PendingEditNote()
                 FormScroll(field: model.formErrors.keys.sorted().first ?? check.errors.keys.sorted().first) {
                     VStack(alignment: .leading, spacing: 18) {
                         header
                         Divider()
                         EndpointFields(endpoint: $draft, errors: errors, showTitles: true) {
-                            model.formErrors = [:]
                             revision += 1
                         }
                         if let issue = errors["nodePath"] ?? errors["projectPath"] ??
@@ -171,7 +171,7 @@ struct EndpointEditor: View {
                             FieldNote("更改身份会影响使用此出口的所有线路。", warning: true)
                         }
                     }
-                    .disabled(model.busy)
+                    .disabled(!model.canEditDraft)
                     .onSubmit { if canSave && !restart { save() } }
                 }
                 FormFooter(saveTitle: creating ? "新建出口" : restart ? "保存并重启" : "保存更改",
@@ -187,7 +187,7 @@ struct EndpointEditor: View {
             }
             .checkFiles(runtime: model.config.runtime, endpoint: draft, revision: revision, state: $check)
             .onChange(of: draft) {
-                model.formErrors = [:]
+                model.draftChanged(to: candidate)
                 model.dirty = draft != original
             }
         }

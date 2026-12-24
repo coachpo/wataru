@@ -30,7 +30,17 @@ private struct ProbeEditor: View {
     }
 
     private var changed: Bool { candidate != original }
-    private var conflicted: Bool { model.config.probes != original }
+
+    // 恢复监听时可能只更换入口模式，未改动的代理检查选项也不能用于固定目标。
+    private var conflict: String? {
+        if model.needsReload {
+            return "磁盘配置已变化，请取消检查选项并重新载入本机配置。"
+        }
+        if model.config.proxy.isFixed {
+            return "入口已切换为固定 TCP 映射。请取消，在「诊断」中检查固定目标。"
+        }
+        return model.config.probes != original ? "检查配置已变化，请关闭后重新打开。" : nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -57,18 +67,18 @@ private struct ProbeEditor: View {
                         Divider()
                         FieldNote("仅当前临时故障：2、5、10 秒后依次复检，最多 3 次。不会重放业务请求。")
                         Button("自动复检本次") {
-                            guard model.canProbe, !conflicted else { return }
+                            guard model.canProbe, conflict == nil else { return }
                             dismiss()
                             model.probe.startAutomaticReview(run: model.performProbe)
                         }
-                        .disabled(!model.canProbe || conflicted)
+                        .disabled(!model.canProbe || conflict != nil)
                     }
                 }
                 .padding(3)
             }
             .scrollBounceBehavior(.basedOnSize)
-            if conflicted || saveFailed {
-                Text(conflicted ? "检查配置已变化，请关闭后重新打开。" : "保存失败，请检查配置并重试。")
+            if let message = conflict ?? (saveFailed ? "保存失败，请检查配置并重试。" : nil) {
+                Text(message)
                     .foregroundStyle(Palette.failure)
             }
             Divider()
@@ -79,10 +89,10 @@ private struct ProbeEditor: View {
                 .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("保存") { submit(start: false) }
-                    .disabled(!model.canEdit || !changed || conflicted || draft.error != nil)
+                    .disabled(!model.canEdit || !changed || conflict != nil || draft.error != nil)
                 Button("开始检查") { submit(start: true) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!model.canProbe || conflicted || draft.error != nil || model.probe.isRunning)
+                    .disabled(!model.canProbe || conflict != nil || draft.error != nil || model.probe.isRunning)
             }
             .controlSize(.large)
         }
@@ -94,11 +104,15 @@ private struct ProbeEditor: View {
             Button("继续编辑", role: .cancel) {}
             Button("放弃更改", role: .destructive) { dismiss() }
         }
-        .onChange(of: draft) { saveFailed = false }
+        .onChange(of: draft) {
+            saveFailed = false
+            if !changed { model.discardSaveFailure(for: .probes) }
+        }
+        .onDisappear { model.discardSaveFailure(for: .probes) }
     }
 
     private func submit(start: Bool) {
-        guard !conflicted, draft.error == nil else { return }
+        guard conflict == nil, draft.error == nil else { return }
         if changed && !model.saveProbes(candidate) {
             saveFailed = true
             return
@@ -120,14 +134,14 @@ private struct ProbeTargetFields: View {
             GroupCard {
                 VStack(spacing: 0) {
                     TextSetting("检查目标", field: urlKey, value: $target.url,
-                                placeholder: method == .http ? "http://…" : "https://…",
+                                placeholder: method == .http ? "http://…" : "https://…", literalUTF8: true,
                                 errors: target.urlError(for: method).map { [urlKey: $0] } ?? [:])
                     Divider().padding(.horizontal, 12)
                     TextSetting("预期状态码", field: statusKey, value: $target.expectedStatus,
                                 placeholder: "200", errors: target.statusError.map { [statusKey: $0] } ?? [:])
                     Divider().padding(.horizontal, 12)
                     TextSetting("预期正文片段", field: "\(method.rawValue).content", value: $target.expectedText,
-                                placeholder: "可选，按 UTF-8 匹配", errors: [:])
+                                placeholder: "可选，按 UTF-8 匹配", literalUTF8: true, errors: [:])
                 }
             }
         }

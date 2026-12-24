@@ -6,10 +6,9 @@ extension WizardDraft {
     func matchesCheck(_ request: ProbeRequest?, snapshot: ServiceSnapshot) -> Bool {
         guard snapshot.state == .listening, snapshot.routeID == route.id, let request else { return false }
         if proxy.isFixed { return request.mode == .fixed }
-        guard request.mode == .quick, let item = request.cases.first else { return false }
-        let target = probes.connect
-        return item.url == target.url && item.expectedStatus == Int(target.expectedStatus)
-            && (item.expectedText ?? "") == target.expectedText
+        guard request.mode == .quick, let item = request.cases.first,
+              let url = item.url, let status = item.expectedStatus else { return false }
+        return probes.connect == ProbeTarget(url: url, expectedStatus: String(status), expectedText: item.expectedText ?? "")
     }
 }
 
@@ -19,12 +18,22 @@ struct SetupVerification: View {
     let repair: (ProbeRepair) -> Void
 
     private var draft: WizardDraft { model.wizard }
-    private var current: Bool { model.wizardCheckIsCurrent }
+
+    private var service: ServicePresentation { model.servicePresentation }
+    private var showingDraft: Bool { service.context == .status }
+    private var proxyConfig: ProxyConfig { showingDraft ? draft.proxy : service.config.proxy }
+    private var current: Bool { showingDraft && !model.busy && model.wizardCheckIsCurrent }
     private var ready: Bool { current && model.probe.passed == true }
     private var failed: Bool { current && model.probe.passed == false }
 
     private var title: String {
-        if model.busy { return "正在应用配置" }
+        switch service.context {
+        case .awaitingStop: return "等待停止本地服务"
+        case .awaitingSave: return "等待保存配置"
+        case .transition: return model.operationTitle
+        case .status: break
+        }
+        if model.busy { return model.operationTitle }
         if ready { return draft.proxy.isFixed ? "TCP 建链成功" : "代理已就绪" }
         if failed { return "验证未通过" }
         if current && model.probe.isRunning { return "正在验证\(draft.proxy.entryName)" }
@@ -44,7 +53,7 @@ struct SetupVerification: View {
                         .accessibilityHidden(true)
                 }
             }
-        SetupHeading(title: title, subtitle: "\(draft.endpoint.name) · \(draft.route.name)")
+        SetupHeading(title: title, subtitle: showingDraft ? "\(draft.endpoint.name) · \(draft.route.name)" : model.routeLabel)
             .onChange(of: model.probe.currentStage) { _, value in
                 if current, let stage = value.flatMap(ProbeStage.init(rawValue:)) {
                     AccessibilityNotification.Announcement("正在检查：\(stage.title)").post()
@@ -52,14 +61,17 @@ struct SetupVerification: View {
             }
             .onChange(of: title) {
                 guard current, failed || ready || model.probe.cancelled else { return }
-                let message = model.probe.failure?.finding?.title
+                let message = model.probe.finding?.title
                 AccessibilityNotification.Announcement(message.map { "\(title)：\($0)" } ?? title).post()
             }
         GroupCard {
             listener
-            if model.usesUU && model.snapshot.state == .listening {
+            if model.usesUU && service.state == .listening && (!showingDraft || model.wizardListenerIsCurrent) {
                 Divider().padding(.horizontal, 12)
                 CheckRow("UU 连接", model.uuSummary.status, model.uuSummary.text)
+                if current && model.probe.failure?.stage == .uu {
+                    stage(.uu, title: "UU 检查")
+                }
             }
             if current && model.probe.failure?.stage == .local {
                 stage(.local, title: "本地接入")
@@ -70,14 +82,14 @@ struct SetupVerification: View {
             } else {
                 stage(.authentication, title: "出口认证")
             }
-            if draft.proxy.isFixed || (current && [.failed, .checking, .cancelled].contains(model.probe.status(at: .target))) {
+            if proxyConfig.isFixed || (current && [.failed, .checking, .cancelled].contains(model.probe.status(at: .target))) {
                 stage(.target, title: "目标连接")
             }
-            if !draft.proxy.isFixed { stage(.response, title: "HTTPS 请求") }
+            if !proxyConfig.isFixed { stage(.response, title: "HTTPS 请求") }
         }
         if ready, let address = model.address {
             proxy(address)
-        } else if failed, let finding = model.probe.failure?.finding {
+        } else if failed, let finding = model.probe.finding {
             suggestion(finding)
         } else if current, let detail = model.probe.detail {
             FieldNote(detail, warning: failed)
@@ -85,10 +97,19 @@ struct SetupVerification: View {
     }
 
     @ViewBuilder private var listener: some View {
-        let name = "本地\(draft.proxy.entryName)"
-        switch model.snapshot.state {
-        case .listening: CheckRow(name, .passed, "已监听")
-        case .starting: CheckRow(name, .checking, "正在启动")
+        let name = "本地\(proxyConfig.entryName)"
+        switch service.state {
+        case .listening:
+            if service.context == .awaitingStop {
+                CheckRow(name, .checking, "等待停止")
+            } else if service.context == .awaitingSave || model.wizardListenerIsCurrent {
+                CheckRow(name, .passed, "已监听")
+            } else {
+                CheckRow(name, .pending, "正在运行其他配置")
+            }
+        case .starting:
+            CheckRow(name, .checking, model.phase == .cancelling ? "正在取消启动" :
+                        model.snapshot.restarting ? "正在重新启动" : "正在启动")
         case .absent: CheckRow(name, .pending, "未启动")
         case .stopping: CheckRow(name, .checking, "正在停止")
         case .backoff: CheckRow(name, .checking, "等待自动重启")
@@ -108,7 +129,7 @@ struct SetupVerification: View {
         case .passed:
             if stage == .target, let target = draft.proxy.fixedTarget { return "\(target) · 已连接" }
             if stage == .response, let duration = model.probe.durationText,
-               let host = URLComponents(string: draft.probes.connect.url)?.host {
+               let host = draft.probes.connect.targetComponents?.host {
                 return "\(host) · \(duration)"
             }
             return "已通过"

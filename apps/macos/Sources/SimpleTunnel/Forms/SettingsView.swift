@@ -22,13 +22,16 @@ struct SettingsView: View {
                 .controlSize(.large)
                 .frame(maxWidth: 360)
                 .disabled(model.busy)
+                if model.settingsTab != .general { PendingEditNote() }
                 switch model.settingsTab {
                 case .general:
                     GeneralSettings()
                 case .proxy:
                     ProxySettings(model.config.proxy)
+                        .disabled(!model.canEditDraft)
                 case .advanced:
                     AdvancedSettings(model.config)
+                        .disabled(!model.canEditDraft)
                 }
             }
         }
@@ -147,7 +150,7 @@ private struct ProxySettings: View {
         if let route = model.config.selectedRoute, draft.conflicts(with: route) {
             result["listenPort"] = "此端口与已选线路的转发端口冲突。"
         }
-        return result.merging(model.formErrors) { _, reported in reported }
+        return result.merging(model.showingFailedForm ? model.formErrors : [:]) { _, reported in reported }
     }
 
     private var canSave: Bool {
@@ -165,7 +168,7 @@ private struct ProxySettings: View {
                         ProxyFields(proxy: $draft, errors: errors)
                             .disabled(model.busy)
                     }
-                    proxyInfo
+                    EntryUsageView(draft: draft)
                 }
                 .onSubmit { if canSave && model.snapshot.state == .absent { save() } }
             }
@@ -173,15 +176,29 @@ private struct ProxySettings: View {
         }
         .onChange(of: draft) {
             model.dirty = draft != model.config.proxy
-            model.formErrors = [:]
+            model.draftChanged(to: candidate)
         }
     }
 
-    private var proxyInfo: some View {
+    private var candidate: Configuration {
+        var config = model.config
+        config.proxy = draft
+        return config
+    }
+
+    private func save() { model.apply(candidate) }
+}
+
+/// 应用使用的只读参数独立于上方可编辑的输入。
+struct EntryUsageView: View {
+    @Environment(AppModel.self) private var model
+    let draft: ProxyConfig
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            FormCaption(model.snapshot.state == .absent ? "应用配置 · 未监听" : "应用配置")
+            FormCaption(model.visibleState == .absent ? "应用配置 · 未监听" : "应用配置")
             GroupCard {
-                if model.config.proxy.isFixed {
+                if model.serviceConfig.proxy.isFixed {
                     copyRow("本地映射地址", kind: .address)
                 } else {
                     copyRow("SOCKS5", kind: .socks)
@@ -198,10 +215,12 @@ private struct ProxySettings: View {
                     }
                 }
             }
-            if draft != model.config.proxy {
+            if model.busy, let message = model.entryWaitMessage {
+                FieldNote(message)
+            } else if draft != model.config.proxy {
                 FieldNote("此处只显示已保存的配置。应用更改后，请同步更新应用的连接设置。")
-            } else if model.address == nil {
-                FieldNote("监听地址尚未确定，启动后即可复制。")
+            } else if model.entryAddress == nil {
+                FieldNote(model.entryWaitMessage ?? "监听地址尚未确定，启动后即可复制。")
             } else if draft.isFixed {
                 FieldNote("应用直接连接本地映射地址，无需设置代理。")
             } else {
@@ -211,7 +230,7 @@ private struct ProxySettings: View {
     }
 
     private func copyRow(_ title: String, kind: CopyKind) -> some View {
-        let url = model.copyValue(kind) ?? "—"
+        let url = model.entryValue(kind) ?? "—"
         return SettingRow(title: title) {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
@@ -230,12 +249,6 @@ private struct ProxySettings: View {
                 .accessibilityLabel("复制 \(title)")
             }
         }
-    }
-
-    private func save() {
-        var config = model.config
-        config.proxy = draft
-        model.apply(config)
     }
 }
 
@@ -259,7 +272,7 @@ private struct AdvancedSettings: View {
         runtime.errors
             .merging(limits.errors) { _, current in current }
             .merging(check.errors) { _, checked in checked }
-            .merging(model.formErrors) { _, reported in reported }
+            .merging(model.showingFailedForm ? model.formErrors : [:]) { _, reported in reported }
     }
 
     private var canSave: Bool {
@@ -273,7 +286,7 @@ private struct AdvancedSettings: View {
                     VStack(alignment: .leading, spacing: 8) {
                         FormCaption("运行环境")
                         RuntimeFields(runtime: $runtime, version: nil, checking: check.checking, errors: errors) {
-                            model.formErrors = [:]
+                            model.reselectRuntime()
                             revision += 1
                         }
                     }
@@ -314,14 +327,16 @@ private struct AdvancedSettings: View {
     }
 
     private func draftChanged() {
-        model.formErrors = [:]
+        model.draftChanged(to: candidate)
         model.dirty = changed
     }
 
-    private func save() {
+    private var candidate: Configuration {
         var config = model.config
         config.runtime = runtime
         config.limits = limits
-        model.apply(config)
+        return config
     }
+
+    private func save() { model.apply(candidate) }
 }

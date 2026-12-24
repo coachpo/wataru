@@ -1,5 +1,12 @@
 import Foundation
 
+enum LaunchFeedback { case form, saved, restore }
+
+enum ServiceCommand {
+    case stopping
+    case launch(Configuration, LaunchConfig, LaunchFeedback)
+}
+
 extension AppModel {
     /// 退出登录影响使用这份授权的所有线路，不影响官方客户端和账号里的设备登记。
     func signOutUU(using runtime: RuntimeConfig) {
@@ -42,6 +49,39 @@ extension AppModel {
         guard canCancelStart else { return }
         phase = .cancelling
         operation?.cancel()
+        // 回执可能已发出。即使中途退出，重新接回的实例也不能作为已申请保存的候选写回。
+        guard record.pending != nil else { return }
+        record.pending?.phase = .cancelling
+        cancellationNeedsSave = true
+        saveCancellationIfNeeded()
+    }
+
+    /// 标记写入失败时，内存是取消意图的唯一副本。刷新、重载或退出前只补记这笔请求，
+    /// 不重发结果未知的停止操作，也不把磁盘上的其他启动视作本次取消的对象。
+    @discardableResult
+    func saveCancellationIfNeeded() -> Bool {
+        guard cancellationNeedsSave, let change = record.pending else { return true }
+        do {
+            let saved = try store.markCancelling(change)
+            // 锁内合并可能同时取回了另一窗口的新引导。不能用新的版本号保存旧的内存草稿。
+            if saved.wizard != record.wizard {
+                if showWizard && wizard != record.wizard && wizard != saved.wizard {
+                    throw ConfigStoreError.conflict
+                }
+                if saved.wizard == nil { showWizard = false }
+                wizard = saved.wizard ?? WizardDraft(runtime: saved.current.runtime, proxy: saved.current.proxy)
+            }
+            record = saved
+            cancellationNeedsSave = false
+            clearSaveFailure()
+            needsReload = false
+            issue = nil
+        } catch {
+            reportSaveFailure(error)
+            // 版本冲突时需要重载；原请求已被替换或取消标记已落盘，不能覆盖其他编辑。
+            cancellationNeedsSave = (error as? ConfigStoreError) != .conflict
+        }
+        return !cancellationNeedsSave
     }
 
     func requestStop(andQuit: Bool = false) {
@@ -50,7 +90,11 @@ extension AppModel {
             self.serial(.stopping) {
                 try await self.stop(owner)
                 self.reconcile()
-                if andQuit { self.quitApplication() }
+                if andQuit { self.finishQuit() }
+            } failure: {
+                // 旧代的停止重试不能直接停止已恢复的监听。重问时保留原来的退出意图。
+                guard owner.state != .listening, self.snapshot.state == .listening else { return }
+                if andQuit { self.requestQuit() } else { self.requestStop() }
             }
         }
         if andQuit || snapshot.restarting {
@@ -76,21 +120,61 @@ extension AppModel {
         ingest(stopped)
     }
 
+    private func preflight(_ args: LaunchConfig, using runtime: RuntimeConfig) async throws {
+        let unsupported = DesktopError(code: "ERR_PROJECT", message: "当前项目不支持内置 UU，请选择配套项目。",
+                                       field: "projectPath", capability: "uu")
+        let accepted: Validated
+        do {
+            accepted = try await control.send(ControlRequest(action: .preflight, config: args), using: runtime)
+        } catch let error as DesktopError where args.uu != nil && error.code == "ERR_CONTROL" {
+            // 旧版项目只认识拨号地址，会因为缺少它而拒绝这份配置。
+            throw unsupported
+        }
+        guard accepted.uu == args.uu else { throw unsupported }
+        // 旧版 desktop.js 会忽略未知字段并启动代理，固定映射绝不能静默退回代理模式。
+        guard accepted.fixedTarget == args.fixedTarget else {
+            throw DesktopError(code: "ERR_FIXED_UNSUPPORTED", message: "当前项目未确认固定 TCP 目标，请选择支持固定映射的项目。",
+                               field: "projectPath")
+        }
+    }
+
     /// 控制操作跨异步边界持有唯一写入权；废弃同时到达的旧轮询。
-    func serial(_ entry: OperationPhase, _ body: @escaping @MainActor () async throws -> Void,
-                success: @escaping () -> Void = {}) {
+    func serial(_ command: ServiceCommand,
+                _ body: @escaping @MainActor () async throws -> Void,
+                success: @escaping () -> Void = {}, failure: @escaping () -> Void = {}) {
         guard !busy else { return }
         generation += 1
-        phase = entry
+        switch command {
+        case .stopping: phase = .stopping
+        case .launch: phase = .validating
+        }
         issue = nil
         operation = Task {
             var completed = false
-            let stoppingRetry = entry == .stopping && snapshot.restarting
+            let previousRun = observedListenerID
+            var verifiedRuntime: RuntimeConfig?
             do {
+                if case .launch(let candidate, let args, _) = command {
+                    try await preflight(args, using: candidate.runtime)
+                    acceptPreflight(candidate)
+                    verifiedRuntime = candidate.runtime
+                }
                 try await body()
                 completed = true
             } catch {
-                if !(error is CancellationError), error as? ConfigStoreError != .write { showError(error) }
+                if !(error is CancellationError), error as? ConfigStoreError != .write {
+                    // 切换也是先预检新环境、再通过旧环境停机。停机错误只属于当前实例，
+                    // 不能依据进入操作时的阶段或普通表单的 dirty 推断错误字段。
+                    if phase == .stopping {
+                        issue = "停止本地服务失败：\(UUProblem.describe(error))"
+                    } else if case .launch(let candidate, _, let feedback) = command {
+                        switch feedback {
+                        case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
+                        case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
+                        case .form: showError(error, candidate: candidate)
+                        }
+                    }
+                }
                 if phase != .validating || error as? DesktopError == .conflict {
                     // 即使发起任务已取消，仍须用新请求确认清理结果。
                     let result = await Task { [self] in try await readSnapshot() }.result
@@ -100,7 +184,7 @@ extension AppModel {
                         ingest(ServiceSnapshot(state: .unknown))
                         notice = failure.localizedDescription
                     }
-                    if snapshot.state == .absent, let pending = record.pending,
+                    if snapshot.state == .absent, let pending = record.pending, pending.phase != .cancelling,
                        error is CancellationError || pending.config == record.current ||
                         (showWizard && record.current.routes.isEmpty && matchesDraft(pending.config)) {
                         // 首次引导已有草稿，不用第二份冻结的候选拦住端口修正。
@@ -111,32 +195,43 @@ extension AppModel {
                     reconcile()
                 }
             }
+            // 通过预检后仍可能在确认或绑定处停下。已挂载表单按自己的输入复核，不用先前的缓存。
+            if let verifiedRuntime, previousRun == observedListenerID { recheckFiles(using: verifiedRuntime) }
             phase = .idle
+            if !quitBlocked { showingQuitWait = false }
             operation = nil
-            if completed { success() }
-            if stoppingRetry && snapshot.state == .listening { requestStop() }
+            if completed { success() } else { failure() }
         }
     }
 
-    func showError(_ error: Error) {
-        issue = UUProblem.describe(error)
+    func showError(_ error: Error, candidate: Configuration? = nil, routeID: String? = nil) {
         if let failure = error as? DesktopError, let field = failure.field {
-            formErrors[field] = failure.message
+            rejectedField = RejectedField(field, error: failure, candidate: candidate, routeID: routeID)
+            formErrors = [field: failure.message]
             if showWizard {
                 switch field {
                 case "nodePath", "projectPath": wizard.step = 1
                 case "caFile", "tokenFile", "serverName": wizard.step = 2
                 default: wizard.step = 3
                 }
+            } else if (dirty || editor != nil) && !showingFailedForm {
+                // 外部文件等错误仍须提示，但不能用当前草稿无法编辑的字段锁死重新预检。
+                formErrors = [:]
             }
         }
+        issue = UUProblem.describe(error)
+    }
+
+    var quitBlocked: Bool {
+        busy || (snapshot.state == .starting && !snapshot.restarting) ||
+            snapshot.state == .stopping || (snapshot.state == .loading && !initialRefresh)
     }
 
     func requestQuit() {
         openConsole()
         guard !showProbeOptions, confirmation == nil else { return }
-        guard !busy, snapshot.state != .starting || snapshot.restarting, snapshot.state != .stopping else {
-            issue = "请等待当前操作完成，或先取消启动。"
+        guard !quitBlocked else {
+            showingQuitWait = true
             return
         }
         guardChanges {
@@ -152,13 +247,15 @@ extension AppModel {
         }
     }
 
+    private func finishQuit() {
+        guard saveCancellationIfNeeded() else { return }
+        probe.cancel()
+        quitApplication()
+    }
+
     private func confirmQuit() {
-        let keep = {
-            self.probe.cancel()
-            self.quitApplication()
-        }
         if snapshot.state == .absent {
-            keep()
+            finishQuit()
             return
         }
         let owner = snapshot.instance
@@ -172,12 +269,17 @@ extension AppModel {
                 (retry ? "是否保留后台监管？" : "是否让本地\(name)\(usesUU ? "和 UU 连接" : "")继续在后台运行？"),
             action: unknown ? "仅退出控制台" : (retry ? "仅退出控制台，保留后台监管" : "仅退出控制台，保持\(name)运行"),
             alternative: loading ? nil : (unknown ? "重试" : "停止\(name)并退出"),
+            alternativeFirst: !unknown && !config.preferences.keepRunningOnQuit,
             alternativeDestructive: !unknown,
             alternativeAction: {
                 if unknown { self.refresh(); return }
-                guard owner == self.snapshot.instance else { self.issue = DesktopError.conflict.message; return }
+                guard owner == self.snapshot.instance else {
+                    if retry && self.snapshot.state == .listening { self.requestQuit() }
+                    else { self.issue = DesktopError.conflict.message }
+                    return
+                }
                 self.requestStop(andQuit: true)
-            }, perform: keep
+            }, perform: finishQuit
         ))
     }
 }

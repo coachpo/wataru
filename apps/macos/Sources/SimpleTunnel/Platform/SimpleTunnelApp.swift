@@ -24,9 +24,9 @@ struct SimpleTunnelApp: App {
                     .keyboardShortcut("o")
             }
             CommandGroup(after: .textEditing) {
-                Button("查找") { model.searchRequest += 1 }
+                Button("查找", action: model.findActivity)
                     .keyboardShortcut("f")
-                    .disabled(model.showWizard || (model.page != .connections && model.page != .logs))
+                    .disabled(!model.canFindActivity)
             }
         }
 
@@ -131,7 +131,7 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
         }
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().delegate = self
-            model.unexpectedExit = { [weak self] in self?.postExit() }
+            model.unexpectedExit = { [weak self] name in self?.postExit(name) }
         }
         model.syncPreferences()
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -140,7 +140,7 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
         network.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
                 guard let self else { return }
-                if let previous = self.lastPath, previous != path { self.model.probe.invalidate() }
+                if let previous = self.lastPath, previous != path { self.model.networkEnvironmentChanged() }
                 self.lastPath = path
             }
         }
@@ -157,9 +157,7 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
     }
 
     @objc private func wake() {
-        model.probe.invalidate()
-        model.activity.resetRates()
-        model.refresh()
+        model.networkEnvironmentChanged()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -202,10 +200,10 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
         model.probe.cancel()
     }
 
-    private func postExit() {
+    private func postExit(_ entryName: String) {
         guard !model.notificationsDenied else { return }
         let content = UNMutableNotificationContent()
-        content.title = "本地\(model.config.proxy.entryName)异常退出"
+        content.title = "本地\(entryName)异常退出"
         content.body = "打开控制台查看当前状态与最近事件。"
         let request = UNNotificationRequest(identifier: "proxy-exit", content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { [weak self] error in

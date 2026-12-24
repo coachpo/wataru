@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 enum PendingPhase: String, Codable, Sendable {
-    case prepared, stopping, starting
+    case prepared, stopping, starting, cancelling
 }
 
 /// 旧版本及其入口保留在同一记录的 current 中，不能在新实例确认监听前覆盖。
@@ -60,6 +60,25 @@ struct ConfigStore: Sendable {
     /// 按读取时的版本提交，返回值是下一次提交的基线。
     func save(_ record: ConfigRecord) throws -> ConfigRecord {
         try checkReferences(in: record)
+        return try update { current in
+            guard current.version == record.version else { throw ConfigStoreError.conflict }
+            return record
+        }
+    }
+
+    /// 取消作用于本次启动而非整份表单。并发保存过偏好时也只能改同一笔请求的阶段。
+    func markCancelling(_ change: PendingChange) throws -> ConfigRecord {
+        try update { current in
+            guard let pending = current.pending,
+                  pending.requestID == change.requestID, pending.configRevision == change.configRevision,
+                  pending.phase == .starting || pending.phase == .cancelling else { throw ConfigStoreError.conflict }
+            var next = current
+            next.pending?.phase = .cancelling
+            return next
+        }
+    }
+
+    private func update(_ transform: (ConfigRecord) throws -> ConfigRecord) throws -> ConfigRecord {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // 原子替换会改变文件 inode，用独立的锁保护跨进程的比较与写入。
         let lock = open(directory.appending(path: "config.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
@@ -68,8 +87,7 @@ struct ConfigStore: Sendable {
         guard flock(lock, LOCK_EX) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        guard try load().version == record.version else { throw ConfigStoreError.conflict }
-        var saved = record
+        var saved = try transform(load())
         saved.version = UUID().uuidString
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]

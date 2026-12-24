@@ -1,5 +1,17 @@
 import SwiftUI
 
+extension AppModel {
+    var canFindActivity: Bool {
+        !showWizard && confirmation == nil && !showProbeOptions && !activity.showRawLog &&
+            (page == .connections || page == .logs)
+    }
+
+    func findActivity() {
+        guard canFindActivity else { return }
+        searchRequest += 1
+    }
+}
+
 struct ActivityTools: View {
     @Environment(AppModel.self) private var model
     @FocusState private var isSearching: Bool
@@ -11,7 +23,13 @@ struct ActivityTools: View {
     var body: some View {
         HStack(spacing: 12) {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(Palette.secondary)
+                // 「编辑」菜单在展开时才刷新可用状态。让窗口直接响应切页后的第一次 ⌘F。
+                Button("查找", systemImage: "magnifyingglass", action: model.findActivity)
+                    .buttonStyle(.plain)
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(Palette.secondary)
+                    .keyboardShortcut("f")
+                    .disabled(!model.canFindActivity)
                 TextField(placeholder, text: $search)
                     .textFieldStyle(.plain)
                     .focused($isSearching)

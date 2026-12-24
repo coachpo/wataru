@@ -11,7 +11,7 @@ enum ProbeStepStatus {
 @Observable @MainActor
 final class ProbeController {
     private enum State {
-        case idle, checking, passed, failed, cancelled, stale, unavailable
+        case idle, checking, passed, failed, cancelled, stale, unavailable, rejected
     }
 
     private var state: State = .idle
@@ -30,11 +30,12 @@ final class ProbeController {
     }
 
     var isRunning: Bool { state == .checking }
+    var resultUnavailable: Bool { state == .unavailable }
     var isRetrying: Bool { isRunning && retryAttempt != nil }
     var cancelled: Bool { state == .cancelled }
     var passed: Bool? {
         switch state {
-        case .failed, .unavailable: false
+        case .failed, .unavailable, .rejected: false
         case .passed: true
         default: nil
         }
@@ -55,7 +56,11 @@ final class ProbeController {
     }
 
     var failureStage: String? { failure?.stage.rawValue }
-    var repair: ProbeRepair? { failure?.finding?.repair }
+    var rejectedOptions: ProbeFinding? {
+        state == .rejected ? .invalidOptions(fixed: request?.mode == .fixed) : nil
+    }
+    var finding: ProbeFinding? { rejectedOptions ?? failure?.finding }
+    var repair: ProbeRepair? { finding?.repair }
     var currentStage: String? { current?.stage.rawValue }
     var timeText: String? { ordered.last?.timeText }
     var durationText: String? {
@@ -80,6 +85,7 @@ final class ProbeController {
         case .cancelled: "已取消检查"
         case .stale: "需重新检查"
         case .unavailable: "检查结果不可用"
+        case .rejected: "检查参数无效"
         }
     }
 
@@ -92,6 +98,8 @@ final class ProbeController {
             return stage
         case .failed:
             return failure?.finding?.title
+        case .rejected:
+            return rejectedOptions?.suggestion
         case .unavailable:
             return "无法确认完整结果，请刷新本地状态。"
         default:
@@ -112,7 +120,26 @@ final class ProbeController {
     var selectedResult: ProbeProgress? { selectedItem.flatMap { results[$0.caseID] } }
 
     func status(at stage: ProbeStage) -> ProbeStepStatus {
-        guard let result = selectedResult else {
+        status(at: stage, result: selectedResult)
+    }
+
+    // 路线摘要描述整轮检查，切换诊断分项不能改变它。
+    func fullSummary(at stage: ProbeStage) -> (status: ProbeStepStatus, text: String)? {
+        guard let request, request.mode == .full, rejectedOptions == nil else { return nil }
+        if resultUnavailable { return (.unknown, "状态未知") }
+        let statuses = ordered.map { self.status(at: stage, result: $0) }
+        let count = statuses.filter { $0 == .passed }.count
+        let status: ProbeStepStatus
+        if cancelled { status = .cancelled }
+        else if isRunning { status = .checking }
+        else if statuses.contains(.failed) { status = .failed }
+        else { status = count == request.cases.count ? .passed : .pending }
+        let time = timeText.map { " · 检查于 \($0)" } ?? ""
+        return (status, "检查 \(count)/\(request.cases.count) 项通过" + (isRunning ? "" : time))
+    }
+
+    private func status(at stage: ProbeStage, result: ProbeProgress?) -> ProbeStepStatus {
+        guard let result else {
             return state == .unavailable ? .unknown : .pending
         }
         if result.stage != stage {
@@ -127,6 +154,18 @@ final class ProbeController {
     }
 
     var passedCount: Int { ordered.filter { $0.outcome == .succeeded }.count }
+
+    func caseLabel(_ item: ProbeRequest.Item) -> String {
+        switch results[item.id]?.outcome {
+        case .succeeded: "通过"
+        case .failed: "失败"
+        case .cancelled: "取消"
+        case nil:
+            if resultUnavailable { "未知" }
+            else if results[item.id] == nil { "未执行" }
+            else { isRunning ? "检查中" : "未知" }
+        }
+    }
 
     var report: String {
         let missing = state == .unavailable ? "状态未知" : "未执行"
@@ -205,7 +244,15 @@ final class ProbeController {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                if error is CancellationError { state = .cancelled } else { unavailable() }
+                if error is CancellationError {
+                    state = .cancelled
+                } else if (error as? DesktopError)?.code == "ERR_PROBE_CONFIG" {
+                    // 整轮请求在本地校验时已被拒绝，既没有丢回执，也没有执行任何分项。
+                    results.removeAll()
+                    state = .rejected
+                } else {
+                    unavailable()
+                }
             }
             task = nil
         }

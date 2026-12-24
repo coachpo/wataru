@@ -3,6 +3,7 @@ import SwiftUI
 /// 显示名不影响校验结果。同路径重新选择可能意味着文件内容已更新。
 private struct FileInputs: Equatable {
     let runtime: RuntimeConfig
+    let endpointID: String?
     let serverName: String?
     let caFile: String?
     let tokenFile: String?
@@ -10,6 +11,7 @@ private struct FileInputs: Equatable {
 
     init(_ runtime: RuntimeConfig, _ endpoint: Endpoint?, _ revision: Int) {
         self.runtime = runtime
+        endpointID = endpoint?.id
         serverName = endpoint?.serverName
         caFile = endpoint?.caFile
         tokenFile = endpoint?.tokenFile
@@ -29,6 +31,11 @@ struct FileCheck {
 }
 
 private struct FileCheckModifier: ViewModifier {
+    private struct CheckRequest: Equatable {
+        let inputs: FileInputs
+        let reviewID: UUID?
+    }
+
     @Environment(AppModel.self) private var model
     let runtime: RuntimeConfig
     let endpoint: Endpoint?
@@ -37,7 +44,10 @@ private struct FileCheckModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let inputs = FileInputs(runtime, endpoint, revision)
-        content.task(id: inputs) {
+        // 启动命令验证的是提交值。独立草稿仍以自己的输入和本次文件复核为准。
+        let reviewID = model.fileReviewID(for: runtime)
+        content.task(id: CheckRequest(inputs: inputs, reviewID: reviewID)) {
+            let observed = model.rejectedField
             state = FileCheck()
             guard runtime.errors.isEmpty else { return }
             if let endpoint, endpoint.errors.keys.contains(where: { $0 != "name" }) { return }
@@ -52,10 +62,11 @@ private struct FileCheckModifier: ViewModifier {
                 } else {
                     version = try await model.checkRuntime(runtime)
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, reviewID == model.fileReviewID(for: runtime) else { return }
                 state = FileCheck(verified: inputs, version: version)
+                model.acceptFileCheck(observed, runtime: runtime, endpoint: endpoint)
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, reviewID == model.fileReviewID(for: runtime) else { return }
                 let field = (error as? DesktopError)?.field ?? (endpoint == nil ? "nodePath" : "tokenFile")
                 state = FileCheck(errors: [field: error.localizedDescription])
             }

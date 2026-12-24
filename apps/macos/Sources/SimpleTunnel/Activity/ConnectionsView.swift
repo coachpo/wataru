@@ -14,9 +14,8 @@ struct ConnectionsView: View {
                 if frozen == nil {
                     frozen = (frame, model.activity.recent, model.routeLabel)
                 } else {
-                    model.activity.resetRates()
                     frozen = nil
-                    model.refresh()
+                    model.resumeConnectionSampling()
                 }
             }
         } content: {
@@ -43,7 +42,9 @@ struct ConnectionsView: View {
                     }
                 }
                 VSplitView {
-                    list(rows).frame(minHeight: 84)
+                    list(rows)
+                        .id(filter)
+                        .frame(minHeight: 84)
                     if let selected {
                         TunnelDetails(
                             selection: selected, frame: frame, events: frozen?.events ?? model.activity.recent
@@ -70,20 +71,21 @@ struct ConnectionsView: View {
             Table(rows, selection: selection(in: rows, runID: runID)) {
                 TableColumn("目标") { row in
                     HStack {
-                        Image(systemName: "globe").foregroundStyle(.secondary)
+                        Image(systemName: "globe").foregroundStyle(.secondary).accessibilityHidden(true)
                         Text(row.target).lineLimit(1).truncationMode(.middle)
                     }
                     .help(row.target)
                     .frame(minHeight: 24)
                 }
-                .width(min: 156, ideal: 244)
-                TableColumn("协议") { Text($0.protocol) }.width(min: 78, ideal: 90)
+                .width(min: 96, ideal: 100)
+                TableColumn("协议") { Text($0.protocol).lineLimit(1).minimumScaleFactor(0.8) }
+                    .width(min: 64, ideal: 68, max: 90)
                 TableColumn("持续时间") { row in
-                    Text(ActivityFormat.duration(row.elapsedMs)).monospacedDigit()
+                    Text(ActivityFormat.duration(row.elapsedMs)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
                 }
-                .width(min: 76, ideal: 92)
-                TableColumn("下载") { row in byteCell(row.downBytes) }.width(min: 78, ideal: 98)
-                TableColumn("上传") { row in byteCell(row.upBytes) }.width(min: 78, ideal: 98)
+                .width(min: 76, ideal: 81, max: 92)
+                TableColumn("下载") { row in byteCell(row.downBytes) }.width(min: 60, ideal: 65, max: 98)
+                TableColumn("上传") { row in byteCell(row.upBytes) }.width(min: 60, ideal: 65, max: 98)
             }
             .tableStyle(.inset(alternatesRowBackgrounds: true))
             .activityTable()
@@ -117,7 +119,8 @@ struct ConnectionsView: View {
     }
 
     private func byteCell(_ count: Int) -> some View {
-        Text(ActivityFormat.bytes(count)).monospacedDigit().frame(maxWidth: .infinity, alignment: .trailing)
+        Text(ActivityFormat.bytes(count)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
+            .frame(maxWidth: .infinity, alignment: .trailing)
     }
 }
 

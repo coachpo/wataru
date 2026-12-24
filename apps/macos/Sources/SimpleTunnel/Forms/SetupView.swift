@@ -19,12 +19,11 @@ struct SetupView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var check = FileCheck()
     @State private var revision = 0
-    @State private var reloadIdentity = false
     @State private var editProxy = false
     @State private var editExpectation = false
 
     private var step: SetupStep { SetupStep(rawValue: model.wizard.step) ?? .environment }
-    private var locked: Bool { model.busy || model.probe.isRunning }
+    private var locked: Bool { !model.canEditDraft || model.probe.isRunning }
     private var hasTarget: Bool { model.wizard.hasCheckTarget }
     private var verified: Bool {
         model.probe.passed == true && model.wizardCheckIsCurrent
@@ -39,9 +38,9 @@ struct SetupView: View {
             return draft.endpoint.errors.isEmpty &&
                 check.ready(runtime: draft.runtime, endpoint: draft.endpoint, revision: revision)
         case .route:
-            return model.canEdit && draft.routeErrors.isEmpty && model.formErrors.isEmpty
+            return model.canEdit && draft.canSubmit(check: false) && model.formErrors.isEmpty
         case .verification:
-            return model.canEdit && hasTarget
+            return model.canEdit && draft.canSubmit(check: true)
         }
     }
 
@@ -60,6 +59,8 @@ struct SetupView: View {
                             .font(.headline)
                             .padding(.top, 16)
                     }
+                    PendingEditNote()
+                        .padding(.horizontal, 20)
                     page(compact: window.size.height < 580)
                     footer
                 }
@@ -71,9 +72,8 @@ struct SetupView: View {
             AccessibilityNotification.Announcement("第 \(step.rawValue) 步，\(step.title)").post()
         }
         .onChange(of: model.wizard) { old, new in
-            if old.step == new.step { model.formErrors = [:] }
+            if old.step == new.step { model.draftChanged(to: model.wizardCandidate) }
         }
-        .onChange(of: model.snapshot.runID) { reloadIdentity = false }
         .onChange(of: model.formErrors, initial: true) {
             if model.formErrors["listenPort"] != nil || model.formErrors["listenHost"] != nil {
                 editProxy = true
@@ -152,7 +152,7 @@ struct SetupView: View {
             Button("返回准备环境") { move(.environment) }
         }
         if model.snapshot.state == .listening {
-            Toggle("重新加载身份文件（同路径替换文件后需重启）", isOn: $reloadIdentity)
+            Toggle("重新加载身份文件（同路径替换文件后需重启）", isOn: $model.reloadWizardIdentity)
         }
     }
 
@@ -162,8 +162,8 @@ struct SetupView: View {
     }
 
     private func reselect() {
+        if step == .environment { model.reselectRuntime() }
         revision += 1
-        model.formErrors = [:]
     }
 
     private func repair(_ destination: ProbeRepair) {
@@ -186,7 +186,7 @@ struct SetupView: View {
 
     private func submit() {
         guard canContinue, !locked else { return }
-        model.launchWizard(check: hasTarget, reloadIdentity: reloadIdentity && model.snapshot.state == .listening)
+        model.launchWizard(check: hasTarget)
     }
 
     private var footer: some View {
@@ -208,7 +208,7 @@ struct SetupView: View {
                     Button("取消检查") { model.probe.cancel() }
                 } else if model.busy || ((step == .environment || step == .identity) && check.checking) {
                     ProgressView().controlSize(.small)
-                    Text(model.busy ? "正在处理…" : "正在检查…")
+                    Text(model.busy ? model.operationTitle : "正在检查…")
                 } else {
                     next
                 }

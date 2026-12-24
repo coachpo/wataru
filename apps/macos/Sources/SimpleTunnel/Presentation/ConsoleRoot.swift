@@ -35,7 +35,7 @@ struct ConsoleRoot: View {
                     ConfirmationView(prompt: prompt)
                         .id(prompt.id)
                 } else if let toast = model.toast {
-                    Label(toast, systemImage: "checkmark.circle.fill")
+                    Label(toast, systemImage: model.showingQuitWait ? "hourglass" : "checkmark.circle.fill")
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
                         .background(.regularMaterial, in: Capsule())
@@ -130,6 +130,7 @@ struct ConsoleRoot: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(active ? .isSelected : [])
+        .disabled(!model.canNavigate)
     }
 
     @ViewBuilder private var page: some View {
@@ -144,6 +145,30 @@ struct ConsoleRoot: View {
     }
 }
 
+extension AppModel {
+    var feedbackMessage: String {
+        if loadFailed { return issue ?? "请重新载入本机配置。" }
+        if cancellationNeedsSave {
+            return "取消启动的请求尚未保存。请检查配置目录并重试保存，再退出控制台。"
+        }
+        if needsReload {
+            return recovery == .writeBack ? "本地服务已运行，磁盘配置已变化。请重新载入，无需再次启动。"
+                : ConfigStoreError.conflict.localizedDescription
+        }
+        switch recovery {
+        case .cancelledStart:
+            return snapshot.state == .absent ? "已取消启动，未能写回配置。请重试保存。"
+                : "已请求取消启动，后台服务尚未停止。候选参数未写回当前配置。"
+        case .writeBack: return "本地服务已运行，未能写回配置。请重试保存，无需再次启动。"
+        case .previousRunning:
+            let status = "原服务仍在运行，新配置尚未应用。"
+            return issue.map { "\(status)\n\($0)" } ?? status
+        case .candidate: return issue ?? "上次启动未完成，已保留候选配置。"
+        case nil: return notice ?? issue ?? "请重新载入本机配置。"
+        }
+    }
+}
+
 private struct ConsoleFeedback: View {
     @Environment(AppModel.self) private var model
 
@@ -151,20 +176,21 @@ private struct ConsoleFeedback: View {
         if model.busy && !model.showWizard && model.page != .overview {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text(model.phase == .validating ? "正在校验配置…" : model.serviceTitle)
+                Text(model.operationTitle)
                 Spacer()
                 if model.canCancelStart { Button("取消启动", action: model.cancelStart) }
             }
             .padding(.horizontal, 20)
             .frame(minHeight: 44)
             .background(Palette.hint)
-        } else if model.recovery != nil || model.issue != nil || model.notice != nil || model.needsReload || model.loadFailed {
+        } else if !model.busy &&
+                    (model.recovery != nil || model.issue != nil || model.notice != nil || model.needsReload || model.loadFailed) {
             VStack(alignment: .leading, spacing: 8) {
                 Divider()
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundStyle(Palette.warning)
-                    Text(message)
+                    Text(model.feedbackMessage)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                     Spacer(minLength: 4)
@@ -178,20 +204,22 @@ private struct ConsoleFeedback: View {
         }
     }
 
-    private var message: String {
-        switch model.recovery {
-        case .writeBack: return "本地服务已运行，未能写回配置。请重试保存，无需再次启动。"
-        case .previousRunning: return "原服务仍在运行，新配置尚未应用。"
-        case .candidate: return model.issue ?? "上次启动未完成，已保留候选配置。"
-        case nil: return model.notice ?? model.issue ?? "请重新载入本机配置。"
-        }
-    }
-
     @ViewBuilder private var actions: some View {
-        if model.needsReload || model.loadFailed {
+        if model.cancellationNeedsSave {
+            Button("重试保存") { model.refresh() }
+            if model.snapshot.state == .listening || model.snapshot.restarting {
+                Button(model.snapshot.restarting ? "停止重试" : "停止服务…") { model.requestStop() }
+            }
+        } else if model.needsReload || model.loadFailed {
             Button("重新载入") { model.reload() }
         } else if let recovery = model.recovery {
             switch recovery {
+            case .cancelledStart:
+                if model.snapshot.state == .absent {
+                    Button("重试保存") { model.abandonChange() }
+                } else if model.snapshot.state == .listening || model.snapshot.restarting {
+                    Button(model.snapshot.restarting ? "停止重试" : "停止服务…") { model.requestStop() }
+                }
             case .writeBack: Button("重试保存") { model.commitCandidate() }
             case .previousRunning: Button("放弃候选") { model.abandonChange() }
             case .candidate:
@@ -211,20 +239,13 @@ private struct ConsoleFeedback: View {
             Button("重试") { model.refresh() }
             Button("查看日志") { model.navigate(.logs) }
         } else {
-            if !model.showWizard && model.page == .overview {
-                Button("检查配置") {
-                    if model.formErrors["listenPort"] != nil { model.repairProxy() }
-                    else if model.formErrors["tokenFile"] != nil || model.formErrors["caFile"] != nil { model.repairIdentity() }
-                    else if ["dialHost", "dialPort", "device", "exitHost", "exitPort"].contains(where: { model.formErrors[$0] != nil }) {
-                        model.repairRoute()
-                    }
-                    else {
-                        model.navigate(.settings)
-                        model.settingsTab = .advanced
-                    }
-                }
+            if model.offersConfigurationRepair {
+                Button("检查配置") { model.repairConfiguration() }
             }
-            Button("关闭", systemImage: "xmark") { model.issue = nil }
+            Button("关闭", systemImage: "xmark") {
+                model.issue = nil
+                if !model.showWizard && model.editor == nil && !model.dirty { model.formErrors = [:] }
+            }
                 .labelStyle(.iconOnly).buttonStyle(.borderless)
         }
     }

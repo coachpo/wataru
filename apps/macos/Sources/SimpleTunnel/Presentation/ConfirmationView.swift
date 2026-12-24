@@ -28,7 +28,7 @@ struct ConfirmationView: View {
                     ScrollView { explanation }
                 }
                 if quit {
-                    if model.config.preferences.keepRunningOnQuit || !prompt.alternativeDestructive {
+                    if !prompt.alternativeFirst {
                         accept
                         alternative
                     } else {

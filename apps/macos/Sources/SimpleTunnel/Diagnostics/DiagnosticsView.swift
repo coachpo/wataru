@@ -1,5 +1,16 @@
 import SwiftUI
 
+extension AppModel {
+    var newCheckHint: String {
+        if let entryWaitMessage { return entryWaitMessage }
+        if visibleState == .absent {
+            return serviceConfig.proxy.isFixed ? "请先启动本地 TCP 映射。" : "请先确认本地代理已启动并正在监听。"
+        }
+        if serviceConfig.proxy.isFixed { return "只检查隧道认证和固定目标的 TCP 连接，不发送业务数据。" }
+        return serviceConfig.probes.error == nil ? "开始检查以验证当前线路。" : "请先在检查选项中指定目标网址。"
+    }
+}
+
 struct DiagnosticsView: View {
     @Environment(AppModel.self) private var model
     @State private var expandedStage: ProbeStage?
@@ -22,12 +33,13 @@ struct DiagnosticsView: View {
                 .buttonBorderShape(.circle)
                 .controlSize(.large)
                 .help("仅刷新本地状态")
-            if !model.config.proxy.isFixed {
+                .disabled(model.busy || model.isRefreshing)
+            if !model.serviceConfig.proxy.isFixed {
                 Button("检查选项", systemImage: "ellipsis") { model.showProbeOptions = true }
                     .labelStyle(.iconOnly)
                     .buttonBorderShape(.circle)
                     .controlSize(.large)
-                    .disabled(probe.isRunning)
+                    .disabled(model.busy || probe.isRunning)
                     .help("检查选项")
             }
         } content: {
@@ -38,7 +50,7 @@ struct DiagnosticsView: View {
                         VStack(alignment: .leading, spacing: compact ? 8 : 16) {
                             statusPanel(compact: compact)
                             routeBar(compact: compact)
-                            if model.usesUU && model.snapshot.state == .listening { UUStatusLine() }
+                            if model.usesUU && model.visibleState == .listening { UUStatusLine() }
                             if let request = probe.request, request.mode == .full {
                                 caseSelector(request)
                             }
@@ -55,7 +67,7 @@ struct DiagnosticsView: View {
     }
 
     private func statusPanel(compact: Bool) -> some View {
-        let finding = probe.selectedResult?.finding
+        let finding = probe.rejectedOptions ?? probe.selectedResult?.finding
         let caution = !probe.isRunning && (finding != nil || probe.passed == false)
         let symbol = caution ? "exclamationmark.triangle" : probe.passed == true ? "checkmark.circle" : "info.circle"
         let tint = caution ? Palette.warning : probe.passed == true ? Palette.positive : Palette.accent
@@ -76,12 +88,12 @@ struct DiagnosticsView: View {
             }
             .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
-            if !probe.isRunning {
+            if !probe.isRunning && !model.busy && model.recovery == nil {
                 if probe.canReview {
                     Button("自动复检…") { model.showProbeOptions = true }.disabled(!model.canProbe)
                 } else if let action = finding?.repair {
                     Button(action.title) { repair(action) }
-                } else if model.config.proxy.isFixed {
+                } else if model.serviceConfig.proxy.isFixed {
                     Button("修改入口设置") { model.repairProxy() }
                 } else if probe.request == nil {
                     Button("检查选项") { model.showProbeOptions = true }
@@ -101,7 +113,7 @@ struct DiagnosticsView: View {
     private func suggestion(for finding: ProbeFinding?) -> String {
         if probe.isRunning { return probe.detail ?? "正在等待本地入口。" }
         if probe.selectedResult?.stage == .transport, probe.selectedResult?.code == "ECONNREFUSED",
-           let route = model.config.selectedRoute, route.transport != .uu {
+           let route = model.serviceConfig.selectedRoute, route.transport != .uu {
             return "无法连接 \(route.address)，请核对转发地址和线路状态。"
         }
         if let finding { return finding.suggestion }
@@ -110,20 +122,16 @@ struct DiagnosticsView: View {
         }
         if let detail = probe.detail { return detail }
         if probe.cancelled { return "检查已结束，未停止本地服务。" }
-        if model.config.proxy.isFixed {
-            if probe.passed == true { return "出口已接通固定目标。未发送业务数据，未验证应用响应。" }
-            if !model.canProbe { return "请先启动本地 TCP 映射。" }
-            return "只检查隧道认证和固定目标的 TCP 连接，不发送业务数据。"
+        if probe.passed == true {
+            return model.serviceConfig.proxy.isFixed ? "出口已接通固定目标。未发送业务数据，未验证应用响应。" : "本次请求收到预期响应。"
         }
-        if probe.passed == true { return "本次请求收到预期响应。" }
-        if !model.canProbe { return "请先确认本地代理已启动并正在监听。" }
-        return model.config.probes.error == nil ? "开始检查以验证当前线路。" : "请先在检查选项中指定目标网址。"
+        return model.newCheckHint
     }
 
     private func routeBar(compact: Bool) -> some View {
-        let route = model.config.selectedRoute
+        let route = model.serviceConfig.selectedRoute
         let symbol = route?.transport == .cloudflare ? "cloud" : route?.transport == .uu ? "link" : "network"
-        let target = model.config.proxy.fixedTarget ?? probe.selectedItem?.url ?? model.config.probes.connect.url
+        let target = model.serviceConfig.proxy.fixedTarget ?? probe.selectedItem?.url ?? model.serviceConfig.probes.connect.url
         return HStack(spacing: 12) {
             Image(systemName: symbol).font(.title2).foregroundStyle(Palette.accent)
             Text(route?.name ?? "未选择线路")
@@ -150,14 +158,7 @@ struct DiagnosticsView: View {
         return HStack(spacing: 10) {
             Picker("检查方式", selection: selection) {
                 ForEach(request.cases) { item in
-                    let outcome = probe.results[item.id]?.outcome
-                    let suffix = switch outcome {
-                    case .succeeded: "通过"
-                    case .failed: "失败"
-                    case .cancelled: "取消"
-                    case nil: probe.results[item.id] == nil ? "未执行" : probe.isRunning ? "检查中" : "未知"
-                    }
-                    Text("\(item.protocol.title) · \(suffix)").tag(item.id)
+                    Text("\(item.protocol.title) · \(probe.caseLabel(item))").tag(item.id)
                 }
             }
             .labelsHidden()
@@ -181,7 +182,7 @@ struct DiagnosticsView: View {
             }
             .padding(.bottom, 10)
             Divider()
-            ForEach(ProbeStage.steps(fixed: model.config.proxy.isFixed, managed: model.usesUU), id: \.self) { stage in
+            ForEach(ProbeStage.steps(fixed: model.serviceConfig.proxy.isFixed, managed: model.usesUU), id: \.self) { stage in
                 ProbeStepRow(stage: stage, compact: compact, status: probe.status(at: stage), result: probe.selectedResult,
                              item: probe.selectedItem, expanded: $expandedStage, repair: repair)
             }
@@ -203,10 +204,10 @@ struct DiagnosticsView: View {
             Button("查看相关日志", systemImage: "doc.text") {
                 model.showLogs(probeID: probe.request?.probeID, caseID: probe.selectedID)
             }
-            .disabled(probe.selectedResult == nil)
+            .disabled(!model.canNavigate || probe.selectedResult == nil)
             Button("复制诊断报告", systemImage: "doc.on.doc") { model.copy(model.diagnosticReport) }
                 .help("复制所有分项的脱敏摘要，不包括地址、设备和文件路径。")
-                .disabled(probe.isRunning || (probe.request == nil && model.snapshot.transport == nil))
+                .disabled(probe.isRunning || (probe.request == nil && model.uuStatus == nil))
         }
         .controlSize(.large)
     }

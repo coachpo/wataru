@@ -97,6 +97,7 @@ struct DesktopError: LocalizedError, Decodable, Equatable, Sendable {
     var code: String
     var message: String
     var field: String?
+    var capability: String?
     var errorDescription: String? { message }
 
     static let offline = DesktopError(code: "ERR_OFFLINE", message: "无法确认本地服务状态，请检查运行环境并刷新。")

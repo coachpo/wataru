@@ -33,7 +33,7 @@ struct ProbeStepRow: View {
     let repair: (ProbeRepair) -> Void
 
     private var isOpen: Bool { expanded == stage }
-    private var isLast: Bool { stage == (model.config.proxy.isFixed ? .target : .response) }
+    private var isLast: Bool { stage == (model.serviceConfig.proxy.isFixed ? .target : .response) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -74,7 +74,7 @@ struct ProbeStepRow: View {
         case .failed: return result?.finding?.title ?? "失败"
         case .passed:
             switch stage {
-            case .local: return model.address ?? "已监听"
+            case .local: return model.entryAddress ?? "已监听"
             case .uu: return "会话可用"
             case .transport: return "身份验证通过"
             case .response: return result?.httpStatus.map { "HTTP \($0)" } ?? "通过"
@@ -112,21 +112,22 @@ struct ProbeStepRow: View {
             case .local:
                 Text("通过本机实际监听地址发起检查，不使用直连例外。")
             case .uu:
-                if let uu = model.config.selectedRoute?.uu {
+                if let uu = model.serviceConfig.selectedRoute?.uu {
                     Text("UU 设备：\(uu.label)")
                     Text("出口端点：\(uu.address)（在该设备上访问）")
                 }
             case .transport:
-                if let route = model.config.selectedRoute, route.transport != .uu {
+                if let route = model.serviceConfig.selectedRoute, route.transport != .uu {
                     Text("转发地址：\(route.address)")
                 }
-                if let endpoint = model.config.selectedEndpoint {
+                if let endpoint = model.serviceConfig.selectedEndpoint {
                     Text("出口证书名称：\(endpoint.serverName)")
                 }
             case .authentication:
                 Text("出口身份验证通过后才发送客户端凭据。")
             case .target:
-                if let target = model.config.proxy.fixedTarget ?? item?.url { Text("目标：\(target)") }
+                let target = model.serviceConfig.proxy.fixedTarget ?? item?.url ?? model.serviceConfig.probes.connect.url
+                if !target.isEmpty { Text("目标：\(target)") }
             case .response:
                 if let item, let expected = item.expectedStatus {
                     Text("预期 HTTP 状态码：\(expected)")
@@ -138,7 +139,7 @@ struct ProbeStepRow: View {
                 if let code = result.code { Text("错误码：\(code)") }
                 if let byte = result.resultByte { Text("结果码：\(String(format: "0x%02X", byte))") }
                 if let action = result.finding?.repair {
-                    Button(action.title) { repair(action) }.disabled(model.probe.isRunning)
+                    Button(action.title) { repair(action) }.disabled(model.busy || model.probe.isRunning)
                 }
             }
         }

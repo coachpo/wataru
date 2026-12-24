@@ -24,17 +24,30 @@ struct ProbeFinding {
         self.suggestion = suggestion
         self.repair = repair
     }
+
+    static func invalidOptions(fixed: Bool) -> Self {
+        fixed ? Self("检查参数无效", "请核对固定目标和当前运行模式。", .proxy)
+              : Self("检查参数无效", "请核对检查网址和预期状态。", .target)
+    }
 }
 
 extension ProbeProgress {
+    private static let certificateErrors: Set<String> = [
+        "ERR_TUNNEL_CERTIFICATE", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "CERT_HAS_EXPIRED",
+        "SELF_SIGNED_CERT_IN_CHAIN", "DEPTH_ZERO_SELF_SIGNED_CERT", "CERT_NOT_YET_VALID",
+        "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_GET_ISSUER_CERT",
+    ]
+
     /// 仅依据本项的阶段和稳定错误码归因。目标站与出口各有独立的 TLS 身份。
     var finding: ProbeFinding? {
         guard outcome == .failed else { return nil }
         switch stage {
         case .local:
+            if code == "HPE_HEADER_OVERFLOW" {
+                return ProbeFinding("检查请求超过本地入口上限", "请缩短普通 HTTP 检查网址。", .target)
+            }
             if code == "ERR_PROBE_CONFIG" {
-                if self.protocol == .tcp { return ProbeFinding("检查参数无效", "请核对固定目标和当前运行模式。", .proxy) }
-                return ProbeFinding("检查参数无效", "请核对检查网址和预期状态。", .target)
+                return .invalidOptions(fixed: self.protocol == .tcp)
             }
             return ProbeFinding("本地入口不可达", "请刷新本地状态并核对监听地址。", .proxy)
         case .uu:
@@ -48,9 +61,7 @@ extension ProbeProgress {
                 return ProbeFinding("转发端口拒绝连接", "请确认线路地址及转发工具是否正在运行。", .route)
             case "ERR_TLS_CERT_ALTNAME_INVALID":
                 return ProbeFinding("证书名称不匹配", "请填写出口证书中的 DNS 名称或 IP 地址。", .identity)
-            case "ERR_TUNNEL_CERTIFICATE", "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "CERT_HAS_EXPIRED",
-                 "SELF_SIGNED_CERT_IN_CHAIN", "DEPTH_ZERO_SELF_SIGNED_CERT", "CERT_NOT_YET_VALID",
-                 "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_GET_ISSUER_CERT":
+            case let code? where Self.certificateErrors.contains(code):
                 return ProbeFinding("出口证书验证失败", "请核对信任证书、证书有效期和系统时间。", .identity)
             case "ERR_TUNNEL_ALPN", "ERR_TUNNEL_TLS_VERSION", "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL":
                 return ProbeFinding("隧道协议不匹配", "请核对两端版本和转发目标。", .route)
@@ -84,10 +95,13 @@ extension ProbeProgress {
                 return ProbeFinding("响应正文不符合预期", "请核对预期的正文片段。", .target)
             case "ERR_INCOMPLETE_RESPONSE":
                 return ProbeFinding("响应未完整接收", "请检查目标服务和两端的中断记录。")
+            case "HPE_HEADER_OVERFLOW":
+                return ProbeFinding("响应头超过检查客户端上限", "请使用响应头较小的检查目标，或用实际应用核对响应。", .target)
             case "ETIMEDOUT":
                 return ProbeFinding("等待应用响应超时", "请检查目标服务。", .target)
             default:
-                if let code, code.contains("CERT") || code.contains("TLS") || code.contains("SSL") {
+                if let code, Self.certificateErrors.contains(code) ||
+                    code.contains("CERT") || code.contains("TLS") || code.contains("SSL") {
                     return ProbeFinding("目标站点 TLS 验证失败", "请检查目标站点的证书和 HTTPS 设置。", .target)
                 }
                 return ProbeFinding("应用响应失败", "请检查目标站点及相关日志。", .target)

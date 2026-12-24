@@ -98,6 +98,116 @@ struct UURouteTests {
         }
     }
 
+    @Test func confirmationRechecksUUSupportWithoutLosingTheOriginalListener() async throws {
+        try await withFixture { model, control in
+            model.selectRoute(model.config.routes[1])
+            model.start()
+            await model.operation?.value
+            let original = try #require(model.snapshot.instance)
+            let managed = model.config.routes[0]
+            model.selectRoute(managed)
+            await model.operation?.value
+            control.acceptsUU = false
+            try await confirm(model)
+            #expect(model.snapshot.instance == original && !control.actions.contains(.stop))
+            let failure = try #require(model.rejectedField)
+            model.repairConfiguration()
+            var revised = model.config
+            revised.limits.connectSeconds = "20"
+            model.draftChanged(to: revised)
+            model.acceptFileCheck(failure, runtime: revised.runtime, endpoint: nil)
+            model.acceptPreflight(revised)
+            #expect(model.formErrors["projectPath"] != nil)
+            model.reselectRuntime()
+            #expect(model.formErrors.isEmpty)
+            control.acceptsUU = true
+            model.selectRoute(managed)
+            await model.operation?.value
+            try await confirm(model)
+            #expect(model.snapshot.instance != original && model.usesUU)
+        }
+    }
+
+    @Test func routeErrorsTrackOnlyTheActiveTransportAndRejectedField() async throws {
+        try await withFixture { model, _ in
+            let saved = model.config
+            for field in ["device", "exitHost", "exitPort", "dialPort"] {
+                var candidate = saved
+                if field == "dialPort" { candidate.selectedRouteID = candidate.routes[1].id }
+                let index = field == "dialPort" ? 1 : 0
+                model.showError(DesktopError(code: "ERR_CONFIG", message: "无效", field: field), candidate: candidate)
+                model.repairConfiguration()
+                #expect(model.editor == .route(candidate.routes[index]))
+                candidate.routes[index].name += " 2"
+                model.draftChanged(to: candidate)
+                #expect(model.formErrors[field] != nil)
+                var switched = candidate
+                switched.routes[index].transport = field == "dialPort" ? .uu : .tcp
+                #expect(model.rejectedField?.matches(switched) == false)
+                switch field {
+                case "device": candidate.routes[index].uu?.deviceID = "another"
+                case "exitHost": candidate.routes[index].uu?.host = "::1"
+                case "exitPort": candidate.routes[index].uu?.port = "443"
+                default: candidate.routes[index].dialPort = "443"
+                }
+                model.draftChanged(to: candidate)
+                #expect(model.formErrors.isEmpty)
+                model.editor = nil
+            }
+        }
+    }
+
+    @Test func resumedSetupMergesDeviceAndExitChangesWithoutReplacingIndependentEdits() async throws {
+        try await withFixture { model, _ in
+            let saved = model.config
+            var manual = saved
+            manual.routes[0].transport = .tcp
+            manual.routes[0].uu = nil
+            var draft = WizardDraft(route: manual.routes[0])
+            draft = try #require(draft.mergingChanges(from: manual, to: saved))
+            #expect(draft.route == saved.routes[0])
+            draft.route.uu?.host = "draft.test"
+            var updated = saved
+            updated.routes[0].uu = UUDestination(deviceID: "2", deviceName: "新设备", port: "443")
+            draft = try #require(draft.mergingChanges(from: saved, to: updated))
+            #expect(draft.route.uu == UUDestination(deviceID: "2", deviceName: "新设备", host: "draft.test", port: "443"))
+            draft.route.uu?.deviceID = "3"
+            draft.route.uu?.deviceName = "独立编辑"
+            var renamed = updated
+            renamed.routes[0].uu?.deviceName = "已重命名"
+            draft = try #require(draft.mergingChanges(from: updated, to: renamed))
+            #expect(draft.route.uu?.deviceName == "独立编辑")
+        }
+    }
+
+    @Test func resumingSamplingDuringPostProbeRefreshCannotRestoreAnOldSession() async throws {
+        try await withFixture { model, control in
+            model.start()
+            await model.operation?.value
+            control.current.transport = status(.connected)
+            await model.syncStatus()
+            let (entered, gate) = AsyncStream<Void>.makeStream()
+            var resume: CheckedContinuation<Void, Never>?
+            control.onSnapshot = {
+                await withCheckedContinuation { wait in
+                    resume = wait
+                    gate.finish()
+                }
+            }
+            model.runCheck()
+            for await _ in entered {}
+            control.onSnapshot = nil
+            control.current.transport = status(.reconnecting, problem: .sessionLost)
+            model.resumeConnectionSampling()
+            while model.snapshot.transport?.session != .reconnecting { await Task.yield() }
+            resume?.resume()
+            await settle(model)
+            #expect(model.uuStatus == control.current.transport)
+            #expect(model.probe.passed != true)
+            #expect(control.actions.filter { $0 == .probe }.count == 1)
+        }
+    }
+
     @Test func listeningConnectedAndReachableAreSeparateStatements() async throws {
         try await withFixture { model, control in
             #expect(model.uuSummary.text == "未启动")

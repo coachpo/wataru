@@ -37,9 +37,14 @@ extension AppModel {
         }
         // 检查可能跨越会话建立。先读到它完成后的状态再交出结果，此后的会话变化才会使结果失效。
         generation += 1
+        let ticket = generation
+        refreshingGeneration = ticket
+        defer { if refreshingGeneration == ticket { refreshingGeneration = nil } }
         let latest = try await readSnapshot()
         try Task.checkCancellation()
-        guard snapshot.instance == owner, latest.instance == owner else { throw CancellationError() }
+        guard generation == ticket, snapshot.instance == owner, latest.instance == owner else {
+            throw CancellationError()
+        }
         ingest(latest)
         return reply
     }
@@ -55,10 +60,13 @@ extension AppModel {
     @discardableResult
     func saveProbes(_ options: ProbeOptions) -> Bool {
         guard canEdit, !config.proxy.isFixed, options.error == nil else { return false }
-        if options == config.probes { return true }
+        if options == config.probes {
+            discardSaveFailure(for: .probes)
+            return true
+        }
         var next = record
         next.current.probes = options
-        guard persist(next) else { return false }
+        guard persist(next, from: .probes) else { return false }
         probe.reset()
         return true
     }

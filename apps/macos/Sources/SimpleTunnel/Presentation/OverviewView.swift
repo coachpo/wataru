@@ -8,11 +8,12 @@ struct OverviewView: View {
             Button("刷新状态", systemImage: "arrow.clockwise") { model.refresh() }
                 .labelStyle(.iconOnly)
                 .help("刷新本地状态，不检查线路")
-                .disabled(model.isRefreshing)
+                .disabled(model.busy || model.isRefreshing)
             Menu {
                 Button("管理线路…") { model.navigate(.routes) }
-                if !model.config.proxy.isFixed {
+                if !model.serviceConfig.proxy.isFixed {
                     Button("检查选项…") { model.showProbeOptions = true }
+                        .disabled(model.busy || model.probe.isRunning)
                 }
                 Button("打开日志") { model.navigate(.logs) }
             } label: {
@@ -21,6 +22,7 @@ struct OverviewView: View {
             .menuIndicator(.hidden)
             .help("更多操作")
             .accessibilityLabel("更多操作")
+            .disabled(!model.canNavigate)
         } content: {
             GeometryReader { geo in
                 ScrollView {
@@ -28,9 +30,10 @@ struct OverviewView: View {
                         ServiceHeader()
                         if model.record.wizard != nil && model.config.selectedRoute != nil {
                             Button("继续配置…", action: model.continueSetup)
-                                .disabled(model.busy || model.recovery != nil)
+                                .disabled(!model.canContinueSetup)
+                            PendingEditNote()
                         }
-                        if model.config.selectedRoute == nil {
+                        if model.serviceConfig.selectedRoute == nil {
                             ContentUnavailableView("尚未选择线路", systemImage: "arrow.triangle.branch",
                                                    description: Text("配置出口和线路后，即可启动本地入口。"))
                             CheckSummary()
@@ -55,7 +58,7 @@ struct OverviewView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 16)
             Divider()
-            CheckSummary(compact: narrow)
+            CheckSummary(placement: narrow ? .narrow : .regular)
                 .padding(12)
                 .background(warning ? Palette.caution : .clear)
         }
@@ -106,8 +109,7 @@ struct OverviewView: View {
             }
             ForEach(model.activity.recent.prefix(2)) { event in
                 Button {
-                    model.activity.showLog(event)
-                    model.navigate(.logs)
+                    model.navigate(.logs) { model.activity.showLog(event) }
                 } label: {
                     HStack(spacing: 12) {
                         Text(event.localTime).monospacedDigit().foregroundStyle(Palette.secondary)
@@ -123,6 +125,7 @@ struct OverviewView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(!model.canNavigate)
                 Divider()
             }
         }
@@ -147,17 +150,18 @@ private struct TunnelPath: View {
     }
 
     var body: some View {
-        let transport = model.config.selectedRoute?.transport ?? .tcp
+        let config = model.serviceConfig
+        let transport = config.selectedRoute?.transport ?? .tcp
         let layout = vertical ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) :
             AnyLayout(HStackLayout(spacing: 0))
         layout {
-            node(.laptop, "本机\(model.config.proxy.entryName)", 112, 0)
+            node(.laptop, "本机\(config.proxy.entryName)", 112, 0)
             connector(1)
             node(transport.artwork, transport == .tcp ? "TCP" : transport.title, 100, 1)
             connector(2)
-            node(.mini, model.config.selectedEndpoint?.name ?? "出口", 106, 2)
+            node(.mini, config.selectedEndpoint?.name ?? "出口", 106, 2)
             connector(3)
-            node(.globe, model.config.proxy.isFixed ? "目标服务" : "目标网站", 70, 3)
+            node(.globe, config.proxy.isFixed ? "目标服务" : "目标网站", 70, 3)
         }
         .frame(maxWidth: .infinity)
     }

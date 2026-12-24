@@ -1,16 +1,40 @@
 import SwiftUI
 
+/// 同一份只读状态供窗口和菜单展示；不能据此编辑、探测或提交候选。
+struct ServicePresentation {
+    enum Context { case status, transition, awaitingStop, awaitingSave }
+
+    let state: ServiceState
+    let config: Configuration
+    let context: Context
+}
+
 extension AppModel {
-    var visibleState: ServiceState {
+    var servicePresentation: ServicePresentation {
+        // 命令结束和变更完成是两件事。控制回执丢失后，仍须标明待停止或待写回的实例。
         switch phase {
-        case .starting, .cancelling: .starting
-        case .stopping: .stopping
-        default: snapshot.state
+        case .starting, .cancelling:
+            return ServicePresentation(state: .starting, config: record.pending?.config ?? config, context: .transition)
+        case .stopping:
+            return ServicePresentation(state: .stopping, config: config, context: .transition)
+        case .validating, .idle: break
         }
+        let context: ServicePresentation.Context = switch snapshot.state {
+        case .starting, .stopping, .backoff: .transition
+        case .listening where recovery == .cancelledStart: .awaitingStop
+        case .listening where recovery == .writeBack: .awaitingSave
+        default: .status
+        }
+        return ServicePresentation(state: snapshot.state, config: config, context: context)
     }
 
+    var visibleState: ServiceState { servicePresentation.state }
+    var serviceConfig: Configuration { servicePresentation.config }
+
+    var operationTitle: String { phase == .validating ? "正在校验配置…" : serviceTitle }
+
     var serviceTitle: String {
-        let name = "本地\(config.proxy.entryName)"
+        let name = "本地\(serviceConfig.proxy.entryName)"
         return switch visibleState {
         case .absent: "\(name)未启动"
         case .starting: phase == .cancelling ? "正在取消启动" : snapshot.restarting ? "正在重新启动" : "正在启动\(name)"
@@ -22,8 +46,20 @@ extension AppModel {
         }
     }
 
+    // 命令暂不可用不等于服务未启动。概览、诊断和地址说明共用实际运行阶段。
+    var entryWaitMessage: String? {
+        if phase == .validating { return operationTitle }
+        switch visibleState {
+        case .absent, .listening:
+            if loadFailed || (needsReload && visibleState == .absent) { return "请先重新载入本机配置" }
+            if recovery != nil { return "请先处理上次变更" }
+            return nil
+        default: return serviceTitle
+        }
+    }
+
     var fixedAddress: String {
-        let proxy = config.proxy
+        let proxy = serviceConfig.proxy
         guard let port = Int(proxy.listenPort), port > 0 else { return "自动分配端口" }
         return authority(proxy.listenHost, port)
     }
@@ -32,7 +68,7 @@ extension AppModel {
     var uuSummary: (status: ProbeStepStatus, text: String) {
         guard usesUU else { return (.unknown, "") }
         guard let live = uuStatus else {
-            return switch snapshot.state {
+            return switch visibleState {
             case .listening, .starting: (.checking, "组件正在启动")
             case .backoff: (.checking, "等待组件重启")
             case .loading: (.checking, "正在读取状态")
@@ -71,6 +107,7 @@ extension AppModel {
     /// 出口 TLS 与隧道认证只有链路检查能确认，注明它发生的时间。连不上隧道服务时不再沿用旧结果。
     func checkedSummary(_ stage: ProbeStage) -> (status: ProbeStepStatus, text: String) {
         if stage == .transport, let problem = uuTargetProblem { return (.failed, problem.title) }
+        if let summary = probe.fullSummary(at: stage) { return summary }
         let status = probe.status(at: stage)
         let text = switch status {
         case .pending: "未检查"
@@ -88,7 +125,7 @@ extension AppModel {
     }
 
     var needsSetup: Bool {
-        config.endpoints.isEmpty || record.wizard != nil && config.routes.isEmpty
+        config.endpoints.isEmpty || record.wizard != nil && config.selectedRoute == nil
     }
 }
 
@@ -127,7 +164,7 @@ struct ServiceHeader: View {
             if model.visibleState == .backoff {
                 Text("本地服务异常退出，当前连接已中断。")
                     .foregroundStyle(Palette.secondary)
-            } else if model.visibleState == .listening, let address = model.address {
+            } else if model.visibleState == .listening, let address = model.entryAddress {
                 HStack(spacing: 8) {
                     Text(address)
                         .font(.system(.body, design: .monospaced))
@@ -138,6 +175,7 @@ struct ServiceHeader: View {
                     .buttonStyle(.plain)
                     .help("复制\(model.config.proxy.addressLabel)")
                     .accessibilityLabel("复制\(model.config.proxy.addressLabel)")
+                    .disabled(model.address == nil)
                     if !compact && !model.config.proxy.isFixed {
                         Divider().frame(height: 16)
                         Text("SOCKS5 / HTTP").foregroundStyle(Palette.secondary)
@@ -148,7 +186,7 @@ struct ServiceHeader: View {
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1).truncationMode(.middle)
             }
-            if let target = model.config.proxy.fixedTarget {
+            if let target = model.serviceConfig.proxy.fixedTarget {
                 Text("固定目标  \(target)")
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1).truncationMode(.middle).help(target)
@@ -183,7 +221,7 @@ private struct UUStatusLines: View {
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
             line("UU 设备", nil, device)
             line("UU 连接", model.uuSummary.status, model.uuSummary.text)
-            if model.snapshot.state == .listening {
+            if model.visibleState == .listening {
                 let tls = model.checkedSummary(.transport)
                 line("出口 TLS", tls.status, tls.text)
                 let auth = model.checkedSummary(.authentication)
@@ -204,7 +242,7 @@ private struct UUStatusLines: View {
     }
 
     private var device: String {
-        let label = model.config.selectedRoute?.uu?.label ?? "未选择"
+        let label = model.serviceConfig.selectedRoute?.uu?.label ?? "未选择"
         return model.uuStatus?.deviceOnline.map { "\(label) · \($0 ? "在线" : "离线")" } ?? label
     }
 
@@ -245,16 +283,30 @@ struct UUStatusLine: View {
 struct CheckSummary: View {
     @Environment(AppModel.self) private var model
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    var compact = false
+    enum Placement { case regular, narrow, menu }
+    var placement: Placement = .regular
+    private var compact: Bool { placement != .regular }
 
     private var probe: ProbeController { model.probe }
 
     var body: some View {
-        let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) :
-            AnyLayout(HStackLayout(spacing: 12))
-        layout {
-            summary.frame(maxWidth: .infinity, alignment: .leading)
-            HStack(spacing: 8) { actions }.controlSize(.large)
+        if let message = model.entryWaitMessage, model.visibleState == .absent || model.visibleState == .listening {
+            HStack(spacing: 10) {
+                if model.phase == .validating {
+                    if !reduceMotion { ProgressView().controlSize(.small) }
+                    Text(message)
+                } else {
+                    Label(message, systemImage: "info.circle").foregroundStyle(Palette.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            let layout = compact ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12)) :
+                AnyLayout(HStackLayout(spacing: 12))
+            layout {
+                summary.frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 8) { actions }.controlSize(.large)
+            }
         }
     }
 
@@ -317,7 +369,7 @@ struct CheckSummary: View {
 
     private var detail: String? {
         if probe.failure?.code == "ECONNREFUSED", probe.failure?.stage == .transport,
-           let route = model.config.selectedRoute, route.transport != .uu {
+           let route = model.serviceConfig.selectedRoute, route.transport != .uu {
             return "无法连接 \(route.address)"
         }
         return probe.detail
@@ -335,10 +387,11 @@ struct CheckSummary: View {
                     if model.needsSetup { model.continueSetup() }
                     else { model.navigate(.routes) }
                 } label: { actionText(model.needsSetup ? "继续配置" : "管理线路") }
+                .disabled(model.needsSetup && !model.canContinueSetup)
             }
-        case .starting where compact && model.canCancelStart:
+        case .starting where placement == .menu && model.canCancelStart:
             Button(action: model.cancelStart) { actionText("取消启动") }
-        case .starting where compact && model.snapshot.restarting:
+        case .starting where placement == .menu && model.snapshot.restarting:
             Button { model.requestStop() } label: { actionText("停止重试") }
         case .backoff, .unknown:
             Button {
@@ -347,7 +400,7 @@ struct CheckSummary: View {
             } label: { actionText("查看日志") }
             if model.visibleState == .unknown {
                 Button(action: model.refresh) { actionText("刷新状态") }
-            } else if compact {
+            } else if placement == .menu {
                 Button { model.requestStop() } label: { actionText("停止重试") }
             }
         case .listening:

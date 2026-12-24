@@ -46,12 +46,15 @@ struct TunnelMenu: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        let limit = min(660, (NSScreen.main?.visibleFrame.height ?? 700) - 24)
         ViewThatFits(in: .vertical) {
             panel
-            ScrollView { panel }
+            ScrollView { panel }.frame(height: limit)
         }
         .frame(width: 340)
-        .frame(maxHeight: min(660, (NSScreen.main?.visibleFrame.height ?? 700) - 24))
+        .frame(maxHeight: limit)
+        // MenuBarExtra 会先用极小高度测量弹窗，不能让备用滚动区的最小尺寸决定窗口高度。
+        .fixedSize(horizontal: false, vertical: true)
         .foregroundStyle(Palette.text)
         .onAppear { model.refresh() }
     }
@@ -63,6 +66,7 @@ struct TunnelMenu: View {
                 Text("Simple Tunnel").font(.title2.bold())
                 Spacer()
                 Button("设置", systemImage: "gearshape") { open(.settings) }
+                    .disabled(!model.canNavigate)
                     .labelStyle(.iconOnly)
                     .font(.title3)
                     .buttonStyle(.plain)
@@ -72,13 +76,14 @@ struct TunnelMenu: View {
             Divider()
             routePicker
             Divider()
-            if model.showWizard || model.recovery != nil || model.loadFailed {
+            if !model.busy && (model.showWizard || model.recovery != nil || model.loadFailed ||
+                (model.needsReload && model.visibleState == .absent)) {
                 Button { open(nil) } label: {
                     Text(model.showWizard ? "继续配置" : "打开控制台处理").frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent).controlSize(.large)
             } else {
-                CheckSummary(compact: true)
+                CheckSummary(placement: .menu)
             }
             if let feedback = model.toast ?? model.issue {
                 Text(feedback).font(.callout).foregroundStyle(Palette.secondary)
@@ -86,7 +91,7 @@ struct TunnelMenu: View {
             }
             Divider()
             VStack(spacing: 0) {
-                if model.config.proxy.isFixed {
+                if model.serviceConfig.proxy.isFixed {
                     command("复制本地映射地址", "doc.on.doc") { model.copyProxy(.address) }
                         .disabled(model.address == nil)
                 } else {
@@ -94,6 +99,7 @@ struct TunnelMenu: View {
                 }
                 command("打开控制台", "terminal", "⌘O") { open(nil) }
                 command("设置…", "gearshape", "⌘,") { open(.settings) }
+                    .disabled(!model.canNavigate)
                 Divider().padding(.vertical, 6)
                 command("退出控制台", "rectangle.portrait.and.arrow.right", "⌘Q") {
                     dismiss()
@@ -107,11 +113,11 @@ struct TunnelMenu: View {
 
     private var routePicker: some View {
         MenuBranch { menu in
-            for endpoint in model.config.endpoints {
+            for endpoint in model.serviceConfig.endpoints {
                 menu.addItem(.sectionHeader(title: endpoint.name))
-                for route in model.config.routes where route.endpointID == endpoint.id {
+                for route in model.serviceConfig.routes where route.endpointID == endpoint.id {
                     let glyph = route.transport == .cloudflare ? "cloud" : route.transport == .uu ? "link" : "network"
-                    let active = route.id == model.config.selectedRouteID
+                    let active = route.id == model.serviceConfig.selectedRouteID
                     menu.addAction(route.name, glyph, subtitle: route.address,
                                    enabled: model.canEdit && !active && !model.showWizard, checked: active) {
                         dismiss()
@@ -119,15 +125,15 @@ struct TunnelMenu: View {
                     }
                 }
             }
-            if !model.config.endpoints.isEmpty { menu.addItem(.separator()) }
-            if model.snapshot.state == .listening {
+            if !model.serviceConfig.endpoints.isEmpty { menu.addItem(.separator()) }
+            if model.visibleState == .listening {
                 menu.addAction("切换线路会中断当前连接。", "exclamationmark.triangle", enabled: false) {}
             }
-            menu.addAction("管理线路…", "slider.horizontal.3") { open(.routes) }
+            menu.addAction("管理线路…", "slider.horizontal.3", enabled: model.canNavigate) { open(.routes) }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.triangle.branch").foregroundStyle(Palette.accent).frame(width: 22)
-                if let route = model.config.selectedRoute, let endpoint = model.config.selectedEndpoint {
+                if let route = model.serviceConfig.selectedRoute, let endpoint = model.serviceConfig.selectedEndpoint {
                     Text(endpoint.name).lineLimit(1).layoutPriority(0.5)
                     Text("·")
                     Text(route.name).frame(maxWidth: 138, alignment: .leading).layoutPriority(1)
@@ -136,8 +142,10 @@ struct TunnelMenu: View {
                 Image(systemName: "chevron.up.chevron.down").font(.callout).foregroundStyle(Palette.secondary)
             }
             .lineLimit(1).truncationMode(.middle)
-            .frame(minHeight: 32).help(model.routeLabel)
+            .frame(minHeight: 32)
         }
+        .accessibilityLabel("选择线路，\(model.routeLabel)")
+        .help(model.routeLabel)
     }
 
     private var copyMenu: some View {
@@ -152,6 +160,7 @@ struct TunnelMenu: View {
         } label: {
             menuRow("复制代理配置", "doc.text", symbol: "chevron.right")
         }
+        .help("复制代理配置")
         .disabled(model.address == nil)
     }
 
@@ -160,6 +169,7 @@ struct TunnelMenu: View {
             menuRow(title, symbol, shortcut: shortcut)
         }
         .buttonStyle(.plain)
+        .help(title)
     }
 
     private func menuRow(_ title: String, _ glyph: String, symbol: String? = nil, shortcut: String? = nil) -> some View {
@@ -173,7 +183,6 @@ struct TunnelMenu: View {
         }
         .frame(maxWidth: .infinity, minHeight: 32)
         .contentShape(Rectangle())
-        .help(title)
     }
 
     private func open(_ destination: Page?) {

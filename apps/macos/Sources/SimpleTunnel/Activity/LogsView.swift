@@ -3,7 +3,6 @@ import SwiftUI
 
 struct LogsView: View {
     @Environment(AppModel.self) private var model
-    @State private var showRaw = false
     @State private var folderError: String?
 
     private var store: ActivityStore { model.activity }
@@ -44,7 +43,10 @@ struct LogsView: View {
                     emptyState
                 } else {
                     VSplitView {
+                        // 筛选变化产生新的结果集。复用已滚动表格会沿用旧行偏移，并在大量插行时重入委托。
+                        // 同一筛选下的实时更新仍保留滚动位置，事件选择由稳定 ID 关联。
                         eventTable(rows, selection: $activity.selectedLogID)
+                            .id(store.logFilter)
                             .frame(minHeight: 86)
                         if let selected {
                             EventDetail(event: selected)
@@ -57,10 +59,11 @@ struct LogsView: View {
                                    && model.snapshot.state != .absent && model.snapshot.state != .loading,
                                detail: "本地时间 · \(TimeZone.current.identifier) · \(rows.count) 条")
             }
-            .sheet(isPresented: $showRaw) {
+            .sheet(isPresented: $activity.showRawLog) {
                 RawLogView(file: model.stateDir.appendingPathComponent("client.log"))
             }
         }
+        .onDisappear { store.showRawLog = false }
     }
 
     private var controls: some View {
@@ -104,7 +107,7 @@ struct LogsView: View {
 
     private var logButtons: some View {
         HStack(spacing: 10) {
-            Button("原始日志", systemImage: "doc.plaintext") { showRaw = true }
+            Button("原始日志", systemImage: "doc.plaintext") { store.showRawLog = true }
                 .disabled(store.logFilter.probeID != nil)
                 .help(store.logFilter.probeID == nil ? "原始日志" : "原始日志没有检查标识，查看关联事件时不可用")
             Button("打开日志目录", systemImage: "folder", action: openFolder)
