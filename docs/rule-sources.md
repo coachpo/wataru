@@ -17,7 +17,7 @@
 1. 「本地 TUN → 规则订阅 → 添加规则源…」。选择本地文件或标准 HTTPS 地址，设置名称、格式和周期。含 `rules` 的 YAML 用「完整配置」，独立列表按下表选用途。可改为仅手动。URL 不能带用户信息或片段；有访问参数时也不要在诊断和截图中公开。
 2. 点「读取并预览」。关联资源逐项确认；文件引用须自己选文件，嵌套 URL 须确认实际地址，不能按远端给出的路径读取本机。首次映射其他策略名到具体的入口、已保存组、推荐组、直连或拒绝。内置 `DIRECT` 和 `REJECT` 不可被同名策略改写。组名来自外部时只供映射，不采用节点列表。核实变更及顺序后明确保存。
 3. 可调整来源顺序、停用、改名、更新频率或删除。「检查更新」可先看差异；「全部更新」对启用的来源分别处理，不要求整批共同回滚。新来源默认 24 小时，可设 15–43200 分钟或仅手动。只在控制台进程存在时检查到期状态；支持条件请求和失败退避。主配置未变化时仍要检查它引用的资源。
-4. 选用现有代理下载时，须另行确认通过该入口使用 Cloudflare 的 [HTTPS DNS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/) 检查订阅主机名。只向解析器提供所需名称，订阅下载仍校验原 HTTPS 服务器身份，只信任内核自带的[公共根](security.md)，没有放宽或另行指定 CA 的选项。解析、代理或证书失败不会切换成直连。接管期间不允许直接下载。
+4. 选用现有代理下载时，须另行确认通过该入口使用 Cloudflare 的 [HTTPS DNS](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/) 检查订阅主机名。只向解析器提供所需名称，订阅下载仍校验原 HTTPS 服务器身份，只信任内核自带的[公共根](security.md)，没有放宽或另行指定 CA 的选项。来源的服务器须支持 TLS 1.3，或 TLS 1.2 的 ECDHE 密钥交换加 AES-GCM / ChaCha20-Poly1305；只提供更旧套件的来源改用本地文件。解析、代理或证书失败不会切换成直连。接管期间不允许直接下载。
 5. 完整校验后新连接才使用新版。[订阅资料](../apps/macos/Sources/TwinFerry/Subscriptions/SubscriptionArchive.swift)与[生效快照](../networking/local-tun/src/engine/subscriptions.rs)分开，运行快照不包含下载 URL、令牌或文件路径。更新沿用已确认映射；新增策略、地址和未注册目标需要重新核对。上版可从该来源菜单恢复。核实失败原因后再重试；不要为处理错误把未映射的策略改成直连。
 
 ## Clash 与 Mihomo 兼容矩阵

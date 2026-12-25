@@ -17,4 +17,4 @@
 - 可选择导入旧应用已保存的业务配置。升级前请阅读[迁移和回退](apps/macos/docs/migration.md)及[已验证范围](docs/product-e2e.md)。
 - 从携带 Node.js 的旧构建升级时，先用旧版停止服务。Mac 上停止全部入口并退出后替换应用；Linux 上再用新包执行 `twinferry install`。退回旧 Linux 包时，先用新包执行 `twinferry uninstall`，再用旧包执行 `twinferry install`，见[升级与退回](docs/linux.md#从-100-旧版升级与退回)。配置、身份和账号授权不受影响。
 - Linux 包需要 glibc 2.34 或更高版本，不再需要 libstdc++。`twinferry version` 不再输出 `node`。
-- 省略私有 CA 时只使用内核自带的公共根证书，不读取系统信任库或 `NODE_EXTRA_CA_CERTS`。与旧构建相比少 6 个：Buypass Class 2 与 Class 3、QuoVadis Root CA 1 G3 与 3 G3、DigiCert Trusted Root G4、Certigna Root CA。出口证书由它们签发时，用 CA 文件指定；规则订阅也按这组根核对，来源的证书由它们签发时改用本地文件。从源码运行时以 `twinferry-core client`、`twinferry-core server` 代替 `node client.js`、`node server.js`，选项不变，但空的监听地址会报错，不再表示监听全部接口；`daemon --entry` 只监管这两个角色，不再接受其他脚本。
+- 省略私有 CA 时只使用内核自带的公共根证书，不读取系统信任库或 `NODE_EXTRA_CA_CERTS`。与旧构建相比少 6 个：Buypass Class 2 与 Class 3、QuoVadis Root CA 1 G3 与 3 G3、DigiCert Trusted Root G4、Certigna Root CA。出口证书由它们签发时，用 CA 文件指定；规则订阅也按这组根核对，来源的证书由它们签发，或服务器只支持 TLS 1.2 的 CBC、RSA 密钥交换套件时，改用本地文件。从源码运行时以 `twinferry-core client`、`twinferry-core server` 代替 `node client.js`、`node server.js`，选项不变，但空的监听地址会报错，不再表示监听全部接口；`daemon --entry` 只监管这两个角色，不再接受其他脚本。
