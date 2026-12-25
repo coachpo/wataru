@@ -9,8 +9,9 @@ fi
 # 显式选择引擎原生平台，不让镜像缓存或 DOCKER_DEFAULT_PLATFORM 改变架构。
 platform=$("${engine[@]}" version --format '{{.Server.Os}}/{{.Server.Arch}}')
 image=twinferry-network
-"${engine[@]}" build --platform="$platform" --target network -t "$image" -f .github/scripts/ci.Dockerfile .
-exec "${engine[@]}" run --rm --init --platform="$platform" --env-file .github/scripts/isolated.env \
+bin/source-tar | "${engine[@]}" build --platform="$platform" --target network -t "$image" \
+    -f .github/scripts/ci.Dockerfile -
+bin/source-tar | "${engine[@]}" run -i --rm --init --platform="$platform" --env-file .github/scripts/isolated.env \
     --network none --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
     --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-    -v "$PWD:/src:ro" -w /src "$image" bin/test-network packet "$@"
+    -w /work "$image" bash -ec 'tar -xf -; exec bin/test-network packet "$@"' -- "$@"

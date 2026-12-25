@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# 把工作树里没有被忽略的文件以 tar 写到标准输出，供构建镜像和测试容器使用。
+# 真实的 tunnel.env、凭据和构建产物都在忽略之列，不会被带进镜像层或容器。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' file; do
+  # 已经删除、还没有提交的文件仍在索引里。
+  if [[ -e $file || -L $file ]]; then printf '%s\0' "$file"; fi
+done | COPYFILE_DISABLE=1 tar --format=ustar --null --files-from=- -cf -

@@ -87,17 +87,17 @@ TwinFerry 明确要求继续支持 v6 客户端与旧 TCP 出口双向互通、v
 
 ## 验证命令
 
-只在准备镜像时联网，检查在断网容器中进行。源码只读挂载，构建产物写入容器内的 `/build`。在 Bash 中执行：
+只在准备镜像时联网，检查在断网容器中进行。[bin/source-tar](bin/source-tar) 只取没有被忽略的文件，工作树里真实的 `tunnel.env`、凭据和构建产物不会进入镜像层或容器；构建产物写入容器内的 `/build`。在 Bash 中执行：
 
 ```bash
 set -eo pipefail
 engine=(docker)
 if [[ -d /Applications/OrbStack.app ]]; then engine+=(--context orbstack); fi
 unset DOCKER_DEFAULT_PLATFORM
-"${engine[@]}" build --target core -t twinferry-core -f .github/scripts/ci.Dockerfile .
+bin/source-tar | "${engine[@]}" build --target core -t twinferry-core -f .github/scripts/ci.Dockerfile -
 run_core() {
-  "${engine[@]}" run --rm --init --network none --env-file .github/scripts/isolated.env \
-    -v "$PWD:/src:ro" -w /src twinferry-core "$@"
+  bin/source-tar | "${engine[@]}" run -i --rm --init --network none --env-file .github/scripts/isolated.env \
+    -w /work twinferry-core bash -ec 'tar -xf -; exec "$@"' -- "$@"
 }
 run_core bin/test-core
 run_core bin/test-policy

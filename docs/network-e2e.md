@@ -93,19 +93,22 @@ UDP 数据报批量回显各 3 轮：现行内核 2,144–2,158 Mbit/s，旧内�
 set -euo pipefail
 engine=(docker)
 if [[ -d /Applications/OrbStack.app ]]; then engine+=(--context orbstack); fi
-"${engine[@]}" build --target connector -t twinferry-network -f .github/scripts/ci.Dockerfile .
+bin/source-tar | "${engine[@]}" build --target connector -t twinferry-network -f .github/scripts/ci.Dockerfile -
 "${engine[@]}" volume create twinferry-lab
-isolated=(--rm --init --network none --env-file .github/scripts/isolated.env -v "$PWD:/src:ro" -w /src)
-"${engine[@]}" run "${isolated[@]}" -v twinferry-lab:/out twinferry-network bash -ec '
+# 源码放在同一位置：测试工具按编译时的路径读取公开夹具。
+isolated=(-i --rm --init --network none --env-file .github/scripts/isolated.env -w /work)
+bin/source-tar | "${engine[@]}" run "${isolated[@]}" -v twinferry-lab:/out twinferry-network bash -ec '
+  tar -xf -
   cargo build --locked --release --manifest-path core/Cargo.toml -p twinferry-app -p twinferry-lab
   install /build/release/twinferry-{core,lab} /out/'
-"${engine[@]}" run "${isolated[@]}" -v twinferry-lab:/bin-test:ro --cap-add NET_ADMIN \
+bin/source-tar | "${engine[@]}" run "${isolated[@]}" -v twinferry-lab:/bin-test:ro --cap-add NET_ADMIN \
   --device /dev/net/tun:/dev/net/tun:rw --sysctl net.ipv4.ip_forward=1 \
-  --sysctl net.ipv6.conf.all.forwarding=1 twinferry-network \
-  bin/test-network --binaries /bin-test
+  --sysctl net.ipv6.conf.all.forwarding=1 twinferry-network bash -ec '
+  tar -xf -
+  bin/test-network --binaries /bin-test'
 ```
 
-把最后一行改为 `bin/test-network --binaries /bin-test packet 1800`、`soak 1800` 或 `soak-udp 1800` 进行长测。每项长测都可在独立容器运行，TCP 和 UDP 长测不需要管理网络的权限。Cloudflare 步骤的完整参数见 [networking.yml](../.github/workflows/networking.yml)。结束后删除 `twinferry-lab` 卷。
+把最后一条命令改为 `bin/test-network --binaries /bin-test packet 1800`、`soak 1800` 或 `soak-udp 1800` 进行长测。每项长测都可在独立容器运行，TCP 和 UDP 长测不需要管理网络的权限。Cloudflare 步骤的完整参数见 [networking.yml](../.github/workflows/networking.yml)。结束后删除 `twinferry-lab` 卷。
 
 对照旧内核时，在带 Node.js 26.15.1 的一次性容器里取出提交 `a2967b0` 的 `core` 与 `networking`，用环境变量替换两端的启动命令，其余工具、工作集和断言完全相同：
 
