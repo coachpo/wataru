@@ -58,7 +58,7 @@ extension AppModel {
     }
 
     func chooseCapture(_ mode: CaptureMode) {
-        guard canEdit, !showWizard, !config.proxy.isFixed else { return }
+        guard canEdit, !showWizard, !config.proxy.isFixed, captureModes.contains(mode) else { return }
         var proposed = config
         proposed.capture.mode = mode
         if mode == .system && config.capture.serviceIDs.isEmpty || proposed.tunnelDNSRequirement != nil {
@@ -114,7 +114,7 @@ struct NetworkSummary: View {
 
     @ViewBuilder private var controls: some View {
         Picker("接管", selection: Binding(get: { config.capture.mode }, set: { model.chooseCapture($0) })) {
-            ForEach(CaptureMode.allCases) { mode in Text(mode.title).tag(mode) }
+            ForEach(model.captureModes) { mode in Text(mode.title).tag(mode) }
         }
         Picker("分流", selection: Binding(
             get: { config.policy.mode },

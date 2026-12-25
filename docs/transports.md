@@ -3,19 +3,23 @@
 > **读取时机**：改动 UU 或 Cloudflare 组件监管、Access 或外层端点发现之前
 > **适用路径**：`core/src/control/transports.js`、`core/src/control/uu.js`、`core/src/control/cloudflare.js`、`apps/macos/Sources/TwinFerry/Model/AccessLogin.swift`、`packaging/linux/lib/services.js`
 
-一个出口代表一套 TLS 服务器身份、可信 CA 和独立客户端凭据。线路只决定**如何到达这个出口**。同一台 Linux 的 UU 和 Cloudflare 应添加到同一出口下；另一台使用不同身份的 Linux 应另建出口。打开「出口与线路」，先添加出口，再为它添加线路。无需在 Mac 终端常驻转发器。
+出口代表一套 TLS 服务器身份、可信 CA 和独立客户端凭据。线路决定**如何到达这个出口**。只有确实指向同一出口、使用相同身份的线路才作为彼此的备用。若不同本地代理端口必须各自固定线路，请按[多入口管理](../apps/macos/docs/operations.md#管理多个入口)分别设置。
 
 | 线路 | Mac 端填写 | Linux 端准备 |
 |---|---|---|
-| UU 远程 | 扫码登录、选择 Linux 设备，填写该设备可达的出口地址，例如 `127.0.0.1:57723` | `twinferry setup --uu`，再用 `twinferry uu login` 扫码 |
-| Cloudflare | Tunnel 应用的完整主机名，例如 `exit.example.com` | 将该主机名指向 **TCP** 服务 `tcp://127.0.0.1:57723`，为专属连接器配置 `twinferry setup --cloudflare-token /absolute/path/connector.token` |
+| UU 远程 · 内置 | 扫码登录、选择 Linux 设备，填写该设备可达的出口地址，例如 `127.0.0.1:57723` | `twinferry setup --uu`，再用 `twinferry uu login` 扫码 |
+| UU 远程 · 外部 | 官方 UU Remote 等已有映射在 Mac 上的地址和端口 | 确认该映射指向出口服务 |
+| Cloudflare · 内置 | Tunnel 应用的完整主机名，例如 `exit.example.com` | 将该主机名指向 **TCP** 服务 `tcp://127.0.0.1:57723`，为专属连接器配置 `twinferry setup --cloudflare-token /absolute/path/connector.token` |
+| Cloudflare · 外部 | 独立 cloudflared 建立的本地映射地址和端口 | 保留已有 Tunnel 与连接器，核对源站端口 |
 | 通用 TCP | Mac 实际可连接的主机与端口，可以是已有映射的本机端点 | 确保出口监听地址从这条线路可达；外部映射由原管理程序维护 |
 
-示例端口均指向 `twinferry-server`，不是网站或固定映射的业务目标。固定映射中的 `127.0.0.1:8080` 始终表示 Linux 出口上的服务。Linux 初始化、同时启用两条线路、独立启停与升级见[出口管理](linux.md)。
+外部客户端与通用 TCP 只提供拨号点。双渡不会替它们登录、启动、停止或修改映射；外部工具需保持运行。切换方式时在「编辑线路」中选择新客户端并核对对应参数，不能从通用 TCP 地址推断提供方、设备或 Tunnel 主机名。
+
+本地代理端口供 Mac 上的应用连接，外部映射端口供双渡拨号，设备端出口端口由 `twinferry-server` 监听。固定映射中的 `127.0.0.1:8080` 则是 Linux 上的**业务目标**。Linux 初始化、独立启停与升级见[出口管理](linux.md)。
 
 ## UU 远程
 
-Mac 内置 `uu-client`，Linux 运行 `uu-host`；两端使用同一 UU 账号。Mac 授权位于 `~/Library/Application Support/TwinFerry/uu/`，与出口身份分开。一个授权目录只能有一个运行中的主控会话。配置多台设备时，优先使用当前选中的 UU 线路；同目录的其他线路显示占用，不会复制授权或抢占运行实例。P2P 或 TURN 以实际会话报告为准，并不表示最终业务是 TCP 还是 UDP。
+Mac 内置 `uu-client`，Linux 运行 `uu-host`，两端使用同一 UU 账号。内置授权在[所属入口目录](control.md#配置)下的 `uu/` 中，与出口身份分开。同一授权目录一次只连接一台设备，优先使用当前选中的 UU 线路。即使是不同入口或官方客户端，同一个 `uu-host` 仍只接受一个主控端：已有会话时请继续使用现有映射，或在原客户端主动断开后再用内置客户端连接。P2P 或 TURN 以实际会话报告为准，不表示最终业务是 TCP 还是 UDP。
 
 设备离线、设备被占用、登录过期、会话中断和设备侧拒绝 TCP 连接是不同的故障。先看 Linux 的 `twinferry uu status` 和 Mac 的登录、设备、会话状态，再检查设备上出口端口是否可达。已授权的 UU 主控端还能独立映射 Linux 可达的其他 TCP 目标；出口的 `--allow-target` 仅限制经过内层隧道的 TCP 请求。详见[UU 主控端](../transports/uu/docs/configuration.md#uu-client)和[传输契约](../transports/uu/docs/transport-contract.md)。
 
@@ -23,14 +27,14 @@ Mac 内置 `uu-client`，Linux 运行 `uu-host`；两端使用同一 UU 账号�
 
 1. 在已有 Tunnel 上配置 [Published application](https://developers.cloudflare.com/tunnel/concepts/routing/) 的 TCP 服务。填写实际发布的主机名，它与出口证书名相互独立。不要填隧道 ID、带端口的地址或 URL。国际化域名使用 Punycode。
 2. 如果应用启用了 [Access](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/non-http/cloudflared-authentication/arbitrary-tcp/)，在 Mac 线路表单点击「在浏览器中登录 Access…」，在默认浏览器中完成验证。授权过期时用同一操作重新登录，然后检查链路。连接时组件也可能提示登录。不要将一次性链接粘贴到日志或故障报告。
-3. 内置组件在 Mac 使用 `~/Library/Application Support/TwinFerry/cloudflare/` 作为独立用户目录，不借用外部 cloudflared 的会话。Access 会话、Linux 的[连接器令牌](https://developers.cloudflare.com/tunnel/reference/run-parameters/)和内层客户端凭据不能互换。两个进程都识别的 `TUNNEL_TOKEN`、`TUNNEL_TOKEN_FILE` 不会透传给内置 cloudflared。
-4. 已有共享连接器保持原管理方式。不要再用同一令牌启动专属实例。已有本机转发端口可作为通用 TCP 线路使用，TwinFerry 不会停止或重启这个外部程序。
+3. 内置组件在[所属入口目录](control.md#配置)下使用独立的 `cloudflare/`，不借用外部 cloudflared 的会话。Access 会话、Linux 的[连接器令牌](https://developers.cloudflare.com/tunnel/reference/run-parameters/)和内层客户端凭据不能互换。两个进程都识别的 `TUNNEL_TOKEN`、`TUNNEL_TOKEN_FILE` 不会透传给内置 cloudflared。
+4. 已有共享连接器保持原管理方式。不要再用同一令牌启动专属实例。已有本机转发端口请选「Cloudflare → 外部客户端」，Access 到期时使用原客户端重新认证。
 
-如果系统代理、透明代理或 TUN 正在接管网络，浏览器访问 Access 登录页可能依赖同一条尚未认证的线路。点击「在浏览器中登录 Access…」后请先暂停敏感操作，核对主机名并确认「暂停接管并登录」。**暂停期间其他应用也会使用原系统网络，可能直接访问目标，现有连接可能中断。** 不希望暂停时可取消确认；双渡不会添加同域直连规则。
+在主入口使用系统代理、透明代理或 TUN 时，浏览器访问 Access 登录页可能依赖尚未认证的线路。主入口提示「暂停接管并登录」时，先暂停敏感操作并核对主机名。**暂停期间其他应用可能直接访问目标，现有连接可能中断。** 不希望暂停时可取消确认；双渡不会添加同域直连规则。附加入口不控制系统接管，若其登录受阻，先在主入口核对网络设置。
 
-完成验证、验证失败或点击「取消登录」后，双渡都会重新核对后台归属和监听，再尝试恢复接管。请保持控制台运行并允许必要的系统授权；不要在此期间切换 VPN、DNS 或其他代理。后台或系统设置已改变、恢复失败时，请检查「设置 → 入口」并按提示重试，确认接管状态后重新检查链路。登录成功不代表出口可用。
+接受暂停后，无论验证完成、失败或取消，双渡都会重新核对后台归属和监听，再尝试恢复接管。请保持控制台运行并允许必要的系统授权；不要在此期间切换 VPN、DNS 或其他代理。后台或系统设置已改变、恢复失败时，请检查主入口「设置 → 入口」并按提示重试，确认接管状态后重新检查链路。登录成功不代表出口可用。
 
-Mac 端使用固定版本的[官方 cloudflared](runtime.md) 建立 `access tcp` 监听。端口由系统分配，应用只认自有子进程实际持有的回环监听，不根据日志猜测，也不会为确认监听而提前发起 Access 登录。该 TCP 服务由 WebSocket 承载；[Cloudflare 的路由说明](https://developers.cloudflare.com/tunnel/concepts/routing/)对长连接另有建议。内层心跳不能保证平台一直保留连接。
+内置模式使用固定版本的[官方 cloudflared](runtime.md) 建立 `access tcp` 监听。端口由系统分配，应用只认自有子进程实际持有的回环监听，不根据日志猜测，也不会为确认监听而提前发起 Access 登录。该 TCP 服务由 WebSocket 承载；[Cloudflare 的路由说明](https://developers.cloudflare.com/tunnel/concepts/routing/)对长连接另有建议。内层心跳不能保证平台一直保留连接。
 
 ## 状态和恢复
 

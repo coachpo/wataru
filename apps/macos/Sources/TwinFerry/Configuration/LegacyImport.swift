@@ -9,10 +9,33 @@ private struct LegacyRecord: Decodable {
         let proxy: ProxyConfig
         let limits: Limits
         let endpoints: [Endpoint]
-        let routes: [Route]
+        let routes: [SavedRoute]
         let selectedRouteID: String?
         let probes: ProbeOptions
         let preferences: Preferences
+    }
+
+    // 在旧格式中 cloudflare 和 uu 是外部映射，只有 uuRemote 是内置客户端。
+    // 直接解码成当前的 Transport 会把 uu 和普通 TCP 合并，无法再区分。
+    struct SavedRoute: Decodable {
+        enum Kind: String, Decodable { case cloudflare, uu, uuRemote, tcp }
+        let id, name, endpointID, dialHost, dialPort: String
+        let transport: Kind
+        let uu: UUDestination?
+
+        var migrated: Route {
+            var route = Route(id: id, name: name, endpointID: endpointID,
+                              dialHost: dialHost, dialPort: dialPort)
+            switch transport {
+            case .cloudflare: route.externalProvider = .cloudflare
+            case .uu: route.externalProvider = .uu
+            case .uuRemote:
+                route.transport = .uu
+                route.uu = uu
+            case .tcp: break
+            }
+            return route
+        }
     }
 }
 
@@ -39,7 +62,7 @@ extension ConfigStore {
     /// 调用方确认后才检查同一用户的旧目录；不启动旧程序、不打开身份文件或账号数据。
     func importingLegacy(into record: ConfigRecord) throws -> ConfigRecord {
         guard record.canImportLegacy else { throw LegacyImportError.unavailable }
-        let source = directory.deletingLastPathComponent().appending(path: "Simple Tunnel", directoryHint: .isDirectory)
+        let source = storageRoot.deletingLastPathComponent().appending(path: "Simple Tunnel", directoryHint: .isDirectory)
         do {
             _ = try FileManager.default.attributesOfItem(atPath: source.appending(path: "state/client.pid").path)
             throw LegacyImportError.running
@@ -59,22 +82,14 @@ extension ConfigStore {
         guard !legacy.version.isEmpty, !current.endpoints.isEmpty else {
             throw LegacyImportError.invalid
         }
-        let routes = current.routes.map { route in
-            var next = route
-            // 旧 Cloudflare 和外部 "uu" 只知道本地监听点。内置 "uuRemote" 才持有设备 ID。
-            if route.transport == .cloudflare { next.transport = .tcp }
-            if next.transport != .uu { next.uu = nil }
-            next.hostname = nil
-            return next
-        }
         var config = Configuration(runtime: runtime, proxy: current.proxy, limits: current.limits,
-                                   endpoints: current.endpoints, routes: routes,
+                                   endpoints: current.endpoints, routes: current.routes.map(\.migrated),
                                    selectedRouteID: current.selectedRouteID, probes: current.probes,
                                    preferences: current.preferences)
         // 新应用的登录项需要单独选择。迁移不能自动接管系统，也不能把原有代理目标改成直连。
         config.preferences.launchAtLogin = record.current.preferences.launchAtLogin
         config.policy.mode = .proxy
         config.routePolicy = .locked
-        return ConfigRecord(version: record.version, current: config, importedLegacy: true)
+        return ConfigRecord(version: record.version, current: config, importedLegacy: true, entryName: record.entryName)
     }
 }

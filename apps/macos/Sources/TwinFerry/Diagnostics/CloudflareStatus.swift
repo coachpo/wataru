@@ -21,11 +21,14 @@ struct CloudflareStatus: View {
     let route: Route
 
     var body: some View {
-        if let status = model.snapshot.metrics?.routes?.first(where: { $0.id == route.id }),
-           let message = CloudflareIssue.message(for: status.code) {
-            FieldNote(message, warning: true)
-            if status.access == "loginRequired" || status.access == "denied" ||
-                status.code == "ERR_CLOUDFLARE_LOGIN_REQUIRED" || status.code == "ERR_CLOUDFLARE_BROWSER" {
+        let status = model.snapshot.metrics?.routes?.first(where: { $0.id == route.id })
+        if route.transport == .cloudflare {
+            if let message = CloudflareIssue.message(for: status?.code) {
+                FieldNote(message, warning: true)
+            }
+            if status?.access == "loginRequired" || status?.access == "denied" ||
+                status?.code == "ERR_CLOUDFLARE_LOGIN_REQUIRED" || status?.code == "ERR_CLOUDFLARE_BROWSER" ||
+                status?.code == "ERR_CLOUDFLARE_DENIED" {
                 CloudflareAccessButton(route: route)
             }
         }

@@ -39,6 +39,7 @@ extension Endpoint {
         if !validHost(serverName) { result["serverName"] = "请填写出口证书中的 DNS 名称或 IP 地址。" }
         if !tokenFile.hasPrefix("/") { result["tokenFile"] = "请选择客户端凭据文件。" }
         if !caFile.isEmpty && !caFile.hasPrefix("/") { result["caFile"] = "请选择信任证书文件。" }
+        if requiresPrivateCA == true && caFile.isEmpty { result["caFile"] = "请重新选择此出口的私有 CA。" }
         return result
     }
 }
@@ -151,6 +152,13 @@ extension ProxyConfig {
         ListenerHost(listenHost).isLoopback
     }
 
+    func overlaps(_ other: ProxyConfig) -> Bool {
+        guard let port = decimal(listenPort, in: 1...65535),
+              port == decimal(other.listenPort, in: 1...65535) else { return false }
+        let a = ListenerHost(listenHost), b = ListenerHost(other.listenHost)
+        return a.includes(b) || b.includes(a)
+    }
+
     /// 表单不进行网络查询。动态端口、别名等在获得实际监听地址后另行核对。
     func conflicts(with route: Route) -> Bool {
         // 内置传输的本机端点由组件动态分配，不与之前填写的通用 TCP 端点混用。
@@ -234,7 +242,7 @@ extension Configuration {
     }
 
     /// 首条为用户所选线路。除明确的代理规则外，其他出口不启动辅助进程，也不读取凭据。
-    private var activeRoutes: [Route] {
+    var activeRoutes: [Route] {
         guard let selectedRoute else { return [] }
         if routePolicy == .locked { return [selectedRoute] }
         let rules = proxy.isFixed ? [] : policy.rules.filter { $0.enabled && $0.action == .proxy }
@@ -254,7 +262,7 @@ extension Configuration {
         guard let route = activeRoutes.first(where: { route in
             route.transport != .tcp || (IPv4Address(route.dialHost) == nil && IPv6Address(route.dialHost) == nil)
         }) else { return nil }
-        let name = route.name.isEmpty ? route.transport.title : route.name
+        let name = route.name.isEmpty ? route.transportTitle : route.name
         return "线路「\(name)」需要引导解析。使用 TUN 时请勾选「同时启用独立的 DNS 代理」，否则隧道断线后可能无法重连。"
     }
 

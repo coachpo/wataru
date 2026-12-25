@@ -71,12 +71,12 @@ struct ProbeStepRow: View {
         case .checking: return "检查中"
         case .cancelled: return "已取消"
         case .unknown: return "状态未知"
-        case .failed: return result?.finding?.title ?? "失败"
+        case .failed: return result?.finding(for: model.serviceConfig.selectedRoute)?.title ?? "失败"
         case .passed:
             switch stage {
             case .local: return model.entryAddress ?? "已监听"
             case .uu: return "会话可用"
-            case .transport: return "身份验证通过"
+            case .transport: return "出口证书与名称验证通过"
             case .response: return result?.httpStatus.map { "HTTP \($0)" } ?? "通过"
             default: return "通过"
             }
@@ -138,7 +138,7 @@ struct ProbeStepRow: View {
             if let result, result.stage == stage {
                 if let code = result.code { Text("错误码：\(code)") }
                 if let byte = result.resultByte { Text("结果码：\(String(format: "0x%02X", byte))") }
-                if let action = result.finding?.repair {
+                if let action = result.finding(for: model.serviceConfig.selectedRoute)?.repair {
                     Button(action.title) { repair(action) }.disabled(model.busy || model.probe.isRunning)
                 }
             }

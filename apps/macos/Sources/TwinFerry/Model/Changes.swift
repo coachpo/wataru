@@ -3,7 +3,7 @@ import Foundation
 extension Configuration {
     func routeSummary(_ route: Route) -> String {
         let endpoint = endpoints.first { $0.id == route.endpointID }?.name ?? "出口"
-        return "\(endpoint) · \(route.name) · \(route.address)"
+        return "\(endpoint) · \(route.name) · \(route.transportTitle) · \(route.address)"
     }
 
     /// 恢复最近一次监听所需的参数，不用历史列表覆盖其后保存的其他线路、名称和偏好。
@@ -13,6 +13,9 @@ extension Configuration {
               let currentEndpoint = endpoints.first(where: { $0.id == endpoint.id }) else { return nil }
         var merged = self
         route.name = currentRoute.name
+        if route.transport == .tcp && currentRoute.transport == .tcp && route.address == currentRoute.address {
+            route.externalProvider = currentRoute.externalProvider
+        }
         if let device = currentRoute.uu, device.deviceID == route.uu?.deviceID { route.uu?.deviceName = device.deviceName }
         endpoint.name = currentEndpoint.name
         merged.upsert(route)
@@ -36,7 +39,7 @@ extension Configuration {
             if let before, let after, before != after { lines.append("\(title)：\(before) → \(after)") }
         }
         let (before, after) = (old.selectedRoute, selectedRoute)
-        change("转发方式", before?.transport.title, after?.transport.title)
+        change("转发方式", before?.transportTitle, after?.transportTitle)
         if before?.transport == .uu && after?.transport == .uu {
             if before?.uu?.deviceID != after?.uu?.deviceID {
                 lines.append("UU 设备：\(before?.uu?.label ?? "未选择") → \(after?.uu?.label ?? "未选择")")
@@ -143,6 +146,10 @@ extension AppModel {
     func submit(_ candidate: Configuration, launch: Bool = false, reloadIdentity: Bool = false,
                 onSaved: @escaping () -> Void) {
         guard canEdit else { return }
+        if let message = entries?.conflict(candidate.proxy, excluding: self, routes: candidate.routes) {
+            showError(DesktopError(code: "ERR_CONFIG", message: message, field: "listenPort"), candidate: candidate)
+            return
+        }
         if let message = candidate.tunnelDNSRequirement {
             showError(DesktopError(code: "ERR_CONFIG", message: message + " 请在「设置 → 入口」调整。", field: "capture"),
                       candidate: candidate)
@@ -251,6 +258,12 @@ extension AppModel {
         guard result.state == .listening, let started = result.instance, result.requestID == change.requestID,
               result.routeID == routeID, result.configRevision == change.configRevision else {
             throw DesktopError.conflict
+        }
+        if let address = result.boundAddress, let port = result.boundPort,
+           let message = entries?.conflict(ProxyConfig(listenHost: address, listenPort: String(port)),
+                                           excluding: self, routes: candidate.routes) {
+            try await stopCancelledLaunch(started, change: change)
+            throw DesktopError(code: "ERR_CONFIG", message: message, field: "listenPort")
         }
         if Task.isCancelled {
             // 只能回收本次尚未交给界面的启动。首代在回执途中退出时，退避也属于同一启动请求。

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct CaptureFields: View {
+    @Environment(AppModel.self) private var model
     @Binding var profile: CaptureProfile
     @Binding var bypass: [String]
     @State private var choices: [ProxyServiceChoice] = []
@@ -11,7 +12,7 @@ struct CaptureFields: View {
         VStack(alignment: .leading, spacing: 8) {
             FormCaption("接管方式")
             Picker("接管方式", selection: $profile.mode) {
-                ForEach(CaptureMode.allCases) { mode in Text(mode.title).tag(mode) }
+                ForEach(model.captureModes) { mode in Text(mode.title).tag(mode) }
             }
             .labelsHidden()
             .pickerStyle(.segmented)
@@ -21,7 +22,8 @@ struct CaptureFields: View {
             }
             switch profile.mode {
             case .manual:
-                FieldNote("将代理地址填入应用。不会修改系统代理、路由或 DNS。")
+                FieldNote(model.store.isAdditional ? "将代理地址填入应用。只有主入口可接管系统网络。" :
+                          "将代理地址填入应用。不会修改系统代理、路由或 DNS。")
             case .system:
                 systemFields
             case .transparent:

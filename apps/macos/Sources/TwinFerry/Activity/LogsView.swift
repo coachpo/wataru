@@ -83,7 +83,7 @@ struct LogsView: View {
                     Text("诊断").tag("probe")
                     Text("UU").tag("uu")
                     Text("Cloudflare").tag("cloudflare")
-                    Text("通用 TCP").tag("tcp")
+                    Text("TCP").tag("tcp")
                 }
                 .labelsHidden()
                 .frame(width: 114)
@@ -226,15 +226,13 @@ private struct EventDetail: View {
                         .fixedSize(horizontal: false, vertical: true)
                     if let action = event.action.flatMap(RuleAction.init(rawValue:)) {
                         Text("\(action.title) · \(event.reason ?? "命中原因未知")")
-                        if action == .proxy, let endpoint = event.endpointID {
-                            let name = model.config.endpoints.first(where: { $0.id == endpoint })?.name
-                            let route = model.config.routes.first(where: { $0.id == event.routeID })?.name
-                            Text("出口：\(name ?? endpoint) · 线路：\(route ?? event.routeID ?? "未知")")
+                        if let path = event.observedPath(config: model.config, currentRun: model.snapshot.runID) {
+                            Text(path)
                         }
                         let source = event.capture.flatMap(CaptureMode.init(rawValue:))?.title ?? "未知"
                         Text("接管：\(source) · 来源应用：\(event.app ?? "未知")")
                     }
-                    Text("\(event.sourceLabel) · \(event.localTime)")
+                    Text("\(model.entryDisplayName) · \(event.sourceLabel) · \(event.localTime)")
                         .foregroundStyle(Palette.secondary)
                         .font(.callout)
                 }

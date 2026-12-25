@@ -23,9 +23,11 @@ TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以�
 
    只用 Cloudflare 或已有转发器时不需要 UU 登录。两条线路也可并用，见[线路配置](docs/transports.md)。只将 `ca.pem` 和 `client.token` 安全交给 Mac，服务器私钥留在出口。不要将出口私有 CA 设为系统根证书。
 
-2. **在 Mac 配置身份和线路。** 使用 macOS 14 或更高版本。打开 [TwinFerry.app](apps/macos/docs/operations.md)，按向导填写 Linux 输出的服务器名称、证书与凭据。在「出口与线路」中添加 UU 远程，选择设备和设备上的出口端点（默认 `127.0.0.1:57723`）。添加 Cloudflare 时填写已发布的 Tunnel 主机名，不是证书名或本机端口。
+2. **在 Mac 配置身份和线路。** 使用 macOS 14 或更高版本。打开 [TwinFerry.app](apps/macos/docs/operations.md)，按向导填写出口证书名称，选择 CA 和客户端凭据。要让应用保管副本，请点「导入到双渡」并保存。使用内置客户端时，UU 远程需扫码、选设备和设备上的出口端点；Cloudflare 需填写已发布的 Tunnel 主机名。要保留官方 UU Remote 或独立 cloudflared，请选相应的「外部客户端」，填已有映射在 Mac 上的地址和端口。
 
 3. **启用并核对路径。** 从手动代理开始，启动服务并检查链路。默认地址为 `127.0.0.1:57724`，可使用 SOCKS5h、HTTP 或 CONNECT。到「连接」核对实际目标、命中规则、直连或代理、出口和线路。确认后再选[接管和 DNS](apps/macos/docs/capture.md)。停止服务前先恢复本次接管；仅关闭控制台可保留后台和菜单栏。
+
+4. **需要同时使用两个代理端口？** 在同一控制台点「新增入口…」，使用不同的监听端口，分别配置和启动。只想让一个端口在同一出口的多条线路之间切换，则在该入口「出口与线路」内添加线路。见[多入口管理](apps/macos/docs/operations.md#管理多个入口)。
 
 ### 如何选择
 
@@ -35,7 +37,8 @@ TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以�
 
 ## 迁移与维护
 
-- [从 Simple Tunnel 导入](apps/macos/docs/migration.md)：先停旧服务，导入只处理已保存的业务配置。原手动 Cloudflare 和外部 UU 映射按通用 TCP 处理，内置 UU 保留设备并重新扫码。不要复制 PID 或控制套接字。
+- [配置备份与换机恢复](apps/macos/docs/backup.md)：配置和身份材料分别保管。新设备需重新关联身份并完成登录。
+- [从旧应用或独立客户端迁移](apps/macos/docs/migration.md)：区分已保存的应用配置和命令行启动参数，逐路验证并保留回退途径。不要复制 PID 或控制套接字。
 - [Linux IP 出口](docs/linux-tun.md)：权限、双栈转发、NAT、MTU 和恢复。获授权的 UU 主控端能独立映射 Linux 可达的其他 TCP 目标；`--allow-target` 仅限制经过内层 TCP 出口的请求。
 - [架构与专题导航](ARCHITECTURE.md) · [上线、升级与恢复](docs/operations.md) · [开发与验证](CONTRIBUTING.md) · [更新记录](CHANGELOG.md) · [项目规则](AGENTS.md)
 

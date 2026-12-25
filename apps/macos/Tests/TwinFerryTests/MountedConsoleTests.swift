@@ -63,6 +63,21 @@ struct MountedConsole {
 
     func enabled(_ name: String) -> Bool { button(name)?.isAccessibilityEnabled?() == true }
 
+    func selectedSegment(containing title: String) -> String? {
+        @MainActor func search(_ root: NSView) -> String? {
+            if let picker = root as? NSSegmentedControl, picker.selectedSegment >= 0,
+               (0..<picker.segmentCount).contains(where: { picker.label(forSegment: $0) == title }) {
+                return picker.label(forSegment: picker.selectedSegment)
+            }
+            for child in root.subviews {
+                if let selection = search(child) { return selection }
+            }
+            return nil
+        }
+        view.layoutSubtreeIfNeeded()
+        return search(view)
+    }
+
     func input(_ value: String) -> NSTextField? {
         @MainActor func search(_ root: NSView) -> NSTextField? {
             if let field = root as? NSTextField, field.isEditable, field.stringValue == value { return field }
@@ -99,6 +114,54 @@ struct MountedConsole {
 }
 
 extension LifecycleTests {
+    @Test(arguments: [Transport.uu, .cloudflare])
+    func externalClientFormsShowTheMappingWithoutManagedLogin(provider: Transport) async throws {
+        try await withFixture { model, control in
+            var config = model.config
+            config.routes[0].provider = provider
+            config.routes[0].isExternal = true
+            config.routePolicy = .locked
+            model.apply(config)
+            let route = try #require(model.store.load().current.selectedRoute)
+            let client = provider == .uu ? "官方 UU Remote" : "独立 cloudflared"
+            let draft = WizardDraft(step: 3, endpoint: config.endpoints[0], route: route)
+            let setup = MountedConsole(model, content: VStack {
+                SetupRouteFields(draft: .constant(draft), editProxy: .constant(false),
+                                 editExpectation: .constant(false), errors: [:])
+            })
+            let editor = MountedConsole(model, content: RouteEditor(route))
+            // 离屏 AppKit 滚动区只暴露原生分段控件，另挂同一个编辑字段组核对说明及隐藏项。
+            let fields = MountedConsole(model, content: ForwardFields(
+                route: .constant(route), runtime: model.config.runtime, errors: [:]
+            ))
+            defer { setup.unmount(); editor.unmount(); fields.unmount() }
+            let external = "外部客户端（已有端口映射）"
+            for form in [setup, editor, fields] {
+                try await form.waitUntil { form.input(route.dialPort) != nil }
+                #expect(form.selectedSegment(containing: "内置客户端（推荐）") == external)
+                #expect(form.input(route.dialHost) != nil)
+            }
+            for form in [setup, fields] {
+                #expect(form.labels.contains { $0.contains(client) })
+                #expect(!form.labels.contains("UU 账号"))
+                #expect(!form.labels.contains("Tunnel 主机名"))
+                #expect(form.button("在浏览器中登录 Access…") == nil)
+            }
+            model.requestAccessLogin(route)
+            model.start()
+            await model.operation?.value
+            #expect(model.snapshot.state == .listening && !model.usesUU)
+            #expect(!control.actions.contains(.uu) && !control.actions.contains(.cloudflareLogin))
+            let launch = try #require(control.calls.first { $0.action == .start }?.config)
+            #expect(launch.listenPort == Int(config.proxy.listenPort))
+            #expect(launch.dialHost == route.dialHost && launch.dialPort == Int(route.dialPort))
+            #expect(launch.uu == nil && launch.cloudflare == nil)
+            let diagnostics = MountedConsole(model, content: DiagnosticsView())
+            defer { diagnostics.unmount() }
+            #expect(diagnostics.labels.contains(route.transportTitle))
+        }
+    }
+
     @Test(arguments: ["toFixed", "toProxy", "switch", "cancel", "toUU"])
     func mountedDiagnosticsFollowTheOperationWithoutAuthorizingIt(scenario: String) async throws {
         try await withFixture { model, control in

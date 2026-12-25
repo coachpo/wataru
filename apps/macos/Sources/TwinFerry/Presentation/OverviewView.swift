@@ -77,7 +77,7 @@ struct OverviewView: View {
                     ForEach(model.serviceConfig.endpoints) { endpoint in
                         Section(endpoint.name) {
                             ForEach(model.serviceConfig.routes.filter { $0.endpointID == endpoint.id }) { route in
-                                Button(route.name) { model.selectRoute(route) }
+                                Button("\(route.name) · \(route.transportTitle)") { model.selectRoute(route) }
                                     .disabled(model.serviceConfig.selectedRouteID == route.id)
                             }
                         }
@@ -213,13 +213,13 @@ private struct TunnelPath: View {
 
     var body: some View {
         let config = model.serviceConfig
-        let transport = config.selectedRoute?.transport ?? .tcp
+        let route = config.selectedRoute
         let layout = vertical ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) :
             AnyLayout(HStackLayout(spacing: 0))
         layout {
             node(.laptop, "本机\(config.proxy.entryName)", 112, 0)
             connector(1)
-            node(transport.artwork, transport == .tcp ? "TCP" : transport.title, 100, 1)
+            node(route?.provider.artwork ?? .ethernet, route?.transportTitle ?? "TCP", 100, 1)
             connector(2)
             node(.mini, config.selectedEndpoint?.name ?? "出口", 106, 2)
             connector(3)

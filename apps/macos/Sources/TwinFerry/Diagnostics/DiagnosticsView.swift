@@ -1,5 +1,27 @@
 import SwiftUI
 
+extension RouteHealth {
+    // UDP/IP 来自协议能力协商；普通 TCP 目标的检查结果不能证明它们可用。
+    var capabilitySummary: String {
+        let datagram = udp.map { $0 ? "支持 UDP" : "不支持 UDP" } ?? "UDP 未确认"
+        let packet = ip.map { $0 ? "支持 IP 隧道" : "不支持 IP 隧道" } ?? "IP 隧道未确认"
+        return "\(datagram) · \(packet)"
+    }
+}
+
+extension Route {
+    func diagnosticCarrier(_ health: RouteHealth?) -> String {
+        if let client = externalClientName {
+            return "外部映射：\(address) · 请在 \(client) 中查看会话状态"
+        }
+        switch transport {
+        case .tcp: return "拨号地址：\(address)"
+        case .uu: return "内置 UU：\(health?.component ?? "状态未知")"
+        case .cloudflare: return "内置 cloudflared：\(health?.component ?? "状态未知") · \(address)"
+        }
+    }
+}
+
 extension AppModel {
     var newCheckHint: String {
         if let entryWaitMessage { return entryWaitMessage }
@@ -7,7 +29,7 @@ extension AppModel {
             return serviceConfig.proxy.isFixed ? "请先启动本地 TCP 映射。" : "请先确认本地代理已启动并正在监听。"
         }
         if serviceConfig.proxy.isFixed { return "只检查隧道认证和固定目标的 TCP 连接，不发送业务数据。" }
-        return serviceConfig.probes.error == nil ? "开始检查以验证当前线路。" : "请先在检查选项中指定目标网址。"
+        return serviceConfig.probes.error == nil ? "检查只验证所选线路；实际业务路径请看「连接」。" : "请先在检查选项中指定目标网址。"
     }
 }
 
@@ -50,6 +72,9 @@ struct DiagnosticsView: View {
                         VStack(alignment: .leading, spacing: compact ? 8 : 16) {
                             statusPanel(compact: compact)
                             routeBar(compact: compact)
+                            if let route = model.serviceConfig.selectedRoute, model.visibleState == .listening {
+                                transportStatus(route)
+                            }
                             if model.usesUU && model.visibleState == .listening { UUStatusLine() }
                             if let route = model.serviceConfig.selectedRoute, route.transport == .cloudflare,
                                model.visibleState == .listening {
@@ -71,7 +96,7 @@ struct DiagnosticsView: View {
     }
 
     private func statusPanel(compact: Bool) -> some View {
-        let finding = probe.rejectedOptions ?? probe.selectedResult?.finding
+        let finding = probe.rejectedOptions ?? probe.selectedResult?.finding(for: model.serviceConfig.selectedRoute)
         let caution = !probe.isRunning && (finding != nil || probe.passed == false)
         let symbol = caution ? "exclamationmark.triangle" : probe.passed == true ? "checkmark.circle" : "info.circle"
         let tint = caution ? Palette.warning : probe.passed == true ? Palette.positive : Palette.accent
@@ -93,14 +118,17 @@ struct DiagnosticsView: View {
             .accessibilityElement(children: .combine)
             Spacer(minLength: 0)
             if !probe.isRunning && !model.busy && model.recovery == nil {
-                if probe.canReview {
-                    Button("自动复检…") { model.showProbeOptions = true }.disabled(!model.canProbe)
-                } else if let action = finding?.repair {
-                    Button(action.title) { repair(action) }
-                } else if model.serviceConfig.proxy.isFixed {
-                    Button("修改入口设置") { model.repairProxy() }
-                } else if probe.request == nil {
-                    Button("检查选项") { model.showProbeOptions = true }
+                VStack {
+                    if let action = finding?.repair {
+                        Button(action.title) { repair(action) }
+                    } else if model.serviceConfig.proxy.isFixed {
+                        Button("修改入口设置") { model.repairProxy() }
+                    } else if probe.request == nil {
+                        Button("检查选项") { model.showProbeOptions = true }
+                    }
+                    if probe.canReview {
+                        Button("自动复检…") { model.showProbeOptions = true }.disabled(!model.canProbe)
+                    }
                 }
             }
         }
@@ -116,10 +144,6 @@ struct DiagnosticsView: View {
 
     private func suggestion(for finding: ProbeFinding?) -> String {
         if probe.isRunning { return probe.detail ?? "正在等待本地入口。" }
-        if probe.selectedResult?.stage == .transport, probe.selectedResult?.code == "ECONNREFUSED",
-           let route = model.serviceConfig.selectedRoute, route.transport == .tcp {
-            return "无法连接 \(route.address)，请核对转发地址和线路状态。"
-        }
         if let finding { return finding.suggestion }
         if probe.failure != nil && probe.selectedResult?.outcome == .succeeded {
             return "当前分项已通过，另有分项未通过。"
@@ -134,13 +158,17 @@ struct DiagnosticsView: View {
 
     private func routeBar(compact: Bool) -> some View {
         let route = model.serviceConfig.selectedRoute
-        let symbol = route?.transport == .cloudflare ? "cloud" : route?.transport == .uu ? "link" : "network"
+        let symbol = route?.provider == .cloudflare ? "cloud" : route?.provider == .uu ? "link" : "network"
         let target = model.serviceConfig.proxy.fixedTarget ?? probe.selectedItem?.url ?? model.serviceConfig.probes.connect.url
         return HStack(spacing: 12) {
             Image(systemName: symbol).font(.title2).foregroundStyle(Palette.accent)
-            Text(route?.name ?? "未选择线路")
+            Text(model.routeLabel)
                 .font(.headline)
                 .help(model.routeLabel)
+            if let route {
+                Text(route.transportTitle).foregroundStyle(Palette.secondary).fixedSize()
+                    .textSelection(.enabled)
+            }
             Spacer(minLength: 0)
             Text(target.isEmpty ? "未设置检查目标" : target)
                 .foregroundStyle(Palette.secondary)
@@ -155,6 +183,21 @@ struct DiagnosticsView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.stroke).allowsHitTesting(false)
         }
+    }
+
+    private func transportStatus(_ route: Route) -> some View {
+        let health = model.selectedHealth
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(route.diagnosticCarrier(health))
+            if let health {
+                Text("出口能力：\(health.capabilitySummary)")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.callout)
+        .foregroundStyle(Palette.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
     }
 
     private func caseSelector(_ request: ProbeRequest) -> some View {

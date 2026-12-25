@@ -10,6 +10,44 @@ extension WizardDraft {
         routeErrors.isEmpty && (!check || hasCheckTarget)
     }
 
+    static let fixedProxyTimeout = "45"
+
+    func offersFixedProxy(in config: Configuration) -> Bool {
+        config.routes.isEmpty && route.provider != .tcp && !proxy.isFixed && capture.mode == .manual
+    }
+
+    func usesFixedProxy(in config: Configuration) -> Bool {
+        guard offersFixedProxy(in: config) else { return false }
+        if !route.isExternal { return managedFixedProxy == true }
+        if let externalFixedProxy { return externalFixedProxy }
+        // 主入口初始为智能分流，新建的附加入口初始为全局代理并锁线。
+        return config.limits.connectSeconds == Limits().connectSeconds && config.routePolicies.isEmpty &&
+            ((config.policy == PolicyProfile() && config.routePolicy == .automatic) ||
+             (config.policy == PolicyProfile(mode: .proxy) && config.routePolicy == .locked))
+    }
+
+    func applying(to config: Configuration) -> Configuration {
+        var candidate = config
+        candidate.runtime = runtime
+        candidate.proxy = proxy
+        candidate.capture = proxy.isFixed ? CaptureProfile() : capture
+        candidate.bypass = bypass
+        if usesFixedProxy(in: config) {
+            candidate.policy.mode = .proxy
+            candidate.routePolicy = .locked
+            candidate.limits.connectSeconds = Self.fixedProxyTimeout
+        }
+        if !proxy.isFixed {
+            // 引导只编辑 CONNECT，不能用草稿中不可见的默认值覆盖完整检查的其他目标。
+            candidate.probes.connect = probes.connect
+            candidate.probes.mode = .quick
+        }
+        candidate.upsert(endpoint)
+        candidate.upsert(route)
+        candidate.selectedRouteID = route.id
+        return candidate
+    }
+
     // 从固定映射切回代理后，原先隐藏的检查网址和预期状态可能还没有填完。
     fileprivate mutating func validateVerificationStep() {
         if step == 4 && !canSubmit(check: true) { step = 3 }
@@ -21,6 +59,12 @@ extension WizardDraft {
         if old.runtime.nodePath != current.runtime.nodePath { draft.runtime.nodePath = current.runtime.nodePath }
         if old.runtime.projectPath != current.runtime.projectPath { draft.runtime.projectPath = current.runtime.projectPath }
         if old.capture != current.capture { draft.capture = current.capture }
+        if old.policy != current.policy || old.routePolicy != current.routePolicy ||
+            old.routePolicies != current.routePolicies || old.limits.connectSeconds != current.limits.connectSeconds {
+            // 暂缓引导后手动修改的设置优先，仍可在向导中重新选择预设。
+            draft.externalFixedProxy = false
+            draft.managedFixedProxy = false
+        }
         if old.bypass != current.bypass { draft.bypass = current.bypass }
         if old.proxy.listenHost != current.proxy.listenHost { draft.proxy.listenHost = current.proxy.listenHost }
         if old.proxy.listenPort != current.proxy.listenPort { draft.proxy.listenPort = current.proxy.listenPort }
@@ -35,7 +79,10 @@ extension WizardDraft {
             guard let updated = current.routes.first(where: { $0.id == route.id }) else { return nil }
             if before.name != updated.name { draft.route.name = updated.name }
             if before.endpointID != updated.endpointID { draft.route.endpointID = updated.endpointID }
-            if before.transport != updated.transport { draft.route.transport = updated.transport }
+            if before.transport != updated.transport || before.externalProvider != updated.externalProvider {
+                draft.route.transport = updated.transport
+                draft.route.externalProvider = updated.externalProvider
+            }
             if before.dialHost != updated.dialHost { draft.route.dialHost = updated.dialHost }
             if before.dialPort != updated.dialPort { draft.route.dialPort = updated.dialPort }
             if before.hostname != updated.hostname { draft.route.hostname = updated.hostname }
@@ -64,7 +111,10 @@ extension WizardDraft {
             if let before, id == endpoint.id {
                 if before.name != after.name { draft.endpoint.name = after.name }
                 if before.serverName != after.serverName { draft.endpoint.serverName = after.serverName }
-                if before.caFile != after.caFile { draft.endpoint.caFile = after.caFile }
+                if before.caFile != after.caFile || before.requiresPrivateCA != after.requiresPrivateCA {
+                    draft.endpoint.caFile = after.caFile
+                    draft.endpoint.requiresPrivateCA = after.requiresPrivateCA
+                }
                 if before.tokenFile != after.tokenFile { draft.endpoint.tokenFile = after.tokenFile }
             } else {
                 draft.endpoint = after
@@ -131,20 +181,7 @@ extension AppModel {
     }
 
     var wizardCandidate: Configuration {
-        var candidate = config
-        candidate.runtime = wizard.runtime
-        candidate.proxy = wizard.proxy
-        candidate.capture = wizard.proxy.isFixed ? CaptureProfile() : wizard.capture
-        candidate.bypass = wizard.bypass
-        if !wizard.proxy.isFixed {
-            // 引导只编辑 CONNECT，不能用草稿中不可见的默认值覆盖完整检查的其他目标。
-            candidate.probes.connect = wizard.probes.connect
-            candidate.probes.mode = .quick
-        }
-        candidate.upsert(wizard.endpoint)
-        candidate.upsert(wizard.route)
-        candidate.selectedRouteID = wizard.route.id
-        return candidate
+        wizard.applying(to: config)
     }
 
     func launchWizard(check: Bool) {

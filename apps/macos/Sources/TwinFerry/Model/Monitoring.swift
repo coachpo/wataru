@@ -5,13 +5,13 @@ enum Recovery {
 }
 
 extension AppModel {
-    func bootstrap() async {
+    func bootstrap(allowAutoStart: Bool = true) async {
         guard initialRefresh else { return }
         await syncStatus()
         await capture.finishReconciliation()
         initialRefresh = false
         // 首次状态返回前就可以打开退出确认框，此时再启动会被退出打断，或留在后台。
-        if canEdit, confirmation == nil, capture.issue == nil, snapshot.state == .absent, config.preferences.startOnOpen,
+        if allowAutoStart, canEdit, confirmation == nil, capture.issue == nil, snapshot.state == .absent, config.preferences.startOnOpen,
            !showWizard, record.wizard?.route.id != config.selectedRouteID, config.errors.isEmpty {
             start()
         }

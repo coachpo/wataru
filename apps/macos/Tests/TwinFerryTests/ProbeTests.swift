@@ -497,6 +497,38 @@ struct ProbeTests {
         #expect(!ProbeStage.steps(fixed: false).contains(.uu) && !ProbeStage.steps(fixed: true).contains(.uu))
     }
 
+    @Test(arguments: [Transport.cloudflare, .uu])
+    func externalMappingFailureDoesNotInventManagedSessionOrObscureIdentity(provider: Transport) throws {
+        let request = try #require(ProbeRequest(quick))
+        let route = Route(dialPort: "21432", externalProvider: provider)
+        let name = try #require(route.externalClientName)
+        let health = RouteHealth(id: route.id, endpointID: route.endpointID, kind: "tcp", state: "ready")
+        let status = route.diagnosticCarrier(health)
+        #expect(status.contains(route.address) && status.contains(name) && !status.contains("已就绪"))
+        for code in ["ECONNREFUSED", "ETIMEDOUT", "ECONNRESET"] {
+            let failure = result(request, request.cases[0], error: .transport, code: code)
+            let finding = try #require(failure.finding(for: route))
+            #expect(finding.repair == .route)
+            #expect(finding.suggestion.contains(name) && finding.suggestion.contains(route.address))
+            #expect(!failure.reportLine.contains(route.address))
+            #expect(failure.finding(for: Route(dialPort: "21432"))?.suggestion.contains(name) == false)
+        }
+        let cert = result(request, request.cases[0], error: .transport, code: "CERT_HAS_EXPIRED")
+        let token = result(request, request.cases[0], error: .authentication, code: "ERR_TUNNEL_AUTH")
+        let target = result(request, request.cases[0], error: .target, code: "ECONNREFUSED")
+        #expect(cert.finding(for: route)?.repair == .identity)
+        #expect(token.finding(for: route)?.repair == .identity)
+        #expect(target.finding(for: route)?.repair == .target)
+    }
+
+    @Test func capabilityLabelsRequireReportedEvidence() {
+        var health = RouteHealth(id: "r", endpointID: "e", kind: "tcp", state: "ready", healthy: true)
+        #expect(health.capabilitySummary == "UDP 未确认 · IP 隧道未确认")
+        health.udp = true
+        health.ip = false
+        #expect(health.capabilitySummary == "支持 UDP · 不支持 IP 隧道")
+    }
+
     @Test func certificateAttributionAndRedaction() throws {
         let request = try #require(ProbeRequest(quick))
         var failure = result(request, request.cases[0], error: .transport, code: "ERR_TLS_CERT_ALTNAME_INVALID")

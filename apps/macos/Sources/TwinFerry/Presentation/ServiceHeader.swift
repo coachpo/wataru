@@ -30,6 +30,9 @@ extension AppModel {
 
     var visibleState: ServiceState { servicePresentation.state }
     var serviceConfig: Configuration { servicePresentation.config }
+    var entryDisplayName: String {
+        entries?.entries.first { $0.model === self }?.name ?? record.entryName ?? "主入口"
+    }
 
     var operationTitle: String {
         if capture.busy { return serviceTitle }
@@ -118,7 +121,7 @@ extension AppModel {
         case .pending: "未检查"
         case .checking: "正在检查"
         case .passed: "通过" + (probe.timeText.map { " · 检查于 \($0)" } ?? "")
-        case .failed: probe.selectedResult?.finding?.title ?? "未通过"
+        case .failed: probe.selectedResult?.finding(for: serviceConfig.selectedRoute)?.title ?? "未通过"
         case .cancelled: "检查已取消"
         case .unknown: "未知"
         }
@@ -390,9 +393,10 @@ struct CheckSummary: View {
     }
 
     private var detail: String? {
-        if probe.failure?.code == "ECONNREFUSED", probe.failure?.stage == .transport,
-           let route = model.serviceConfig.selectedRoute, route.transport != .uu {
-            return "无法连接 \(route.address)"
+        if let route = model.serviceConfig.selectedRoute, route.transport == .tcp,
+           let failure = probe.failure, failure.stage == .transport,
+           failure.code == "ECONNREFUSED" || route.isExternal {
+            return failure.finding(for: route)?.suggestion
         }
         return probe.detail
     }

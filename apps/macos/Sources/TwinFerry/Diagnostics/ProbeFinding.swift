@@ -38,6 +38,23 @@ extension ProbeProgress {
         "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_GET_ISSUER_CERT",
     ]
 
+    /// 外部客户端只提供 TCP 映射，不能从端口拒绝或超时推断账号、设备会话或 Access 状态。
+    func finding(for route: Route?) -> ProbeFinding? {
+        guard outcome == .failed, stage == .transport, let route, route.transport == .tcp else { return finding }
+        let client = route.externalClientName
+        switch code {
+        case "ECONNREFUSED":
+            let suggestion = client.map { "请在\($0)中确认已开启 \(route.address) 的端口映射。" }
+                ?? "无法连接 \(route.address)，请核对转发地址和线路状态。"
+            return ProbeFinding(client == nil ? "转发端口拒绝连接" : "外部映射端口拒绝连接", suggestion, .route)
+        case "ETIMEDOUT", "ECONNRESET", "EPIPE", "ERR_TUNNEL_CLOSED":
+            guard let client else { return finding }
+            return ProbeFinding(code == "ETIMEDOUT" ? "通过外部映射建链超时" : "通过外部映射建链中断",
+                                "请在\(client)中检查 \(route.address) 的映射和连接状态，再核对远端出口服务。", .route)
+        default: return finding
+        }
+    }
+
     /// 仅依据本项的阶段和稳定错误码归因。目标站与出口各有独立的 TLS 身份。
     var finding: ProbeFinding? {
         guard outcome == .failed else { return nil }
@@ -58,6 +75,10 @@ extension ProbeProgress {
                 return ProbeFinding(message, "检查 Tunnel 主机名、Access 登录状态和出口连接器。", .route)
             }
             switch code {
+            case "ERR_ROUTE_RULE":
+                return ProbeFinding("线路选择与规则冲突", "请在「分流规则」中核对指定出口、线路与当前锁定的线路。")
+            case "ERR_ROUTE_UNAVAILABLE":
+                return ProbeFinding("所选线路不可用", "请核对当前线路的转发方式、连接状态和出口配置。", .route)
             case "ERR_TUNNEL_CAPABILITY":
                 return ProbeFinding("出口不支持请求的协议", "检查 Linux 端版本及 UDP、IP 隧道能力。", .route)
             case "ERR_TUN_DEVICE":
@@ -79,7 +100,7 @@ extension ProbeProgress {
             }
         case .authentication:
             if code == "ERR_TUNNEL_AUTH" {
-                return ProbeFinding("出口拒绝了客户端凭据", "请核对两端客户端凭据。", .identity)
+                return ProbeFinding("出口拒绝了客户端凭据", "请在出口身份中重新选择与该出口匹配的客户端凭据，再重新检查。", .identity)
             }
             return ProbeFinding(code == "ETIMEDOUT" ? "认证超时" : "认证未完成", "请核对两端日志和网络连接。")
         case .target:

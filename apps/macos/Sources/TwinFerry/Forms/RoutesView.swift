@@ -47,6 +47,9 @@ private struct RouteList: View {
         } content: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
+                    if let review = model.record.restoreReview {
+                        RestoreChecklist(review: review)
+                    }
                     if let endpoint {
                         endpointHeader(endpoint)
                         Divider()
@@ -168,18 +171,18 @@ private struct RouteList: View {
         let live = model.visibleState == .listening && model.snapshot.routeID == route.id && selected
         let address = route.address
         return HStack(spacing: 16) {
-            TransportMark(kind: route.transport, compact: true)
+            TransportMark(kind: route.provider, compact: true)
                 .frame(width: 64)
                 .accessibilityHidden(true)
             Divider().frame(height: 40)
             VStack(alignment: .leading, spacing: 4) {
                 Text(route.name).font(.headline)
-                Text(address).foregroundStyle(Palette.secondary).monospacedDigit()
+                Text("\(route.transportTitle) · \(address)").foregroundStyle(Palette.secondary).monospacedDigit()
                 RouteHealthView(route: route)
             }
             .lineLimit(1)
             .truncationMode(.middle)
-            .help("\(route.name) · \(address)")
+            .help("\(route.name) · \(route.transportTitle) · \(address)")
             Spacer(minLength: 0)
             if selected {
                 Label(live && model.config.routePolicy == .locked ? "已锁定" : "已选", systemImage: "checkmark.circle")

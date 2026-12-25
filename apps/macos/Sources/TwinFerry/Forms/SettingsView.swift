@@ -44,24 +44,31 @@ private struct GeneralSettings: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                BackupControls()
                 if model.canImportLegacy {
                     Button("从 Simple Tunnel 导入…", action: model.requestLegacyImport)
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     FormCaption("启动与退出")
                     GroupCard {
-                        option("登录时打开控制台", icon: "person", key: \.launchAtLogin)
-                        Divider().padding(.horizontal, 12)
-                        option("打开控制台时启动本地服务", icon: "play.circle", key: \.startOnOpen)
-                        Divider().padding(.horizontal, 12)
-                        option("退出控制台后保持本地服务运行", icon: "power", key: \.keepRunningOnQuit)
-                            .help("设置退出确认的首选项，仍会在退出前询问。")
+                        if !model.store.isAdditional {
+                            option("登录时打开控制台", icon: "person", key: \.launchAtLogin)
+                            Divider().padding(.horizontal, 12)
+                        }
+                        option("打开控制台时启动此入口", icon: "play.circle", key: \.startOnOpen)
+                        if !model.store.isAdditional {
+                            Divider().padding(.horizontal, 12)
+                            option("退出控制台后保持本地服务运行", icon: "power", key: \.keepRunningOnQuit)
+                                .help("设置退出确认的首选项，仍会在退出前询问。")
+                        }
                     }
                     if model.loginNeedsApproval {
                         approval("请在系统设置中允许登录时启动。", action: model.openLoginSettings)
                     }
                 }
-                VStack(alignment: .leading, spacing: 8) {
+                if model.store.isAdditional {
+                    FieldNote("登录、外观、菜单栏和退出偏好由主入口统一设置。")
+                } else {
                     FormCaption("外观")
                     GroupCard {
                         HStack(spacing: 10) {
@@ -158,6 +165,7 @@ private struct ProxySettings: View {
         if let route = model.config.selectedRoute, draft.conflicts(with: route) {
             result["listenPort"] = "此端口与已选线路的转发端口冲突。"
         }
+        if let message = model.entries?.conflict(draft, excluding: model) { result["listenPort"] = message }
         return result.merging(model.showingFailedForm ? model.formErrors : [:]) { _, reported in reported }
     }
 

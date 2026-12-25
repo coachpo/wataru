@@ -4,7 +4,11 @@ struct MenuLabel: View {
     @Environment(AppModel.self) private var model
 
     private var badge: String? {
-        switch model.visibleState {
+        if model.entries?.entries.contains(where: {
+            $0.model !== model && ($0.model.snapshot.restarting || $0.model.issue != nil ||
+                                   $0.model.capture.issue != nil || $0.model.selectedHealth?.healthy == false)
+        }) == true { return "exclamationmark.circle.fill" }
+        return switch model.visibleState {
         case .absent: nil
         case .listening:
             model.uuSummary.status == .checking ? "circle.dotted" :
@@ -17,7 +21,7 @@ struct MenuLabel: View {
     }
 
     var body: some View {
-        let image = Self.template(dim: model.visibleState == .absent, badge: badge)
+        let image = Self.template(dim: model.visibleState == .absent && model.entries?.hasBackground != true, badge: badge)
         Image(nsImage: image)
             .renderingMode(.template)
             .accessibilityLabel(["TwinFerry", model.serviceTitle, model.uuStatus.map { _ in "UU \(model.uuSummary.text)" },
@@ -72,12 +76,27 @@ struct TunnelMenu: View {
                     .buttonStyle(.plain)
                     .frame(width: 28, height: 28)
             }
+            if let collection = model.entries, collection.entries.count > 1 {
+                Picker("入口", selection: Binding(
+                    get: { collection.selected.id },
+                    set: { id in
+                        if let entry = collection.entries.first(where: { $0.id == id }) {
+                            collection.select(entry)
+                        }
+                    }
+                )) {
+                    ForEach(collection.entries) { entry in
+                        Text("\(entry.name) · \(entry.model.serviceTitle)").tag(entry.id)
+                    }
+                }
+                .disabled(!collection.canSwitch)
+            }
             ServiceHeader(compact: true).padding(.top, 4)
             Divider()
             VStack(spacing: 0) {
                 routePicker
                 if !model.serviceConfig.proxy.isFixed {
-                    capturePicker
+                    if !model.store.isAdditional { capturePicker }
                     policyPicker
                     if model.showCaptureDetail {
                         Text(model.capture.statusText)
@@ -129,14 +148,14 @@ struct TunnelMenu: View {
                 command("设置…", "gearshape", "⌘,") { open(.settings) }
                     .disabled(!model.canNavigate)
                 Divider().padding(.vertical, 6)
-                if model.visibleState == .listening || model.snapshot.restarting {
-                    if !model.monitoringInBackground {
+                if model.visibleState == .listening || model.snapshot.restarting || model.entries?.hasBackground == true {
+                    if !(model.entries?.primary.monitoringInBackground ?? model.monitoringInBackground) {
                         command("仅退出控制台，保留后台", "rectangle.portrait.and.arrow.right") {
                             dismiss()
                             model.requestQuit(keepRunning: true)
                         }
                     }
-                    command("停止服务并退出…", "stop.circle") {
+                    command((model.entries?.entries.count ?? 1) > 1 ? "停止全部入口并退出…" : "停止服务并退出…", "stop.circle") {
                         dismiss()
                         model.requestQuit(keepRunning: false)
                     }
@@ -157,9 +176,9 @@ struct TunnelMenu: View {
             for endpoint in model.serviceConfig.endpoints {
                 menu.addItem(.sectionHeader(title: endpoint.name))
                 for route in model.serviceConfig.routes where route.endpointID == endpoint.id {
-                    let glyph = route.transport == .cloudflare ? "cloud" : route.transport == .uu ? "link" : "network"
+                    let glyph = route.provider == .cloudflare ? "cloud" : route.provider == .uu ? "link" : "network"
                     let active = route.id == model.serviceConfig.selectedRouteID
-                    menu.addAction(route.name, glyph, subtitle: route.address,
+                    menu.addAction(route.name, glyph, subtitle: "\(route.transportTitle) · \(route.address)",
                                    enabled: model.canEdit && !active && !model.showWizard, checked: active) {
                         dismiss()
                         model.selectRoute(route)

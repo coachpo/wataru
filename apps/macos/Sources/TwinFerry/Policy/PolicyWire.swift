@@ -46,7 +46,7 @@ struct RouteHealth: Codable, Equatable, Identifiable, Sendable {
         }
         let datagram = udp.map { $0 ? "支持 UDP" : "不支持 UDP" }
         let packets = ip.map { $0 ? "支持 IP 隧道" : "不支持 IP 隧道" }
-        let label = kind == "tcp" ? "通用 TCP" : "本地组件：\(component)"
+        let label = kind == "tcp" ? "TCP 拨号" : "本地组件：\(component)"
         let problem = CloudflareIssue.message(for: code) ?? code.flatMap(UUProblem.init(rawValue:))?.title ?? code
         return [label, carrier, datagram, packets, problem]
             .compactMap { $0 }.joined(separator: " · ")

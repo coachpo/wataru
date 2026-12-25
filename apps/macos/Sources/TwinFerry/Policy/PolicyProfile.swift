@@ -31,8 +31,8 @@ enum RoutePolicy: String, Codable, CaseIterable, Sendable {
     var title: String {
         switch self {
         case .automatic: "自动选择"
-        case .preferUU: "UU 优先"
-        case .preferCloudflare: "Cloudflare 优先"
+        case .preferUU: "内置 UU 优先"
+        case .preferCloudflare: "内置 Cloudflare 优先"
         case .locked: "锁定所选线路"
         }
     }

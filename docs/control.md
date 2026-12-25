@@ -3,7 +3,7 @@
 > **读取时机**：改动桌面控制、实例归属、采样或本机桥之前
 > **适用路径**：`core/desktop.js`、`core/daemon.js`、`core/src/control/**`、`core/src/client/bridge*.js`、`apps/macos/Sources/TwinFerry/Control/**`、`apps/macos/Extensions/Bridge*.swift`、`apps/macos/Extensions/Channel.swift`
 
-控制台和菜单栏共用一个 [AppModel](../apps/macos/Sources/TwinFerry/Model/AppModel.swift)。SwiftUI 管理配置事务和[系统接管](../apps/macos/docs/capture.md)，不搬运业务字节。Node 监管进程管理本地入口与内置线路，不在应用界面再开一个重连循环。
+控制台和菜单栏共用一个[入口集合](../apps/macos/Sources/TwinFerry/Model/EntryCollection.swift)，每个入口独占一个 [AppModel](../apps/macos/Sources/TwinFerry/Model/AppModel.swift)、控制通道、配置事务、监管状态和事件游标。选中项只决定展示和操作对象；其他入口继续采样并接收网络变化。只有主入口能管理[系统接管](../apps/macos/docs/capture.md)。SwiftUI 不搬运业务字节，也不为内置组件另开重连循环。
 
 [NodeControl.swift](../apps/macos/Sources/TwinFerry/Control/NodeControl.swift) 以包内 Node、[desktop.js](../core/desktop.js) 和绝对状态目录启动适配器，不拼 shell 字符串，不继承终端的代理、信任覆盖、Node 注入选项或 `TUNNEL_*`。查询、停止和检查可以复用已接通的适配器。环境校验、预检和启动从当前应用包执行，预检失败不替换旧通道。输出背压只延后普通任务，不阻塞撤销、停机或标准输入关闭。标准输入关闭会撤销未交接的启动和未完成的检查，不终止已经独立运行的客户端。
 
@@ -11,9 +11,14 @@
 
 ## 配置
 
+初始工作区的主入口沿用应用数据目录。新增入口位于工作区的 `entries/<UUID>/`，名称仅用于展示；重命名不会移动目录或更换运行版本。每个入口各自保存配置、状态和内置客户端授权。不以同名线路或相同端口推断实例归属，也不从独立 CLI 接管进程。移除已停止的附加入口会将其目录移至工作区的 `Removed Entries/`，不改动共享身份库或外部文件。
+
+[配置恢复](../apps/macos/docs/backup.md)在应用数据目录的 `Workspaces/<UUID>/` 中创建新的工作区。所有入口都写入并核对后才原子发布 `workspace.json`，记录当前和上一个工作区。读取时只有新包能决定运行位置；恢复不加载旧绝对路径、设备绑定和进程状态。所有工作区的托管材料位于应用数据目录的 `Identities/`，由用户逐次选择导入，版本目录相互独立，不自动轮换其他出口。
+
 [Swift 配置与启动参数](../apps/macos/Sources/TwinFerry/Configuration/Configuration.swift)和 [Node 预检](../core/src/control/preflight.js)必须来自同一版本。配置读写以磁盘版本解决并发冲突，进程归属使用运行配置版本。两端须共同遵守以下约束：
 
 - 入口方式、业务分流、出口身份和线路策略独立。`config.routes` 提供已选线路及必要的候选；每条线路使用自己的 `uu`、`cloudflare` 或一组 `dialHost`、`dialPort`。[NodeControl](../apps/macos/Sources/TwinFerry/Control/NodeControl.swift) 只在发送时补入本次安装的 `helper` 和 `stateDir`，它们不属于导入配置。所选线路与备用线路的拨号端点可以不同；预检失败时，按具体 `routeID` 定位。
+- [外部 UU 和 Cloudflare](transports.md)与通用 TCP 使用相同的 `tcp` 拨号契约。`externalProvider` 只保存用户明确选择的提供方，不会使控制桥创建内置组件；无提供方的通用 TCP 不按端口推断来源。
 - 省略 `fixedTarget` 表示 SOCKS5 / HTTP 代理；非空目标映射为客户端 `--target`，空字符串无效。更改模式或目标会改变运行参数版本。预检未确认相同目标、设备或线路时不启动，避免固定入口变成普通代理。出口的 `--allow-target` 由服务端单独配置，控制台不改变它。
 - 主锁定优先于按网络设置的线路偏好。外层地址排除、DNS、业务策略和线路身份独立；换网即使回到同一类别也不能沿用旧代学习。规则预览、导出与实时结果见[规则管理](policy.md)。
 

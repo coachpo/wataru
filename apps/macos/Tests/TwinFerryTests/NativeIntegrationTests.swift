@@ -32,7 +32,8 @@ struct NativeIntegrationTests {
     }
 
     // 正常的 Swift 单测不启动本机服务；显式提供隔离源码副本及 Node 时才进行回环联调。
-    private func withFixture(_ check: (ConfigStore, RuntimeConfig, Endpoint, Ports, Pipe) async throws -> Void) async throws {
+    private func withFixture(resolver: URL? = nil,
+                             _ check: (ConfigStore, RuntimeConfig, Endpoint, Ports, Pipe) async throws -> Void) async throws {
         let root = try #require(environment["SIMPLE_TUNNEL_FIXTURE_ROOT"])
         let node = try #require(environment["SIMPLE_TUNNEL_TEST_NODE"])
         let fs = FileManager.default
@@ -45,7 +46,7 @@ struct NativeIntegrationTests {
         let input = Pipe()
         fixture.executableURL = URL(fileURLWithPath: node)
         fixture.currentDirectoryURL = directory
-        fixture.arguments = [root + "/test/fixtures/desktop-native.js"]
+        fixture.arguments = (resolver.map { ["--require", $0.path] } ?? []) + [root + "/test/fixtures/desktop-native.js"]
         fixture.environment = ["PATH": "/usr/bin:/bin", "HOME": directory.path,
                                "TUNNEL_STATE_DIR": path("state"), "TUNNEL_ENV": path("unused.env")]
         fixture.standardInput = input
@@ -63,7 +64,12 @@ struct NativeIntegrationTests {
         // 检查目标也使用公开证书，只向本次 Node 进程加信任；不修改系统信任或关闭证书校验。
         let ca = root + "/test/fixtures/tls-ca.pem"
         func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let wrapper = "#!/bin/sh\nexport NODE_EXTRA_CA_CERTS=\(quote(ca))\nexec \(quote(node)) \"$@\"\n"
+        var wrapper = "#!/bin/sh\nexport NODE_EXTRA_CA_CERTS=\(quote(ca))\n"
+        if let resolver {
+            let preload = quote("--require=\"\(resolver.path)\"")
+            wrapper += "export NODE_OPTIONS=\"$NODE_OPTIONS \"\(preload)\n"
+        }
+        wrapper += "exec \(quote(node)) \"$@\"\n"
         try #require(fs.createFile(atPath: path("node"), contents: Data(wrapper.utf8), attributes: [.posixPermissions: 0o700]))
         // 内置 UU 组件的替身把会话直接接到测试出口，不连接任何 UU 服务。
         let helper = "#!/bin/sh\nexec \(quote(node)) \(quote(root + "/test/fixtures/uu-helper.js")) \"$@\"\n"
@@ -631,6 +637,353 @@ struct NativeIntegrationTests {
             model.repairConfiguration()
             #expect(model.editor == .endpoint(other) && model.config.selectedRouteID == main.id)
             #expect(!FileManager.default.fileExists(atPath: store.stateDirectory.appending(path: "client.pid").path))
+        }
+    }
+
+    // 两个出口和客户端都能访问同一目标。记录实际解析端，区分业务锁线和本机直连。
+    private func testResolver(in scratch: URL) throws -> URL {
+        let resolver = scratch.appending(path: "fixture.cjs")
+        try Data("""
+        const dns = require('node:dns');
+        const lookup = dns.lookup;
+        dns.lookup = function (host, options, callback) {
+          if (host !== 'only-at-exit.test') return lookup.apply(this, arguments);
+          const exit = require('node:path').basename(process.argv[1]) === 'server.js';
+          require('node:fs').writeFileSync(exit ? 'resolved' : __dirname + '/direct', '');
+          return lookup.call(this, '127.0.0.1', options, callback);
+        };
+        """.utf8).write(to: resolver)
+        return resolver
+    }
+
+    private func localProbes(_ ports: Ports) -> ProbeOptions {
+        let secure = ProbeTarget(url: "https://127.0.0.1:\(ports.secure)/ok", expectedText: "local-fixture")
+        let plain = ProbeTarget(url: "http://127.0.0.1:\(ports.plain)/ok", expectedText: "local-fixture")
+        return ProbeOptions(mode: .full, connect: secure, socks: secure, http: plain)
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func independentEntriesKeepTheirRoutesAndOwnership() async throws {
+        let fs = FileManager.default
+        let scratch = fs.temporaryDirectory.appending(path: "dns-\(UUID())", directoryHint: .isDirectory)
+        try fs.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? fs.removeItem(at: scratch) }
+        let resolver = try testResolver(in: scratch)
+
+        try await withFixture(resolver: resolver) { a, _, identity, first, input in
+            try await withFixture(resolver: resolver) { b, _, _, second, _ in
+                let probes = localProbes(first)
+                @MainActor func entry(_ store: ConfigStore, _ upstream: Int, _ provider: Transport) throws -> AppModel {
+                    let route = Route(name: provider.title, endpointID: identity.id,
+                                      dialPort: String(upstream), externalProvider: provider)
+                    var config = Configuration(runtime: store.runtime, proxy: .init(listenPort: "0"),
+                                               limits: .init(connectSeconds: "45"), endpoints: [identity],
+                                               routes: [route], selectedRouteID: route.id, probes: probes)
+                    config.policy.mode = .proxy
+                    config.routePolicy = .locked
+                    _ = try store.save(ConfigRecord(current: config))
+                    return AppModel(store: store)
+                }
+                let cloud = try entry(a, first.exit, .cloudflare)
+                let uu = try entry(b, second.exit, .uu)
+                await cloud.bootstrap()
+                await uu.bootstrap()
+                cloud.start()
+                uu.start()
+                await cloud.operation?.value
+                await uu.operation?.value
+                let cloudOwner = try #require(cloud.snapshot.instance)
+                let uuOwner = try #require(uu.snapshot.instance)
+                let cloudPort = try #require(cloud.snapshot.boundPort)
+                let uuPort = try #require(uu.snapshot.boundPort)
+                try #require(cloudPort != uuPort && cloudPort > 0 && uuPort > 0)
+                #expect(cloudOwner.supervisorID != uuOwner.supervisorID)
+                cloud.runCheck()
+                uu.runCheck()
+                try await wait(for: "两入口同时检查 SOCKS5、HTTP 和 CONNECT") {
+                    !cloud.probe.isRunning && !uu.probe.isRunning && !cloud.isRefreshing && !uu.isRefreshing
+                }
+                try #require(cloud.probe.passedCount == 3 && uu.probe.passedCount == 3)
+                try await post(through: cloudPort, to: first.plain, expecting: 200)
+                #expect(fs.fileExists(atPath: a.directory.appending(path: "resolved").path))
+                #expect(!fs.fileExists(atPath: b.directory.appending(path: "resolved").path))
+                try await post(through: uuPort, to: first.plain, expecting: 200)
+                #expect(fs.fileExists(atPath: b.directory.appending(path: "resolved").path))
+
+                try input.fileHandleForWriting.write(contentsOf: Data("\(cloudPort)\n".utf8))
+                try await wait(for: "第一入口保留业务连接") {
+                    fs.fileExists(atPath: a.directory.appending(path: "business").path)
+                }
+                let reopened = AppModel(store: b)
+                await reopened.bootstrap()
+                try #require(reopened.snapshot.instance == uuOwner)
+                #expect(reopened.config.selectedRoute?.dialPort == String(second.exit))
+                #expect(reopened.config.selectedRoute?.externalProvider == .uu)
+                #expect(reopened.config.routePolicy == .locked && reopened.config.limits.connectSeconds == "45")
+                #expect(reopened.snapshot.metrics?.activeCount == 0)
+                do {
+                    let _: ServiceSnapshot = try await reopened.control.send(
+                        ControlRequest(action: .stop, expected: cloudOwner), using: b.runtime
+                    )
+                    Issue.record("不能用第一入口的归属停止第二入口")
+                } catch let error as DesktopError {
+                    #expect(error.code == "ERR_CONFLICT")
+                }
+                var invalid = reopened.config
+                invalid.endpoints[0].tokenFile = b.directory.appending(path: "wrong.token").path
+                reopened.apply(invalid)
+                await reopened.operation?.value
+                try await confirm(reopened)
+                let failedPort = try #require(reopened.snapshot.boundPort)
+                try await post(through: failedPort, to: first.plain, expecting: 502)
+                reopened.runCheck()
+                try await wait(for: "第二入口认证失败") { !reopened.probe.isRunning && !reopened.isRefreshing }
+                #expect(reopened.probe.failure?.code == "ERR_TUNNEL_AUTH")
+                reopened.requestStop()
+                try await confirm(reopened)
+                #expect(reopened.snapshot.state == .absent)
+
+                await cloud.syncStatus()
+                #expect(cloud.snapshot.instance == cloudOwner && cloud.snapshot.boundPort == cloudPort)
+                #expect(cloud.snapshot.metrics?.activeCount == 1)
+                #expect(!fs.fileExists(atPath: a.directory.appending(path: "released").path))
+                try await post(through: cloudPort, to: first.plain, expecting: 200)
+                #expect(!fs.fileExists(atPath: scratch.appending(path: "direct").path))
+                cloud.requestStop()
+                try await confirm(cloud)
+            }
+        }
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func managedCloudflareAndUUShareOneConsoleButNotTheirTraffic() async throws {
+        let fs = FileManager.default
+        let scratch = fs.temporaryDirectory.appending(path: "managed-\(UUID())", directoryHint: .isDirectory)
+        try fs.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? fs.removeItem(at: scratch) }
+        let resolver = try testResolver(in: scratch)
+        try await withFixture(resolver: resolver) { a, runtime, identity, first, _ in
+            try await withFixture(resolver: resolver) { b, _, _, second, _ in
+                let hostname = "access.example.test"
+                let route = Route(name: "内置 Access", endpointID: identity.id, transport: .cloudflare, hostname: hostname)
+                var config = Configuration(runtime: runtime, proxy: .init(listenPort: "0"),
+                                           limits: .init(connectSeconds: "45"), endpoints: [identity],
+                                           routes: [route], selectedRouteID: route.id, probes: localProbes(first))
+                config.policy.mode = .proxy
+                config.routePolicy = .locked
+                _ = try a.save(ConfigRecord(current: config, entryName: "Cloudflare"))
+                let collection = EntryCollection(store: a) { store in
+                    let control = NodeControl(store: store, helper: a.directory.appending(path: "uu-client"),
+                                              cloudflared: a.directory.appending(path: "cloudflared"))
+                    return AppModel(store: store, control: control)
+                }
+                defer { collection.endMonitoring() }
+                let cloud = collection.primary
+                await cloud.bootstrap()
+                try fs.createDirectory(at: a.cloudflareDirectory, withIntermediateDirectories: false)
+                let access = a.cloudflareDirectory.appending(path: "script.json")
+                try Data(#"{"forward":\#(first.exit)}"#.utf8).write(to: access)
+                let login = ControlRequest(action: .cloudflareLogin, cloudflare: .init(hostname: hostname))
+                let _: EmptyResponse = try await cloud.control.send(login, using: runtime)
+
+                collection.add(name: "UU", port: "0", copyCurrent: true)
+                try #require(collection.entries.count == 2)
+                let uu = collection.selected.model
+                await uu.bootstrap()
+                try fs.createDirectory(at: uu.store.uuDirectory, withIntermediateDirectories: false)
+                let script = uu.store.uuDirectory.appending(path: "script.json")
+                try Data(#"{"identity":"login_required"}"#.utf8).write(to: script)
+                await uu.uu.load(using: runtime)
+                try #require(uu.uu.identity == .loginRequired)
+                uu.uu.signIn(using: runtime)
+                try await wait(for: "内置 UU 模拟授权") { if case .code = uu.uu.login { true } else { false } }
+                try Data(#"{"scan":"confirmed","forward":\#(second.exit)}"#.utf8).write(to: script, options: .atomic)
+                try await wait(for: "内置 UU 模拟设备") { !uu.uu.isSigningIn && !uu.uu.isLoading }
+                let device = try #require(uu.uu.devices.first)
+                var other = uu.config
+                other.routes[0].name = "内置 UU"
+                other.routes[0].provider = .uu
+                other.routes[0].hostname = nil
+                other.routes[0].uu = UUDestination(deviceID: device.id, deviceName: device.name ?? "",
+                                                  port: String(second.exit))
+                uu.apply(other)
+                try #require(uu.config.selectedRoute?.transport == .uu)
+                for model in [cloud, uu] {
+                    try #require(model.config.routePolicy == .locked && model.config.policy.mode == .proxy)
+                    #expect(model.config.launchConfig?.connectTimeoutMs == 45_000)
+                }
+                try await withRunningEntries([cloud, uu]) {
+                    let cloudPort = try #require(cloud.snapshot.boundPort)
+                    let uuPort = try #require(uu.snapshot.boundPort)
+                    let owner = try #require(uu.snapshot.instance)
+                    try #require(cloudPort > 0 && uuPort > 0 && cloudPort != uuPort)
+                    cloud.runCheck()
+                    uu.runCheck()
+                    try await wait(for: "两个内置组件同时完成三种代理检查") {
+                        !cloud.probe.isRunning && !uu.probe.isRunning && !cloud.isRefreshing && !uu.isRefreshing
+                    }
+                    try #require(cloud.probe.passedCount == 3 && uu.probe.passedCount == 3)
+                    #expect(cloud.snapshot.metrics?.routes?.first?.kind == "cloudflare")
+                    #expect(uu.uuStatus?.session == .connected)
+                    try await post(through: cloudPort, to: first.plain, expecting: 200)
+                    #expect(fs.fileExists(atPath: a.directory.appending(path: "resolved").path))
+                    #expect(!fs.fileExists(atPath: b.directory.appending(path: "resolved").path))
+                    try await post(through: uuPort, to: first.plain, expecting: 200)
+                    #expect(fs.fileExists(atPath: b.directory.appending(path: "resolved").path))
+
+                    try Data(#"{"error":"denied"}"#.utf8).write(to: access, options: .atomic)
+                    try await post(through: cloudPort, to: first.plain, expecting: 502)
+                    try await post(through: uuPort, to: first.plain, expecting: 200)
+                    cloud.requestStop()
+                    try await confirm(cloud)
+                    try #require(cloud.snapshot.state == .absent)
+                    await uu.syncStatus()
+                    #expect(uu.snapshot.instance == owner && uu.snapshot.boundPort == uuPort)
+                    try await post(through: uuPort, to: first.plain, expecting: 200)
+                    #expect(!fs.fileExists(atPath: scratch.appending(path: "direct").path))
+                }
+            }
+        }
+    }
+
+    private func post(through port: Int, to target: Int, expecting status: Int) async throws {
+        let client = Process()
+        client.executableURL = URL(fileURLWithPath: try #require(environment["SIMPLE_TUNNEL_TEST_NODE"]))
+        client.currentDirectoryURL = URL(fileURLWithPath: try #require(environment["SIMPLE_TUNNEL_FIXTURE_ROOT"]))
+        client.environment = ["PATH": "/usr/bin:/bin"]
+        client.arguments = ["-e", """
+        const assert = require('node:assert/strict');
+        require('./test/fixtures/path.js').post(\(port), \(target), Buffer.from('payload')).then(({status, data}) => {
+          assert.equal(status, \(status));
+          if (status === 200) assert.equal(data.toString(), 'local-fixture');
+        });
+        """]
+        try client.run()
+        defer { if client.isRunning { client.terminate(); client.waitUntilExit() } }
+        try await wait(for: "普通 HTTP 请求完成") { !client.isRunning }
+        try #require(client.terminationStatus == 0)
+    }
+
+    @Test(.enabled(if: environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    func portableBackupNeedsFreshIdentityBeforeBothEntriesCanServeTraffic() async throws {
+        let fs = FileManager.default
+        let scratch = fs.temporaryDirectory.appending(path: "move-\(UUID())", directoryHint: .isDirectory)
+        try fs.createDirectory(at: scratch, withIntermediateDirectories: false)
+        defer { try? fs.removeItem(at: scratch) }
+        let resolver = try testResolver(in: scratch)
+        try await withFixture(resolver: resolver) { _, runtime, identity, first, _ in
+            try await withFixture(resolver: resolver) { _, freshRuntime, replacement, second, _ in
+                let old = ConfigStore(directory: scratch.appending(path: "old"), runtime: runtime)
+                let managed = try await IdentityLibrary(store: old).importFiles(for: identity, using: AppModel(store: old))
+                let route = Route(name: "外部映射 A", endpointID: managed.id, dialPort: String(first.exit),
+                                  externalProvider: .cloudflare)
+                var config = Configuration(runtime: runtime, proxy: .init(listenPort: "0"),
+                                           limits: .init(connectSeconds: "45"), endpoints: [managed],
+                                           routes: [route], selectedRouteID: route.id)
+                config.policy.mode = .proxy
+                config.routePolicy = .locked
+                _ = try old.save(ConfigRecord(current: config, entryName: "第一入口"))
+                let collection = EntryCollection(store: old)
+                defer { collection.endMonitoring() }
+                await collection.primary.bootstrap()
+                collection.add(name: "第二入口", port: "0", copyCurrent: true)
+                try #require(collection.entries.count == 2)
+                let other = collection.selected.model
+                await other.bootstrap()
+                var alternate = other.config
+                alternate.routes[0].name = "外部映射 B"
+                alternate.routes[0].externalProvider = .uu
+                alternate.routes[0].dialPort = String(second.exit)
+                other.apply(alternate)
+                try await checkBothEntries(collection, first: first, second: second)
+                let data = try collection.exportBackup()
+                let document = String(decoding: data, as: UTF8.self)
+                #expect(!document.contains(old.directory.path) && !document.contains(runtime.nodePath))
+                let portable = try ConfigurationBackup.read(data)
+                try fs.moveItem(at: old.directory, to: scratch.appending(path: "offline"))
+
+                let fresh = ConfigStore(directory: scratch.appending(path: "new"), runtime: freshRuntime)
+                let restored = EntryCollection(store: fresh)
+                defer { restored.endMonitoring() }
+                await restored.primary.bootstrap()
+                try restored.restore(portable)
+                try #require(restored.entries.count == 2)
+                let media = scratch.appending(path: "media")
+                try fs.createDirectory(at: media, withIntermediateDirectories: false)
+                let ca = media.appending(path: "ca.pem")
+                let token = media.appending(path: "client.token")
+                try fs.copyItem(at: URL(fileURLWithPath: replacement.caFile), to: ca)
+                try fs.copyItem(at: URL(fileURLWithPath: replacement.tokenFile), to: token)
+                for entry in restored.entries {
+                    let model = entry.model
+                    await model.bootstrap()
+                    try #require(model.snapshot.state == .absent && model.record.pending == nil)
+                    #expect(model.record.configRevision == nil && model.snapshot.instance == nil)
+                    var endpoint = try #require(model.config.selectedEndpoint)
+                    #expect(endpoint.caFile.isEmpty && endpoint.tokenFile.isEmpty && endpoint.requiresPrivateCA == true)
+                    #expect(model.config.launchConfig == nil)
+                    model.start()
+                    await model.operation?.value
+                    try #require(model.snapshot.state == .absent && model.issue != nil)
+                    #expect(!fs.fileExists(atPath: model.stateDir.appending(path: "client.pid").path))
+
+                    endpoint.caFile = ca.path
+                    endpoint.tokenFile = token.path
+                    let library = IdentityLibrary(store: model.store)
+                    let imported = try await library.importFiles(for: endpoint, using: model)
+                    #expect(library.isManaged(imported.tokenFile) && library.isManaged(imported.caFile))
+                    var linked = model.config
+                    linked.upsert(imported)
+                    model.apply(linked)
+                    try #require(model.config.selectedEndpoint == imported)
+                }
+                // 旧机资料与传入文件均不可用，重开后只能依靠新用户目录内的托管副本。
+                try fs.removeItem(at: media)
+                let reopened = EntryCollection(store: fresh)
+                defer { reopened.endMonitoring() }
+                for entry in reopened.entries { await entry.model.bootstrap() }
+                try await checkBothEntries(reopened, first: first, second: second)
+                #expect(!fs.fileExists(atPath: scratch.appending(path: "direct").path))
+            }
+        }
+    }
+
+    private func checkBothEntries(_ collection: EntryCollection, first: Ports, second: Ports) async throws {
+        try #require(collection.entries.count == 2)
+        let models = collection.entries.map(\.model)
+        for (index, model) in models.enumerated() {
+            let route = try #require(model.config.selectedRoute)
+            #expect(collection.entries[index].name == (index == 0 ? "第一入口" : "第二入口"))
+            #expect(route.externalProvider == (index == 0 ? .cloudflare : .uu))
+            #expect(route.dialPort == String(index == 0 ? first.exit : second.exit))
+            #expect(model.config.limits.connectSeconds == "45" && model.config.proxy.listenPort == "0")
+            try #require(model.config.policy.mode == .proxy && model.config.routePolicy == .locked)
+        }
+        try await withRunningEntries(models) {
+            for model in models {
+                let port = try #require(model.snapshot.boundPort)
+                try await post(through: port, to: first.plain, expecting: 200)
+            }
+        }
+    }
+
+    private func withRunningEntries(_ models: [AppModel], check: () async throws -> Void) async throws {
+        for model in models { model.start() }
+        for model in models { await model.operation?.value }
+        do {
+            for model in models { try #require(model.snapshot.state == .listening) }
+            try await check()
+            for model in models where model.snapshot.state != .absent {
+                model.requestStop()
+                try await confirm(model)
+                try #require(model.snapshot.state == .absent)
+            }
+        } catch {
+            // 附加入口不在出口夹具默认回收的状态目录中。
+            for model in models {
+                if let owner = model.snapshot.instance { try? await model.stop(owner) }
+            }
+            throw error
         }
     }
 

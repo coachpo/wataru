@@ -78,14 +78,27 @@ struct ForwardFields: View {
     var includeName = false
 
     private var hint: String {
-        route.transport == .cloudflare
-            ? "填写发布到 Linux 出口的 Tunnel 主机名。使用 Access 时，请先在浏览器中登录，授权过期后可在此重新登录。"
-            : "填写 TCP 转发地址和端口；直连时填写出口服务的地址和端口。由 UU 官方客户端或其他工具建立的本地映射也填在这里。"
+        if let client = route.externalClientName {
+            return "请先用\(client)建立端口映射，填写映射的拨号地址和端口。运行期间请保持外部客户端开启。"
+        }
+        if route.transport == .cloudflare {
+            return "填写发布到 Linux 出口的 Tunnel 主机名。使用 Access 时，请先在浏览器中登录，授权过期后可在此重新登录。"
+        }
+        return "填写 TCP 转发地址和端口；直连时填写出口服务的地址和端口。"
     }
 
     var body: some View {
         let managed = route.transport == .uu
         VStack(alignment: .leading, spacing: 8) {
+            if route.provider != .tcp {
+                Picker("\(route.provider.title) 客户端", selection: $route.isExternal) {
+                    Text("内置客户端（推荐）").tag(false)
+                    Text("外部客户端（已有端口映射）").tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.large)
+            }
             if includeName || !managed {
                 GroupCard {
                     // 切换方式时保持同一个视图。空的名称框一旦重建就会抢走方式卡片的键盘焦点。

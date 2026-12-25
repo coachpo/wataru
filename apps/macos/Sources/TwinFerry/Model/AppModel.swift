@@ -44,9 +44,11 @@ struct Confirmation: Identifiable {
     var perform: () -> Void
 }
 
-/// 窗口、引导和菜单共用一个实例。配置版本和进程归属分别核对，不以界面状态代替控制回执。
+/// 一个入口的窗口、引导和菜单共用一个实例。配置版本和进程归属分别核对。
 @MainActor @Observable
 final class AppModel {
+    @ObservationIgnored weak var entries: EntryCollection?
+    var captureModes: [CaptureMode] { store.isAdditional ? [.manual] : CaptureMode.allCases }
     let store: ConfigStore
     let control: any DesktopControlling
     let uu: UUAccount
@@ -144,6 +146,7 @@ final class AppModel {
     var recovery: Recovery?
 
     @ObservationIgnored var operation: Task<Void, Never>?
+    @ObservationIgnored var reservedConfiguration: Configuration?
     @ObservationIgnored var draftSave: Task<Void, Never>?
     @ObservationIgnored var toastTimer: Task<Void, Never>?
     @ObservationIgnored var initialRefresh = true

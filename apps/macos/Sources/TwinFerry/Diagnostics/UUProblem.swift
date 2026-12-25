@@ -58,7 +58,7 @@ enum UUProblem: String, CaseIterable, Sendable {
         case .serviceRejected: "请稍后重试；如果持续出现，请重新扫码登录。"
         case .deviceOffline: "请确认 Linux 设备已联网，且 uu-host 正在运行。上线后会自动连接。"
         case .deviceMissing: "它可能已从账号中移除或不再共享，请重新选择设备。"
-        case .deviceUnavailable: "它可能正在服务另一台电脑、刚刚重启，或还没有结束上一次连接。同一设备一次只接待一个会话，正在自动重试。"
+        case .deviceUnavailable: "同一设备一次只接待一个主控。请检查官方 UU Remote、其他入口或电脑是否仍在使用它。设备刚重启时请等待自动重试。"
         case .negotiationFailed: "两端网络可能受限，请确认都允许发出 UDP。正在自动重试。"
         case .sessionLost: "正在自动重连。中断时的连接不会重放，请在应用中重试。"
         case .connecting: "请稍候，会话建立后即可使用。"

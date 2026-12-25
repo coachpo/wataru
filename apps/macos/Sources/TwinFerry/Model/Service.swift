@@ -162,6 +162,10 @@ extension AppModel {
             var verifiedRuntime: RuntimeConfig?
             do {
                 if case .launch(let candidate, let args, _) = command {
+                    if let message = entries?.conflict(candidate.proxy, excluding: self, routes: candidate.routes) {
+                        throw DesktopError(code: "ERR_CONFIG", message: message, field: "listenPort")
+                    }
+                    try entries?.reserve(candidate, for: self)
                     try await preflight(args, using: candidate.runtime)
                     acceptPreflight(candidate)
                     verifiedRuntime = candidate.runtime
@@ -206,6 +210,7 @@ extension AppModel {
             }
             // 通过预检后仍可能在确认或绑定处停下。已挂载表单按自己的输入复核，不用先前的缓存。
             if let verifiedRuntime, previousRun == observedListenerID { recheckFiles(using: verifiedRuntime) }
+            reservedConfiguration = nil
             phase = .idle
             syncNetworkState()
             if !quitBlocked { showingQuitWait = false }
@@ -245,6 +250,10 @@ extension AppModel {
     }
 
     func requestQuit(keepRunning: Bool? = nil) {
+        if let entries, entries.entries.count > 1 {
+            entries.requestQuit(keepRunning: keepRunning)
+            return
+        }
         if keepRunning == nil { openConsole() }
         guard !showProbeOptions, !editingPolicyRule, confirmation == nil else { return }
         guard !quitBlocked else {

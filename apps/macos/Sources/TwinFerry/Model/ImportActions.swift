@@ -2,7 +2,7 @@ import Foundation
 
 extension AppModel {
     var canImportLegacy: Bool {
-        Bundle.main.bundleIdentifier != "local.twinferry.loopback" &&
+        !store.isAdditional && Bundle.main.bundleIdentifier != "local.twinferry.loopback" &&
             record.canImportLegacy && snapshot.state == .absent && canEdit
     }
 
@@ -16,13 +16,17 @@ extension AppModel {
 
             只导入已保存的出口、身份文件路径、线路和可迁移设置。将替换本次引导草稿及 TwinFerry 的本地设置与分流规则，旧资料保持原样。
 
-            导入后锁定原线路，采用手动接入和全局代理，不改变系统网络或登录项。旧外部映射按通用 TCP 保留；使用内置 UU 需要重新扫码。
+            导入后锁定原线路，采用手动接入和全局代理，不改变系统网络或登录项。原有 Cloudflare 和外部 UU 映射仍需外部客户端；内置 UU 需要重新扫码。
             """,
             action: "已停止旧服务，导入配置"
         ) {
             guard self.canImportLegacy else { self.issue = DesktopError.conflict.message; return }
             do {
                 let next = try self.store.importingLegacy(into: self.record)
+                if let message = self.entries?.conflict(next.current.proxy, excluding: self, routes: next.current.routes) {
+                    self.issue = message
+                    return
+                }
                 self.draftSave?.cancel()
                 guard self.persist(next) else { return }
                 self.showWizard = false

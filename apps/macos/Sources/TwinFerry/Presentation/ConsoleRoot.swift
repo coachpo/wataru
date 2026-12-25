@@ -12,13 +12,17 @@ struct ConsoleRoot: View {
         GeometryReader { window in
             ZStack {
                 VStack(spacing: 0) {
+                    if let entries = model.entries {
+                        EntryBar(collection: entries)
+                        Divider()
+                    }
                     if model.showWizard {
                         SetupView()
                             .disabled(model.recovery != nil && !model.busy)
                     } else {
                         HStack(spacing: 0) {
                             if model.sidebarVisible {
-                                sidebar
+                                navigation
                                     .frame(width: min(248, max(180, sidebarWidth + drag)))
                                 Divider().overlay { resizer }
                             }
@@ -73,6 +77,19 @@ struct ConsoleRoot: View {
                 .updating($drag) { value, state, _ in state = value.translation.width }
                 .onEnded { value in sidebarWidth = max(180, min(248, sidebarWidth + value.translation.width)) })
             .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var navigation: some View {
+        if model.entries == nil {
+            sidebar
+        } else {
+            GeometryReader { bounds in
+                ScrollView {
+                    sidebar.frame(minHeight: bounds.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+        }
     }
 
     private var sidebar: some View {
@@ -228,6 +245,8 @@ private struct ConsoleFeedback: View {
         } else if model.needsReload || model.loadFailed {
             if model.loadFailed && model.recoveryLease != nil {
                 Button("仅恢复网络设置…", action: model.requestNetworkRecovery)
+            } else if model.loadFailed, model.entries != nil {
+                Button("前往备份恢复") { model.navigate(.settings) { model.settingsTab = .general } }
             }
             Button("重新载入") { model.reload() }
         } else if let recovery = model.recovery {

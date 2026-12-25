@@ -26,6 +26,7 @@ private extension ConfigRecord {
 extension AppModel {
     // 本机配置重载和取消标记的并发合并也可能更新外观，不涉及登录项和通知权限。
     func syncAppearance() {
+        guard !store.isAdditional else { return }
         NSApp?.appearance = record.current.preferences.appearance.native
     }
 

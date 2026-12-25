@@ -6,6 +6,7 @@ private struct FileInputs: Equatable {
     let endpointID: String?
     let serverName: String?
     let caFile: String?
+    let requiresPrivateCA: Bool?
     let tokenFile: String?
     let revision: Int
 
@@ -14,6 +15,7 @@ private struct FileInputs: Equatable {
         endpointID = endpoint?.id
         serverName = endpoint?.serverName
         caFile = endpoint?.caFile
+        requiresPrivateCA = endpoint?.requiresPrivateCA
         tokenFile = endpoint?.tokenFile
         self.revision = revision
     }
@@ -88,8 +90,7 @@ extension WizardDraft {
 
     /// 固定模式不使用代理检查选项。代理模式检查目标留空表示只保存配置。
     var routeErrors: [String: String] {
-        let candidate = Configuration(proxy: proxy, endpoints: [endpoint], routes: [route],
-                                      selectedRouteID: route.id, capture: capture)
+        let candidate = applying(to: Configuration())
         var result = candidate.errors(for: route)
         result.merge(proxy.errors, uniquingKeysWith: { first, _ in first })
         if proxy.isFixed { return result }

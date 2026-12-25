@@ -6,9 +6,9 @@
 
 ## 从用户选择到业务流量
 
-1. **保存或应用。** [配置与迁移](Sources/TwinFerry/Configuration/)区分用户已保存的业务配置、待确认的切换与当前运行身份。应用包提供内核运行路径，不从旧配置恢复程序路径。旧用户先看[导入和回退](docs/migration.md)。
-2. **控制后台。** [应用模型](Sources/TwinFerry/Model/)协调窗口、菜单与异步操作。[控制层](Sources/TwinFerry/Control/)通过匿名管道发起预检、启动、检查和停止；独立监管者拥有入口和线路组件。界面重连后按实例核实状态，不能用 PID、日志或保存成功推断正在运行。协议见[桌面监管](../../docs/control.md)。
-3. **选择接管。** [接管控制器](Sources/TwinFerry/Capture/)根据实际监听确认及归属记录更改系统设置。系统代理按网络服务管理；[系统扩展](Extensions/)通过已认证的回环通道处理透明流、独立 DNS 或远端 IP 会话。不从 SwiftUI 搬运流量，也不在扩展内复制分流引擎。见[接管与恢复](docs/capture.md)和[扩展数据路径](docs/extensions.md)。
+1. **保存或应用。** [配置与迁移](Sources/TwinFerry/Configuration/)区分已保存的业务配置、待确认的切换与运行身份。应用包提供内核运行路径，不从旧配置恢复程序路径。[身份库](Sources/TwinFerry/Configuration/IdentityLibrary.swift)按用户选择保管文件副本，独立于程序包和[换机配置](docs/backup.md)。
+2. **控制后台。** [入口集合](Sources/TwinFerry/Model/EntryCollection.swift)维护各入口的应用模型。窗口和菜单栏选择的是同一入口；切换视图不切换后台。每个模型经自己的[控制层](Sources/TwinFerry/Control/)发起预检、启动、检查和停止，重连后按实例核实归属。监管者只管理本入口的内置组件；外部客户端映射只提供拨号点。协议见[桌面监管](../../docs/control.md)。
+3. **选择接管。** 仅主入口的[接管控制器](Sources/TwinFerry/Capture/)能根据实际监听确认及归属记录更改系统设置。系统代理按网络服务管理；[系统扩展](Extensions/)通过已认证的回环通道处理透明流、独立 DNS 或远端 IP 会话。不从 SwiftUI 搬运流量，也不在扩展内复制分流引擎。见[接管与恢复](docs/capture.md)和[扩展数据路径](docs/extensions.md)。
 4. **展示与诊断。** [规则界面](Sources/TwinFerry/Policy/)编辑配置和解释预览，[活动视图](Sources/TwinFerry/Activity/)展示实际路径与计量，[诊断](Sources/TwinFerry/Diagnostics/)单独检查所选路线。没有应用签名、域名或实际路径时保持未知。
 
 ## 交付边界

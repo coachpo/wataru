@@ -82,7 +82,8 @@ struct ConnectionsView: View {
                             .foregroundStyle(row.action == "direct" ? Palette.positive : Palette.secondary)
                     }
                     .lineLimit(1).truncationMode(.middle)
-                    .help("\(row.target)\n\(row.pathLabel(config))\n\(row.ruleLabel(config))")
+                    .help([row.target, row.pathLabel(config), row.carrierLabel(config), row.ruleLabel(config)]
+                        .compactMap { $0 }.joined(separator: "\n"))
                     .frame(minHeight: 36)
                     .accessibilityElement(children: .combine)
                 }
@@ -189,8 +190,9 @@ private struct TunnelDetails: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("\(saved.transportLabel) · \(selection.status(in: frame, events: events))")
-                    Text("接管：\(saved.captureLabel)   来源应用：\(saved.app ?? "未知")")
+                    Text("入口：\(model.entryDisplayName)   接管：\(saved.captureLabel)   来源应用：\(saved.app ?? "未知")")
                     Text("路径：\(saved.pathLabel(config))")
+                    if let carrier = saved.carrierLabel(config) { Text("传输：\(carrier)") }
                     Text("命中：\(saved.ruleLabel(config))")
                     if saved.protocol == "IP" {
                         Text("此行是一条完整 IP 会话，地址为隧道对端，不代表单个网站或应用。")

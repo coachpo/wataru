@@ -283,6 +283,51 @@ struct ConfigurationTests {
         }
     }
 
+    @Test(arguments: [Transport.uu, .cloudflare])
+    func externalClientPersistsAsAnExplicitChoiceOverPlainTCP(provider: Transport) throws {
+        try withStore { store in
+            var config = configured()
+            let original = try #require(config.launchConfig)
+            var route = config.routes[0]
+            route.provider = provider
+            #expect(!route.isExternal)
+            #expect(route.errors[provider == .uu ? "device" : "hostname"] != nil)
+            route.isExternal = true
+            #expect(route.provider == provider && route.errors.isEmpty)
+            #expect(ProxyConfig(listenPort: route.dialPort).conflicts(with: route))
+            // 即使之前选过内置客户端，外部映射也不能启动对应的助手。
+            route.uu = UUDestination(deviceID: "device")
+            route.hostname = "edge.example.test"
+            config.upsert(route)
+            let draft = WizardDraft(step: 3, endpoint: config.endpoints[0], route: route)
+            #expect(draft.routeErrors.isEmpty)
+            _ = try store.save(ConfigRecord(current: config, wizard: draft))
+            let saved = try store.load()
+            let restored = try #require(saved.current.selectedRoute)
+            #expect(restored.provider == provider && restored.isExternal)
+            #expect(saved.wizard?.route == restored)
+            #expect(restored.transportTitle.contains("外部"))
+            var request = ControlRequest(action: .start, config: saved.current.launchConfig)
+            request.attachHelpers(uuClient: URL(filePath: "/bundle/uu-client"),
+                                  cloudflared: URL(filePath: "/bundle/cloudflared"), store: store)
+            #expect(request.config == original)
+
+            var edited = restored
+            edited.isExternal = false
+            config.upsert(edited)
+            let managed = try #require(config.launchConfig)
+            #expect(managed.dialHost == nil && managed.dialPort == nil)
+            #expect((managed.uu != nil) == (provider == .uu))
+            #expect((managed.cloudflare != nil) == (provider == .cloudflare))
+            edited.provider = .tcp
+            config.upsert(edited)
+            #expect(edited.provider == .tcp && !edited.isExternal)
+            #expect(config.launchConfig == original)
+            let resumed = try #require(saved.wizard?.mergingChanges(from: saved.current, to: config))
+            #expect(resumed.route.provider == .tcp && resumed.route.externalProvider == nil)
+        }
+    }
+
     @Test func deferredWizardKeepsURLCredentialsOutOfStorage() throws {
         try withStore { store in
             var draft = WizardDraft(step: 3)
@@ -469,6 +514,7 @@ extension ConfigurationTests {
         legacy.routes[0].transport = .cloudflare
         legacy.upsert(Route(name: "旧外部映射", endpointID: endpoint.id, transport: .tcp, dialPort: "42001"))
         legacy.upsert(Route(name: "内置设备", endpointID: endpoint.id, transport: .uu, uu: .init(deviceID: "old-linux")))
+        legacy.upsert(Route(name: "名称含 Cloudflare 的普通映射", endpointID: endpoint.id, transport: .tcp, dialPort: "42002"))
         legacy.proxy.fixedTarget = "127.0.0.1:8080"
         legacy.limits.connectSeconds = "16.125"
         legacy.probes.connect.url = "https://probe.test/"
@@ -523,7 +569,19 @@ extension ConfigurationTests {
         #expect(record.current.probes == legacy.probes && record.current.endpoints == legacy.endpoints)
         #expect(record.current.preferences.appearance == .dark && !record.current.preferences.showMenuBar)
         #expect(!record.current.preferences.launchAtLogin)
-        #expect(record.current.routes.map(\.transport) == [.tcp, .tcp, .uu])
+        #expect(record.current.routes.map(\.transport) == [.tcp, .tcp, .uu, .tcp])
+        #expect(record.current.routes.map(\.provider) == [.cloudflare, .uu, .uu, .tcp])
+        #expect(record.current.routes.map(\.isExternal) == [true, true, false, false])
+        #expect(record.current.routes.map(\.id) == legacy.routes.map(\.id))
+        for index in [0, 1, 3] {
+            var selected = record.current
+            selected.selectedRouteID = selected.routes[index].id
+            let launch = try #require(selected.launchConfig)
+            #expect(launch.cloudflare == nil && launch.uu == nil)
+            #expect(launch.routes.count == 1 && launch.routes[0].kind == .tcp)
+            #expect(launch.dialHost == legacy.routes[index].dialHost)
+            #expect(launch.dialPort == Int(legacy.routes[index].dialPort))
+        }
         #expect(record.current.routes[0].dialPort == "57725" && record.current.routes[1].dialPort == "42001")
         #expect(record.current.routes[2].uu?.deviceID == "old-linux")
         #expect(record.current.selectedRouteID == legacy.selectedRouteID)
@@ -538,6 +596,34 @@ extension ConfigurationTests {
         cleared.current = Configuration()
         #expect(throws: LegacyImportError.unavailable) { try store.importingLegacy(into: cleared) }
         model.toastTimer?.cancel()
+    }
+
+    @Test @MainActor func legacyImportRefusesForwardingIntoAnotherEntry() async throws {
+        let fm = FileManager.default
+        let support = fm.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? fm.removeItem(at: support) }
+        let source = ConfigStore(directory: support.appending(path: "Simple Tunnel", directoryHint: .isDirectory))
+        let legacy = configured()
+        _ = try source.save(ConfigRecord(current: legacy))
+        let store = ConfigStore(directory: support.appending(path: "TwinFerry", directoryHint: .isDirectory))
+        let sibling = ConfigStore(directory: store.directory.appending(path: "entries/\(UUID())", directoryHint: .isDirectory),
+                                  isAdditional: true)
+        var other = Configuration()
+        other.proxy.listenPort = legacy.routes[0].dialPort
+        let saved = try sibling.save(ConfigRecord(current: other, entryName: "其他入口"))
+        let entries = EntryCollection(store: store) { AppModel(store: $0, control: SimulatedControl()) }
+        let model = entries.primary
+        await model.bootstrap()
+        model.requestLegacyImport()
+        let confirmed = try #require(model.confirmation)
+        model.confirmation = nil
+        confirmed.perform()
+        #expect(model.issue?.contains("其他入口") == true)
+        #expect(model.canImportLegacy && model.showWizard)
+        let unchanged = try store.load()
+        #expect(unchanged.version == nil)
+        let retained = try sibling.load()
+        #expect(retained == saved)
     }
 }
 

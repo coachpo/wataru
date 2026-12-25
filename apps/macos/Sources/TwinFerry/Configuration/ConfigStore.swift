@@ -25,6 +25,8 @@ struct ConfigRecord: Codable, Equatable, Sendable {
     var configRevision: String?
     /// 与磁盘版本、实际运行实例无关；完成导入后即使删光线路也不能重复导入。
     var importedLegacy: Bool?
+    var entryName: String?
+    var restoreReview: RestoreReview?
 }
 
 enum ConfigStoreError: LocalizedError {
@@ -42,6 +44,17 @@ enum ConfigStoreError: LocalizedError {
 struct ConfigStore: Sendable {
     let directory: URL
     var runtime = RuntimeConfig()
+    var isAdditional = false
+    var applicationRoot: URL?
+    var storageRoot: URL {
+        applicationRoot ?? (isAdditional ? directory.deletingLastPathComponent().deletingLastPathComponent() : directory)
+    }
+
+    func child(id: UUID) -> ConfigStore {
+        ConfigStore(directory: directory.appending(path: "entries", directoryHint: .isDirectory)
+            .appending(path: id.uuidString, directoryHint: .isDirectory),
+            runtime: runtime, isAdditional: true, applicationRoot: storageRoot)
+    }
     var stateDirectory: URL { directory.appending(path: "state", directoryHint: .isDirectory) }
     /// UU 登录状态。由内置组件以仅本人可访问的权限创建，不与日志放在一起。
     var uuDirectory: URL { directory.appending(path: "uu", directoryHint: .isDirectory) }
@@ -86,7 +99,26 @@ struct ConfigStore: Sendable {
         }
     }
 
-    private func update(_ transform: (ConfigRecord) throws -> ConfigRecord) throws -> ConfigRecord {
+    /// 移出发现目录，不删除历史记录或身份文件。其他进程若已准备启动或替换了配置，保留原入口。
+    func retire(version: String?) throws {
+        guard isAdditional, let version, UUID(uuidString: directory.lastPathComponent) != nil else {
+            throw ConfigStoreError.conflict
+        }
+        try withLock {
+            let record = try load()
+            guard record.version == version, record.pending == nil else { throw ConfigStoreError.conflict }
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: stateDirectory.appending(path: "client.pid").path)
+                throw ConfigStoreError.conflict
+            } catch CocoaError.fileReadNoSuchFile {}
+            let removed = directory.deletingLastPathComponent().deletingLastPathComponent()
+                .appending(path: "Removed Entries", directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: removed, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: directory, to: removed.appending(path: directory.lastPathComponent))
+        }
+    }
+
+    func withLock<T>(_ body: () throws -> T) throws -> T {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // 原子替换会改变文件 inode，用独立的锁保护跨进程的比较与写入。
         let lock = open(directory.appending(path: "config.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
@@ -95,16 +127,26 @@ struct ConfigStore: Sendable {
         guard flock(lock, LOCK_EX) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        var saved = try transform(load())
-        saved.version = UUID().uuidString
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(saved).write(to: file, options: .atomic)
-        return saved
+        return try body()
+    }
+
+    private func update(_ transform: (ConfigRecord) throws -> ConfigRecord) throws -> ConfigRecord {
+        try withLock {
+            var saved = try transform(load())
+            saved.version = UUID().uuidString
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            try encoder.encode(saved).write(to: file, options: .atomic)
+            return saved
+        }
     }
 
     private func checkReferences(in record: ConfigRecord) throws {
+        if isAdditional && record.wizard.map({ $0.capture.mode != .manual }) == true {
+            throw ConfigStoreError.invalid
+        }
         for config in [record.current, record.previous, record.pending?.config].compactMap({ $0 }) {
+            if isAdditional && config.capture.mode != .manual { throw ConfigStoreError.invalid }
             let endpoints = Set(config.endpoints.map(\.id))
             let routes = Set(config.routes.map(\.id))
             guard endpoints.count == config.endpoints.count, routes.count == config.routes.count,

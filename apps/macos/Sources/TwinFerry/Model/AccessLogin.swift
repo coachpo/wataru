@@ -15,6 +15,10 @@ extension AppModel {
         guard canEdit, !probe.isRunning, route.transport == .cloudflare, route.errors["hostname"] == nil else { return }
         let host = route.cloudflareHost
         do {
+            if store.isAdditional, let primary = entries?.primary, try primary.capture.activeLease() != nil {
+                issue = "浏览器登录可能经过主入口。请先在主入口恢复手动代理，再登录 Access。"
+                return
+            }
             guard let lease = try capture.activeLease() else {
                 beginAccessLogin(host, pausing: nil)
                 return

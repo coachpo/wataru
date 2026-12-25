@@ -134,7 +134,14 @@ struct SetupView: View {
         VStack(alignment: .leading, spacing: 12) {
             Label("准备出口的证书名称、信任证书和客户端凭据文件。", systemImage: "checkmark.seal")
             Label("添加 UU 远程、Cloudflare 或通用 TCP 线路。", systemImage: "arrow.triangle.branch")
-            Label("默认手动接入，也可选择系统代理、透明代理或 TUN。", systemImage: "point.3.connected.trianglepath.dotted")
+            Label(model.store.isAdditional ? "独立监听手动代理端口，系统接管由主入口管理。" :
+                  "默认手动接入，也可选择系统代理、透明代理或 TUN。", systemImage: "point.3.connected.trianglepath.dotted")
+            if Bundle.main.bundleIdentifier == "local.twinferry.loopback" {
+                FieldNote("回环测试版不支持真实 UU 登录。", warning: true)
+            }
+            if !model.store.isAdditional && Bundle.main.object(forInfoDictionaryKey: "TwinFerryNetworkProvisioned") as? Bool == false {
+                FieldNote("本地签名版可用手动和系统代理。启用透明代理、DNS 代理或 TUN 需要具备扩展权限的版本。")
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
@@ -144,6 +151,7 @@ struct SetupView: View {
         if errors["nodePath"] != nil || errors["projectPath"] != nil {
             ComponentCheck(check: check, errors: errors, retry: reselect)
         }
+        if !model.store.isAdditional { BackupControls() }
         if model.canImportLegacy { Button("从 Simple Tunnel 导入…", action: model.requestLegacyImport) }
     }
 

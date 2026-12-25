@@ -1,5 +1,12 @@
 import Foundation
 
+extension Configuration {
+    /// 自动选路、按规则指定出口时，实际路径可以与选中的检查线路不同。
+    func observedRoute(endpointID: String?, routeID: String?) -> Route? {
+        routes.first { $0.id == routeID && $0.endpointID == endpointID }
+    }
+}
+
 struct Metrics: Codable, Equatable, Sendable {
     let seq: Int
     let sampleTimeMs: Int
@@ -65,8 +72,13 @@ struct TunnelRow: Codable, Equatable, Identifiable, Sendable {
     func pathLabel(_ config: Configuration) -> String {
         guard action == "proxy" else { return actionLabel }
         let endpoint = config.endpoints.first { $0.id == endpointID }?.name ?? endpointID ?? "出口未知"
-        let route = config.routes.first { $0.id == routeID }?.name ?? routeID ?? "线路未知"
+        let route = config.observedRoute(endpointID: endpointID, routeID: routeID)?.name ?? routeID ?? "线路未知"
         return "代理 · \(endpoint) · \(route)"
+    }
+
+    func carrierLabel(_ config: Configuration) -> String? {
+        guard action == "proxy" else { return nil }
+        return config.observedRoute(endpointID: endpointID, routeID: routeID)?.transportTitle
     }
 
     func ruleLabel(_ config: Configuration) -> String {
@@ -147,9 +159,20 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
         case "client": "客户端"
         case "uu": "UU"
         case "cloudflare": "Cloudflare"
-        case "tcp": "通用 TCP"
+        case "tcp": "TCP"
         default: "未知来源"
         }
+    }
+
+    /// 历史事件没有保存客户端类型，不能用改过的线路为旧进程补写内置或外部状态。
+    func observedPath(config: Configuration, currentRun: String?) -> String? {
+        guard action == "proxy", let endpointID else { return nil }
+        let active = runID != nil && runID == currentRun
+        let route = active ? config.observedRoute(endpointID: endpointID, routeID: routeID) : nil
+        let name = active ? config.endpoints.first(where: { $0.id == endpointID })?.name : nil
+        let origin = "出口：\(name ?? endpointID) · 线路：\(route?.name ?? routeID ?? "未知")"
+        if let route { return "\(origin) · \(route.transportTitle)" }
+        return origin
     }
 
     /// 短连接可能在两次采样之间结束，保留当时的决策，不按当前规则重新判断。
