@@ -55,7 +55,7 @@ struct HealthTests {
 }
 
 extension NativeIntegrationTests {
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil), arguments: [false, true])
+    @Test(.enabled(if: TestCore.isAvailable), arguments: [false, true])
     func healthChecksUseTheSelectedTunnelAndIsolateCounters(cancel: Bool) async throws {
         try await withFixture { store, runtime, identity, ports, _ in
             let route = Route(name: "测试", endpointID: identity.id, dialPort: String(ports.exit))

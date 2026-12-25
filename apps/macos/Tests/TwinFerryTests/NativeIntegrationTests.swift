@@ -406,8 +406,11 @@ struct NativeIntegrationTests {
             #expect(reopened.checkedSummary(.transport).text == "未检查" && !reopened.usesUU)
             let active = try #require(reopened.snapshot.metrics)
             #expect(active.activeCount == 1)
-            #expect(active.tunnels.first?.protocol == "TCP")
-            #expect(active.tunnels.first?.target == target)
+            let flow = try #require(active.tunnels.first)
+            #expect(flow.protocol == "TCP" && flow.target == target)
+            // 查找来源应用要靠应用连接的两端地址。经出口时本机不知道目标的真实地址。
+            #expect(flow.peerHost == "127.0.0.1" && flow.localHost == "127.0.0.1")
+            #expect(flow.localPort == port && flow.peerPort != nil && flow.peerPort != port && flow.realIP == nil)
             #expect(active.upBytes > 0 && active.downBytes > 0)
             reopened.requestStop()
             try await confirm(reopened)
@@ -814,6 +817,20 @@ struct NativeIntegrationTests {
         let attempts = model.activity.recent.filter { $0.target == "only-at-exit.test:\(target)" }
         #expect(attempts.first { $0.kind != "tunnel.closed" }?.kind == (status == 200 ? "tunnel.opened" : "tunnel.failed"))
         #expect(attempts.allSatisfy { $0.action == "proxy" && $0.routeID == model.config.selectedRouteID })
+        guard status == 200 else { return }
+        // 短连接结束后仍要留下回执，其中有查找来源应用所需的两端地址。
+        let deadline = ContinuousClock.now + .seconds(4)
+        func receipt() -> TunnelRow? {
+            model.snapshot.metrics?.recentClosed?.last { $0.target == "only-at-exit.test:\(target)" }
+        }
+        while receipt() == nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            await model.syncStatus()
+        }
+        let closed = try #require(receipt())
+        #expect(closed.phase == "closed" && closed.upBytes > 0 && closed.downBytes > 0)
+        #expect(closed.peerHost == "127.0.0.1" && closed.localHost == "127.0.0.1")
+        #expect(closed.localPort == model.snapshot.boundPort && closed.peerPort != nil && closed.realIP == nil)
     }
 
     @Test(.enabled(if: TestCore.isAvailable))

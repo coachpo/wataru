@@ -72,11 +72,9 @@ struct OverrideTests {
     }
 
     private func withFixture(_ body: (EntryCollection, LocalTunSettings) async throws -> Void) async throws {
-        let root = try #require(ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_FIXTURE_ROOT"])
-        let node = try #require(ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_TEST_NODE"])
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = ConfigStore(directory: directory, runtime: .init(nodePath: node, projectPath: root))
+        let store = ConfigStore(directory: directory, runtime: .init(corePath: try TestCore.path()))
         let ep = Endpoint(name: "测试", serverName: "exit.test", tokenFile: "/fixture/unused")
         let route = Route(name: "测试路径", endpointID: ep.id, dialPort: "38001")
         var config = Configuration(proxy: ProxyConfig(listenPort: "0"), endpoints: [ep],
@@ -97,7 +95,7 @@ struct OverrideTests {
         try await body(entries, settings)
     }
 
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    @Test(.enabled(if: TestCore.isAvailable))
     func localPreviewExplainsCoverageAndRequiresConfirmationForPersistence() async throws {
         try await withFixture { entries, original in
             let row = flow()
@@ -126,7 +124,7 @@ struct OverrideTests {
         }
     }
 
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    @Test(.enabled(if: TestCore.isAvailable))
     func manualApplicationRequiresReviewAndExplicitlyTargetsFutureTunConnections() async throws {
         try await withFixture { entries, original in
             var row = flow()
@@ -157,7 +155,7 @@ struct OverrideTests {
         }
     }
 
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_FIXTURE_ROOT"] != nil))
+    @Test(.enabled(if: TestCore.isAvailable))
     func ordinaryPreviewOnlyHandsOffADraftAndCannotRestartTheEntry() async throws {
         try await withFixture { entries, original in
             var row = flow()

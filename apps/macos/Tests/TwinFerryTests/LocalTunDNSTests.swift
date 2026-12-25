@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import SwiftUI
 import Testing
 @testable import TwinFerry
@@ -139,69 +140,100 @@ struct LocalTunDNSTests {
         }
     }
 
-    @Test func mountedCacheAndNodeExchangePrivateRequestsForBothFamilies() async throws {
-        try await fixtures { store, file in
-            let model = AppModel(store: store, control: SimulatedControl())
-            let cache = LocalTunDNSCache()
-            let view = MountedConsole(model, content: LocalTunDNSCacheView(cache: cache))
-            defer { view.unmount() }
-            #expect(!view.enabled("刷新缓存"))
-            cache.attach(to: file)
-            try await view.waitUntil { view.enabled("刷新缓存") }
-            try #require(view.button("刷新缓存")?.accessibilityPerformPress?() == true)
-            try await view.waitUntil { cache.busy }
-            _ = try command(file, action: "list", offset: 0)
-            let page = try await Self.fixturePage(file: file)
-            cache.receive(data: page)
-            try await view.waitUntil { view.labels.contains("alpha.test") }
-            let entries = try #require(cache.page?.entries)
-            #expect(entries.count == 2 && entries.allSatisfy { $0.ttl == 81 })
-            #expect(entries.first?.ip.hasPrefix("198.") == true)
-            #expect(entries.last?.ip.hasPrefix("fd7a:7477:696e:") == true)
-            cache.clear()
-            let cleared = try await Self.fixturePage(file: file)
-            cache.receive(data: cleared)
-            try await view.waitUntil { view.enabled("刷新缓存") && !view.labels.contains("alpha.test") }
-            #expect(cache.page?.cleared == true && cache.page?.total == 0)
-            cache.detach()
-            try await view.waitUntil { !view.enabled("刷新缓存") }
-        }
+    @Test func mountedCacheAndCoreExchangePrivateRequestsForBothFamilies() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ConfigStore(directory: directory, runtime: RuntimeConfig(corePath: try TestCore.path()))
+        let settings = LocalTunSettings(defaultEntry: "primary", fakeIP: true, domains: ["alpha.test"])
+        try LocalTunDNSSettings(mode: .proxy, ttl: 81, poolSize: 256)
+            .save(to: store, replacing: LocalTunDNSSettings(), scope: settings)
+        let collection = EntryCollection(store: store) { AppModel(store: $0, control: SimulatedControl()) }
+        defer { collection.endMonitoring() }
+        let config = try LocalTunConfig(settings, in: collection, preview: true)
+        let programs = LocalTunPrograms(store.runtime)
+        // 只在测试持有的数据报套接字上提出合成的 DNS 问题，不使用系统的解析器或接口。
+        let lease = try FixtureLease()
+        let handle = try await Task.detached {
+            try LocalTunHandle.prepare(config: config, programs: programs, uplink: lease.network) { lease }
+        }.value
+        defer { #expect(throws: Never.self) { try handle.close() } }
+
+        let cache = LocalTunDNSCache()
+        let view = MountedConsole(collection.primary, content: LocalTunDNSCacheView(cache: cache))
+        defer { view.unmount() }
+        #expect(!view.enabled("刷新缓存"))
+        cache.attach(to: handle.files.dnsControl)
+        try await view.waitUntil { view.enabled("刷新缓存") }
+        let asked = ContinuousClock.now
+        let v4 = try await Self.answer(1, from: lease.driver), v6 = try await Self.answer(28, from: lease.driver)
+        #expect(v4.ttl == 81 && v6.ttl == 81)
+        try #require(view.button("刷新缓存")?.accessibilityPerformPress?() == true)
+        try await view.waitUntil { cache.busy }
+        _ = try command(handle.files.dnsControl, action: "list", offset: 0)
+        let page = try await Self.event(from: handle.worker.events)
+        cache.receive(data: page)
+        try await view.waitUntil { view.labels.contains("alpha.test") }
+        let entries = try #require(cache.page?.entries)
+        #expect(entries.count == 2 && entries.allSatisfy { $0.host == "alpha.test" })
+        #expect(entries.first?.ip.hasPrefix("198.") == true)
+        #expect(entries.last?.ip.hasPrefix("fd7a:7477:696e:") == true)
+        #expect(entries.first.flatMap { IPv4Address($0.ip) }?.rawValue == v4.address)
+        #expect(entries.last.flatMap { IPv6Address($0.ip) }?.rawValue == v6.address)
+        // 剩余秒数向上取整，只能少掉提问以来已经过去的整秒。
+        let age = asked.duration(to: .now)
+        #expect(entries.allSatisfy { $0.ttl <= 81 && .seconds(81 - $0.ttl) <= age })
+        cache.clear()
+        let cleared = try await Self.event(from: handle.worker.events)
+        cache.receive(data: cleared)
+        try await view.waitUntil { view.enabled("刷新缓存") && !view.labels.contains("alpha.test") }
+        #expect(cache.page?.cleared == true && cache.page?.total == 0)
+        cache.detach()
+        try await view.waitUntil { !view.enabled("刷新缓存") }
     }
 
-    // Only synthetic DNS questions on a private pipe; no resolver or interface is used.
-    private nonisolated static func fixturePage(file: URL) async throws -> Data {
-        let env = ProcessInfo.processInfo.environment
-        let config = LocalTunDNSSettings(mode: .proxy, ttl: 81, poolSize: 256)
-        let encoded = String(decoding: try JSONEncoder().encode(config), as: UTF8.self)
-        let runtime = RuntimeConfig(nodePath: try #require(env["SIMPLE_TUNNEL_TEST_NODE"]),
-                                    projectPath: try #require(env["SIMPLE_TUNNEL_FIXTURE_ROOT"]))
-        let programs = LocalTunPrograms(runtime)
-        let script = #"""
-        const { createNames } = require('./names.js');
-        const { dnsCommands } = require('./dns-cache.js');
-        const config = { fakeIP: true, domains: ['alpha.test'], dns: JSON.parse(process.argv[2]) };
-        const names = createNames(config, { now: () => 0, resolve: () => { throw Error('unexpected lookup'); } });
-        (async () => {
-          for (const type of ['0001', '001c']) {
-            await names.query(Buffer.from('00000100000100000000000005616c706861047465737400' + type + '0001', 'hex'));
-          }
-          const limit = setTimeout(() => process.exit(1), 3000);
-          const stop = dnsCommands(process.argv[1], names, result => {
-            stop(); clearTimeout(limit); console.log(JSON.stringify(result));
-          });
-        })();
-        """#
-        let child = Process()
-        let pipe = Pipe()
-        child.executableURL = programs.node
-        child.currentDirectoryURL = programs.policy.deletingLastPathComponent()
-        child.environment = programs.environment
-        child.arguments = ["-e", script, file.path, encoded]
-        child.standardOutput = pipe
-        try child.run()
-        let output = try pipe.fileHandleForReading.readToEnd() ?? Data()
-        child.waitUntilExit()
-        try #require(child.terminationStatus == 0)
-        return output
+    private nonisolated static func ready(_ file: FileHandle) throws {
+        var state = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        try #require(poll(&state, 1, 8000) == 1)
+    }
+
+    /// 协议栈的下一行输出。
+    private nonisolated static func event(from output: FileHandle) async throws -> Data {
+        try await Task.detached {
+            var line = Data()
+            while line.last != 10 {
+                try ready(output)
+                let chunk = output.availableData
+                try #require(!chunk.isEmpty)
+                line.append(chunk)
+            }
+            return line
+        }.value
+    }
+
+    /// 从虚拟接口向本轮解析器查询 `alpha.test`，返回应答里的地址和有效期。
+    private nonisolated static func answer(_ type: UInt8, from driver: FileHandle) async throws -> (address: Data, ttl: Int) {
+        try await Task.detached {
+            let name = [5] + Data("alpha".utf8) + [4] + Data("test".utf8) + [0]
+            let question = Data([0, 77, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]) + name + [0, type, 0, 1]
+            // IPv4 的 UDP 校验和可以省略，首部的不能。
+            let datagram = Data([0xd7, 0x3c, 0, 53, 0, UInt8(8 + question.count), 0, 0]) + question
+            let addresses = Data([10, 0, 0, 2, 198, 18, 0, 1])
+            var header = Data([0x45, 0, 0, UInt8(20 + datagram.count), 0, 1, 0, 0, 64, 17, 0, 0]) + addresses
+            let sum = stride(from: 0, to: header.count, by: 2).reduce(0) { $0 + (Int(header[$1]) << 8) + Int(header[$1 + 1]) }
+            let checksum = ~UInt16((sum >> 16) + (sum & 0xffff))
+            header.replaceSubrange(10..<12, with: [UInt8(checksum >> 8), UInt8(checksum & 0xff)])
+            // 接口的每个包以地址族开头。
+            try driver.write(contentsOf: Data([0, 0, 0, UInt8(AF_INET)]) + header + datagram)
+
+            try ready(driver)
+            let reply = driver.availableData
+            let size = type == 1 ? 4 : 16
+            try #require(reply.count == 32 + question.count + 12 + size)
+            #expect(reply[16..<24] == addresses.suffix(4) + addresses.prefix(4))
+            #expect(reply[24..<28] == Data([0, 53, 0xd7, 0x3c]) && reply[32..<34] == question.prefix(2))
+            #expect(reply[38..<40] == Data([0, 1]))
+            let ttl = reply.suffix(size + 6).prefix(4).reduce(0) { ($0 << 8) + Int($1) }
+            return (Data(reply.suffix(size)), ttl)
+        }.value
     }
 }

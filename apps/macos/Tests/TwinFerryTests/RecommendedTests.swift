@@ -54,9 +54,7 @@ struct RecommendedTests {
     }
 
     @Test func firstRunOfflineUsesPackagedGeoSnapshotAndRecoversCorruptCache() async throws {
-        let environment = ProcessInfo.processInfo.environment
-        let runtime = RuntimeConfig(nodePath: try #require(environment["SIMPLE_TUNNEL_TEST_NODE"]),
-                                    projectPath: try #require(environment["SIMPLE_TUNNEL_FIXTURE_ROOT"]))
+        let runtime = RuntimeConfig(corePath: try TestCore.path())
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }

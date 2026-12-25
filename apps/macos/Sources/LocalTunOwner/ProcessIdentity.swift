@@ -36,12 +36,13 @@ enum ProcessRole: String {
         guard sysctl(&name, 3, &bytes, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
         // 依次是参数个数、可执行文件路径、补齐用的零，然后才是以零结尾的各个参数。
         let count = bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
-        var rest = bytes[MemoryLayout<Int32>.size..<size]
-        guard count >= 2, let end = rest.firstIndex(of: 0) else { return nil }
-        rest = rest[end...].drop { $0 == 0 }
-        guard let program = rest.firstIndex(of: 0) else { return nil }
-        let argument = rest[(program + 1)...].prefix { $0 != 0 }
-        return String(bytes: argument, encoding: .utf8).flatMap(Self.init)
+        let record = bytes[MemoryLayout<Int32>.size..<size]
+        guard count >= 2, let end = record.firstIndex(of: 0) else { return nil }
+        let arguments = record[end...].drop { $0 == 0 }
+        // 空的第 0 个参数与补齐用的零无法区分，会使后面的参数前移。正常启动时它就是可执行文件路径。
+        guard let next = arguments.firstIndex(of: 0), arguments[..<next] == record[..<end] else { return nil }
+        let role = arguments[(next + 1)...].prefix { $0 != 0 }
+        return String(bytes: role, encoding: .utf8).flatMap(Self.init)
     }
 }
 

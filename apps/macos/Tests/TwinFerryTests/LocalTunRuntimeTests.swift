@@ -7,7 +7,7 @@ import Testing
 private let helpers = ProcessInfo.processInfo.environment["TWINFERRY_TEST_LOCAL_TUN"] ?? ""
 
 /// 只交付测试持有的 Unix 数据报 socket。没有 utun 控制接口、XPC 或系统网络操作。
-private final class FixtureLease: LocalTunLease, @unchecked Sendable {
+final class FixtureLease: LocalTunLease, @unchecked Sendable {
     let interface = "fixture"
     let device: FileHandle
     let driver: FileHandle
@@ -112,13 +112,9 @@ struct LocalTunRuntimeTests {
         let fs = FileManager.default
         try fs.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? fs.removeItem(at: dir) }
-        let env = ProcessInfo.processInfo.environment
-        let core = try #require(env["SIMPLE_TUNNEL_FIXTURE_ROOT"])
         let tools = URL(fileURLWithPath: helpers, isDirectory: true)
-        for binary in ["node", "local-tun-stack"] {
-            try fs.createSymbolicLink(at: dir.appending(path: binary),
-                                      withDestinationURL: tools.appending(path: binary))
-        }
+        let core = dir.appending(path: "twinferry-core")
+        try fs.createSymbolicLink(at: core, withDestinationURL: tools.appending(path: "twinferry-core"))
         // Never run the installed application or enumerate host processes in packet tests.
         let owner = """
         #!/bin/sh
@@ -145,7 +141,7 @@ struct LocalTunRuntimeTests {
         let marker = dir.appending(path: "ports")
         try await wait("合成代理启动") { fs.fileExists(atPath: marker.path) || !test.isRunning }
         let ports = try JSONDecoder().decode([Int].self, from: Data(contentsOf: marker))
-        let launch = RuntimeConfig(nodePath: dir.appending(path: "node").path, projectPath: core)
+        let launch = RuntimeConfig(corePath: core.path)
         let base = ConfigStore(directory: dir, runtime: launch)
         for (i, store) in [base, base.child(id: UUID())].enumerated() {
             let identity = Endpoint(name: "测试", serverName: "tls.test", tokenFile: "/unused/credential")
@@ -159,7 +155,7 @@ struct LocalTunRuntimeTests {
         }
         let tun = LocalTunRuntime(readUplink: { lease.network },
                                   servicePresent: { true }, leaseFactory: { _, _ in lease })
-        let rules = SubscriptionStore(tools: .bundled(runtime: launch, parser: tools.appending(path: "rule-import")))
+        let rules = SubscriptionStore(tools: .bundled(runtime: launch))
         let collection = EntryCollection(store: base, localTun: tun, subscriptions: rules) {
             AppModel(store: $0, control: SimulatedControl())
         }
