@@ -79,3 +79,83 @@ struct CenterSummary: Equatable {
         }
     }
 }
+
+struct CenterSummaryView: View {
+    private enum Dimension: String, CaseIterable {
+        case actions = "按动作", entries = "按入口", routes = "按线路"
+    }
+
+    let summary: CenterSummary
+    let samples: [RateSample]
+    let pausedAt: Date?
+    let drillDown: (CenterBucket.Key) -> Void
+    @State private var dimension = Dimension.actions
+
+    private var buckets: [CenterBucket] {
+        summary.groups.filter { item in
+            switch (dimension, item.id) {
+            case (.actions, .action), (.entries, .entry), (.routes, .route): true
+            default: false
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 16) {
+                traffic(upload: false)
+                Divider()
+                traffic(upload: true)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Picker("统计范围", selection: $dimension) {
+                    ForEach(Dimension.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                Spacer()
+                Text("共 \(summary.total.count) 条 · 活动 \(summary.total.activeCount)")
+                    .foregroundStyle(Palette.secondary)
+                    .monospacedDigit()
+            }
+            Table(buckets) {
+                TableColumn("分组") { item in
+                    CenterCell(title: item.title, subtitle: item.subtitle)
+                }.width(min: 92, ideal: 125)
+                TableColumn("活动 / 累计") { item in
+                    Text("\(item.traffic.activeCount) / \(item.traffic.count)").monospacedDigit()
+                }.width(min: 74, ideal: 80)
+                TableColumn("下载") { item in
+                    CenterTrafficCell(rate: item.traffic.download, bytes: item.traffic.downBytes)
+                }.width(min: 74, ideal: 76, max: 122)
+                TableColumn("上传") { item in
+                    CenterTrafficCell(rate: item.traffic.upload, bytes: item.traffic.upBytes)
+                }.width(min: 74, ideal: 76, max: 122)
+                TableColumn("") { item in
+                    Button("查看连接", systemImage: "chevron.right") { drillDown(item.id) }
+                        .buttonStyle(.borderless)
+                        .labelStyle(.iconOnly)
+                        .help("查看「\(item.title)」的活动和近期连接")
+                }.width(28)
+            }
+            .tableStyle(.inset(alternatesRowBackgrounds: true))
+            .activityTable()
+            .overlay {
+                if buckets.isEmpty { Text("暂无分组数据").foregroundStyle(Palette.secondary) }
+            }
+            ActivityFooter(pausedAt: pausedAt, available: !samples.isEmpty,
+                           detail: summary.total.partial ? "部分连接缺少可比较样本，速率仅汇总有效值" : "本次工作区采样累计 · 不含外层转发")
+        }
+    }
+
+    private func traffic(upload: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            RateGraph(samples: samples, upload: upload, compact: true)
+            Text("累计 \(ActivityFormat.bytes(upload ? summary.total.upBytes : summary.total.downBytes))")
+                .monospacedDigit()
+                .foregroundStyle(Palette.secondary)
+        }
+    }
+}
