@@ -1,4 +1,4 @@
-//! 连接列表中的地址，以及连接结束后留下的回执。
+//! 连接列表中的地址，连接结束后留下的回执，以及目标名称由谁解析。
 
 #[path = "support/lab.rs"]
 mod lab;
@@ -11,15 +11,21 @@ use rustls::{
     ClientConfig, RootCertStore, crypto::aws_lc_rs::default_provider, pki_types::CertificateDer, version::TLS13,
 };
 use serde_json::{Value, json};
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use twinferry_base::{Target, config::Common, ipc, service::listen};
-use twinferry_client::{bridge, connection::Local, desktop::Desktop, fixed, http, metrics::Metrics, socks5};
+use twinferry_base::{Target, config::Common, ipc, resolve::Resolver, service::listen};
+use twinferry_client::{
+    bridge, connection::Local, desktop::Desktop, fixed, http, metrics::Metrics, open::Egress, socks5,
+};
 use twinferry_routing::{Network, Options};
 use twinferry_tls::BridgeIdentity;
 use twinferry_tunnel::Tcp;
@@ -176,6 +182,61 @@ async fn a_dual_stack_listener_reports_mapped_addresses() {
     assert_eq!(addresses(&live["tunnels"][0]), [host, own, host, listener, real]);
 }
 
+/// 只有一条线路的选路。`mode` 是没有命中规则时的去向，`exit` 是线路的端点，`resolver` 是本机的名称解析。
+fn network(mode: &str, exit: SocketAddr, common: &Common, resolver: Resolver) -> Arc<Network> {
+    let line =
+        json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": exit.ip(), "dialPort": exit.port()});
+    let profile = json!({
+        "routes": [line], "endpointID": "exit", "selectedRouteID": "tcp", "routePolicy": "locked",
+        "policy": {"mode": mode}, "capture": {"mode": "transparent"},
+    });
+    let mut state = line;
+    (state["state"], state["componentGeneration"]) = (json!("ready"), json!(1));
+    let options = Options { common: common.clone(), identity: Some(identity(TOKEN)), rules_file: None, notify: None };
+    let states = serde_json::from_value(json!([state])).unwrap();
+    Network::with_resolver(serde_json::from_value(profile).unwrap(), states, options, resolver).unwrap()
+}
+
+/// 交给代理的名称只由出口解析。本机哪怕多查一次，用户访问的域名就会泄漏给当地的解析器。
+#[tokio::test]
+async fn proxied_names_are_never_looked_up_locally() {
+    let mut gateway = Gateway::start(LONG).await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = site.local_addr().unwrap().port();
+    for protocol in [Protocol::Tcp, Protocol::Socks5, Protocol::Connect, Protocol::Http] {
+        for mode in ["proxy", "direct"] {
+            let direct = mode == "direct";
+            // 固定目标总是经过出口。
+            if direct && protocol == Protocol::Tcp {
+                continue;
+            }
+            let mut lab = patient(gateway.address);
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let log = asked.clone();
+            let resolver = Resolver::with_lookup(Duration::ZERO, move |host, _| {
+                log.lock().unwrap().push(host.to_owned());
+                Ok(vec!["127.0.0.1:0".parse().unwrap()])
+            });
+            let entry = Arc::get_mut(&mut lab.entry).unwrap();
+            entry.egress = Egress::Network(network(mode, gateway.address, &entry.common, resolver));
+            let opening = enter(&mut lab, protocol, "h.test", port);
+            let accepting = async {
+                if direct {
+                    return (Some(soon(site.accept()).await.unwrap()), None);
+                }
+                let session = gateway.next().await;
+                session.grant();
+                assert_eq!(session.target, Target::new("h.test", port));
+                (None, Some(session))
+            };
+            let (_, _upstream) = tokio::join!(opening, accepting);
+            // 直连由本机解析，作为记录确实有效的对照。
+            let expected: &[&str] = if direct { &["h.test"] } else { &[] };
+            assert_eq!(*asked.lock().unwrap(), expected, "{protocol:?} {mode}");
+        }
+    }
+}
+
 /// 系统扩展经本机桥接入的一侧。
 struct Extension {
     metrics: Arc<Metrics>,
@@ -188,20 +249,9 @@ impl Extension {
     async fn start(mode: &str, exit: SocketAddr) -> Self {
         let ((_, messages), peer) = ipc::pair().unwrap();
         let desktop = Desktop::new(ipc::adopt(peer).unwrap().0);
-        let line =
-            json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": exit.ip(), "dialPort": exit.port()});
-        let profile = json!({
-            "routes": [line], "endpointID": "exit", "selectedRouteID": "tcp", "routePolicy": "locked",
-            "policy": {"mode": mode}, "capture": {"mode": "transparent"},
-        });
-        let mut state = line;
-        (state["state"], state["componentGeneration"]) = (json!("ready"), json!(1));
         let common =
             Common { host: HOST.into(), port: 0, connect: LONG, heartbeat: LONG, stall: LONG, max_connections: 0 };
-        let options =
-            Options { common: common.clone(), identity: Some(identity(TOKEN)), rules_file: None, notify: None };
-        let states = serde_json::from_value(json!([state])).unwrap();
-        let network = Network::new(serde_json::from_value(profile).unwrap(), states, options).unwrap();
+        let network = network(mode, exit, &common, Resolver::new(Duration::ZERO));
         let metrics = desktop.metrics.clone();
         let bridge = bridge::start(&common, network, desktop, 0, &BridgeIdentity::create()).await.unwrap();
         Self { metrics, messages, bridge }
