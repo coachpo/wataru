@@ -320,6 +320,21 @@ async fn negotiation_leftovers_come_first() {
     assert_eq!(rest, b"6789");
 }
 
+/// 应用每次读完停一会儿再读。系统为它放大接收窗口之后，停顿期间才能多攒一些数据。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reader_that_pauses_soon_gets_a_larger_window() {
+    let (mut app, local) = sockets().await;
+    let writing = tokio::spawn(async move { Tcp::new(local).write(Bytes::from(vec![0; 32 << 20]), None).await });
+    let mut buffer = vec![0; 1 << 20];
+    let mut largest = 0;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        largest = largest.max(app.read(&mut buffer).await.unwrap());
+    }
+    writing.abort();
+    assert!(largest > 256 * 1024, "接收窗口没有放大: {largest}");
+}
+
 /// 直连不经过隧道，两端都是 TCP，正常结束与截断的区分相同。
 #[tokio::test]
 async fn direct_connections_use_the_same_rules() {

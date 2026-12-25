@@ -1,6 +1,6 @@
 //! 转发两端的统一视图：隧道，或本地应用与目标站点的 TCP 连接。
 
-use crate::{link::Tunnel, meter::Meter, proto::Exact};
+use crate::{frame::SEND_PAYLOAD, link::Tunnel, meter::Meter, proto::Exact};
 use bytes::{Buf, Bytes, BytesMut};
 use socket2::SockRef;
 use std::{
@@ -18,7 +18,13 @@ use twinferry_base::{
     sock,
 };
 
-const READ_SIZE: usize = 64 * 1024;
+/// 转入隧道时恰好编码成四个装满的帧，不留下零头。
+const READ_SIZE: usize = 4 * SEND_PAYLOAD;
+/// 单次写出的上限。
+///
+/// Linux 依据每轮读取中首段之后的数据量放大接收窗口。攒成大段写出时，读一块停一下的应用可能一直
+/// 得不到更大的窗口，每次停顿之后只有约 90 KiB 可读。
+const WRITE_SIZE: usize = 16 * 1024;
 
 thread_local! {
     // 按实际读到的长度复制，排队中的小块不会各自占住整块读缓冲。
@@ -170,7 +176,7 @@ impl Tcp {
     /// 写完整段数据。给出 `stall` 时，期限内没有写出任何字节即失败。
     pub async fn write(&self, mut data: Bytes, stall: Option<Duration>) -> Result<()> {
         while !data.is_empty() {
-            match self.stream.try_write(&data) {
+            match self.stream.try_write(&data[..data.len().min(WRITE_SIZE)]) {
                 Ok(count) => {
                     data.advance(count);
                     self.meter.add_up(count);
