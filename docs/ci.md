@@ -9,7 +9,7 @@
 | [integration](../.github/workflows/integration.yml) | 当前 UU 客户端分别与独立构建的新旧主机互通，运行真实四进程、断线恢复、UDP、QUIC 和 Linux TUN 实验，以及 UU 与官方 cloudflared 并行的双线路检查。账号、信令、TURN 和 WebSocket 边缘均为本地测试服务 |
 | [networking](../.github/workflows/networking.yml) | 专用容器内的弱网、双栈、Linux TUN 及 QUIC 行为，本机扩展桥的认证、按应用选路与 DNS，启用分流后的转发性能、规则库加载与查询、双栈路由投影；真实 cloudflared 客户端连接回环 WSS 模型，不使用 Cloudflare 账号或线上 Access 服务 |
 | [linux](../.github/workflows/linux.yml) | GNU amd64、arm64 原生构建，检查内置组件、独立 uu-host 包和身份工具，在不含 Rust 工具链和 UU 凭据的容器中验证完整软件包。另在专用容器中仅给包内 TUN helper 授予网络管理能力，检查普通用户启动、双栈收发、MTU 协商及会话释放 |
-| [macos](../.github/workflows/macos.yml) | 在 [macOS 26 的 Apple 芯片和 Intel 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)上用合成描述文件检查团队、证书、有效期和扩展能力匹配；检查本地 TUN 与规则组件在 macOS 上的格式、Clippy 与测试，从普通包提取内核做模拟网卡集成；运行 Swift 测试、编译并嵌入系统扩展，分别构建和验证普通版及 Loopback 版应用与磁盘映像 |
+| [macos](../.github/workflows/macos.yml) | 在 [macOS 26 的 Apple 芯片和 Intel 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)上用合成描述文件检查团队、证书、有效期和扩展能力匹配；在 macOS 上对内核工作区运行 Clippy 和测试，从普通包提取内核做模拟网卡集成；运行 Swift 测试、编译并嵌入系统扩展，分别构建和验证普通版及 Loopback 版应用与磁盘映像 |
 
 ## 复现和环境
 

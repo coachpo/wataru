@@ -63,5 +63,5 @@ TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以�
 - [UU 传输工作区](transports/uu/README.md)
 - [GNU Linux 出口包](docs/linux.md)
 - [Linux 身份工具](packaging/linux/identity/Cargo.toml)
-- [本地 TUN 用户态协议栈](networking/local-tun/stack/Cargo.toml)
-- [Clash 规则解析器](networking/rule-import/Cargo.toml)
+- [本地 TUN 的协议栈与选路引擎](networking/local-tun/Cargo.toml)
+- [规则解析器](networking/rule-import/Cargo.toml)与[规则来源](networking/rule-sources/Cargo.toml)

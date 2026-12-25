@@ -11,14 +11,15 @@
 | [UU 工作区](transports/uu/README.md) | 可独立使用的主控端与被控端，通过 P2P 或中继承载有序的 TCP 字节 | 不处理内层身份，不把外层 WebRTC 的 UDP 当作业务数据报能力 |
 | [GNU Linux 出口](docs/linux.md) | 组装和管理出口、UU、连接器及有界权限的 IP helper | 不接管已有外部组件或自动改变整机转发与防火墙 |
 | [出口身份工具](packaging/linux/identity/Cargo.toml) | 为新身份目录签发 CA 和服务端证书，供出口管理器调用 | 不维护在线 CA，不负责客户端令牌和传输账号 |
-| [本地 TUN 栈](networking/local-tun/stack/Cargo.toml) | 在普通用户会话中处理虚拟网卡 TCP 流、转交 SOCKS 或绑定物理接口直连 | 不管理系统路由，不读取隧道身份，不替代远端 IP 协议 |
-| [规则导入器](networking/rule-import/Cargo.toml) | 把经确认的输入解析为规则及待映射名称 | 不访问 URL、加载外部路径、注册节点或决定本机入口 |
+| [本地 TUN](networking/local-tun/Cargo.toml) | 在普通用户会话中处理虚拟网卡 TCP 流，逐条选路后转交 SOCKS 或绑定物理接口直连 | 不管理系统路由，不读取隧道身份，不替代远端 IP 协议 |
+| [规则解析器](networking/rule-import/Cargo.toml) | 把经确认的输入解析为规则及待映射名称 | 不访问 URL、加载外部路径、注册节点或决定本机入口 |
+| [规则来源](networking/rule-sources/Cargo.toml) | 下载用户确认过的订阅，管理随包和更新后的推荐规则 | 不解析订阅内容、改变接管范围，也不在代理失败后改为直连 |
 
-内核、[分流](networking/policy/)、[解析](networking/dns/)、[选路](networking/routing/)和 [Linux 管理命令](packaging/linux/manager/)编译为同一个可执行文件，按启动名称或第一个参数区分角色：应用内名为 `twinferry-core`，Linux 包内是 `twinferry` 和指向它的 `twinferry-server`。UU 组件与 cloudflared 始终是独立进程。
+内核、[分流](networking/policy/)、[解析](networking/dns/)、[选路](networking/routing/)、本地 TUN、规则的解析与来源，以及 [Linux 管理命令](packaging/linux/manager/)编译为同一个可执行文件，按启动名称或第一个参数区分角色：应用内名为 `twinferry-core`，Linux 包内是 `twinferry` 和指向它的 `twinferry-server`。UU 组件与 cloudflared 始终是独立进程。
 
 ## 数据路径
 
-[本地 TUN](docs/local-tun.md)在下图的手动代理入口之前工作：特权服务交付一张有界范围的网卡，用户态栈逐流请求[本地策略](networking/local-tun/policy.js)选择原代理入口、直连或拒绝。策略和应用归属处理不进入特权服务。[订阅与推荐](docs/rule-sources.md)更新规则而非网络权限。下图中 Packet Tunnel 仍只表示远端 IP 隧道。
+[本地 TUN](docs/local-tun.md)在下图的手动代理入口之前工作：特权服务交付一张有界范围的网卡，用户态协议栈逐条询问[选路引擎](networking/local-tun/src/engine/mod.rs)，选择原代理入口、直连或拒绝。策略和应用归属处理不进入特权服务。[订阅与推荐](docs/rule-sources.md)更新规则而非网络权限。下图中 Packet Tunnel 仍只表示远端 IP 隧道。
 
 ```text
 应用 ─┬─ SOCKS5、HTTP、CONNECT / 系统代理 ─┐
@@ -47,6 +48,7 @@
 - [本机桥为何使用逐代证书与独立令牌](docs/adr/0003-local-bridge.md)
 - [独立本地 TUN 与特权租约](docs/adr/0005-local-tun.md)
 - [内核为何是一个 Rust 程序](docs/adr/0006-rust-core.md)
+- [本地 TUN 与规则来源为何是内核的角色](docs/adr/0007-local-tun-roles.md)
 
 ## 开发、部署与验收
 

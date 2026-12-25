@@ -45,7 +45,7 @@ bash tests/packaging/macos.sh --service apps/macos/.build/TwinFerry.app
 
 [包级检查](../../tests/packaging/macos.sh) 将应用单独复制到临时目录，用包内内核从无项目依赖的目录启动控制台适配器、监管者、入口及回环出口，验证规则库加载、扩展回环桥的[本代证书和独立令牌认证](../../docs/control.md#系统扩展)、HTTP、固定 TCP、错误凭据不能绕过出口、关闭控制管道后重新接管和停止清理。[单独编译的 Swift 进程](../../tests/packaging/PacketPeer.swift)也必须用扩展的实际通道连接包内后台并取得探测结果，不能只在 SwiftPM 测试宿主中检查。两种构建都只向真实线路组件查询版本或帮助，使用合成 Access 助手检查环境隔离。检查不操作真实系统代理、路由、登录项或扩展，不证明 GUI 交互、系统接管、真实跨网或干净机器安装已经通过。
 
-普通包完成后，`--with-local-tun` 取本轮隔离副本的普通用户栈、规则解析器和 Node，测试接口与进程归属使用合成替身。包测另跑[签名链验证](../../tests/packaging/local-tun-proof.py)、[独立 XPC 检查](../../tests/packaging/local-tun-ipc.sh)与[真实协议栈](../../networking/local-tun/stack/tests/utun.py)；普通包还运行[持续传输](../../networking/local-tun/stack/tests/streams.py)。禁止在日常开发机测试真实特权安装和系统接管；[独立设备清单](../../docs/live-e2e.md#本地-tun-系统服务)列出需要另行授权的操作。
+普通包完成后，`--with-local-tun` 改用这个包里的内核运行本地 TUN 用例，虚拟接口与进程归属使用合成替身。包测用包内程序核对规则解析、映射和[离线推荐](../../tests/packaging/local-tun.py)，另跑[签名链验证](../../tests/packaging/local-tun-proof.py)、[独立 XPC 检查](../../tests/packaging/local-tun-ipc.sh)与[真实协议栈](../../networking/local-tun/tests/utun.py)；普通包还运行[持续传输](../../networking/local-tun/tests/streams.py)。禁止在日常开发机测试真实特权安装和系统接管；[独立设备清单](../../docs/live-e2e.md#本地-tun-系统服务)列出需要另行授权的操作。
 
 ## 交付
 

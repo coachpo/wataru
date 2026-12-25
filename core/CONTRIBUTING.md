@@ -16,7 +16,7 @@
 - **迟到结果不外泄。** 未交接的连接随 future 丢弃；无人等待的[解析](crates/base/src/resolve.rs)结果不写缓存，也不交给其他请求。会话返回后才归还[名额](crates/base/src/service.rs)，未排空的上游仍占出口名额。
 - **HTTP 按序应答。** 普通 HTTP 按请求路由，安全方法组有限并行，其他方法独占。前序正文及响应决定后序请求和 CONNECT 能否开始。提前响应后排空剩余上传或关闭连接。错误行不能混入未完成的报文。一条本地连接的读取、处理和写出都在[同一个任务](crates/client/src/http.rs)里推进，返回时它占用的上游已经释放。
 - **错误码是契约。** [Fault](crates/base/src/fault.rs) 的 `code` 跨进程、跨语言使用，不随底层库改名。证书、协议、认证和目标错误不能映射成[线路故障码](../networking/routing/src/faults.rs)，否则会触发自动换线。
-- **派生子进程的角色只用一个线程。** [监管者](crates/supervisor/src/lib.rs)、[控制台适配器](crates/control/src/adapter.rs)和 [Linux 管理器](../packaging/linux/manager/src/lib.rs)的子进程都从主线程派生：Linux 的父进程死亡信号跟随派生它的线程；macOS 上另一线程同时派生会继承尚未设为 CLOEXEC 的描述符，父子通道断开就无法被发现。UU 和 TUN 组件把标准输入关闭当作停止信号，而 tokio 等待子进程退出前会先关闭仍由它持有的标准输入，因此派生后要立即取出。入口的通道读尽后才[处理退出](crates/supervisor/src/worker.rs)，最后一条消息往往就是退出原因。启动者遗留的状态由可执行文件在入口处[统一清除](crates/base/src/process.rs)：忽略 SIGCHLD 会让子进程的退出无从得知，多余的描述符会被后台实例长期占着。
+- **派生子进程的角色只用一个线程。** [监管者](crates/supervisor/src/lib.rs)、[控制台适配器](crates/control/src/adapter.rs)和 [Linux 管理器](../packaging/linux/manager/src/lib.rs)的子进程都从主线程派生：Linux 的父进程死亡信号跟随派生它的线程；macOS 上另一线程同时派生会继承尚未设为 CLOEXEC 的描述符，父子通道断开就无法被发现。UU 和 TUN 组件把标准输入关闭当作停止信号，而 tokio 等待子进程退出前会先关闭仍由它持有的标准输入，因此派生后要立即取出。`local-tun` 的协议栈和引擎分属两个线程，引擎派生归属工具、协议栈新建套接字时持有[同一把锁](../networking/local-tun/src/lib.rs)。入口的通道读尽后才[处理退出](crates/supervisor/src/worker.rs)，最后一条消息往往就是退出原因。启动者遗留的状态由可执行文件在入口处[统一清除](crates/base/src/process.rs)：忽略 SIGCHLD 会让子进程的退出无从得知，多余的描述符会被后台实例长期占着。
 
 ## 按改动选择检查
 
@@ -37,6 +37,10 @@
 | 内置组件的预检、登录、崩溃恢复、停止与失败归因 | `bin/test-core -p twinferry-transports` |
 | 控制台适配器、启动预检和 `bin/tunnel`，使用完整可执行文件 | `bin/test-core -p twinferry-app` |
 | 规则下载的 TLS 信任、重定向与中断 | `bin/test-core -p twinferry-fetch` |
+| 本地 TUN 的规则、策略组、订阅匹配、名称还原、直连解析与来源核验 | `bin/test-core -p twinferry-local-tun` |
+| 订阅下载、推荐规则的快照与更新 | `bin/test-core -p twinferry-rule-sources` |
+| 规则文件的解析与上限 | `bin/test-core -p twinferry-rule-import` |
+| 用户态协议栈的双栈、背压、复位、健康切换与会话结束，使用完整可执行文件 | [本地 TUN 与订阅](../CONTRIBUTING.md#本地-tun-与订阅) |
 | 本机桥的认证、按应用落点、撤销、换代与 DNS | `bin/test-network bridge`，先满足[隔离要求](../CONTRIBUTING.md#网络恢复和资源) |
 | 两种 TCP 通路在延迟、丢包和中断下的恢复 | `bin/test-network tcp`，先满足[隔离要求](../CONTRIBUTING.md#网络恢复和资源) |
 | 脚本语法 | `bash -n core/bin/tunnel`、`bash -n core/tunnel.env.example` |

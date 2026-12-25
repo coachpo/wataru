@@ -6,7 +6,7 @@
 
 [接管](../apps/macos/docs/capture.md)决定哪些流量进入内核，[业务策略](../docs/policy.md)决定目标是直连还是代理，[线路选择](../docs/routing.md)决定如何抵达指定出口。命令行未指定策略文件时，代理统一交给出口。**固定 TCP 绕过业务策略，直接进入出口与线路选择**。显式诊断独立检查所选线路，不反映某个普通请求必然使用的路径。
 
-透明代理和独立 DNS 接管使用不同的 Provider。按目的地址工作的远端 IP 隧道在接管前把地址规则转成系统路由；已接管的包只能发往远端，不再转成本机 TCP 代理。具体边界见[扩展数据路径](../apps/macos/docs/extensions.md)和 [DNS 分流](../docs/dns.md)。[本地 TUN](../docs/local-tun.md)是独立的工作区数据面，经现有回环 SOCKS 入口复用内核，不在此处启用第二个远端协议。
+透明代理和独立 DNS 接管使用不同的 Provider。按目的地址工作的远端 IP 隧道在接管前把地址规则转成系统路由；已接管的包只能发往远端，不再转成本机 TCP 代理。具体边界见[扩展数据路径](../apps/macos/docs/extensions.md)和 [DNS 分流](../docs/dns.md)。[本地 TUN](../docs/local-tun.md)是独立的工作区数据面，由单独的内核进程承担，经现有回环 SOCKS 入口交给各代理入口，不在此处启用第二个远端协议。
 
 隧道 TLS 在客户端与出口终止。每条 v6 隧道只承载一个 TCP 目标；外层映射即使共用设备会话，也要为每条隧道提供独立、有序、双向的字节流。内层帧表达方向结束、尾部排空和错误，不能假定外层能传递 TCP 半关闭。TwinFerry 不池化业务 TCP 隧道，不恢复旧流，不重放请求。v7 的 IP 会话承载多个 IP 流，报文边界和队头阻塞见[数据报协议](../docs/packet.md)。
 
@@ -28,13 +28,16 @@
 | [transports](crates/transports/src/lib.rs) | 内置 UU 与 cloudflared 组件的监管、线路状态和外层归因 | base |
 | [supervisor](crates/supervisor/src/lib.rs) | 后台监管、控制通道、事件记录和启动交接 | transports |
 | [fetch](crates/fetch/src/lib.rs) | 规则更新使用的 HTTPS 下载 | policy、http1、tls |
+| [rule-import](../networking/rule-import/src/lib.rs) | 解析 Clash 与 Mihomo 的规则文件，不访问网络和其他文件 | — |
+| [rule-sources](../networking/rule-sources/src/lib.rs) | 订阅下载，推荐规则的快照与更新 | fetch |
+| [local-tun](../networking/local-tun/src/lib.rs) | 本地 TUN 的用户态协议栈与选路引擎 | rule-sources、dns |
 | [control](crates/control/src/lib.rs) | 控制台适配器和启动预检 | client、supervisor、fetch |
 | [manager](../packaging/linux/manager/src/lib.rs) | GNU Linux 出口的安装、配置和服务管理 | server |
-| [app](crates/app/src/main.rs) | 唯一的可执行文件 `twinferry-core`，按角色分派 | control、server、manager |
+| [app](crates/app/src/main.rs) | 唯一的可执行文件 `twinferry-core`，按角色分派 | control、server、manager、local-tun、rule-import |
 
 依赖只能沿表中的方向。入口和出口互不引用，只共用 tunnel 及其以下各层；client 的测试可以用 server 作对端。base 不依赖隧道层或任一端。transports 和 supervisor 不读取隧道凭据，也不经手业务字节。
 
-`client`、`server` 和 `daemon` 等角色由第一个参数选择；Linux 软件包中的同一个文件按程序名充当管理命令和出口。`daemon` 角色和 [bin/tunnel](bin/tunnel) 负责内核进程监管、就绪控制和启动配置，不处理业务字节。[Linux 管理命令](../docs/linux.md)另行管理出口、UU 和 Cloudflare 组件。
+`client`、`server` 和 `daemon` 等角色由第一个参数选择；Linux 软件包中的同一个文件按程序名充当管理命令和出口。`daemon` 角色和 [bin/tunnel](bin/tunnel) 负责内核进程监管、就绪控制和启动配置，不处理业务字节。`local-tun`、`subscription` 和 `recommended` 由 Mac 应用启动，[理由](../docs/adr/0007-local-tun-roles.md)另述。[Linux 管理命令](../docs/linux.md)另行管理出口、UU 和 Cloudflare 组件。
 
 [macOS 控制台](../apps/macos/Package.swift) 通过 `desktop` 角色的[控制台适配器](crates/control/src/adapter.rs)连接入口端的本地监管。控制请求、探测标识和指标不写入线上协议，普通客户端不启动桌面采样。[本地接口与数据口径](../docs/control.md)单独说明。
 

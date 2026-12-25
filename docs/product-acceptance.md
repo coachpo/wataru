@@ -112,9 +112,9 @@
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
 | H1 安装、修复、停用与升级 | [服务](../apps/macos/Sources/LocalTunService/)、[IPC](../apps/macos/Sources/LocalTunIPC/) | 系统服务 | [签名测试](../tests/packaging/TunPeer.swift) | 版本冲突或错误控制权 | 固定构件和安装用户，租约只交付 fd | 初次批准、异主拒绝、重复启停、卸载 | 已验：受限签名和匿名 XPC；待验：系统授权和真实 launchd |
-| H2 不改远端复用代理 | [数据面](../networking/local-tun/stack/) | 接管与入口 | [真实 TCP 测试](../networking/local-tun/stack/tests/utun.py) | 误拨映射端口或回环 | 核验入口和接受连接的进程 | 双栈、并发、慢读、程序重绑、交接后失败 | 已验：虚拟帧与动态监听；待验：macOS 真实接口 |
-| H3 域名与规则 | [本地策略](../networking/local-tun/) | DNS、规则与诊断 | [DNS 测试](../tests/local-tun/dns.test.js) | 假地址误投、未授权解析 | 授权分离、按首条决定 | 核对 TTL、清理、真实落点、未知身份拒绝 | 已验：合成应答、实际进程套接字；待验：系统解析器选择 |
-| H4 组与稳定出口 | [策略组](local-tun.md#策略组) | 策略组 | [组测试](../tests/local-tun/groups.test.js) | 静默直连或重复交付 | 按新连接调度，健康独立核对 | 主备切断、抖动、恢复、固定组和轮转 | 已验：回环业务和故障；待验：跨网长期行为 |
-| H5 规则订阅和推荐 | [规则来源](rule-sources.md) | 规则订阅、推荐方案 | [解析器](../networking/rule-import/tests/)、[更新测试](../tests/local-tun/) | 错误映射和非预期外部访问 | 关联审批、候选验证和保留上版 | 断网首启、模拟 HTTPS、原子切换和一键恢复 | 已验：离线快照与合成来源；待验：公网持续更新 |
+| H2 不改远端复用代理 | [数据面](../networking/local-tun/src/stack/) | 接管与入口 | [真实 TCP 测试](../networking/local-tun/tests/utun.py) | 误拨映射端口或回环 | 核验入口和接受连接的进程 | 双栈、并发、慢读、程序重绑、交接后失败 | 已验：虚拟帧与动态监听；待验：macOS 真实接口 |
+| H3 域名与规则 | [选路引擎](../networking/local-tun/src/engine/) | DNS、规则与诊断 | [DNS 与规则测试](../networking/local-tun/src/engine/tests/) | 假地址误投、未授权解析 | 授权分离、按首条决定 | 核对 TTL、清理、真实落点、未知身份拒绝 | 已验：合成应答、实际进程套接字；待验：系统解析器选择 |
+| H4 组与稳定出口 | [策略组](local-tun.md#策略组) | 策略组 | [组测试](../networking/local-tun/src/engine/tests/groups.rs) | 静默直连或重复交付 | 按新连接调度，健康独立核对 | 主备切断、抖动、恢复、固定组和轮转 | 已验：回环业务和故障；待验：跨网长期行为 |
+| H5 规则订阅和推荐 | [规则来源](rule-sources.md) | 规则订阅、推荐方案 | [解析器](../networking/rule-import/src/)、[下载与更新](../networking/rule-sources/src/) | 错误映射和非预期外部访问 | 关联审批、候选验证和保留上版 | 断网首启、模拟 HTTPS、原子切换和一键恢复 | 已验：离线快照与合成来源；待验：公网持续更新 |
 | H6 连接归属和快捷覆盖 | [连接中心](../apps/macos/docs/connections.md) | 连接、概览 | [计量](../apps/macos/Tests/TwinFerryTests/CenterTests.swift)、[运行验证](../apps/macos/Tests/TwinFerryTests/LocalTunRuntimeTests.swift) | 跨代串线、旧连接被重放 | 核对实际落点、按层计数、新连接更新 | 短连接、端口复用、未知应用、热覆盖 | 已验：临时进程和受控端点；待验：受保护进程和真实浏览器 |
 | H7 异常释放和防回环 | [工作区控制](../apps/macos/Sources/TwinFerry/LocalTun/Runtime.swift) | 状态和诊断 | [租约与系统待验项](live-e2e.md#本地-tun-系统服务) | 失败留下错误网络设置 | 监测归属、续租、隔离失败成员 | 休眠、换网、退出、意外终止与系统重启 | 已验：进程结束、仿真租约；受阻：独立测试机与授权 |

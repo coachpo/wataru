@@ -6,7 +6,7 @@
 
 从仓库根执行命令。历史兼容检查需要完整 Git 历史，不依赖单独的标签引用；运行不需要旧仓。内核、UU 组件和 Linux 身份工具使用 Rust 1.100.1，是三个各有 Cargo.lock 的工作区：[core](core/Cargo.toml)、[transports/uu](transports/uu/Cargo.toml) 和 [packaging/linux/identity](packaging/linux/identity/Cargo.toml)。内核工作区还包含 `networking/` 下的分流、解析、选路、[本地 TUN](networking/local-tun/) 和[规则订阅](networking/rule-sources/)、[Linux 管理命令](packaging/linux/manager/)和只供测试的 [tests/lab](tests/lab/)；UU 组件以 GPL 授权，代码不得链接进内核。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
 
-使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 的公开测试材料和测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
+使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 和各模块 `tests/fixtures/` 里的公开测试材料，以及测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
 
 随包的 cloudflared 由 [lock.json](packaging/runtime/lock.json) 锁定版本和摘要。只构建和验证本机架构，Apple 芯片本机只用 arm64，macOS x64 与 GNU amd64 分别由原生 CI 验证。不能用转译或交叉编译代验。产品版本以 [VERSION](VERSION) 为准，改动时同步 [core/Cargo.toml](core/Cargo.toml) 的工作区版本和锁文件，打包会核对；不据此推导内核协议或 UU 协商能力。
 
@@ -110,7 +110,17 @@ run_core bin/test-dns
 
 ### 本地 TUN 与订阅
 
-从根目录在断网的原生 Linux 临时容器检查 `node --test "tests/local-tun/*.test.js"`，须有允许执行合成助手的临时目录。两份 Rust 清单分别为 `networking/local-tun/stack/Cargo.toml`、`networking/rule-import/Cargo.toml`。只为当前架构准备锁文件依赖，使用 `cargo test --locked --offline --manifest-path <清单>`。虚拟包、双代理和独立直连的准备及隔离限制见[专项验收](docs/local-tun-e2e.md)。不要借用在用代理、系统网卡或登录状态。
+选路引擎、订阅、推荐规则和规则解析的用例属于 `bin/test-core`，单独运行时用 `bin/test-core -p twinferry-local-tun -p twinferry-rule-sources -p twinferry-rule-import`。用例会执行合成的归属助手，临时目录须允许执行。
+
+协议栈另用真实 IP 帧检查：测试经私有数据报套接字充当虚拟网卡，不创建设备，也不改网络设置。在同一断网容器内执行：
+
+```bash
+cargo build --locked --manifest-path core/Cargo.toml -p twinferry-app
+python3 -IB networking/local-tun/tests/utun.py "$CARGO_TARGET_DIR/debug/twinferry-core"
+python3 -IB networking/local-tun/tests/streams.py "$CARGO_TARGET_DIR/debug/twinferry-core"
+```
+
+[直连落点](tests/local-tun/isolated-direct.py)需要给网络空间增加地址，只在独立容器里运行，准备及隔离限制见[专项验收](docs/local-tun-e2e.md)。不要借用在用代理、系统网卡或登录状态。
 
 ### UU 和四进程
 
