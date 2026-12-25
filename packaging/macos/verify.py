@@ -185,8 +185,11 @@ def main(path, application, team):
     require(app["TwinFerryDataDirectory"] == bundle.stem
             and app["TwinFerryNetworkProvisioned"] == (team != "LOCALBUILD"), "应用数据目录或扩展构建类型不符")
     resources = contents / "Resources"
+    # SwiftPM 的旧构建引擎把资源直接放在资源包里，Swift 6.4 起默认的引擎放进它的 Contents/Resources。
+    images = resources / "TwinFerry_TwinFerry.bundle"
     require((resources / app["CFBundleIconFile"]).is_file()
-            and (resources / "TwinFerry_TwinFerry.bundle/TunnelTemplate.png").is_file(), "应用缺少图标资源")
+            and any((images / place / "TunnelTemplate.png").is_file() for place in ("", "Contents/Resources")),
+            "应用缺少图标资源")
     plugin = inspect_bundle(extension, identifier + ".network", "TwinFerryNetwork", arch, team)
     network = plugin["NetworkExtension"]
     require(plugin["CFBundlePackageType"] == "SYSX" and plugin.get("NSSystemExtensionUsageDescription"),
