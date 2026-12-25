@@ -8,12 +8,16 @@ use rustls::{
 use std::{
     collections::HashMap,
     future::pending,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::{Notify, Semaphore},
 };
 use tokio_rustls::TlsAcceptor;
 use twinferry_base::{Abort, Fault, Result, Target, clock::Tick};
@@ -23,9 +27,12 @@ use twinferry_tls::Trust;
 use url::Url;
 
 /// 按路径给出固定应答的站点，记录每条连接上的请求。
+///
+/// 首条连接收到 `/stalled` 之后不应答，等到放行 `leave` 才断开。
 struct Site {
     port: u16,
     connections: Arc<Mutex<Vec<Vec<String>>>>,
+    leave: Arc<Notify>,
 }
 
 impl Site {
@@ -44,12 +51,13 @@ impl Site {
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(Mutex::new(Vec::new()));
         let answers: Arc<HashMap<_, _>> = Arc::new(answers.iter().cloned().collect());
-        let log = connections.clone();
+        let leave = Arc::new(Notify::new());
+        let (log, leaving) = (connections.clone(), leave.clone());
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let Ok(mut stream) = acceptor.accept(stream).await else { continue };
-                let (answers, log) = (answers.clone(), log.clone());
+                let (answers, log, leaving) = (answers.clone(), log.clone(), leaving.clone());
                 let index = {
                     let mut log = log.lock().unwrap();
                     log.push(Vec::new());
@@ -65,6 +73,9 @@ impl Site {
                         let request = String::from_utf8(request).unwrap();
                         let path = request.split(' ').nth(1).unwrap().to_owned();
                         log.lock().unwrap()[index].push(request);
+                        if index == 0 && path == "/stalled" {
+                            return leaving.notified().await;
+                        }
                         let answer = &answers[path.as_str()];
                         stream.write_all(answer.as_bytes()).await.unwrap();
                         stream.flush().await.unwrap();
@@ -76,7 +87,7 @@ impl Site {
                 });
             }
         });
-        Self { port, connections }
+        Self { port, connections, leave }
     }
 
     fn url(&self, path: &str) -> String {
@@ -169,6 +180,42 @@ async fn a_stale_idle_connection_is_replaced() {
     assert_eq!(site.paths(), [vec!["/kept"], vec!["/next"]]);
 }
 
+/// 空闲连接停顿一阵才断开，新的线路接通得也慢。两条连接各自计时，不能合用一个期限。
+#[tokio::test]
+async fn a_stalled_idle_connection_leaves_the_next_its_full_limit() {
+    let ok = |body: &str| format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{body}");
+    let site = Site::start(&[("/first", ok("1")), ("/stalled", ok("2"))]).await;
+    let route = Detour::with_permits(Some(site.port), 1);
+    let client = Https::via(route.clone(), &trust());
+    assert_eq!(get(&client, "https://localhost/first").await.unwrap().body, b"1");
+    let signal = Abort::new();
+    let requesting = client.get("https://localhost/stalled", &[], &signal);
+    let delaying = async {
+        until(|| site.paths()[0].len() == 2).await;
+        skip(Duration::from_secs(7)).await;
+        site.leave.notify_one();
+        until(|| route.opened.load(Ordering::SeqCst) == 2).await;
+        skip(Duration::from_secs(7)).await;
+        route.permits.add_permits(1);
+    };
+    let (reply, ()) = tokio::join!(requesting, delaying);
+    assert_eq!(reply.unwrap().body, b"2");
+    assert_eq!(site.paths(), [vec!["/first", "/stalled"], vec!["/stalled"]]);
+}
+
+async fn until(condition: impl Fn() -> bool) {
+    while !condition() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// 让时间跳过一段。只在双方都在等待时使用，数据在途时跳过会变成另一种超时。
+async fn skip(span: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(span).await;
+    tokio::time::resume();
+}
+
 #[tokio::test]
 async fn only_the_given_trust_is_accepted() {
     let site = Site::start(&[]).await;
@@ -193,13 +240,22 @@ async fn a_failed_reply_is_reported_without_waiting_for_its_body() {
 }
 
 /// 只允许访问 `localhost` 上 `/closed` 以外的地址，不论端口都接到 `port`；没有给出时一直接不通。
+#[derive(Clone)]
 struct Detour {
     port: Option<u16>,
+    /// 开始接通的次数。
+    opened: Arc<AtomicUsize>,
+    /// 每接通一次用掉一个。
+    permits: Arc<Semaphore>,
 }
 
 impl Detour {
     fn new(port: Option<u16>) -> Https<Self> {
-        Https::via(Self { port }, &trust())
+        Https::via(Self::with_permits(port, 100), &trust())
+    }
+
+    fn with_permits(port: Option<u16>, permits: usize) -> Self {
+        Self { port, opened: Arc::default(), permits: Arc::new(Semaphore::new(permits)) }
     }
 }
 
@@ -210,6 +266,8 @@ impl Route for Detour {
     }
 
     async fn open(&self, _: &Target, _: &Abort) -> Result<TcpStream> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        self.permits.acquire().await.unwrap().forget();
         match self.port {
             Some(port) => Ok(TcpStream::connect(("127.0.0.1", port)).await?),
             None => pending().await,

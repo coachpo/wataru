@@ -15,15 +15,18 @@ use url::{Position, Url};
 pub struct Connection {
     stream: TlsStream<TcpStream>,
     input: BytesMut,
+    /// 最近一次请求给出的上限，响应头和正文之后的尾部各自适用。
+    limit: usize,
 }
 
 impl Connection {
     /// 在已接通的连接内握手，核对证书属于 `host`。不设期限。
     pub async fn open(web: &WebTls, stream: TcpStream, host: &str) -> Result<Self> {
-        Ok(Self { stream: web.connect(stream, host).await?, input: BytesMut::new() })
+        Ok(Self { stream: web.connect(stream, host).await?, input: BytesMut::new(), limit: 0 })
     }
 
-    /// 请求 `url`，读到响应头为止。`fields` 是 `Host` 之外的全部请求字段，`limit` 限制响应头的字节数。
+    /// 请求 `url`，读到响应头为止。`fields` 是 `Host` 之外的全部请求字段，`limit` 限制响应头的字节数，
+    /// 正文之后的尾部同样适用。
     pub async fn get(mut self, url: &Url, fields: &[(&str, &str)], limit: usize) -> Result<(ResponseHead, Self)> {
         let mut request = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\n",
@@ -36,6 +39,7 @@ impl Connection {
         request += "\r\n";
         self.stream.write_all(request.as_bytes()).await?;
         self.stream.flush().await?;
+        self.limit = limit;
         let mut reader = HeadReader::new(Some(limit));
         loop {
             if let Some(head) = reader.response(&mut self.input, "GET")? {
@@ -53,7 +57,7 @@ impl Connection {
         head: &ResponseHead,
         mut admit: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Vec<u8>, E> {
-        let mut reader = BodyReader::new(head.framing, None);
+        let mut reader = BodyReader::new(head.framing, Some(self.limit));
         let mut body = Vec::new();
         loop {
             let part = match reader.next(&mut self.input)? {

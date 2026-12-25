@@ -413,9 +413,13 @@ async fn proxied_checks_read_the_whole_answer() {
     let exit = TestExit::start(&["--max-connections=1"]).await;
     let site = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
     let port = site.local_addr().unwrap().port();
-    let oversized = format!("HTTP/1.1 200 OK\r\nX-Extra: {}\r\n\r\n", "a".repeat(16 * 1024));
+    let extra = "a".repeat(16 * 1024);
+    let oversized = format!("HTTP/1.1 200 OK\r\nX-Extra: {extra}\r\n\r\n");
+    let trailed =
+        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Extra: {extra}\r\n\r\n");
     for (answer, expected, outcome) in [
         (oversized.as_str(), "", Some("HPE_HEADER_OVERFLOW")),
+        (trailed.as_str(), "", Some("ERR_INCOMPLETE_RESPONSE")),
         ("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nxx needle", "needle", None),
         ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nxx", "needle", Some("ERR_BODY_MISMATCH")),
         ("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n", "", Some("ERR_HTTP_STATUS")),

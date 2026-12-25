@@ -271,12 +271,18 @@ async fn the_checked_addresses_are_dialed_without_another_lookup() {
     assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
 }
 
+/// 正文之后带有尾部字段的完整应答，字段值长 `length` 字节。
+fn trailed(length: usize) -> String {
+    let value = "x".repeat(length);
+    format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX: {value}\r\n\r\n")
+}
+
 #[tokio::test]
 async fn partial_empty_encoded_and_interrupted_responses_are_not_files() {
     const NOT_IDENTITY: &str = "服务器应直接返回原始文件。";
     const EMPTY: &str = "响应为空或下载不完整。";
     let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let cases: [(fn() -> Step, _); 14] = [
+    let cases: [(fn() -> Step, _); 15] = [
         (|| reply(206, &[], "only part"), PARTIAL),
         (|| reply(200, &[("Content-Range", "bytes 0-8/90")], "only part"), PARTIAL),
         (|| reply(404, &[], "missing"), PARTIAL),
@@ -291,6 +297,7 @@ async fn partial_empty_encoded_and_interrupted_responses_are_not_files() {
         (|| raw("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\npart"), DIRECT_FAILED),
         (|| raw("HTTP/1.1 200 OK\r\nContent-"), DIRECT_FAILED),
         (|| reply(200, &[("X", &"x".repeat(HEAD_LIMIT))], "too much head"), DIRECT_FAILED),
+        (|| raw(trailed(HEAD_LIMIT)), DIRECT_FAILED),
     ];
     for (index, (answer, reason)) in cases.into_iter().enumerate() {
         let site = Site::start(move |_| answer()).await;
@@ -299,6 +306,7 @@ async fn partial_empty_encoded_and_interrupted_responses_are_not_files() {
     }
     for complete in [
         raw(format!("{chunked}2\r\nok\r\n0\r\n\r\n")),
+        raw(trailed(HEAD_LIMIT / 2)),
         raw("HTTP/1.1 200 OK\r\n\r\nok"),
         reply(200, &[("Content-Encoding", "identity")], "ok"),
     ] {

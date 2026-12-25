@@ -483,7 +483,7 @@ async fn visit(
         }
     };
     *status = Some(head.status);
-    let body = BodyReader::new(head.framing, None);
+    let body = BodyReader::new(head.framing, Some(HEAD_LIMIT));
     search(stream, input, body, text.as_deref().unwrap_or_default().as_bytes()).await
 }
 

@@ -22,7 +22,7 @@ use twinferry_policy::{Fetch, Reply};
 use twinferry_tls::{Trust, WebTls};
 use url::Url;
 
-/// 从发起请求到收到完整响应头的期限。
+/// 在一条连接上从发起请求到收到完整响应头的期限，包括接通新的线路。
 const HEAD_LIMIT: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 5;
@@ -107,11 +107,7 @@ impl<R: Route> Https<R> {
         let mut url = Url::parse(url).map_err(|_| refused())?;
         for _ in 0..=MAX_REDIRECTS {
             self.route.check(&url)?;
-            let opening = AtomicBool::new(false);
-            let expired = || if opening.load(Ordering::Relaxed) { self.route.timed_out() } else { no_response() };
-            let (head, mut connection, target) = within(HEAD_LIMIT, self.request(&url, headers, signal, &opening))
-                .await
-                .unwrap_or_else(|| Err(expired()))?;
+            let (head, mut connection, target) = self.request(&url, headers, signal).await?;
             let location = head.headers.get("location").filter(|_| matches!(head.status, 301 | 302 | 303 | 307 | 308));
             if let Some(location) = location {
                 let next = std::str::from_utf8(location).ok().and_then(|location| url.join(location).ok());
@@ -134,27 +130,30 @@ impl<R: Route> Https<R> {
         Err(refused())
     }
 
-    /// 发出请求并读到响应头。`opening` 标出当前是否在等待线路接通。
+    /// 发出请求并读到响应头。
     async fn request(
         &self,
         url: &Url,
         headers: &[(&str, &str)],
         signal: &Abort,
-        opening: &AtomicBool,
     ) -> Result<(ResponseHead, Connection, Target)> {
         let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
         let target = Target::new(host, url.port_or_known_default().unwrap_or(443));
         let fields = [&[("User-Agent", "TwinFerry")], headers].concat();
-        // 空闲连接可能刚被对端关闭。GET 可以安全重发，换新连接再试一次。
+        // 空闲连接可能已经失效。GET 可以安全重发，换新连接再试一次，并重新计时。
         if let Some(idle) = self.reuse(&target)
-            && let Ok((head, connection)) = idle.get(url, &fields, MAX_HEAD).await
+            && let Some(Ok((head, connection))) = within(HEAD_LIMIT, idle.get(url, &fields, MAX_HEAD)).await
         {
             return Ok((head, connection, target));
         }
-        opening.store(true, Ordering::Relaxed);
-        let stream = self.route.open(&target, signal).await?;
-        opening.store(false, Ordering::Relaxed);
-        let (head, connection) = Connection::open(&self.web, stream, host).await?.get(url, &fields, MAX_HEAD).await?;
+        let connected = AtomicBool::new(false);
+        let fresh = async {
+            let stream = self.route.open(&target, signal).await?;
+            connected.store(true, Ordering::Relaxed);
+            Connection::open(&self.web, stream, host).await?.get(url, &fields, MAX_HEAD).await
+        };
+        let expired = || if connected.load(Ordering::Relaxed) { no_response() } else { self.route.timed_out() };
+        let (head, connection) = within(HEAD_LIMIT, fresh).await.unwrap_or_else(|| Err(expired()))?;
         Ok((head, connection, target))
     }
 
