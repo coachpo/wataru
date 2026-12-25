@@ -6,6 +6,7 @@ mod ice;
 mod link;
 #[cfg(test)]
 mod nat_tests;
+mod progress;
 mod sctp;
 mod session;
 mod viewer;
@@ -16,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use uu_wire::{Frame, Reply, Request};
 
 pub use ice::CandidateSink;
+pub use progress::{ChannelReport, Progress, Stage};
 pub use session::Description;
 pub use viewer::Viewer;
 

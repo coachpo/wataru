@@ -14,6 +14,10 @@ struct ProxyEntry: Identifiable {
 final class EntryCollection {
     private(set) var entries: [ProxyEntry]
     private(set) var selected: ProxyEntry
+    let localTun: LocalTunRuntime
+    let center = ConnectionCenter()
+    let subscriptions: SubscriptionStore
+    let recommended = RecommendedStore()
     var primary: AppModel { entries[0].model }
     var hasBackground: Bool { entries.contains { $0.model.snapshot.instance != nil } }
     @ObservationIgnored private let makeModel: (ConfigStore) -> AppModel
@@ -27,8 +31,12 @@ final class EntryCollection {
     private(set) var workspace: WorkspaceIndex
     private(set) var workspaceIssue: String?
 
-    init(store: ConfigStore, makeModel: @escaping (ConfigStore) -> AppModel = { AppModel(store: $0) }) {
+    init(store: ConfigStore, localTun: LocalTunRuntime = LocalTunRuntime(),
+         subscriptions: SubscriptionStore = SubscriptionStore(),
+         makeModel: @escaping (ConfigStore) -> AppModel = { AppModel(store: $0) }) {
         base = store
+        self.localTun = localTun
+        self.subscriptions = subscriptions
         self.makeModel = makeModel
         let index: WorkspaceIndex
         do {
@@ -51,6 +59,32 @@ final class EntryCollection {
             workspaceIssue = "无法列出其他入口：\(error.localizedDescription)"
         }
         if let workspaceIssue { first.model.issue = workspaceIssue }
+        else { activatePolicies() }
+    }
+
+    private func activatePolicies() {
+        subscriptions.availableTargets = { [weak self] in
+            guard let self else { return [] }
+            let ids = entries.filter { !$0.model.config.proxy.isFixed }.map(\.localTunID)
+            let groups = try? LocalTunSettings.load(from: primary.store).groups.filter(\.enabled).map(\.target)
+            return Set(ids).union(groups ?? []).union(RecommendedGroups.targets)
+        }
+        subscriptions.isCaptureActive = { [weak self] in
+            guard let self else { return true }
+            return localTun.ownsCapture || entries.contains { entry in
+                do { return try entry.model.capture.busy || entry.model.capture.activeLease() != nil }
+                catch { return true }
+            }
+        }
+        subscriptions.resolveDownloadPort = { [weak self] id in
+            guard let self, let entry = entries.first(where: { $0.localTunID == id }) else {
+                throw CaptureFailure("订阅下载入口不可用。")
+            }
+            await entry.model.syncStatus()
+            return try LocalTunSettings.eligibleEntry(entry).port
+        }
+        subscriptions.activate(primary.store)
+        recommended.activate(primary.store, in: self)
     }
 
     private func additionalEntries(for store: ConfigStore) throws -> [ProxyEntry] {
@@ -69,6 +103,7 @@ final class EntryCollection {
     }
 
     func activateWorkspace(_ next: WorkspaceIndex, expectedCount: Int? = nil) throws {
+        guard !localTun.ownsCapture else { throw BackupFailure("恢复工作区前请先停止本地 TUN。") }
         let store = next.store(base)
         let first = ProxyEntry(id: UUID(), model: makeModel(store))
         let loaded = try [first] + additionalEntries(for: store)
@@ -92,6 +127,7 @@ final class EntryCollection {
             entry.model.entries = nil
         }
         workspace = next
+        center.reset()
         entries = loaded
         selected = first
         for entry in loaded {
@@ -100,6 +136,7 @@ final class EntryCollection {
             if watched { monitor(entry, allowAutoStart: false) }
         }
         if watched { primary.syncPreferences() }
+        activatePolicies()
         primary.notify("已载入 \(entries.count) 个入口，未启动服务")
     }
 
@@ -182,6 +219,9 @@ final class EntryCollection {
         let external = routes.contains(where: \.isExternal)
         func conflict(_ message: String) -> DesktopError {
             DesktopError(code: "ERR_CONFIG", message: message, field: "capture")
+        }
+        if localTun.ownsCapture {
+            throw conflict("请先停止本地 TUN，再启动或改动入口。")
         }
         if owner.store.isAdditional && mode != .manual {
             throw conflict("请在主入口配置系统接管。")
@@ -296,22 +336,33 @@ final class EntryCollection {
         let model = entry.model
         model.networkEnvironmentChanged(category)
         let autoStart = allowAutoStart && workspaceIssue == nil
-        monitors[entry.id] = Task {
+        monitors[entry.id] = Task { [weak self] in
             await model.bootstrap(allowAutoStart: autoStart)
+            self?.sampleConnections()
             while !Task.isCancelled {
                 let interval = model.snapshot.state == .absent ? 5 : 1
                 do { try await Task.sleep(for: .seconds(interval)) } catch { return }
                 await model.syncStatus()
+                if !Task.isCancelled { self?.sampleConnections() }
             }
         }
     }
 
+    private func sampleConnections() {
+        center.update(entries)
+        localTun.checkBindings()
+    }
+
     func networkChanged(_ category: NetworkCategory) {
         self.category = category
+        localTun.networkChanged()
         for entry in entries { entry.model.networkEnvironmentChanged(category) }
     }
 
     func endMonitoring() {
+        localTun.stop()
+        subscriptions.deactivate()
+        recommended.deactivate()
         for task in monitors.values { task.cancel() }
         monitors.removeAll()
         for entry in entries { entry.model.probe.cancel() }
@@ -319,6 +370,23 @@ final class EntryCollection {
 
     func requestQuit(keepRunning: Bool?) {
         let model = selected.model
+        if localTun.ownsCapture {
+            openConsole()
+            guard localTun.isRunning, !localTun.busy, model.confirmation == nil else {
+                model.issue = "请等待本地 TUN 操作完成。"
+                return
+            }
+            model.confirm(Confirmation(symbol: "network", title: "退出前停止本地 TUN？",
+                detail: "将撤销本地 TUN 的路由和分域 DNS，相关连接会中断。之后可选择是否保留代理入口。",
+                action: "停止接管并继续", destructive: true) {
+                    Task {
+                        if await self.localTun.stopForExit() {
+                            model.requestQuit(keepRunning: keepRunning)
+                        } else { model.issue = self.localTun.status }
+                    }
+                })
+            return
+        }
         if keepRunning != true { openConsole() }
         guard !stoppingAll, model.confirmation == nil, !model.showProbeOptions, !model.editingPolicyRule else { return }
         if let blocked = entries.first(where: { $0.model.quitBlocked || $0.model.snapshot.state == .loading }) {
@@ -368,6 +436,10 @@ final class EntryCollection {
     func requestStopAll() {
         guard canSwitch else { return }
         let model = selected.model
+        guard !localTun.ownsCapture else {
+            model.issue = "请先停止本地 TUN，再停止全部入口。"
+            return
+        }
         let active = entries.filter { $0.model.snapshot.state != .absent }
         guard !active.isEmpty else { return }
         let owners = active.compactMap { item in item.model.snapshot.instance.map { (item, $0) } }

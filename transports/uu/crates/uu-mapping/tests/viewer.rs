@@ -14,7 +14,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
-use uu_mapping::{Limits, Link, Pipe, Snapshot, Stats, ViewerLimits, viewer};
+use uu_mapping::{Limits, Link, MappingFailure, Pipe, Snapshot, Stats, ViewerLimits, viewer};
 use uu_wire::{Command, Frame, Key, Reason, Reply, Request, Target};
 
 const LIMIT: Duration = Duration::from_secs(8);
@@ -407,6 +407,17 @@ async fn without_a_session_connections_wait_only_as_long_as_one_is_expected() {
     assert_reset(&mut viewer.connect().await).await;
     assert!(started.elapsed() < Duration::from_millis(200));
     assert!(viewer.answers.lock().unwrap().is_empty());
+    viewer
+        .until("two cancellations", |s| s.mapping.cancelled == 2)
+        .await;
+    let m = viewer.stats.snapshot().mapping;
+    assert_eq!(
+        (m.syn_queued, m.waiting_timeouts, m.ack_timeouts),
+        (0, 1, 0)
+    );
+    assert_eq!(m.first_failure, Some(MappingFailure::WaitingTimeout));
+    assert_eq!(m.last_failure, Some(MappingFailure::Cancelled));
+    assert_eq!(m.last_target_failure, None);
     viewer.finish().await;
 }
 
@@ -539,6 +550,78 @@ async fn crossing_a_clean_close_preserves_the_reply_and_accounts_for_late_bytes(
 }
 
 #[tokio::test]
+async fn only_pending_keys_count_as_answers_even_out_of_order() {
+    let viewer = Viewer::start(1, ViewerLimits::default()).await;
+    let mut script = viewer.script().await;
+    let mut rejected = viewer.connect().await;
+    let first = script.syn().await;
+    let mut accepted = viewer.connect().await;
+    let second = script.syn().await;
+    let unknown = Key::numeric(u64::MAX, 1, 1);
+    script.reply(&unknown, Reply::SynAck(Ok(()))).await;
+    script.reply(&second, Reply::Window(128)).await;
+    script.data(&second, b"accepted").await;
+    let mut body = [0; 8];
+    accepted.read_exact(&mut body).await.unwrap();
+    assert_eq!(&body, b"accepted");
+    script
+        .reply(&first, Reply::SynAck(Err(Reason::Timeout)))
+        .await;
+    assert_reset(&mut rejected).await;
+    viewer.until("remote timeout", |s| s.failed == 1).await;
+    let s = viewer.stats.snapshot();
+    assert_eq!(
+        (s.opened, s.credited, s.last_failure),
+        (1, 1, Some(Reason::Timeout))
+    );
+    let m = s.mapping;
+    assert_eq!((m.syn_queued, m.ack_matched, m.ack_unmatched), (2, 1, 1));
+    assert_eq!(m.unmatched_success, 1);
+    assert_eq!(m.unmatched_no_pending, 0);
+    assert_eq!(m.unmatched_fields, [0; 3]);
+    assert_eq!(
+        (m.ack_rejected, m.remote_timeouts, m.ack_timeouts),
+        (1, 1, 0)
+    );
+    assert_eq!(m.last_target_failure, Some(MappingFailure::RemoteTimeout));
+    assert_eq!(
+        *viewer.answers.lock().unwrap(),
+        [Ok(()), Err(Reason::Timeout)]
+    );
+
+    // A late success for the rejected request cannot satisfy the next one.
+    let mut retry = viewer.connect().await;
+    let next = script.syn().await;
+    script.reply(&first, Reply::SynAck(Ok(()))).await;
+    script
+        .reply(&next, Reply::SynAck(Err(Reason::Refused)))
+        .await;
+    assert_reset(&mut retry).await;
+    accepted.set_zero_linger().unwrap();
+    drop(accepted);
+    assert!(script.fin().await == second);
+    viewer
+        .until("local reset", |s| s.mapping.cancelled == 1)
+        .await;
+    let m = viewer.stats.snapshot().mapping;
+    assert_eq!((m.ack_unmatched, m.ack_rejected, m.ack_matched), (2, 2, 1));
+    assert_eq!(m.unmatched_success, 2);
+    assert_eq!(m.unmatched_fields, [0, 0, 1]);
+    assert_eq!(m.first_failure, Some(MappingFailure::RemoteTimeout));
+    assert_eq!(m.last_failure, Some(MappingFailure::Cancelled));
+    assert_eq!(m.last_target_failure, Some(MappingFailure::RemoteRejected));
+    drop(script);
+    let mut fresh = viewer.script().await;
+    let _app = viewer.connect().await;
+    fresh.syn().await;
+    viewer
+        .until("new session", |s| s.mapping.syn_queued == 4)
+        .await;
+    assert_eq!(viewer.stats.snapshot().mapping.last_target_failure, None);
+    viewer.finish().await;
+}
+
+#[tokio::test]
 async fn malformed_replies_cancel_the_host_flow_but_real_rejections_do_not() {
     use uu_wire::Incoming;
     let viewer = Viewer::start(1, ViewerLimits::default()).await;
@@ -550,6 +633,10 @@ async fn malformed_replies_cancel_the_host_flow_but_real_rejections_do_not() {
     assert!(script.fin().await == key);
     assert_reset(&mut app).await;
     assert_eq!(*viewer.answers.lock().unwrap(), [Err(Reason::Protocol)]);
+    let m = viewer.stats.snapshot().mapping;
+    assert_eq!(m.malformed, 1);
+    assert_eq!(m.ack_rejected, 0);
+    assert_eq!(m.last_target_failure, Some(MappingFailure::Malformed));
     for kind in [0x5446_0001, 0x5446_0002, 0x5446_0003] {
         let mut active = viewer.connect().await;
         let key = script.syn().await;
@@ -565,6 +652,10 @@ async fn malformed_replies_cancel_the_host_flow_but_real_rejections_do_not() {
     assert_reset(&mut rejected).await;
     viewer.settled().await;
     assert_eq!(viewer.stats.snapshot().failed, 5);
+    let m = viewer.stats.snapshot().mapping;
+    assert_eq!((m.malformed, m.ack_rejected, m.ack_matched), (4, 1, 3));
+    assert_eq!(m.first_failure, Some(MappingFailure::Malformed));
+    assert_eq!(m.last_target_failure, Some(MappingFailure::RemoteRejected));
     assert!(script.silent().await);
     viewer.finish().await;
 }
@@ -615,6 +706,12 @@ async fn nothing_is_sent_before_the_ack_and_a_late_ack_revives_nothing() {
     assert!(script.fin().await == key);
     assert_reset(&mut local).await;
     assert_eq!(*viewer.answers.lock().unwrap(), [Err(Reason::Timeout)]);
+    let m = viewer.stats.snapshot().mapping;
+    assert_eq!(
+        (m.waiting_timeouts, m.ack_timeouts, m.remote_timeouts),
+        (0, 1, 0)
+    );
+    assert_eq!(m.last_target_failure, Some(MappingFailure::AckTimeout));
     script.reply(&key, Reply::SynAck(Ok(()))).await;
     script.data(&key, b"late").await;
     let (mut next, other) = script.open(&viewer).await;
@@ -623,6 +720,53 @@ async fn nothing_is_sent_before_the_ack_and_a_late_ack_revives_nothing() {
     let mut buf = [0; 2];
     next.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"ok");
+    let m = viewer.stats.snapshot().mapping;
+    assert_eq!((m.ack_unmatched, m.ack_matched, m.syn_queued), (1, 1, 2));
+    assert_eq!(m.last_target_failure, None);
+    assert_eq!(m.last_failure, Some(MappingFailure::AckTimeout));
+    viewer.finish().await;
+}
+
+#[tokio::test]
+async fn fixed_v1_acknowledgements_open_only_the_intended_stream() {
+    let viewer = Viewer::start(1, ViewerLimits::default()).await;
+    let mut script = viewer.script().await;
+    let mut a = viewer.connect().await;
+    let sent_a = script.syn().await;
+    let mut b = viewer.connect().await;
+    let sent_b = script.syn().await;
+    // Model the macOS answer independently: field 1 is always 1, not a
+    // copy of the local reconnect counter. Never echo the submitted key.
+    let ack_a = Key::numeric(1, 1, 1);
+    let ack_b = Key::numeric(1, 1, 2);
+    a.write_all(b"first").await.unwrap();
+    b.write_all(b"second").await.unwrap();
+    script.reply(&ack_b, Reply::SynAck(Ok(()))).await;
+    viewer
+        .until("second ACK", |s| s.opened + s.mapping.ack_unmatched == 1)
+        .await;
+    assert_eq!(viewer.stats.snapshot().opened, 1);
+    assert!(sent_a == ack_a && sent_b == ack_b);
+    let frame = script.next().await;
+    assert!(frame.key == ack_b && matches!(frame.kind, Command::Data(b) if b == "second"));
+
+    // Neither another prefix nor another rule may claim the one pending SYN.
+    for wrong in [Key::numeric(2, 1, 1), Key::numeric(1, 2, 1)] {
+        script.reply(&wrong, Reply::SynAck(Ok(()))).await;
+    }
+    viewer
+        .until("unrelated replies", |s| s.mapping.ack_unmatched == 2)
+        .await;
+    let stats = viewer.stats.snapshot();
+    assert_eq!(stats.mapping.unmatched_fields, [1, 1, 0]);
+    assert_eq!(stats.opened, 1);
+    script.reply(&ack_a, Reply::SynAck(Ok(()))).await;
+    let frame = script.next().await;
+    assert!(frame.key == ack_a && matches!(frame.kind, Command::Data(b) if b == "first"));
+    script.data(&ack_b, b"B").await;
+    script.data(&ack_a, b"A").await;
+    assert_eq!(a.read_u8().await.unwrap(), b'A');
+    assert_eq!(b.read_u8().await.unwrap(), b'B');
     viewer.finish().await;
 }
 
@@ -637,6 +781,7 @@ async fn an_unanswered_request_moves_to_the_next_session_under_a_new_id() {
     let mut script = viewer.script().await;
     let second = script.syn().await;
     assert!(second != first);
+    assert_eq!(second.differences(&first), [false, false, true]);
     // Replies to the old request belong to no stream any more.
     script.reply(&first, Reply::SynAck(Ok(()))).await;
     assert!(script.silent().await);
@@ -843,6 +988,12 @@ async fn a_connection_that_never_got_a_slot_says_so() {
     let (_held, _) = script.open(&viewer).await;
     assert_reset(&mut viewer.connect().await).await;
     assert_eq!(*viewer.answers.lock().unwrap(), [Ok(()), Err(Reason::Busy)]);
+    let m = viewer.stats.snapshot().mapping;
+    assert_eq!(
+        (m.syn_queued, m.waiting_timeouts, m.ack_rejected),
+        (1, 1, 0)
+    );
+    assert_eq!(m.last_target_failure, Some(MappingFailure::WaitingTimeout));
     viewer.finish().await;
 }
 

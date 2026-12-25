@@ -271,12 +271,17 @@ impl Daemon {
     /// Join the host's room once and keep the data session until it ends.
     /// Returns without an error only when stopped.
     async fn session(&self, links: &mpsc::Sender<Link>) -> Result<(), Error> {
+        self.state.send_modify(|s| {
+            s.channels = uu_rtc::Progress::default();
+            s.target_state = Target::Unknown;
+        });
         let (room, controller, lease) = tokio::select! {
             _=self.stop.cancelled()=>return Ok(()),
             joined=self.join()=>joined?,
         };
         self.state.send_modify(|s| {
             s.admitted();
+            s.channels.stage(uu_rtc::Stage::Room);
             s.outside.extend(Signal::bootstrap(&room));
         });
         let result = self.admitted(room, &controller, &lease, links).await;
@@ -328,6 +333,10 @@ impl Daemon {
                 trust.loopback_only,
             )=>signal?,
         };
+        self.state
+            .borrow()
+            .channels
+            .stage(uu_rtc::Stage::ToolGranted);
         let viewer = Viewer::new(trust.network(), signal.ice(), self.turn_ca.as_deref()).await;
         let mut viewer = match viewer {
             Ok(viewer) => viewer,
@@ -336,6 +345,7 @@ impl Daemon {
                 return Err(error.into());
             }
         };
+        self.state.send_modify(|s| s.channels = viewer.progress());
         let result = tokio::select! {
             biased;
             _=self.stop.cancelled()=>Ok(()),
@@ -504,7 +514,12 @@ async fn negotiate(signal: &mut Signal, viewer: &mut Viewer) -> Result<Route, Er
     let feed = async {
         if let Some(mut incoming) = incoming {
             while let Some(line) = incoming.recv().await {
-                sink.add(&line)?;
+                // A malformed trickle event and a rejected SDP answer need
+                // different diagnoses. Never include the candidate itself.
+                sink.add(&line).map_err(|error| match error {
+                    uu_rtc::Error::Description => Error::InvalidTrickle,
+                    other => Error::Rtc(other),
+                })?;
             }
         }
         // Only monitor() can tell a revocation from a lost connection.

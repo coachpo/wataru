@@ -3,6 +3,7 @@ import SwiftUI
 struct EntryBar: View {
     let collection: EntryCollection
     @State private var editor: EntryEdit?
+    @State private var showingLocalTun = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -14,6 +15,16 @@ struct EntryBar: View {
                 }
             }
             Spacer(minLength: 0)
+            Button {
+                showingLocalTun = true
+            } label: {
+                Label(collection.localTun.isRunning ? "本地 TUN · 开" : "本地 TUN", systemImage: "network")
+                    .foregroundStyle(collection.localTun.isRunning ? Palette.positive : Palette.text)
+            }
+            .accessibilityLabel("本地 TUN")
+            .accessibilityValue(collection.localTun.status)
+            .help("本地 TUN 代理 · \(collection.localTun.status)")
+            .fixedSize()
             Button("新增入口…", systemImage: "plus") { editor = .add }
                 .fixedSize()
             Menu {
@@ -54,6 +65,9 @@ struct EntryBar: View {
         .background(Palette.group)
         .sheet(item: $editor) { action in
             EntryEditor(collection: collection, action: action)
+        }
+        .sheet(isPresented: $showingLocalTun) {
+            LocalTunPanel(collection: collection)
         }
     }
 

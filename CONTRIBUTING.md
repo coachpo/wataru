@@ -4,7 +4,7 @@
 
 ## 工作区和环境
 
-从仓库根执行命令。历史兼容检查需要完整 Git 历史，不依赖单独的标签引用；运行不需要旧仓。内核、UU 组件和 Linux 身份工具使用 Rust 1.100.1，是三个各有 Cargo.lock 的工作区：[core](core/Cargo.toml)、[transports/uu](transports/uu/Cargo.toml) 和 [packaging/linux/identity](packaging/linux/identity/Cargo.toml)。内核工作区还包含 `networking/` 下的分流、解析与选路、[Linux 管理命令](packaging/linux/manager/)和只供测试的 [tests/lab](tests/lab/)；UU 组件以 GPL 授权，代码不得链接进内核。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
+从仓库根执行命令。历史兼容检查需要完整 Git 历史，不依赖单独的标签引用；运行不需要旧仓。内核、UU 组件和 Linux 身份工具使用 Rust 1.100.1，是三个各有 Cargo.lock 的工作区：[core](core/Cargo.toml)、[transports/uu](transports/uu/Cargo.toml) 和 [packaging/linux/identity](packaging/linux/identity/Cargo.toml)。内核工作区还包含 `networking/` 下的分流、解析、选路、[本地 TUN](networking/local-tun/) 和[规则订阅](networking/rule-sources/)、[Linux 管理命令](packaging/linux/manager/)和只供测试的 [tests/lab](tests/lab/)；UU 组件以 GPL 授权，代码不得链接进内核。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
 
 使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 的公开测试材料和测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
 
@@ -33,12 +33,14 @@
 
 ### 跨单元约束
 
-- 接管、目标识别、分流、线路和出口身份分别维护。策略只由 [networking/policy](networking/policy/) 解释，不在 Swift 再实现一套规则。固定 TCP 目标始终由 Linux 出口解析和拨号，线路端点和诊断不走普通业务分流。
+- 接管、目标识别、分流、线路和出口身份分别维护。入口策略由 [networking/policy](networking/policy/) 解释；[本地 TUN 适配](networking/local-tun/)复用已有匹配、分类和 DNS 组件，规则预览须走相同的决策逻辑，不能在 Swift 再实现一套。固定 TCP 目标始终由 Linux 出口解析和拨号，线路端点和诊断不走普通业务分流。
 - [TCP 协议](core/docs/tcp.md#线上协议)固定 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、`simple-tunnel/6` 和 AUTH `0x06`。UDP/IP 用独立 `twinferry/7` 协商，不能无提示回退。变更套件时核对记录用量和 KeyUpdate 支持。协议字段变化必须保证端点准确识别协商结果。
 - 校验证书链、预期服务器身份和 ALPN 后才能发送独立客户端凭据。服务器仅在认证成功且完整解析 OPEN 后访问目标。服务端不用 mTLS，TLS 握手完成不代表客户端已通过应用认证。本机桥使用独立 `twinferry/local-2`；核对本代证书后再提交令牌，收到单字节确认前不发目标信息。变更本机桥要验证独立 Swift 进程，不能只依赖 SwiftPM 测试宿主。
 - 内置 UU 只提供本机回环上的 TCP 字节流。组件不得获得隧道凭据或私钥，断线由组件自己恢复，进程退出由监管者恢复，不另建重连循环。UU 会话、路径和本地端口的变化不改变配置版本。
-- TUN 在接管之前配置系统路由，接管后的包只送往真实出口；不能用 Packet Tunnel 做本地代理、内容过滤或 DNS 拦截器。透明代理和 DNS 是独立 Provider。禁止在未授权的主机上启用扩展或改动系统网络。
-- 自动换线限同一身份、新建连接且无业务数据交接，证书、认证、目标和 HTTP 错误不得视为传输故障。锁定和强制规则不能被故障处理或临时学习绕过。
+- 远端 IP 隧道在接管之前配置系统路由，接管后的包只送往真实出口；不能用 Packet Tunnel 做本地代理、内容过滤或 DNS 拦截器。透明代理和 DNS 是独立 Provider。禁止在未授权的主机上启用扩展或改动系统网络。
+- [本地 TUN](docs/local-tun.md)与现行系统接管互斥。系统服务只管理已核验的临时接口、限域路由与 DNS；传输、订阅、规则执行和应用识别不提权。不得向服务开放命令或用户自选路径。只在已确认的同代代理监听上交付业务，缺少身份、归属或权限时不能猜测、直连或借用其他入口。
+- 入口内部自动换线限同一身份、新建连接且无业务数据交接，证书、认证、目标和 HTTP 错误不得视为传输故障。锁定和强制规则不能被故障处理或临时学习绕过。跨入口选择仅限用户明确绑定的目标和组；外部规则不能修改组成员、接管范围、账号或更新权限。控制、检查、代理与 TUN 统计按[计量边界](apps/macos/docs/connections.md#统计边界)区分。
+- [入口与线路](docs/transports.md)分开验证：按入口核对监听、实例和实际流量。内置组件由所属入口监管；外部线路与通用 TCP 只提供拨号点，不接管外部进程，不按地址猜提供方。验证同设备切换时先释放原主控；不要用另一条线路成功代替目标线路成功。
 - 内核的交接、背压与半关闭按[内核贡献指南](core/CONTRIBUTING.md#内核不变量)核对。进程归属、状态版本、未确认操作及计量遵守[控制契约](docs/control.md)；按[安全边界](docs/security.md)隔离配置、授权、签名材料和诊断数据。
 
 ## 兼容与迁移
@@ -56,7 +58,7 @@ TwinFerry 明确要求继续支持 v6 客户端与旧 TCP 出口双向互通、v
 - 出现新的生产部署配置、部署作业、生产环境文件或其他实质性证据时，重新核对迁移基线的适用条件。
 - 已有生产部署时，不改写或合并已发布的迁移。本地数据可丢弃不构成删除迁移历史的依据。部署事实的更新本身不改变现行迁移政策。
 
-用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用只导入[已保存的业务配置](apps/macos/docs/migration.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。
+用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用只导入[已保存的业务配置](apps/macos/docs/migration.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。 验证[托管身份迁移](apps/macos/docs/migration.md#解除对外部身份文件的依赖)时同时核对当前、待处理和回退配置，原件不可用后须用新连接复验。
 
 ## 验证改动
 
@@ -106,6 +108,10 @@ run_core bin/test-dns
 
 `bin/test-policy` 验证规则、双栈投影、数据库和在线更新；`bin/test-dns` 验证 DNS 报文、应答缓存和直连解析。按策略选择解析位置和在出口侧查询属于选路，由 `bin/test-core` 覆盖。旧端的 TCP 兼容和解析分别见[协议复现](docs/protocol-e2e.md#复现)、[DNS 复现](docs/dns-e2e.md#复现)。Git 工作区另查 `git diff --check`、`git diff --cached --check`。
 
+### 本地 TUN 与订阅
+
+从根目录在断网的原生 Linux 临时容器检查 `node --test "tests/local-tun/*.test.js"`，须有允许执行合成助手的临时目录。两份 Rust 清单分别为 `networking/local-tun/stack/Cargo.toml`、`networking/rule-import/Cargo.toml`。只为当前架构准备锁文件依赖，使用 `cargo test --locked --offline --manifest-path <清单>`。虚拟包、双代理和独立直连的准备及隔离限制见[专项验收](docs/local-tun-e2e.md)。不要借用在用代理、系统网卡或登录状态。
+
 ### UU 和四进程
 
 [UU 工作区指南](transports/uu/CONTRIBUTING.md)说明从源码构建两种独立程序。准备[锁定依赖和回环描述](transports/uu/docs/testing.md)，再按[四进程验收](docs/uu-e2e.md#一次跑完-uu-与内核互通)准备原版主机；在临时 Linux 副本内执行，Cargo 输出设置为独立临时位置：
@@ -123,7 +129,7 @@ cargo clippy --locked --manifest-path transports/uu/Cargo.toml --workspace --all
 cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-targets
 ```
 
-后者从原版提交独立构建旧主机，不能以当前源码替代；内核和[测试对端](tests/lab/)也由它构建，须一并预取 `core/Cargo.toml` 的锁文件依赖。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/uu-e2e.md)。UU 源码默认的应用描述只连接本地实验环境；发行包不用于合成账号登录。
+后者从原版提交独立构建旧主机，不能以当前源码替代；内核和[测试对端](tests/lab/)也由它构建，须一并预取 `core/Cargo.toml` 的锁文件依赖。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/uu-e2e.md)。UU 源码默认的应用描述只连接本地实验环境；发行包不用于合成账号登录。 官方主控连接自建主机与内置主控连接官方被控端是两个互通方向。[独立浏览器和自建主机](transports/uu/docs/testing.md)的检查不能替代[官方被控端现场验收](transports/uu/docs/official-macos.md)。
 
 ### 网络、恢复和资源
 
@@ -157,7 +163,7 @@ bin/build-linux arm64
 
 仅在明确获准的 Mac 上运行。Linux 容器不能验证 Apple SDK、SwiftUI、签名或系统服务。使用临时用户目录、源码副本和公开测试材料。Apple 芯片上只构建和验证 arm64，x64 由[原生 Intel CI](.github/workflows/macos.yml)负责，不使用 Rosetta。
 
-在获准环境按锁文件取得内核依赖后，从根运行 `bin/test-macos`，可用 `--filter CaptureTests` 窄测。按 [Mac 贡献指南](apps/macos/CONTRIBUTING.md#验证边界)分别构建普通及 Loopback 版本，覆盖独立 Swift 进程的握手。再按[跨包检查](docs/native-pair-e2e.md)验证包内 Mac 后台与真实 Linux TUN 的互通。系统接管、正式签名、公证与远程发布不属于离线包测。
+在获准环境按锁文件取得内核依赖后，从根运行 `bin/test-macos`，可用 `--filter CaptureTests` 窄测。按 [Mac 贡献指南](apps/macos/CONTRIBUTING.md#验证边界)分别构建普通及 Loopback 版本，覆盖独立 Swift 进程的握手。构建普通包后用 `bin/test-macos --with-local-tun --filter LocalTunRuntimeTests` 验证应用与实栈交接；不要将伪接口、离屏视图或匿名 XPC 结果标为真实特权接管。再按[跨包检查](docs/native-pair-e2e.md)验证包内 Mac 后台与真实 Linux TUN 的互通。系统接管、正式签名、公证与远程发布不属于离线包测。
 
 ## 文档
 

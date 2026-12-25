@@ -38,9 +38,9 @@ enum UUProblem: String, CaseIterable, Sendable {
         case .sessionLost: "UU 会话已中断"
         case .connecting: "正在连接 UU 设备"
         case .targetRefused: "出口设备拒绝连接隧道服务"
-        case .targetTimeout: "出口设备连接隧道服务超时"
+        case .targetTimeout: "UU 映射未能按时确认"
         case .targetBusy: "UU 会话的连接数已满"
-        case .targetFailed: "出口设备无法连接隧道服务"
+        case .targetFailed: "UU 映射建立失败"
         case .helper: "内置 UU 组件无法运行"
         case .alreadyRunning: "内置 UU 组件已在运行"
         case .application: "内置 UU 组件不可用"
@@ -56,14 +56,14 @@ enum UUProblem: String, CaseIterable, Sendable {
         case .loginTimeout: "请重新获取二维码。"
         case .serviceUnreachable: "请检查这台 Mac 的网络连接后重试；运行中的线路会自动重连。"
         case .serviceRejected: "请稍后重试；如果持续出现，请重新扫码登录。"
-        case .deviceOffline: "请确认 Linux 设备已联网，且 uu-host 正在运行。上线后会自动连接。"
+        case .deviceOffline: "请确认所选设备已联网，且 UU 被控端正在运行。上线后会自动连接。"
         case .deviceMissing: "它可能已从账号中移除或不再共享，请重新选择设备。"
-        case .deviceUnavailable: "同一设备一次只接待一个主控。请检查官方 UU Remote、其他入口或电脑是否仍在使用它。设备刚重启时请等待自动重试。"
-        case .negotiationFailed: "两端网络可能受限，请确认都允许发出 UDP。正在自动重试。"
+        case .deviceUnavailable: "请检查官方 UU Remote、其他入口或电脑是否占用该设备。仅允许一个主控的设备需先断开原会话。"
+        case .negotiationFailed: "可能是被控端的会话描述不兼容，也可能是网络受限。请核对两端版本和网络。若官方端口映射可用，可编辑线路改用「外部客户端」。"
         case .sessionLost: "正在自动重连。中断时的连接不会重放，请在应用中重试。"
         case .connecting: "请稍候，会话建立后即可使用。"
-        case .targetRefused: "UU 已连通。请在 Linux 上用 twinferry server status 检查出口服务（旧版为 server.js），并核对线路端点。"
-        case .targetTimeout, .targetFailed: "UU 已连通。请核对线路的出口端点和该设备上的隧道服务。"
+        case .targetRefused: "UU 已连通。请确认出口服务正在监听，并核对从被控设备访问的主机和端口。"
+        case .targetTimeout, .targetFailed: "UU 会话已连通。请在诊断中查看最近的映射结果，核对被控端版本及其访问出口端点的能力。"
         case .targetBusy: "一个会话最多同时承载约 120 条连接，请关闭部分连接后重试。"
         case .helper, .application: "请重新安装应用。"
         case .alreadyRunning: "请先退出另一个使用同一登录状态的程序。"
@@ -74,7 +74,7 @@ enum UUProblem: String, CaseIterable, Sendable {
     var repair: ProbeRepair? {
         switch self {
         case .loginRequired, .loginExpired: .account
-        case .deviceMissing, .targetRefused, .targetTimeout, .targetFailed: .route
+        case .deviceMissing, .negotiationFailed, .targetRefused, .targetTimeout, .targetFailed: .route
         default: nil
         }
     }

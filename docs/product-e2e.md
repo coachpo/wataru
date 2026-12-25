@@ -2,6 +2,8 @@
 
 [最终产品验收矩阵](product-acceptance.md)按用户任务判定，这里汇总现行内核的实际检查结果。
 
+旧内核时期的现场记录另见[官方 macOS 被控端实测](../transports/uu/docs/official-macos.md)和[身份迁移与实机切换](entry-switch-e2e.md)。本地 TUN、分域 DNS、订阅、实时连接及特权边界见[专项验收](local-tun-e2e.md)。真实 Linux TUN、旧版 Packet Tunnel 和本地模拟网卡不是同一执行层。
+
 **范围：只做获准的隔离验收。** 这是开发与验收记录，不是发布公告。单元行为、合成控制面、真实离线组件、安装包、Apple 系统实际接管和跨网业务不是同一层证据。尚未完成的现场项目集中在[真机与跨网清单](live-e2e.md)。[两个旧项目均不能退役](retirement.md)。
 
 - **受验提交**：`af58a9ad05adc5241d2f2c5fe67d0d81a79b5e5a`。检查从该提交的独立克隆运行，不使用未提交的文件。

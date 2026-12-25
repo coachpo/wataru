@@ -104,7 +104,7 @@ extension AppModel {
         }
     }
 
-    /// 会话连通时，组件报告的问题来自设备上的隧道服务，是最近一次真实连接的结果。
+    /// 会话连通后，映射仍可能在本地排队、等待确认或遭到被控端拒绝。
     var uuTargetProblem: UUProblem? {
         guard let live = uuStatus, live.session == .connected else { return nil }
         return live.problem.flatMap(UUProblem.init(rawValue:))
@@ -244,6 +244,9 @@ private struct UUStatusLines: View {
         Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
             line("UU 设备", nil, device)
             line("UU 连接", model.uuSummary.status, model.uuSummary.text)
+            if let result = model.uuStatus?.mappingHeadline {
+                line("TCP 映射", model.uuTargetProblem == nil ? nil : .failed, result)
+            }
             if model.visibleState == .listening && (model.selectedHealth == nil || model.probe.request != nil) {
                 let tls = model.checkedSummary(.transport)
                 line("检查 · 出口 TLS", tls.status, tls.text)

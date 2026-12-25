@@ -63,6 +63,7 @@ cp "$products/TwinFerryNetwork" "$extension/Contents/MacOS/"
 cp -R "$products/TwinFerry_TwinFerry.bundle" "$contents/Resources/"
 cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
 python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
+cp "$products/LocalTunService" "$products/LocalTunOwner" "$contents/Helpers/"
 cargo fetch --locked --target "$target" --manifest-path core/Cargo.toml
 bash packaging/macos/build-core.sh "$contents/Helpers/twinferry-core"
 
@@ -102,10 +103,11 @@ for pt in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
 
-# 系统扩展按这些签名标识排除双渡自己的流量，改名须同步修改扩展。
-for helper in twinferry-core uu-client cloudflared; do
+# 系统扩展与来源核验按这些签名标识识别双渡自己的程序，改名须同步修改两处。
+for helper in twinferry-core uu-client cloudflared LocalTunOwner; do
   codesign "${sign[@]}" --identifier "$identifier.$helper" "$contents/Helpers/$helper"
 done
+codesign "${sign[@]}" --identifier "$identifier.localtun" "$contents/Helpers/LocalTunService"
 if (( distribution )); then
   render App.entitlements "$work/App.entitlements"
   render Network.entitlements "$work/Network.entitlements"

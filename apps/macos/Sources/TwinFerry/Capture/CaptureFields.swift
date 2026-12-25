@@ -22,8 +22,7 @@ struct CaptureFields: View {
             }
             switch profile.mode {
             case .manual:
-                FieldNote(model.store.isAdditional ? "将代理地址填入应用。只有主入口可接管系统网络。" :
-                          "将代理地址填入应用。不会修改系统代理、路由或 DNS。")
+                FieldNote("将代理地址填入应用。要用虚拟网卡转给已有代理，请先启动手动入口，再打开控制台顶部的「本地 TUN」。")
             case .system:
                 systemFields
             case .transparent:
@@ -103,7 +102,7 @@ struct CaptureFields: View {
                     bypass = value.split { $0.isWhitespace || $0 == "," || $0 == "，" }.map(String.init)
                 }
             FieldNote("用逗号分隔。UU 信令、P2P、TURN、Cloudflare 和引导 DNS 的实际端点必须在隧道外；请核对动态地址。")
-            FieldNote("TUN 依据 IP 路由接管双栈流量；按应用分流请选择透明代理。启用后可能停用其他企业 VPN。")
+            FieldNote("远端 IP 隧道按路由将双栈 IP 包交给支持 IP 的 Linux 出口，可能停用其他企业 VPN。它不使用本地 SOCKS5 入口。")
         }
     }
 }

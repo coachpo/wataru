@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ConnectionsView: View {
     @Environment(AppModel.self) private var model
+    @State private var scope: CenterScope = .all
     @State private var filter = ConnectionFilter()
     @State private var frozen: (frame: ActivityFrame, events: [LogEvent], config: Configuration)?
     @State private var selected: SelectedTunnel?
@@ -10,7 +11,16 @@ struct ConnectionsView: View {
     private var config: Configuration { frozen?.config ?? model.serviceConfig }
 
     var body: some View {
+        if let collection = model.entries, scope != .current {
+            CenterView(collection: collection, scope: $scope)
+        } else {
+            currentEntry
+        }
+    }
+
+    private var currentEntry: some View {
         ConsolePage("连接") {
+            if model.entries != nil { CenterScopePicker(scope: $scope) }
             ActivityTools(placeholder: "目标、应用或命中原因", search: $filter.search, paused: frozen != nil) {
                 if frozen == nil {
                     frozen = (frame, model.activity.recent, model.serviceConfig)

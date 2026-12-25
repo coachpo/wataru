@@ -32,7 +32,7 @@ struct UURouteFields: View {
             if let message = errors["device"], model.formErrors["device"] != nil {
                 FieldNote(message, warning: true)
             }
-            FieldNote("无需安装 UU 官方客户端或建立端口映射。Linux 设备上保持 uu-host 和 twinferry-server 运行即可。")
+            FieldNote("这台 Mac 无需另开端口映射。被控端须支持兼容的 UU 端口映射；设备在线不代表能建立数据通道。")
         }
         // 因错误展开后保持展开，不在输入第一个有效字符时收起。
         .onChange(of: endpointIssue, initial: true) { if endpointIssue { showEndpoint = true } }
@@ -61,7 +61,7 @@ struct UURouteFields: View {
             TextSetting("端点主机", field: "exitHost", value: uu.host, placeholder: "127.0.0.1", errors: errors)
             Divider().padding(.horizontal, 12)
             TextSetting("端点端口", field: "exitPort", value: uu.port, placeholder: "57723", errors: errors)
-            FieldNote("这是 twinferry-server 在 Linux 设备上的监听地址，不是这台 Mac 的端口，也不是要访问的网站。")
+            FieldNote("填写从被控设备访问的隧道服务地址。沿用官方映射时，请填原映射的目标地址和端口，不是本机映射端口。")
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -218,7 +218,7 @@ private struct UUDeviceRows: View {
 
     var body: some View {
         HStack {
-            Text("选择 Linux 设备").font(.body.weight(.medium))
+            Text("选择 UU 被控设备").font(.body.weight(.medium))
             Spacer()
             Button("刷新", systemImage: "arrow.clockwise") {
                 Task { await account.load(using: runtime) }
@@ -240,7 +240,7 @@ private struct UUDeviceRows: View {
             }
         }
         if account.devices.isEmpty && account.loadedAt != nil {
-            FieldNote("这个账号下没有其他设备。请先在 Linux 设备上运行 uu-host 并用同一账号登录。")
+            FieldNote("这个账号下没有其他设备。请确认被控设备已使用同一账号登录，或已共享给此账号。")
                 .padding(.horizontal, 16)
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)

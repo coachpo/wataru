@@ -1,0 +1,292 @@
+"""Long-lived application traffic through the real worker. No routes or real users."""
+import argparse
+import base64
+import contextlib
+import hashlib
+import ipaddress
+import os
+from pathlib import Path
+import socket
+import socketserver
+import ssl
+import struct
+import sys
+import threading
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import utun
+
+FIXTURES = Path(__file__).resolve().parents[4] / "core/test/fixtures"
+MAGIC = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+HTTP = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+WS = b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+UPGRADE = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+
+
+def exact(recv, n):
+    body = bytearray()
+    while len(body) < n:
+        part = recv(n - len(body))
+        assert part, ("unexpected EOF", len(body), n)
+        body += part
+    return bytes(body)
+
+
+def xor(mask, data):
+    return bytes(n ^ mask[i % 4] for i, n in enumerate(data))
+
+
+class Service(socketserver.BaseRequestHandler):
+    """Terminate the application protocols at our SOCKS test peer, not the internet."""
+    def handle(self):
+        conn = self.request
+        conn.settimeout(65)
+        take = lambda n: exact(conn.recv, n)
+        assert take(3) == b"\x05\x01\x00"
+        conn.sendall(b"\x05\x00")
+        assert take(3) == b"\x05\x01\x00"
+        ip = str(ipaddress.ip_address(take({1: 4, 4: 16}[take(1)[0]])))
+        port = int.from_bytes(take(2), "big")
+        assert ip == self.server.ip
+        self.server.calls.append(port)
+        if port in (7001, 7002):
+            # Withhold the SOCKS reply until reset by the app or timed out by the worker.
+            started = time.monotonic()
+            self.server.waiting[port].set()
+            if conn.recv(1) == b"":
+                self.server.elapsed[port] = time.monotonic() - started
+                self.server.closed[port].set()
+            return
+        conn.sendall(b"\x05\x00\x00\x01\0\0\0\0\0\0")
+        if port == 80:
+            assert take(len(HTTP)) == HTTP
+            conn.sendall(RESPONSE)
+        elif port == 443:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(str(FIXTURES / "tls-server.pem"), str(FIXTURES / "tls-server-key.pem"))
+            with context.wrap_socket(conn, server_side=True) as secure:
+                self.websocket(secure)
+        elif port == 7003:
+            assert take(4) == b"once"
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+        elif port == 7004:
+            data = bytearray()
+            while chunk := conn.recv(8192):
+                data.extend(chunk)
+                time.sleep(.0006)  # Apply real receiver backpressure.
+            digest = hashlib.sha256(data).digest()
+            conn.sendall(digest)
+            for i in range(0, len(data), 8192):
+                conn.sendall(data[i:i + 8192])
+                time.sleep(.0003)
+        else:
+            raise AssertionError("unexpected service")
+
+    def websocket(self, conn):
+        take = lambda n: exact(conn.recv, n)
+        for _ in range(3):
+            assert take(len(HTTP)) == HTTP
+            conn.sendall(RESPONSE)
+        header = b""
+        while not header.endswith(b"\r\n\r\n"):
+            header += take(1)
+            assert len(header) < 1024
+        assert header.startswith(WS) and b"Sec-WebSocket-Version: 13\r\n" in header
+        key = header.split(b"Sec-WebSocket-Key: ")[1].split(b"\r\n")[0]
+        accept = base64.b64encode(hashlib.sha1(key + MAGIC).digest())
+        conn.sendall(UPGRADE + b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        while True:
+            opcode, size = take(2)
+            assert size & 128 and (size & 127) < 126 and opcode in (130, 136)
+            message = xor(take(4), take(size & 127))
+            conn.sendall(bytes([opcode, len(message)]) + message)
+            if opcode == 136:
+                return
+
+
+@contextlib.contextmanager
+def endpoint(ip):
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Service) as server:
+        server.port = server.server_address[1]
+        server.ip, server.calls, server.errors = ip, [], []
+        server.waiting = {n: threading.Event() for n in (7001, 7002)}
+        server.closed = {n: threading.Event() for n in (7001, 7002)}
+        server.elapsed = {}
+        server.handle_error = lambda *_: server.errors.append(sys.exc_info()[1])
+        thread = threading.Thread(target=server.serve_forever, args=(.03,))
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+    assert not server.errors, server.errors
+
+
+class Stream(utun.Flow):
+    """Test TCP sender for lossless frame pairs, driven by ACK and advertised window."""
+    def __init__(self, dev, channels, target, port):
+        super().__init__(30000 + len(channels), target.ip, port)
+        self.dev, self.channels = dev, channels
+        channels[self.src_port] = self
+        self.eof, self.slow = False, False
+        self.acked, self.limit = self.seq, self.seq
+        self.send(dev, 2)
+        while self.acked < self.seq:
+            self.pump()
+        self.send(dev, 16)
+
+    def pump(self):
+        remote, local, proto, segment = utun.decode(self.dev.recv(1600))
+        port, src_port, seq, ack, size, flags, credit = struct.unpack_from("!HHIIBBH", segment)
+        flow = self.channels[src_port]
+        assert (remote, local, port, proto) == (flow.ip, flow.src, flow.port, 6)
+        if flags & 4:
+            flow.eof = True
+            return
+        assert flags & 16 and ack <= flow.seq
+        if ack >= flow.acked:
+            flow.acked, flow.limit = ack, ack + credit
+        if flags & 2:
+            flow.ack = (seq + 1) & 0xFFFFFFFF
+            return
+        payload = segment[(size >> 4) * 4:]
+        if not payload and not flags & 1:
+            return
+        if seq == flow.ack:
+            flow.received.extend(payload)
+            flow.eof = bool(flags & 1)
+            flow.ack = (seq + len(payload) + flow.eof) & 0xFFFFFFFF
+        if flow.slow:
+            time.sleep(.0003)
+        flow.send(flow.dev, 16)
+
+    def write(self, data):
+        offset = 0
+        while offset < len(data):
+            room = min(self.limit, self.acked + 16384) - self.seq
+            assert not self.eof
+            if room <= 0:
+                self.pump()
+                continue
+            chunk = data[offset:offset + min(room, 1024)]
+            self.send(self.dev, 24, chunk)
+            offset += len(chunk)
+
+    def read(self, n):
+        while not self.received and not self.eof:
+            self.pump()
+        data = bytes(self.received[:n])
+        del self.received[:len(data)]
+        return data
+
+
+class TLS:
+    """A real certificate-checked TLS session over raw IP, not a local TCP shortcut."""
+    def __init__(self, stream):
+        self.stream = stream
+        context = ssl.create_default_context(cafile=str(FIXTURES / "tls-ca.pem"))
+        self.input, self.output = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = context.wrap_bio(self.input, self.output, server_hostname="localhost")
+        self.transfer(self.tls.do_handshake)
+
+    def transfer(self, operation):
+        while True:
+            try:
+                result = operation()
+            except ssl.SSLWantReadError:
+                self.stream.write(self.output.read())
+                self.input.write(exact(self.stream.read, 1))
+                if self.stream.received:
+                    self.input.write(self.stream.read(16384))
+            else:
+                self.stream.write(self.output.read())
+                return result
+
+    def request(self, data, expected):
+        assert self.transfer(lambda: self.tls.write(data)) == len(data)
+        assert exact(lambda n: self.transfer(lambda: self.tls.read(n)), len(expected)) == expected
+
+    def frame(self, payload, opcode=130):
+        mask = os.urandom(4)
+        self.request(bytes([opcode, 128 + len(payload)]) + mask + xor(mask, payload),
+                     bytes([opcode, len(payload)]) + payload)
+
+
+def verify(args):
+    with endpoint("192.0.2.1") as first, endpoint("2001:db8::1") as second, \
+            utun.worker(args, utun.config(first.port, second.port)) as dev:
+        channels = {}
+        def connect(port, target=first):
+            return Stream(dev, channels, target, port)
+
+        http = connect(80)
+        http.write(HTTP)
+        assert exact(http.read, len(RESPONSE)) == RESPONSE
+        secure = TLS(connect(443, second))
+        for _ in range(3):
+            secure.request(HTTP, RESPONSE)
+        key = base64.b64encode(os.urandom(16))
+        accept = base64.b64encode(hashlib.sha1(key + MAGIC).digest())
+        secure.request(WS + b"Sec-WebSocket-Key: " + key + b"\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                       UPGRADE + b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        secure.frame(b"start")
+        started = time.monotonic()
+        print("PASS HTTP, verified HTTPS, persistent WebSocket over", secure.tls.version())
+
+        stalled = connect(7001)
+        assert first.waiting[7001].wait(4)
+        reset = connect(7003)
+        reset.write(b"once")
+        assert reset.read(1) == b"" and first.calls.count(7003) == 1
+        cancelled = connect(7002)
+        assert first.waiting[7002].wait(4)
+        cancelled.send(dev, 20)
+        assert first.closed[7002].wait(3), "local cancellation did not release pending SOCKS socket"
+        secure.frame(b"after reset")
+        print("PASS server reset, no replay, immediate cancellation during SOCKS negotiation")
+
+        data = os.urandom(args.mib * 1024 * 1024)
+        digest = hashlib.sha256(data).digest()
+        stream = connect(7004)
+        stream.slow = True
+        for offset in range(0, len(data), 8192):
+            stream.write(data[offset:offset + 8192])
+            time.sleep(.0003)
+        stream.send(dev, 17)
+        assert exact(stream.read, 32) == digest
+        assert hashlib.sha256(exact(stream.read, len(data))).digest() == digest
+        assert stream.read(1) == b""
+        secure.frame(b"after bulk")
+        print("PASS", args.mib, "MiB each direction, SHA-256, slow sender/receiver, half-close")
+
+        frames = 0
+        while time.monotonic() - started < args.seconds:
+            secure.frame(os.urandom(64))
+            frames += 1
+            time.sleep(.25)  # Sustained workload while the other connection remains pending.
+        assert first.closed[7001].wait(3), "SOCKS negotiation deadline missed"
+        assert 45 <= first.elapsed[7001] <= 50, first.elapsed[7001]
+        assert stalled.read(1) == b""
+        secure.frame(b"after timeout")
+        secure.frame(struct.pack("!H", 1000), opcode=136)
+        assert second.calls == [443] and first.calls.count(7001) == first.calls.count(7002) == 1
+        print("PASS SOCKS timeout", round(first.elapsed[7001], 2), "s and independent WSS session:", frames,
+              "periodic messages,", round(time.monotonic() - started, 2), "seconds")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("stack", type=Path)
+    parser.add_argument("node", type=Path)
+    parser.add_argument("--policy", type=Path, default=utun.POLICY)
+    parser.add_argument("--mib", type=int, default=8)
+    parser.add_argument("--seconds", type=int, default=50)
+    args = parser.parse_args()
+    if args.mib < 1 or args.seconds < 47:
+        parser.error("Use --mib >= 1 and --seconds >= 47 to cover the real SOCKS timeout.")
+    utun.POLICY = args.policy.resolve(strict=True)
+    verify(args)

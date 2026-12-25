@@ -129,18 +129,18 @@ struct SetupView: View {
     @ViewBuilder private func welcome(compact: Bool) -> some View {
         SetupPathArt(compact: compact)
             .padding(.bottom, compact ? 4 : 20)
-        SetupHeading(title: "欢迎使用 TwinFerry 双渡", subtitle: "连接自己的 Linux 出口，选择线路和流量接管方式。")
+        SetupHeading(title: "欢迎使用 TwinFerry 双渡", subtitle: "连接自己的出口，选择线路和流量接管方式。")
             .padding(.bottom, compact ? 4 : 12)
         VStack(alignment: .leading, spacing: 12) {
             Label("准备出口的证书名称、信任证书和客户端凭据文件。", systemImage: "checkmark.seal")
             Label("添加 UU 远程、Cloudflare 或通用 TCP 线路。", systemImage: "arrow.triangle.branch")
-            Label(model.store.isAdditional ? "独立监听手动代理端口，系统接管由主入口管理。" :
-                  "默认手动接入，也可选择系统代理、透明代理或 TUN。", systemImage: "point.3.connected.trianglepath.dotted")
+            Label(model.store.isAdditional ? "独立监听手动代理端口，也可供本地 TUN 选用。" :
+                  "默认手动接入，也可选择系统代理、透明代理或远端 IP 隧道。", systemImage: "point.3.connected.trianglepath.dotted")
             if Bundle.main.bundleIdentifier == "local.twinferry.loopback" {
                 FieldNote("回环测试版不支持真实 UU 登录。", warning: true)
             }
             if !model.store.isAdditional && Bundle.main.object(forInfoDictionaryKey: "TwinFerryNetworkProvisioned") as? Bool == false {
-                FieldNote("本地签名版可用手动和系统代理。启用透明代理、DNS 代理或 TUN 需要具备扩展权限的版本。")
+                FieldNote("透明代理、独立 DNS 代理和远端 IP 隧道需要网络扩展权限。本地 TUN 使用单独安装的系统服务。")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -16,7 +16,7 @@ struct ProbeRequest: Encodable, Sendable {
     let probeID = UUID().uuidString
     let mode: Mode
     let cases: [Item]
-    let deadlineMs = 75_000
+    var deadlineMs = 75_000
 
     init?(_ options: ProbeOptions) {
         guard options.error == nil else { return nil }

@@ -1,6 +1,6 @@
 # 双入口与换机验收
 
-对应[最终产品验收矩阵](product-acceptance.md)的 A 至 E、G。入口集合、配置事务、备份格式、[控制接口](control.md)或内核的归属判断变化时重跑。
+对应[最终产品验收矩阵](product-acceptance.md)的 A 至 E、G。入口集合、配置事务、备份格式、[控制接口](control.md)或内核的归属判断变化时重跑。真实双入口、官方 macOS 被控端、身份迁移与线路切换的现场记录见[官方 macOS 实测](../transports/uu/docs/official-macos.md)和[身份迁移与实机切换](entry-switch-e2e.md)，它们使用当时的 Node.js 内核。
 
 **状态：待验，没有通过提交。** 使用 Rust 内核的应用还没有在 Mac 上构建。[旧内核的记录](product-e2e.md#旧内核的记录)通过过这些场景，但控制接口和内核都已更换，不能沿用。Linux 一侧的管理、换机恢复与升级见 [GNU 软件包验收](linux-e2e.md)。
 
@@ -27,4 +27,4 @@ bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
 
 ## 切换真实入口之前
 
-先核实原 Cloudflare 发布的 TCP 主机名与源站，另核实兼容 uu-host、设备、实际目标与是否被占用。原有本地映射不是内置客户端连接目标。请按[迁移与逐路回退](../apps/macos/docs/migration.md)另行验收。
+先核实原 Cloudflare 发布的 TCP 主机名与源站，另核实兼容的被控端（自建 Linux 使用 uu-host）、设备、实际目标与是否被占用。原有本地映射不是内置客户端连接目标。请按[迁移与逐路回退](../apps/macos/docs/migration.md)另行验收。

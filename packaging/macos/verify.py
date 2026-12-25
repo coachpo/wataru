@@ -15,7 +15,9 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = (ROOT / "VERSION").read_text().strip()
 LOCK = json.loads((ROOT / "packaging/runtime/lock.json").read_text())
-HELPERS = {"twinferry-core", "cloudflared", "uu-client"}
+# 文件名 → 签名标识的后缀。系统服务的标识写在它自己的安装记录里。
+HELPERS = {"twinferry-core": "twinferry-core", "cloudflared": "cloudflared", "uu-client": "uu-client",
+           "LocalTunOwner": "LocalTunOwner", "LocalTunService": "localtun"}
 PROVIDER_CAPABILITIES = {
     "packet-tunnel-provider-systemextension", "app-proxy-provider-systemextension", "dns-proxy-systemextension"
 }
@@ -143,9 +145,9 @@ def preflight(core, helpers, work):
 
 def inspect_helpers(contents, identifier, arch, team, application):
     helpers = contents / "Helpers"
-    require({helper.name for helper in helpers.iterdir()} == HELPERS, "内置组件与清单不符")
-    for helper in sorted(HELPERS):
-        inspect_binary(helpers / helper, f"{identifier}.{helper}", arch, team)
+    require({helper.name for helper in helpers.iterdir()} == set(HELPERS), "内置组件与清单不符")
+    for helper, suffix in sorted(HELPERS.items()):
+        inspect_binary(helpers / helper, f"{identifier}.{suffix}", arch, team)
     with tempfile.TemporaryDirectory() as work:
         def run(*args):
             return subprocess.check_output(

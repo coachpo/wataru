@@ -155,6 +155,9 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(suspend), name: NSWorkspace.willSleepNotification, object: nil
+        )
         network.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in
                 guard let self else { return }
@@ -169,6 +172,8 @@ final class ConsoleDelegate: NSObject, NSApplicationDelegate, UNUserNotification
     @objc private func wake() {
         collection.networkChanged(NetworkCategory(network.currentPath))
     }
+
+    @objc private func suspend() { collection.localTun.suspend() }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         collection.primary.syncPreferences()

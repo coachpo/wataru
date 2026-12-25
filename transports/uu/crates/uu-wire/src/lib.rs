@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use control::{
-    connect_options, echo_reply, echo_request, initialization, is_mapping_request, metrics,
+    ControlKind, connect_options, control_kind, echo_reply, echo_request, initialization,
+    is_mapping_request, metrics,
 };
 /// Local receive limit, including the protobuf envelope.
 pub const MAX_MESSAGE: usize = 262_144;
@@ -49,8 +50,8 @@ impl From<protobuf::WireError> for Invalid {
     }
 }
 
-/// The viewer owns all three identifiers. Echo their wire type, including
-/// omitted proto3 defaults, and never assume stream numbers are global.
+/// A host echoes the complete incoming key with its original wire types.
+/// A viewer uses the v1 profile and never accepts a partial key match.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key([Id; 3]);
 
@@ -61,9 +62,48 @@ enum Id {
     Bytes(Bytes),
 }
 
+/// Only the encoding is reported. Identifiers, including opaque byte strings,
+/// never enter the status or logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyType {
+    Missing,
+    Number,
+    Bytes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Other,
+    DataAck,
+    Unknown,
+    SynAck([KeyType; 3]),
+    Mapping,
+}
+
 impl Key {
-    pub fn numeric(session: u64, rule: u64, stream: u64) -> Self {
-        Self([session, rule, stream].map(Id::Number))
+    pub fn numeric(prefix: u64, rule: u64, stream: u64) -> Self {
+        Self([prefix, rule, stream].map(Id::Number))
+    }
+
+    /// The macOS responder writes 1 in field 1 of a v1 SYN_ACK, regardless
+    /// of reconnects. The local generation is not part of this field.
+    pub fn mapping_v1(rule: u64, stream: u64) -> Self {
+        Self::numeric(1, rule, stream)
+    }
+
+    /// For classifying an unassociated response only. Dispatch always uses
+    /// the complete key; matching fields never authorize a different stream.
+    pub fn differences(&self, other: &Self) -> [bool; 3] {
+        std::array::from_fn(|i| self.0[i] != other.0[i])
+    }
+
+    fn shape(&self) -> [KeyType; 3] {
+        self.0.each_ref().map(|id| match id {
+            Id::Missing => KeyType::Missing,
+            Id::Number(_) => KeyType::Number,
+            Id::Bytes(_) => KeyType::Bytes,
+        })
     }
 
     fn decode(fields: &[protobuf::WireField<'_>]) -> Result<Self, Invalid> {
@@ -186,6 +226,9 @@ pub trait Incoming: Sized {
 
 pub trait Outgoing: From<Bytes> {
     fn kind(&self) -> u64;
+    fn is_syn(&self) -> bool {
+        self.kind() == SYN
+    }
     fn payload(&self) -> Option<Bytes>;
     /// DATA may be split to fit a smaller receive limit; other frames may not.
     fn data(&self) -> Option<&Bytes>;
@@ -329,13 +372,18 @@ impl<T: Incoming> Frame<T> {
     /// Decode FILE messages. Unrelated RPCs and DATA_ACK are not mapping
     /// frames. A bad SYN target gets its own negative acknowledgment.
     pub fn decode(input: &[u8]) -> Result<Option<Self>, Invalid> {
+        Self::classify(input).map(|(_, frame)| frame)
+    }
+
+    /// Classify on the same strict decoding path used to deliver a frame.
+    pub fn classify(input: &[u8]) -> Result<(FileKind, Option<Self>), Invalid> {
         if input.len() > MAX_MESSAGE {
             return Err(Invalid);
         }
         let outer = decode_wire(input)?;
         let raw = match unique(&outer, MAPPING)? {
             Some(WireValue::Bytes(b)) => b,
-            None => return Ok(None),
+            None => return Ok((FileKind::Other, None)),
             _ => return Err(Invalid),
         };
         let fields = decode_wire(raw)?;
@@ -350,7 +398,14 @@ impl<T: Incoming> Frame<T> {
             Some(WireValue::Varint(kind)) => kind,
             _ => return Err(Invalid),
         };
-        Ok(T::parse(kind, payload).map(|kind| Self { key, kind }))
+        let parsed = T::parse(kind, payload);
+        let class = match kind {
+            SYN_ACK => FileKind::SynAck(key.shape()),
+            4 => FileKind::DataAck,
+            _ if parsed.is_none() => FileKind::Unknown,
+            _ => FileKind::Mapping,
+        };
+        Ok((class, parsed.map(|kind| Self { key, kind })))
     }
 }
 
@@ -385,7 +440,7 @@ mod tests {
 
     #[test]
     fn viewer_ids_and_proto3_default_syn_roundtrip_in_ack() {
-        // A byte string session, numeric rule, omitted stream zero and SYN type.
+        // A byte string prefix, numeric rule, omitted stream zero and SYN type.
         let mut frame = vec![10, 2, 0xab, 0xcd, 16, 5];
         bytes(
             5,

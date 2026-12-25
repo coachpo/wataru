@@ -24,8 +24,8 @@ jobs:
           persist-credentials: false
       - name: Prepare the locked toolchain and verified runtime archives
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --component rust-src
-          for manifest in core transports/uu; do
+          rustup toolchain install 1.100.1 --profile minimal --component rust-src --component rustfmt --component clippy
+          for manifest in core transports/uu networking/local-tun/stack networking/rule-import; do
             cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path "$manifest/Cargo.toml"
           done
           export TWINFERRY_RUNTIME_CACHE="$RUNNER_TEMP/runtime"
@@ -40,10 +40,16 @@ jobs:
         run: |
           python3 -IB tests/packaging/macos-profiles.py
           python3 -IB tests/packaging/runtime.py darwin ${{ matrix.arch }}
+          for crate in networking/local-tun/stack networking/rule-import; do
+            cargo fmt --manifest-path "$crate/Cargo.toml" --all -- --check
+            cargo clippy --locked --offline --manifest-path "$crate/Cargo.toml" --all-targets -- -D warnings
+            cargo test --locked --offline --manifest-path "$crate/Cargo.toml"
+          done
           bin/test-macos
       - name: Build and verify the ad hoc service app without signing in
         run: |
           bin/build-macos --dmg
+          bin/test-macos --with-local-tun --filter LocalTunRuntimeTests
           bash tests/packaging/macos.sh --service "apps/macos/.build/TwinFerry.app"
       - name: Build and verify the ad hoc Loopback app
         run: |

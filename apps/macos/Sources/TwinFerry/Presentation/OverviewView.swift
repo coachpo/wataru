@@ -2,6 +2,7 @@ import SwiftUI
 
 struct OverviewView: View {
     @Environment(AppModel.self) private var model
+    @State private var showAllEntries = true
 
     var body: some View {
         ConsolePage("概览") {
@@ -106,30 +107,66 @@ struct OverviewView: View {
 
     private func statistics(narrow: Bool) -> some View {
         let metrics = model.snapshot.metrics
+        let collection = model.entries
+        let multiple = (collection?.entries.count ?? 0) > 1 || collection?.localTun.ownsCapture == true
+        let global = multiple && showAllEntries
+        let summary = global ? collection?.center.summary : nil
+        let samples = global ? collection?.center.rates ?? [] : model.activity.frame.rates
         let layout = narrow ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 20))
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("运行概况").font(.title3.bold())
-                if model.visibleState == .listening && metrics == nil {
+                if !global && model.visibleState == .listening && metrics == nil {
                     Text("指标不可用").foregroundStyle(Palette.secondary)
                 }
+                if multiple {
+                    Spacer()
+                    Picker("统计范围", selection: $showAllEntries) {
+                        Text("全部入口").tag(true)
+                        Text("当前入口").tag(false)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
+            }
+            if let collection {
+                let active = collection.entries.count { $0.model.snapshot.state == .listening }
+                HStack {
+                    if multiple {
+                        Text("监听中 \(active) / \(collection.entries.count)").monospacedDigit().fixedSize()
+                        Spacer()
+                    }
+                    Text(collection.localTun.status).lineLimit(2).help(collection.localTun.status)
+                }
+                .foregroundStyle(Palette.secondary)
             }
             layout {
-                stat("活跃连接", "link", metrics.map { String($0.activeCount) })
+                stat("活跃连接", "link", (summary?.total.activeCount ?? metrics?.activeCount).map(String.init))
                 Divider()
-                stat("本次上传", "square.and.arrow.up", metrics.map { ActivityFormat.bytes($0.upBytes) })
+                stat(global ? "累计上传" : "本次上传", "square.and.arrow.up",
+                     (summary?.total.upBytes ?? metrics?.upBytes).map(ActivityFormat.bytes))
                 Divider()
-                stat("本次下载", "square.and.arrow.down", metrics.map { ActivityFormat.bytes($0.downBytes) })
+                stat(global ? "累计下载" : "本次下载", "square.and.arrow.down",
+                     (summary?.total.downBytes ?? metrics?.downBytes).map(ActivityFormat.bytes))
             }
-            if model.visibleState == .listening {
+            if global || model.visibleState == .listening {
                 HStack(spacing: 18) {
-                    RateGraph(samples: model.activity.frame.rates, upload: false, compact: true)
-                    RateGraph(samples: model.activity.frame.rates, upload: true, compact: true)
+                    RateGraph(samples: samples, upload: false, compact: true)
+                    RateGraph(samples: samples, upload: true, compact: true)
                 }
                 GroupCard {
-                    totals("直连", up: metrics?.directUpBytes, down: metrics?.directDownBytes)
+                    let direct = summary?.traffic(for: "direct")
+                    let proxy = summary?.traffic(for: "proxy")
+                    totals("直连", up: direct?.upBytes ?? metrics?.directUpBytes,
+                           down: direct?.downBytes ?? metrics?.directDownBytes)
                     Divider().padding(.horizontal, 12)
-                    totals("代理", up: metrics?.proxyUpBytes, down: metrics?.proxyDownBytes)
+                    totals("代理", up: proxy?.upBytes ?? metrics?.proxyUpBytes,
+                           down: proxy?.downBytes ?? metrics?.proxyDownBytes)
+                }
+                if let summary {
+                    Text(summary.total.partial ? "本次工作区采样累计 · 速率仅含可比较的样本" : "本次工作区采样累计")
+                        .font(.callout).foregroundStyle(Palette.secondary)
                 }
             }
         }

@@ -66,6 +66,55 @@ impl Limits {
     }
 }
 
+/// 主控的建流结果，区分远端明确答复和本地等待到期，不包含地址、流键或报文。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingFailure {
+    WaitingTimeout,
+    AckTimeout,
+    RemoteTimeout,
+    RemoteRejected,
+    Malformed,
+    UnexpectedReply,
+    Cancelled,
+    LocalBusy,
+    StreamFailure,
+}
+
+/// 主控进程累计数据。请求入队不表示写入 FILE，更不表示远端目标已连接。
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize)]
+pub struct MappingSnapshot {
+    pub syn_queued: u64,
+    /// 仅统计匹配到正在等待该应答的流的成功 SYN_ACK。
+    pub ack_matched: u64,
+    /// 包括可重试的 busy，因此不一定对应一次本地连接失败。
+    pub ack_rejected: u64,
+    /// ack_rejected 中被控端明确报告超时的次数。
+    pub remote_timeouts: u64,
+    /// 不存在该键或此流已不在等待 ACK（包括迟到和重复）。
+    pub ack_unmatched: u64,
+    /// 未关联的正应答也不能计入 opened。
+    pub unmatched_success: u64,
+    pub unmatched_no_pending: u64,
+    /// 仅在恰有一个待确认请求时统计各字段差异，不记录标识值，不参与分发。
+    pub unmatched_fields: [u64; 3],
+    /// 有键但载荷无法解析的应答，包含非法流控消息。
+    pub malformed: u64,
+    pub waiting_timeouts: u64,
+    pub ack_timeouts: u64,
+    pub cancelled: u64,
+    pub first_failure: Option<MappingFailure>,
+    pub last_failure: Option<MappingFailure>,
+    /// 与本次会话最近一次目标回执对应。成功或会话变更即清除。
+    pub last_target_failure: Option<MappingFailure>,
+}
+
+impl MappingSnapshot {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// 字节计数按交付给管道及从管道接收的 DATA 载荷累计，不表示业务已消费。
 #[derive(Clone, Copy, Default, Debug, Serialize)]
 pub struct Snapshot {
@@ -82,6 +131,9 @@ pub struct Snapshot {
     pub last_failure: Option<Reason>,
     pub bytes_sent: u64,
     pub bytes_received: u64,
+    /// 只有主控产生映射事件后才输出，不改变被控端状态结构。
+    #[serde(skip_serializing_if = "MappingSnapshot::is_empty")]
+    pub mapping: MappingSnapshot,
 }
 
 /// 一个实例只供一个会话写入。顺次复用时保留累计量。

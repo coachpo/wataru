@@ -11,7 +11,7 @@ enum CaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .manual: "手动代理"
         case .system: "系统代理"
         case .transparent: "透明代理"
-        case .tun: "TUN"
+        case .tun: "远端 IP 隧道"
         }
     }
 }
@@ -24,7 +24,7 @@ struct CaptureProfile: Codable, Equatable, Sendable {
 
     var validationError: String? {
         if mode == .system && serviceIDs.isEmpty { return "请至少选择一项网络服务。" }
-        if dnsProxy && !mode.usesNetworkExtension { return "独立 DNS 代理需配合透明代理或 TUN。" }
+        if dnsProxy && !mode.usesNetworkExtension { return "独立 DNS 代理需配合透明代理或远端 IP 隧道。" }
         if mode == .tun && !(1280...9000).contains(mtu) { return "MTU 应为 1280–9000 字节。" }
         return nil
     }

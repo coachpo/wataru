@@ -27,6 +27,8 @@ pub enum Error {
     Signal(#[from] uu_signaling::Error),
     #[error("data session: {0}")]
     Rtc(#[from] uu_rtc::Error),
+    #[error("data session: invalid remote trickle ICE candidate")]
+    InvalidTrickle,
     #[error("data session establishment timed out")]
     SetupTimeout,
     #[error("data session ended: {0}")]
@@ -95,7 +97,7 @@ impl Error {
                     Code::ServiceRejected
                 }
             },
-            Self::Rtc(_) | Self::SetupTimeout => Code::NegotiationFailed,
+            Self::Rtc(_) | Self::InvalidTrickle | Self::SetupTimeout => Code::NegotiationFailed,
             Self::Lost(error) => match error.code() {
                 Code::LoginRequired => Code::LoginRequired,
                 _ => Code::SessionLost,

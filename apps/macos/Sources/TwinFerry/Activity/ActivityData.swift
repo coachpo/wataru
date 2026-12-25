@@ -24,6 +24,7 @@ struct Metrics: Codable, Equatable, Sendable {
     var directDownBytes: Int?
     var proxyUpBytes: Int?
     var proxyDownBytes: Int?
+    var recentClosed: [TunnelRow]?
 
     var networkTitle: String? {
         guard let name = networkID?.split(separator: "/").first else { return nil }
@@ -54,6 +55,11 @@ struct TunnelRow: Codable, Equatable, Identifiable, Sendable {
     var ruleID: String?
     var endpointID: String?
     var routeID: String?
+    var peerHost: String?
+    var peerPort: Int?
+    var localHost: String?
+    var localPort: Int?
+    var realIP: String?
 
     var id: String { tunnelID }
     var target: String {
@@ -93,6 +99,7 @@ struct TunnelRow: Codable, Equatable, Identifiable, Sendable {
         case "forwarding": "转发中"
         case "halfClosed": "半关闭"
         case "draining": "排空中"
+        case "closed": "已关闭"
         default: "未知阶段"
         }
     }

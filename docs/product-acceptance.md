@@ -8,7 +8,7 @@
 - **完整**：一个应用管理多个入口；用户能保存、重开、换机、升级、停用和恢复。允许应用监管子进程，不用两份手工启动的客户端替代。
 - **可控**：用户能查到业务的实际去向，故障时不会错误直连、串线或重放。停止只影响所选服务及其拥有的资源；系统恢复不能覆盖后续外部修改。
 
-**结论：尚未达到最终标准。** 干净系统安装、真实内置授权与跨网业务、系统接管、升级回退仍需现场证据。不能据既有代理工作正常，推断新 GUI 已接管；也不能把临时签名成品当作正式分发件。
+**结论：本机已分别验证双内置和外部 UU 配合内置 Cloudflare，整体验收仍有待验项。** 内置 UU 连接官方 macOS 被控端、原端口恢复、并发和故障隔离见[专项实测](../transports/uu/docs/official-macos.md)。托管身份、外部映射落点及第二个主控加入失败见[身份迁移与实机切换](entry-switch-e2e.md)。干净系统安装、其他网络条件、系统接管、升级与系统重启仍需现场证据；临时签名成品不等于正式分发件。新增的独立本地 TUN 另按 [H](#h--本地-tun-与连接管理) 核对；这些实机代理验收没有启用它。
 
 ## 如何判定
 
@@ -35,21 +35,21 @@
 
 验收实例：两者只监听回环，手动接入、全局代理、无额外直连规则，分别锁定所选线路，建链超时 45 秒。保留必要的系统及防循环排除；验证内网、回环等目标与所需行为是否一致。逐条核对实际服务器名、CA、客户端凭据及远端；不能由端口、同名线路或相同文件推断出口相同。
 
-| 入口 | 应用连接的本地地址 | 最终内置线路与输入 | 仅回退时使用的原外部映射 |
+| 入口 | 应用连接的本地地址 | 双内置验收的线路与输入 | 对照用的外部映射 |
 |---|---|---|---|
 | A | `127.0.0.1:57724` | Cloudflare → 内置客户端，已发布的 TCP 域名 | `127.0.0.1:57725` |
 | B | `127.0.0.1:40513` | UU 远程 → 内置客户端，兼容主机设备和设备上的出口端点 | `127.0.0.1:40512` |
 
-内置模式需通过 [C1、C2](#c--五种线路选择) 的真实登录和业务验证。先核对主机兼容性及设备占用，按[逐路切换](../apps/macos/docs/migration.md#独立命令行客户端逐路切换)操作。外部客户端复用现有映射仅验证兼容或回退路径，不是自包含验收。
+内置模式需通过 [C1、C2](#c--五种线路选择) 的真实登录和业务验证。先核对主机兼容性及设备占用，按[逐路切换](../apps/macos/docs/migration.md#独立命令行客户端逐路切换)操作。外部客户端可以长期选用，也可用于回退；通过已有映射不能证明内置模式可独立工作。
 
 以上是场景参数，不是自动探测结果。先在隔离环境用动态端口和可区分的两个出口复验；真实端口另行确认占用与回退方法。分别在两侧运行 SOCKS5h、普通 HTTP 和 HTTPS CONNECT；向相同目标提交带唯一标记的请求，对照入口、出口解析器、目标接收次数和响应。**既要证明指定路径收到，也要证明另一条路径和本机直连没有收到。**
 
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
 | B1 新增、重命名、编辑、移除（5.2） | [入口栏](../apps/macos/Sources/TwinFerry/Presentation/EntryBar.swift)、[入口集合](../apps/macos/Sources/TwinFerry/Model/EntryCollection.swift) | 是 | [管理用例](../apps/macos/Tests/TwinFerryTests/EntryCollectionTests.swift)、[多入口记录](entries-e2e.md) | 共享草稿、重名、移除运行中入口 | 入口分目录、停用后移除附加入口 | 复制配置，修改监听、连接上限、超时、出口和线路；重开比对；移除后主入口及外部文件不变 | 待验：Mac 复验、真实重装 |
-| B2 同时运行及独立停止（5.2、5.6） | [控制台](../apps/macos/Sources/TwinFerry/Platform/TwinFerryApp.swift)、[归属](control.md) | 是 | [双实例用例](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)、[本次记录](entries-e2e.md) | 误停同名进程、错误沿用其他入口状态 | 独立控制通道、实例和日志 | 执行上表；保持 A 长连接，停止、修改并重启 B；再反向操作；交叉停止必须被拒绝 | 待验：Mac 复验、真实端口与业务 |
-| B3 按策略选线（5.2、5.7） | [分流](policy.md)、[选路](routing.md) | 是 | [真实目标落点](routing-e2e.md)、[双线路](uu-e2e.md)、[本次记录](entries-e2e.md) | 默认智能策略改变全代理行为 | 区分手动接入和全局代理；分别配置锁定、自动及自定义规则 | 依次断开线路；锁定失败不改道，同身份自动只影响新连接；目标收到 POST 后断开也不得重放 | 已验：内核锁线、换线与不重放；待验：Mac 复验、真实双线路 |
-| B4 解释连接与错误（5.8、5.9） | [活动](../apps/macos/Sources/TwinFerry/Activity/)、[诊断](../apps/macos/Sources/TwinFerry/Diagnostics/) | 是 | [活动](../apps/macos/Tests/TwinFerryTests/ActivityTests.swift)、[检查](../apps/macos/Tests/TwinFerryTests/ProbeTests.swift)、[本次记录](entries-e2e.md) | 混淆所选线路、实际路径和局部就绪 | 按入口查看流量、连接数、日志、实际出口、规则、组件与检查阶段 | 切换入口并比较目标记录；未知信息留空；在窄窗、深浅色、键盘与读屏下查找错误并修正 | 待验：Mac 复验、真实桌面与辅助功能 |
+| B2 同时运行及独立停止（5.2、5.6） | [控制台](../apps/macos/Sources/TwinFerry/Platform/TwinFerryApp.swift)、[归属](control.md) | 是 | [双实例用例](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md)、[身份迁移与实机切换](entry-switch-e2e.md) | 误停同名进程、错误沿用其他入口状态 | 独立控制通道、实例和日志 | 执行上表；保持 A 长连接，停止、修改并重启 B；再反向操作；交叉停止必须被拒绝 | 待验：Mac 复验、真实端口与业务；旧内核另有实机记录 |
+| B3 按策略选线（5.2、5.7） | [分流](policy.md)、[选路](routing.md) | 是 | [真实目标落点](routing-e2e.md)、[双线路](uu-e2e.md)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 默认智能策略改变全代理行为 | 区分手动接入和全局代理；分别配置锁定、自动及自定义规则 | 依次断开线路；锁定失败不改道，同身份自动只影响新连接；目标收到 POST 后断开也不得重放 | 已验：内核锁线、换线与不重放；待验：Mac 复验、真实双线路；旧内核另有实机记录 |
+| B4 解释连接与错误（5.8、5.9） | [活动](../apps/macos/Sources/TwinFerry/Activity/)、[诊断](../apps/macos/Sources/TwinFerry/Diagnostics/) | 是 | [活动](../apps/macos/Tests/TwinFerryTests/ActivityTests.swift)、[检查](../apps/macos/Tests/TwinFerryTests/ProbeTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 混淆所选线路、实际路径和局部就绪 | 按入口查看流量、连接数、日志、实际出口、规则、组件与检查阶段 | 切换入口并比较目标记录；未知信息留空；在窄窗、深浅色、键盘与读屏下查找错误并修正 | 待验：Mac 复验、真实桌面与辅助功能；旧内核另有实机记录 |
 
 ## C · 五种线路选择
 
@@ -57,9 +57,9 @@
 
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
-| C1 内置 UU（5.3） | [UU 授权与设备](../apps/macos/Sources/TwinFerry/Forms/UUFields.swift) | 是 | [合成控制面与真实传输](uu-e2e.md)、[本次记录](entries-e2e.md) | 映射端口不是远端服务；主机有单主控约束 | 扫码选设备和设备上的出口；按实际会话显示直连或中继 | 无官方客户端配置；再在已有会话占用时检查提示、主动释放后重试，不抢占 | 已验：真实组件离线传输；待验：Mac 复验；受阻：账号和主机待核 |
-| C2 内置 Cloudflare（5.3） | [Access](../apps/macos/Sources/TwinFerry/Model/AccessLogin.swift) | 是 | [真实组件离线 WSS](network-e2e.md#cloudflare-离线互通)、[本次记录](entries-e2e.md) | 发布主机名与出口证书名不同 | 单独授权与恢复接管 | 无外部程序登录、拒绝、过期再登录，核对浏览器和连接器，最终目标响应正确 | 已验：真实组件离线 WSS；待验：Mac 复验；受阻：公网和 Access |
-| C3 外部 UU（5.3） | [线路表单](../apps/macos/Sources/TwinFerry/Forms/TransportFields.swift) | 需已有映射 | [配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)、[本次记录](entries-e2e.md) | 用户可能误填 Linux 地址 | 选择外部客户端，拨号至官方 UU Remote 已有端口 | 不扫码、不拉起内置客户端；关闭外部映射应提示恢复；停入口不关闭官方客户端 | 待验：Mac 复验；受阻：官方映射 |
+| C1 内置 UU（5.3） | [UU 授权与设备](../apps/macos/Sources/TwinFerry/Forms/UUFields.swift) | 是 | [合成控制面与真实传输](uu-e2e.md)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 映射端口不是远端服务；主机有单主控约束 | 扫码选设备和设备上的出口；按实际会话显示直连或中继 | 无官方客户端配置；再在已有会话占用时检查提示、主动释放后重试，不抢占 | 已验：真实组件离线传输；待验：Mac 复验；受阻：账号和主机待核；旧内核另有实机记录 |
+| C2 内置 Cloudflare（5.3） | [Access](../apps/macos/Sources/TwinFerry/Model/AccessLogin.swift) | 是 | [真实组件离线 WSS](network-e2e.md#cloudflare-离线互通)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 发布主机名与出口证书名不同 | 单独授权与恢复接管 | 无外部程序登录、拒绝、过期再登录，核对浏览器和连接器，最终目标响应正确 | 已验：真实组件离线 WSS；待验：Mac 复验；受阻：公网和 Access；旧内核另有实机记录 |
+| C3 外部 UU（5.3） | [线路表单](../apps/macos/Sources/TwinFerry/Forms/TransportFields.swift) | 需已有映射 | [配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md)、[双向切换](entry-switch-e2e.md#同一窗口双向实操) | 用户可能误填被控端地址 | 选择外部客户端，拨号至官方 UU Remote 已有端口 | 不扫码、不拉起内置客户端；关闭外部映射应提示恢复；停入口不关闭官方客户端 | 待验：Mac 复验；受阻：官方映射；旧内核另有实机记录 |
 | C4 外部 Cloudflare（5.3） | [同一 TCP 通路](../core/crates/control/src/preflight.rs) | 需已有映射 | [表单用例](../apps/macos/Tests/TwinFerryTests/MountedConsoleTests.swift)、[本次记录](entries-e2e.md) | 外部会话不归应用 | 保留提供方选择，拨号至独立 cloudflared | 不请求内置 Access；映射失效指向外部工具，恢复后重试；停入口不停止转发器 | 待验：Mac 复验；受阻：真实转发 |
 | C5 通用 TCP（5.3、5.11） | [旧配置导入](../apps/macos/Sources/TwinFerry/Configuration/LegacyImport.swift) | 是 | [旧版兼容](protocol-e2e.md)、[配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift) | 旧地址不足以推断提供方 | 保留 TCP 类型及原拨号参数 | 旧手动映射和新通用 TCP 保存重开；无需登录，直接拨号，固定目标另按出口视角验证 | 待验：升级后的真实映射 |
 | C6 同一出口内置双线的离线切换（5.3、5.7） | [受管线路](../core/crates/transports/src/pool.rs) | 自动选路 | [两组件离线记录](uu-e2e.md#真实双组件离线双线路) | 不能因另一条线能用就突破锁定 | 断开其中一侧的外层通路，不终止本地监听 | 对照真实出口套接字及目标接收次数，核对仅新请求改线、锁定失败拒绝 | 已验：仅所列 Linux arm64 组件与合成边缘，非 GUI 或实网 |
@@ -68,7 +68,7 @@
 
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
-| D1 保存与轮换身份（5.4） | [身份表单](../apps/macos/Sources/TwinFerry/Forms/FileFields.swift)、[材料库](../apps/macos/Sources/TwinFerry/Configuration/IdentityLibrary.swift) | 按出口 | [身份与移动用例](../apps/macos/Tests/TwinFerryTests/IdentityLibraryTests.swift)、[本次记录](entries-e2e.md) | 仅保存路径会依赖原件 | 区分导入托管与文件引用；明确保留要求 | 用两组测试身份，导入后移走原件，重开并重新建立连接；引用缺失须可重选；替换一份不能改变其他出口 | 待验：Mac 复验、实际换机 |
+| D1 保存与轮换身份（5.4） | [身份表单](../apps/macos/Sources/TwinFerry/Forms/FileFields.swift)、[材料库](../apps/macos/Sources/TwinFerry/Configuration/IdentityLibrary.swift) | 按出口 | [身份与移动用例](../apps/macos/Tests/TwinFerryTests/IdentityLibraryTests.swift)、[本次记录](entries-e2e.md)、[身份迁移与实机切换](entry-switch-e2e.md) | 仅保存路径会依赖原件 | 区分导入托管与文件引用；明确保留要求 | 用两组测试身份，导入后移走原件，重开并重新建立连接；引用缺失须可重选；替换一份不能改变其他出口 | 待验：Mac 复验、实际换机；旧内核另有实机记录 |
 | D2 完整配置备份（5.5） | [备份格式](../apps/macos/Sources/TwinFerry/Configuration/ConfigurationBackup.swift) | 产品配置，不是规则导出 | [换机检查](entries-e2e.md) | 规则文件没有完整入口关系 | 版本化导出，剥离文件路径、账号授权及运行状态 | 检查备份没有身份材料、旧绝对路径、PID、套接字、动态端口和登录数据；对照入口、出口、线路、规则引用及偏好 | 待验：Mac 复验、未来跨版本 |
 | D3 在空用户目录恢复（5.4、5.5） | [备份界面](../apps/macos/Sources/TwinFerry/Forms/BackupControls.swift)、[配置存储](../apps/macos/Sources/TwinFerry/Configuration/ConfigStore.swift) | 需重新关联材料 | [换机检查](entries-e2e.md) | 有效配置不等于已获授权 | 校验再导入；保留缺件配置；重新授权而非继承会话 | 导入未知版本、断裂引用和损坏文件不得改变旧配置；正常导入后补材料，复验 B；登录、服务选择及系统权限分别确认 | 待验：Mac 复验、新设备真实恢复 |
 
@@ -81,26 +81,40 @@
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
 | E1 端口与配置冲突（5.2、5.6） | [入口集合](../apps/macos/Sources/TwinFerry/Model/EntryCollection.swift)、[配置事务](../apps/macos/Sources/TwinFerry/Model/Changes.swift) | 是 | [生命周期用例](../apps/macos/Tests/TwinFerryTests/LifecycleTests.swift)、[本次记录](entries-e2e.md) | 端口被占或应用配置失败 | 预检、保留候选，拒绝覆盖其他实例 | 入口重复、第三方占用、保存竞争；修改端口或恢复上次配置，不停占用者 | 待验：Mac 复验、实机异常恢复 |
-| E2 线路故障（5.3、5.8） | [组件监管](../core/crates/supervisor/src/)、[诊断](../apps/macos/Sources/TwinFerry/Diagnostics/) | 外部仅诊断 | [离线故障注入](uu-e2e.md) | 上游未开、助手退出、断网、登录过期 | 分开提示恢复映射、监管重试或重新授权 | 分别撤销映射、终止受管助手、断开外层和使会话过期；仅所属组件允许自动恢复 | 待验：真实账号与断线 |
+| E2 线路故障（5.3、5.8） | [组件监管](../core/crates/supervisor/src/)、[诊断](../apps/macos/Sources/TwinFerry/Diagnostics/) | 外部仅诊断 | [离线故障注入](uu-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 上游未开、助手退出、断网、登录过期 | 分开提示恢复映射、监管重试或重新授权 | 分别撤销映射、终止受管助手、断开外层和使会话过期；仅所属组件允许自动恢复 | 待验：真实账号与断线；旧内核另有实机记录 |
 | E3 身份和目标故障（5.4、5.8） | [链路检查](../core/crates/client/src/checks.rs)、[握手](../core/crates/tunnel/src/handshake.rs) | 是 | [协议证据](protocol-e2e.md)、[双入口用例](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)、[本次记录](entries-e2e.md) | 错 CA、名称、凭据、能力或目标不可达 | 区分身份修复、出口升级、目标重试 | 分别注入错误；认证前无目标访问，旧出口不伪报新能力；拒绝访问不能静默走其他线路 | 已验：内核对测试身份、凭据、能力及目标错误的区分；待验：Mac 复验、实机诊断 |
 | E4 网络切换与睡眠（5.6、5.7） | [监控](../apps/macos/Sources/TwinFerry/Model/Monitoring.swift) | 自动恢复 | [路径学习](routing-e2e.md)、[DNS](dns-e2e.md) | 陈旧缓存、健康状态和路由 | 各入口按新网络重新判定 | Wi-Fi、有线、热点、休眠唤醒；复验 DNS、锁定、断流、重连和防循环 | 受阻：真实网络切换 |
-| E5 崩溃及局部重启（5.6） | [控制桥](../apps/macos/Sources/TwinFerry/Control/CoreControl.swift)、[后台归属](control.md) | 是 | [恢复用例](../apps/macos/Tests/TwinFerryTests/ControlRecoveryTests.swift) | 应用意外退出、旧回执误停新服务 | 重连核对实例，不依赖手删 PID | 关闭控制管道、重开，验证不重复启动；只让一路失败重启，另一路长连接和统计连续 | 待验：实机强退与重开 |
+| E5 崩溃及局部重启（5.6） | [控制桥](../apps/macos/Sources/TwinFerry/Control/CoreControl.swift)、[后台归属](control.md) | 是 | [恢复用例](../apps/macos/Tests/TwinFerryTests/ControlRecoveryTests.swift)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 应用意外退出、旧回执误停新服务 | 重连核对实例，不依赖手删 PID | 关闭控制管道、重开，验证不重复启动；只让一路失败重启，另一路长连接和统计连续 | 待验：实机强退与重开；旧内核另有实机记录 |
 
 ## F · 业务与系统路径
 
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
-| F1 DNS 和业务分流（5.7） | [策略](../networking/policy/)、[解析](../networking/dns/) | 是 | [解析实测](dns-e2e.md)、[落点实测](routing-e2e.md) | 预览不证明实际落点 | 区分接管范围与业务策略 | 手动、系统、透明分别覆盖强制直连、代理、智能、自动与自定义规则；比对本地和出口 A/AAAA、IPv4/IPv6 及实际请求 | 待验：真实应用解析行为 |
-| F2 系统接管（5.2、5.7） | [接管控制器](../apps/macos/Sources/TwinFerry/Capture/)、[扩展](../apps/macos/Extensions/) | 仅主入口 | [设置对象及本机桥](extensions-e2e.md)、[跨包](native-pair-e2e.md) | 多入口争写、转发器回环、错误恢复 | 主入口独占，附加入口只手动；按归属恢复 | 系统代理、透明、DNS Proxy、TUN 逐项授权；附加入口操作不改全机，检查外层排除、双栈、DNS 互斥、回程和他人改动 | 受阻：签名、系统批准与实机 |
+| F1 DNS 和业务分流（5.7） | [策略](../networking/policy/)、[解析](../networking/dns/) | 是 | [解析实测](dns-e2e.md)、[落点实测](routing-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 预览不证明实际落点 | 区分接管范围与业务策略 | 手动、系统、透明分别覆盖强制直连、代理、智能、自动与自定义规则；比对本地和出口 A/AAAA、IPv4/IPv6 及实际请求 | 已验：手动 SOCKS5h 域名交付与真实代理落点；待验：解析器侧对照和各系统模式 |
+| F2 原有系统接管（5.2、5.7） | [接管控制器](../apps/macos/Sources/TwinFerry/Capture/)、[扩展](../apps/macos/Extensions/) | 仅主入口 | [设置对象及本机桥](extensions-e2e.md)、[跨包](native-pair-e2e.md) | 多入口争写、转发器回环、错误恢复 | 主入口独占，附加入口只手动；按归属恢复 | 系统代理、透明、DNS Proxy、TUN 逐项授权；附加入口操作不改全机，检查外层排除、双栈、DNS 互斥、回程和他人改动 | 受阻：签名、系统批准与实机 |
 | F3 日常应用等价（5.8、5.9） | [应用入口](../apps/macos/docs/operations.md)、[连接](../apps/macos/Sources/TwinFerry/Activity/ConnectionsView.swift) | 需业务应用 | [隔离网络](network-e2e.md) | 合成业务不能代表用户工作流 | 按入口分别核对实际应用 | 授权后测试 Codex 流式响应、GitHub CLI、Git 读取、浏览器 HTTPS、HTTP API、并发与长连接；用请求标记排除重放 | 受阻：专用业务账号及跨网授权 |
-| F4 长期运行与背压（5.7、5.8） | [TCP](../core/docs/tcp.md)、[UU](transports.md) | GUI 观察 | [压力采样](network-e2e.md)、[旧主机反例](../transports/uu/docs/legacy-upload-e2e.md) | 旧主机慢目标上传可能截断 | 逐流背压需主控和主机共同支持 | 并行大文件双向传输、慢目标与断流；校验字节、连接数、资源趋势及退出释放 | 受阻：实网与对端能力 |
+| F4 长期运行与背压（5.7、5.8） | [TCP](../core/docs/tcp.md)、[UU](transports.md) | GUI 观察 | [压力采样](network-e2e.md)、[旧主机反例](../transports/uu/docs/legacy-upload-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 旧主机慢目标上传可能截断 | 逐流背压需主控和主机共同支持 | 并行大文件双向传输、慢目标与断流；校验字节、连接数、资源趋势及退出释放 | 已验：官方 macOS 被控端并发、慢读写与有限回显；待验：实网长期大流量和其他对端 |
 
 ## G · 升级、停用与回退
 
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
-| G1 登录、关窗、退出（5.6） | [偏好](../apps/macos/Sources/TwinFerry/Platform/Preferences.swift)、[菜单](../apps/macos/Sources/TwinFerry/Presentation/TunnelMenu.swift) | 是 | [原生用例](../apps/macos/Tests/TwinFerryTests/LifecycleTests.swift)、[本次记录](entries-e2e.md) | 关窗不是停用，自动启动可能抢端口 | 分开应用登录项和逐入口自动启动 | 仅勾一路自动启动；关窗、菜单切换、停止指定入口、保留后台、全部停止并退出；核对另一入口与外部映射 | 待验：Mac 复验；受阻：真实登录生命周期 |
-| G2 升级或回退（5.5、5.6、5.11） | [迁移](../apps/macos/docs/migration.md)、[恢复](operations.md) | 配置用 GUI，版本由用户安装 | [GNU 升级与退回](linux-e2e.md#升级与退回)、[历史兼容](history-e2e.md) | 旧受管配置、独立 CLI 和备份不是同一种输入 | 保留原安装、身份及已验证的回退方式 | 导入旧配置；停止后移动、覆盖和重装，核对原数据与实例；配置失败恢复上次可用版本，必要时逐路退回原客户端 | 已验：GNU 包在 1.0.0 旧内核与现行内核之间升级、退回；待验：Mac 跨版、原客户端实机回退 |
+| G1 登录、关窗、退出（5.6） | [偏好](../apps/macos/Sources/TwinFerry/Platform/Preferences.swift)、[菜单](../apps/macos/Sources/TwinFerry/Presentation/TunnelMenu.swift) | 是 | [原生用例](../apps/macos/Tests/TwinFerryTests/LifecycleTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 关窗不是停用，自动启动可能抢端口 | 分开应用登录项和逐入口自动启动 | 仅勾一路自动启动；关窗、菜单切换、停止指定入口、保留后台、全部停止并退出；核对另一入口与外部映射 | 待验：Mac 复验；受阻：真实登录生命周期；旧内核另有实机记录 |
+| G2 升级或回退（5.5、5.6、5.11） | [迁移](../apps/macos/docs/migration.md)、[恢复](operations.md) | 配置用 GUI，版本由用户安装 | [历史兼容](history-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md)、[GNU 升级与退回](linux-e2e.md#升级与退回) | 旧受管配置、独立 CLI 和备份不是同一种输入 | 保留原安装、身份及已验证的回退方式 | 导入旧配置；停止后移动、覆盖和重装，核对原数据与实例；配置失败恢复上次可用版本，必要时逐路退回原客户端 | 已验：GNU 包在 1.0.0 旧内核与现行内核之间升级、退回；待验：Mac 跨版、原客户端实机回退；旧内核另有实机记录 |
 | G3 卸载与独立资源（5.6、5.7） | [接管与恢复](../apps/macos/docs/capture.md)、[退役边界](retirement.md) | 停服务后用 Finder | [恢复事务](extensions-e2e.md) | 误删身份、误停外部进程或遗留系统配置 | 先恢复所属网络设置，再移除应用 | 检查监听、扩展、登录项、DNS、代理、虚拟接口、日志与用户数据；独立 UU、cloudflared、后续他改保持不变 | 受阻：真实卸载与系统权限 |
 
 产品验收与一次切换授权分离：正式接管之前逐路核对当前占用、材料与可回退点。先验证新入口再迁移使用者；固定端口不能同时绑定，也不能继承现有 TCP 连接。任一路失败只回退该路；不因隔离通过而移除原服务或材料。
+
+## H · 本地 TUN 与连接管理
+
+[本地 TUN 专项](local-tun-e2e.md)按层记录工作树实测，不以模拟结果替代管理员安装。以下按用户行为判断，均与旧远端 IP 隧道的授权和验收分开。
+
+| 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
+|---|---|---|---|---|---|---|---|
+| H1 安装、修复、停用与升级 | [服务](../apps/macos/Sources/LocalTunService/)、[IPC](../apps/macos/Sources/LocalTunIPC/) | 系统服务 | [签名测试](../tests/packaging/TunPeer.swift) | 版本冲突或错误控制权 | 固定构件和安装用户，租约只交付 fd | 初次批准、异主拒绝、重复启停、卸载 | 已验：受限签名和匿名 XPC；待验：系统授权和真实 launchd |
+| H2 不改远端复用代理 | [数据面](../networking/local-tun/stack/) | 接管与入口 | [真实 TCP 测试](../networking/local-tun/stack/tests/utun.py) | 误拨映射端口或回环 | 核验入口和接受连接的进程 | 双栈、并发、慢读、程序重绑、交接后失败 | 已验：虚拟帧与动态监听；待验：macOS 真实接口 |
+| H3 域名与规则 | [本地策略](../networking/local-tun/) | DNS、规则与诊断 | [DNS 测试](../tests/local-tun/dns.test.js) | 假地址误投、未授权解析 | 授权分离、按首条决定 | 核对 TTL、清理、真实落点、未知身份拒绝 | 已验：合成应答、实际进程套接字；待验：系统解析器选择 |
+| H4 组与稳定出口 | [策略组](local-tun.md#策略组) | 策略组 | [组测试](../tests/local-tun/groups.test.js) | 静默直连或重复交付 | 按新连接调度，健康独立核对 | 主备切断、抖动、恢复、固定组和轮转 | 已验：回环业务和故障；待验：跨网长期行为 |
+| H5 规则订阅和推荐 | [规则来源](rule-sources.md) | 规则订阅、推荐方案 | [解析器](../networking/rule-import/tests/)、[更新测试](../tests/local-tun/) | 错误映射和非预期外部访问 | 关联审批、候选验证和保留上版 | 断网首启、模拟 HTTPS、原子切换和一键恢复 | 已验：离线快照与合成来源；待验：公网持续更新 |
+| H6 连接归属和快捷覆盖 | [连接中心](../apps/macos/docs/connections.md) | 连接、概览 | [计量](../apps/macos/Tests/TwinFerryTests/CenterTests.swift)、[运行验证](../apps/macos/Tests/TwinFerryTests/LocalTunRuntimeTests.swift) | 跨代串线、旧连接被重放 | 核对实际落点、按层计数、新连接更新 | 短连接、端口复用、未知应用、热覆盖 | 已验：临时进程和受控端点；待验：受保护进程和真实浏览器 |
+| H7 异常释放和防回环 | [工作区控制](../apps/macos/Sources/TwinFerry/LocalTun/Runtime.swift) | 状态和诊断 | [租约与系统待验项](live-e2e.md#本地-tun-系统服务) | 失败留下错误网络设置 | 监测归属、续租、隔离失败成员 | 休眠、换网、退出、意外终止与系统重启 | 已验：进程结束、仿真租约；受阻：独立测试机与授权 |

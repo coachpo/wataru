@@ -112,6 +112,7 @@ extension AppModel {
 
     func stop(_ expected: Instance) async throws {
         guard snapshot.instance == expected else { throw DesktopError.conflict }
+        try entries?.localTun.withdraw(self)
         probe.reset()
         phase = .stopping
         try await capture.stop(expected: expected)
@@ -250,7 +251,7 @@ extension AppModel {
     }
 
     func requestQuit(keepRunning: Bool? = nil) {
-        if let entries, entries.entries.count > 1 {
+        if let entries, entries.entries.count > 1 || entries.localTun.ownsCapture {
             entries.requestQuit(keepRunning: keepRunning)
             return
         }

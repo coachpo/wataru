@@ -3,6 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 arch=$(python3 -IB packaging/macos/verify.py --native-arch)
+integration=
+if [ "${1:-}" = --with-local-tun ]; then
+  # 仅从本轮隔离副本的构件取普通用户程序，不连接、安装或启动系统服务。
+  shift
+  integration="$PWD/apps/macos/.build/TwinFerry.app/Contents/Helpers"
+fi
 for option in "$@"; do
   case "$option" in
     --arch|--arch=*|--triple|--triple=*|--destination|--destination=*|--swift-sdk|--swift-sdk=*|-target|-target=*)
@@ -22,6 +28,14 @@ work=$(mktemp -d /private/tmp/tf.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 mkdir "$work/project" "$work/user" "$work/tmp" "$work/bin"
 install -m 755 "$build/$target/debug/"twinferry-{core,lab} "$work/bin/"
+local_tun=
+if [ -n "$integration" ]; then
+  local_tun="$work/project/Helpers"
+  mkdir "$local_tun"
+  test ! -L "$integration/twinferry-core" && test -x "$integration/twinferry-core" || exit 1
+  lipo "$integration/twinferry-core" -verify_arch "$arch"
+  cp "$integration/twinferry-core" networking/local-tun/stack/tests/utun.py tests/packaging/local-tun-session.py "$local_tun/"
+fi
 COPYFILE_DISABLE=1 tar -cf - apps/macos/{Package.swift,Sources,Tests,Extensions} core/test/fixtures/tls-*.pem |
   tar -xf - -C "$work/project"
 
@@ -41,5 +55,5 @@ env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" XDG_STATE_HOME="$work/xdg" \
   CLANG_MODULE_CACHE_PATH="$work/cache/modules" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
   TWINFERRY_TEST_CORE="$work/bin/twinferry-core" TWINFERRY_TEST_LAB="$work/bin/twinferry-lab" \
-  TWINFERRY_TEST_FIXTURES="$work/project/core/test/fixtures" \
+  TWINFERRY_TEST_FIXTURES="$work/project/core/test/fixtures" TWINFERRY_TEST_LOCAL_TUN="$local_tun" \
   swift test "${args[@]}" "$@"

@@ -3,7 +3,7 @@
 > **读取时机**：改动桌面控制、实例归属、采样或本机桥之前
 > **适用路径**：`core/crates/control/**`、`core/crates/supervisor/**`、`core/crates/transports/**`、`core/crates/base/src/instance.rs`、`core/crates/base/src/ipc.rs`、`core/crates/base/src/profile.rs`、`core/crates/client/src/bridge.rs`、`core/crates/client/src/checks.rs`、`core/crates/client/src/desktop.rs`、`core/crates/client/src/events.rs`、`core/crates/client/src/ip_routes.rs`、`core/crates/client/src/metrics.rs`、`core/crates/client/src/probe.rs`、`core/crates/tls/src/bridge.rs`、`apps/macos/Sources/TwinFerry/Control/**`、`apps/macos/Extensions/Bridge*.swift`、`apps/macos/Extensions/Channel.swift`
 
-控制台和菜单栏共用一个[入口集合](../apps/macos/Sources/TwinFerry/Model/EntryCollection.swift)，每个入口独占一个 [AppModel](../apps/macos/Sources/TwinFerry/Model/AppModel.swift)、控制通道、配置事务、监管状态和事件游标。选中项只决定展示和操作对象；其他入口继续采样并接收网络变化。只有主入口能管理[系统接管](../apps/macos/docs/capture.md)。SwiftUI 不搬运业务字节，也不为内置组件另开重连循环。
+控制台和菜单栏共用一个[入口集合](../apps/macos/Sources/TwinFerry/Model/EntryCollection.swift)，每个入口独占一个 [AppModel](../apps/macos/Sources/TwinFerry/Model/AppModel.swift)、控制通道、配置事务、监管状态和事件游标。选中项只决定展示和操作对象；其他入口继续采样并接收网络变化。只有主入口能管理[原有系统接管](../apps/macos/docs/capture.md)；[本地 TUN](local-tun.md)由工作区单独持有，不能与之同时接管。SwiftUI 不搬运业务字节，也不为内置组件另开重连循环。
 
 [CoreControl.swift](../apps/macos/Sources/TwinFerry/Control/CoreControl.swift) 以 `twinferry-core desktop --state-dir <绝对路径>` 启动包内[适配器](../core/crates/control/src/adapter.rs)，不拼 shell 字符串，不继承终端的代理、动态库注入、信任覆盖或 `TUNNEL_*`。监管者、入口和 cloudflared 守卫是同一可执行文件的其他角色，父子进程之间经私有通道通信。查询、停止和检查可以复用已接通的适配器。环境校验、预检和启动从当前应用包执行，预检失败不替换旧通道。输出背压只延后普通任务，不阻塞撤销、停机或标准输入关闭。标准输入关闭会撤销未交接的启动和未完成的检查，不终止已经独立运行的客户端。
 
@@ -61,7 +61,9 @@ UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudf
 
 ## 连接与事件
 
-**业务指标。** 每条已交接业务连接一行。固定入口、SOCKS5 和 CONNECT 等待本地连接和上游均关闭；普通 HTTP 按请求计量，等待本次请求与对应上游关闭，不等共享连接关闭。半关闭和排空时保留，排空超时按中断记录。透明 UDP 按目标会话记录；TUN 按 IP 会话汇总，不能将整条会话归给某个应用或网站。
+**业务指标。** 每条已交接业务连接一行。固定入口、SOCKS5 和 CONNECT 等待本地连接和上游均关闭；普通 HTTP 按请求计量，等待本次请求与对应上游关闭，不等共享连接关闭。半关闭和排空时保留，排空超时按中断记录。透明 UDP 按目标会话记录；远端 IP 隧道按 IP 会话汇总，不能将整条会话归给某个应用或网站。
+
+**工作区连接中心。** 私有控制快照提供本代实际监听、外层排除提示及[普通 TCP 的活动与短连接回执](../core/src/control/metrics.js)。它们不是应用身份凭据。用入口、监管者、运行代次、回环套接字和握手证据核对 [TUN 连接](local-tun.md)，不能凭目标名称或连接编号合并。只对已证实的来源开放相应快捷规则；明细、速率和聚合口径见[连接中心](../apps/macos/docs/connections.md#统计边界)。
 
 - TCP 隧道上传统计已交给本端 TLS 的 DATA 载荷字节，下载统计已从分帧层取走的 DATA 字节。TCP 直连统计上游 socket 实际读写的字节。两者计入应用层头和应用自带加密开销，不计外层 TLS、隧道帧头、握手、OPEN/RESULT、END、心跳和诊断。
 - UDP 按载荷、IP 按完整包计，不含报文长度前缀。直连与代理分别累计；未进入双渡的系统流量无法采样。计数不证明远端持久化或成功完成。短连接在两次采样之间结束也保留总量。见[计量](../core/crates/client/src/metrics.rs)、[TCP 分帧](../core/crates/tunnel/src/link.rs)和[数据报](packet.md#业务报文)。
@@ -103,4 +105,4 @@ UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudf
 | routes | 仅在已有 IP 会话时订阅。确认后发送首份和变更后的完整路由投影，每行一份，失联时重新建链 |
 | dns | 每个查询一条连接。protocol 为 tcp 或 udp，query 为无长度前缀的 base64。响应 direct:true 由 Provider 直发原解析器，或 answer 为出口回复的 base64；任何错误不得解释为直连许可 |
 
-监管者经私有通道向入口更新组件就绪、实际拨号端口和 TUN 防环地址。同一监管者重启入口时保留桥端口、证书与令牌，监管者换代必须全部重新核对。核心实现：[本机桥](../core/crates/client/src/bridge.rs)、[路由订阅](../core/crates/client/src/ip_routes.rs)、[客户端监管](../core/crates/supervisor/src/session.rs)。
+监管者经私有通道向入口更新组件就绪、实际拨号端口和 远端 IP 隧道防环地址。同一监管者重启入口时保留桥端口、证书与令牌，监管者换代必须全部重新核对。核心实现：[本机桥](../core/crates/client/src/bridge.rs)、[路由订阅](../core/crates/client/src/ip_routes.rs)、[客户端监管](../core/crates/supervisor/src/session.rs)。

@@ -7,7 +7,7 @@ import Testing
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct NativeIntegrationTests {
-    private struct Ports: Decodable {
+    struct Ports: Decodable {
         let exit: Int
         let plain: Int
         let secure: Int
@@ -33,7 +33,7 @@ struct NativeIntegrationTests {
 
     /// 正常的 Swift 单测不启动本机服务，由 `bin/test-macos` 提供内核与测试工具时才进行回环联调。
     /// `namedExit` 时出口另外认识一个本机解析不出的名称，见 `post`。
-    private func withFixture(namedExit: Bool = false,
+    func withFixture(namedExit: Bool = false,
                              _ check: (ConfigStore, RuntimeConfig, Endpoint, Ports, Pipe) async throws -> Void) async throws {
         let core = try TestCore.path()
         let lab = try TestCore.lab()
@@ -914,7 +914,7 @@ struct NativeIntegrationTests {
         }
     }
 
-    private func withRunningEntries(_ models: [AppModel], check: () async throws -> Void) async throws {
+    func withRunningEntries(_ models: [AppModel], check: () async throws -> Void) async throws {
         for model in models { model.start() }
         for model in models { await model.operation?.value }
         do {
