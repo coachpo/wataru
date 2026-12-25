@@ -46,7 +46,21 @@ twinferry status
 twinferry doctor
 ```
 
-在 Mac 上为同一个出口添加所选线路。UU 线路选择已登录的 Linux 设备，目标为 Linux 上的出口地址；Cloudflare 线路填写给该出口配置的 Tunnel 主机名；已有其他映射选择通用 TCP 并填写 Mac 实际拨号地址。最后在应用中检查完整链路并发起实际请求。
+### 将连接参数交给 Mac
+
+再次查看时无需停服或重新初始化：在 `twinferry doctor` 输出中找 `checks.server`。将 `serverName` 填入出口证书名称，将 `caFile`（如有）和 `tokenFile` **所指向的两个文件**交给 Mac，不填 Linux 路径。不要交付 `checks.cloudflare.tokenFile`，那是连接器专用令牌。每个出口独立核对，不凭线路名称合并身份。
+
+Mac 客户端的选择独立于 Linux 上由谁管理转发器：
+
+| Mac 线路 | 在 Mac 上填写的地址 |
+|---|---|
+| UU 远程 → 内置客户端 | 扫码后选 Linux 设备，填该设备能访问的出口地址和端口。默认是 Linux 自己的 `127.0.0.1:57723`。 |
+| UU 远程 → 外部客户端 | 先由官方 UU Remote 等建立端口映射，填 **Mac 上**的映射地址和端口。 |
+| Cloudflare → 内置客户端 | 填已发布的 Tunnel 主机名，按需在浏览器中登录 Access。 |
+| Cloudflare → 外部客户端 | 使用独立运行的 cloudflared，填 **Mac 上**的映射地址和端口。 |
+| 通用 TCP | 填 Mac 可连接的地址和端口，可使用其他映射；直接连接时不要将 Linux 回环或通配监听地址当作远端地址。 |
+
+外部映射由原程序保持运行。Mac 本地代理的监听端口应与映射端口不同。最后在应用中检查链路并发起实际请求；Linux 的 `doctor` 不经过这些映射。
 
 ### UU
 
@@ -84,6 +98,20 @@ systemctl --user status twinferry.service
 ```
 
 服务使用 `twinferry run` 前台监管。非默认 XDG 路径需确保用户服务与命令行的环境一致。使用 systemd 时整体启停用 `systemctl --user start|stop|restart twinferry.service`；组件查询和单独重启仍可用管理命令。用户管理器何时随登录或注销启动和停止，取决于系统配置。
+
+## 备份与换机恢复
+
+1. 在旧机记录当前版本、`twinferry doctor` 中的服务器名称、证书指纹、地址、端口和启用的能力。用原管理器停服；若服务由 systemd 自动启动，先防止旧机重新上线。保留旧包和配置作为回退点。
+2. 私下备份 `config.json` 和其中 `identity` 指向的完整目录，包括 **仅供 Linux 使用** 的服务器私钥。自定义 `uu-config` 文件和专用 `cloudflare-token` 文件需要另存或重新提供。不要将整个运行状态目录复制过去，尤其是 PID、锁和套接字。仅有 Mac 材料无法还原服务器私钥，遗失时必须创建新身份并在 Mac 重新关联。
+3. 在新机安装对应架构的软件包，暂不启动。以服务用户恢复配置文件到上述配置位置，恢复身份目录并限制为仅该用户可读写。路径变化时用 `setup` 明确指定新路径，避免引用旧机绝对路径。例如，旧配置只启用 TCP，身份已恢复在 `$HOME/exit-identity`：
+
+   ```bash
+   twinferry setup --identity "$HOME/exit-identity"
+   twinferry doctor
+   ```
+
+   `setup` 保留旧配置中未另行指定的设置。核查新机的监听 IP 和端口，必要时补上 `--host`、`--port`，同次更新需要的 `--uu-config`、`--cloudflare-token`。如果没有原配置，必须另填原证书名 `--name`，并按原计划重新指定目标限制、超时、线路和协议能力。身份校验失败时先核对材料，不用 `--new-identity` 代替恢复。
+4. 比对服务器名称、指纹和能力。需要 UU 时在新机重新登录并核对 Mac 选中的设备；需要 Cloudflare 时确认映射目标；需要 IP 时按 [IP 手册](linux-tun.md) 重新准备权限和回程。启动后再执行 `twinferry doctor` 检查 `checks.server.authenticated`，从 Mac 分别验证每条线路的业务。失败时先停新机再恢复旧服务及原映射，不能让两个实例争用同一授权。
 
 ## 升级、回退与卸载
 

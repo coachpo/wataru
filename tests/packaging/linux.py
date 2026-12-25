@@ -153,6 +153,46 @@ def verify(bundle, directory):
     return root
 
 
+def restore_exit(cli, destination, profile, config, identity):
+    """模拟服务用户和路径均发生变化；恢复前不启动旧出口或复制运行状态。"""
+    destination.mkdir()
+    settings = destination / ".config/twinferry/config.json"
+    settings.parent.mkdir(parents=True)
+    shutil.copy2(config, settings)
+    backup = settings.read_bytes()
+    relocated = destination / "exit identity"
+    shutil.copytree(identity, relocated)
+    identity.rename(identity.with_name("offline-identity"))
+    env = {"HOME": str(destination), "PATH": "/usr/bin:/bin"}
+    secret = (relocated / "client.token").read_text().strip()
+
+    def run(*args, expected=0):
+        result = subprocess.run([cli, *args], env=env, cwd=destination, timeout=45,
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert secret not in result.stdout + result.stderr
+        assert result.returncode == expected, (args, result.returncode)
+        return json.loads(result.stdout) if result.stdout else None
+
+    # 不能把失效的绝对路径当作重新签发的理由；明确指定恢复位置后可正常工作。
+    run("setup", expected=1)
+    assert settings.read_bytes() == backup and not identity.exists()
+    restored = run("setup", "--identity", str(relocated))
+    for field in ("serverName", "fingerprint", "address", "port", "udp", "tun"):
+        assert restored[field] == profile[field]
+    assert run("status", expected=3)["manager"] is None
+    try:
+        run("start")
+        server = run("doctor")["checks"]["server"]
+        assert server["authenticated"]["capabilities"] == {"ip": False, "udp": False}
+        assert server["serverName"] == profile["serverName"]
+        assert server["tokenFile"] == str(relocated / "client.token")
+        assert server["caFile"] == str(relocated / "ca.pem")
+        traffic(server, udp=False)
+    finally:
+        run("stop")
+    print("新用户目录恢复原身份、重新定位文件、Mac 参数核对及 v6 TCP 收发通过", flush=True)
+
+
 def exercise(bundle, work):
     (work / "package.json").write_text('{"type":"module"}')
     first = verify(bundle, work / "package A")
@@ -220,6 +260,8 @@ def exercise(bundle, work):
             busy.listen()
             cert = run("setup", "--name", "exit.test", "--port", str(busy.getsockname()[1]))
             config = Path(cert["configFile"])
+            backup = work / "original-config.json"
+            shutil.copy2(config, backup)
             identity = Path(cert["tokenFile"]).parent
             files = {f.name: f.read_bytes() for f in identity.iterdir()}
             assert set(files) == {"ca.pem", "client.token", "server-key.pem", "server-chain.pem"}
@@ -371,6 +413,7 @@ def exercise(bundle, work):
         assert {f.name: f.read_bytes() for f in identity.iterdir()} == files
         assert not (user / "legacy").exists()
         print("安装、升级、回退、前台监管、卸载与身份保留通过", flush=True)
+        restore_exit(newer, work / "new home", cert, backup, identity)
     finally:
         if (state / "twinferry/manager.pid").exists():
             stop()
