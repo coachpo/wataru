@@ -18,8 +18,11 @@ publish = false
 [workspace.dependencies]
 twinferry-base = { path = "crates/base" }
 twinferry-tls = { path = "crates/tls" }
+twinferry-http1 = { path = "crates/http1" }
 twinferry-tunnel = { path = "crates/tunnel" }
 twinferry-server = { path = "crates/server" }
+twinferry-client = { path = "crates/client" }
+twinferry-fetch = { path = "crates/fetch" }
 twinferry-policy = { path = "../networking/policy" }
 twinferry-dns = { path = "../networking/dns" }
 twinferry-routing = { path = "../networking/routing" }

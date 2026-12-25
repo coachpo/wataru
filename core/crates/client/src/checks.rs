@@ -1,0 +1,170 @@
+//! 链路检查与它经过的本机连接之间的对应关系。
+//!
+//! 检查像普通应用一样连接本地入口。检查侧在连接前登记自己的四元组，入口接入时按四元组认出它，
+//! 不必等待首字节，也不影响普通业务。检查只推进自己的进度，不进入业务统计。
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+};
+use tokio::sync::{mpsc, watch};
+use twinferry_base::{Abort, Fault, fault::Text};
+
+/// 接入侧报告的一步进度。带 `code` 或 `result` 的是失败。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: Text,
+    pub code: Option<String>,
+    /// 出口返回的 RESULT 状态。
+    pub result: Option<u8>,
+    /// 固定 TCP 检查只等目标接通，不收发应用数据。
+    pub connected: bool,
+}
+
+impl Progress {
+    pub(crate) fn at(stage: impl Into<Text>) -> Self {
+        Self { stage: stage.into(), code: None, result: None, connected: false }
+    }
+}
+
+/// 一项进行中的检查，由检查侧和接入侧共同持有。
+pub struct Check {
+    progress: mpsc::UnboundedSender<Progress>,
+    /// 检查结束时中止仍未收尾的接入侧会话。
+    signal: Abort,
+    handed_over: AtomicBool,
+    finished: watch::Sender<bool>,
+}
+
+impl Check {
+    pub(crate) fn report(&self, progress: Progress) {
+        let _ = self.progress.send(progress);
+    }
+
+    /// 隧道已交给本项检查，结束后需要等它释放出口名额。
+    pub(crate) fn hand_over(&self) {
+        self.handed_over.store(true, Relaxed);
+    }
+
+    /// 运行接入侧会话，检查结束时中止它。会话释放后才通知检查侧，此时两端的名额都已归还。
+    pub async fn supervise(&self, session: impl Future<Output = ()>) {
+        let _ = self.signal.run(session).await;
+        self.finished.send_replace(true);
+    }
+}
+
+type Key = (SocketAddr, SocketAddr);
+/// 检查本身，以及接入时用来通知检查侧的开关。
+type Waiting = HashMap<Key, (Arc<Check>, watch::Sender<bool>)>;
+
+/// 等待接入的检查。键为（检查侧地址，入口地址）。
+#[derive(Clone, Default)]
+pub struct Checks(Arc<Mutex<Waiting>>);
+
+/// 检查侧持有的登记。丢弃时撤销登记并中止接入侧会话。
+pub struct Registration {
+    checks: Checks,
+    key: Key,
+    check: Arc<Check>,
+    claimed: watch::Receiver<bool>,
+    pub progress: mpsc::UnboundedReceiver<Progress>,
+}
+
+fn canonical(address: SocketAddr) -> SocketAddr {
+    SocketAddr::new(address.ip().to_canonical(), address.port())
+}
+
+impl Checks {
+    /// 登记一条即将发起的连接。`local` 必须已经绑定。
+    pub fn register(&self, local: SocketAddr, entry: SocketAddr) -> Registration {
+        let (sender, progress) = mpsc::unbounded_channel();
+        let check = Arc::new(Check {
+            progress: sender,
+            signal: Abort::new(),
+            handed_over: AtomicBool::new(false),
+            finished: watch::channel(false).0,
+        });
+        let key = (canonical(local), canonical(entry));
+        let (claim, claimed) = watch::channel(false);
+        self.0.lock().expect("检查登记锁").insert(key, (check.clone(), claim));
+        Registration { checks: self.clone(), key, check, claimed, progress }
+    }
+
+    /// 接入侧按四元组认领检查。普通业务返回 `None`。
+    pub fn claim(&self, peer: SocketAddr, entry: SocketAddr) -> Option<Arc<Check>> {
+        let mut waiting = self.0.lock().expect("检查登记锁");
+        if waiting.is_empty() {
+            return None;
+        }
+        let (check, claim) = waiting.remove(&(canonical(peer), canonical(entry)))?;
+        claim.send_replace(true);
+        Some(check)
+    }
+}
+
+impl Registration {
+    /// 等到入口接入这条连接。
+    pub async fn claimed(&mut self) {
+        let _ = self.claimed.wait_for(|claimed| *claimed).await;
+    }
+
+    /// 是否已经建立过隧道。目标 TLS 或 HTTP 失败时，出口可能仍占着名额。
+    pub fn handed_over(&self) -> bool {
+        self.check.handed_over.load(Relaxed)
+    }
+
+    /// 立即中止接入侧会话。
+    pub fn abort(&self) {
+        self.check.signal.abort(Fault::aborted("检查已结束"));
+    }
+
+    /// 等到接入侧会话结束并释放隧道。
+    pub async fn finished(&self) {
+        let _ = self.check.finished.subscribe().wait_for(|finished| *finished).await;
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.checks.0.lock().expect("检查登记锁").remove(&self.key);
+        self.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn address(text: &str) -> SocketAddr {
+        text.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_registered_connection_is_claimed_once() {
+        let checks = Checks::default();
+        let (local, entry) = (address("127.0.0.1:50000"), address("127.0.0.1:57724"));
+        let mut registration = checks.register(local, entry);
+        assert!(checks.claim(address("127.0.0.1:50001"), entry).is_none());
+        // 双栈监听看到的是映射地址。
+        let check = checks.claim(address("[::ffff:127.0.0.1]:50000"), address("[::ffff:127.0.0.1]:57724")).unwrap();
+        registration.claimed().await;
+        assert!(checks.claim(local, entry).is_none());
+        check.report(Progress::at("AUTH"));
+        assert_eq!(registration.progress.recv().await.unwrap(), Progress::at("AUTH"));
+        assert!(!registration.handed_over());
+        drop(registration);
+        assert!(check.signal.is_aborted());
+    }
+
+    #[tokio::test]
+    async fn an_unclaimed_registration_leaves_nothing_behind() {
+        let checks = Checks::default();
+        let (local, entry) = (address("127.0.0.1:50000"), address("127.0.0.1:57724"));
+        drop(checks.register(local, entry));
+        assert!(checks.claim(local, entry).is_none());
+    }
+}

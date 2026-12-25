@@ -1,0 +1,19 @@
+[package]
+name = "twinferry-http1"
+description = "HTTP/1 报文头、分帧与正文编解码"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+time.workspace = true
+twinferry-base.workspace = true
+
+[dev-dependencies]
+httparse.workspace = true
+serde_json.workspace = true
