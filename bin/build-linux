@@ -29,13 +29,15 @@ mkdir -p dist
 work=$(mktemp -d "$PWD/dist/.linux-$arch.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
 app="$work/twinferry"
-mkdir -p "$app"/{bin,lib,systemd,examples,core/src/control}
+mkdir -p "$app"/{lib,systemd,examples}
 
-python3 -IB packaging/runtime/fetch.py linux "$arch" "$app/runtime"
-mv "$app/runtime/cloudflared" "$app/bin/"
-printf '%s\n' "$cpu" > "$app/runtime/machine"
+python3 -IB packaging/runtime/fetch.py linux "$arch" "$app/bin"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/linux}"
 if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"; fi
+cargo build --locked --offline --release --target "$target" --manifest-path core/Cargo.toml -p twinferry-app
+install -m 755 "$CARGO_TARGET_DIR/$target/release/twinferry-core" "$app/bin/twinferry"
+# 出口与管理命令是同一个程序，按启动时的名称区分。
+ln -s twinferry "$app/bin/twinferry-server"
 (
   cd transports/uu
   bash scripts/package.sh "$target"
@@ -45,37 +47,25 @@ install -m 644 transports/uu/LICENSE "$app/uu-host-LICENSE"
 cargo build --locked --offline --release --target "$target" --manifest-path packaging/linux/identity/Cargo.toml
 install -m 755 "$CARGO_TARGET_DIR/$target/release/twinferry-identity" "$app/lib/"
 cc=("$compiler" -std=c11 -O2 -Wall -Wextra -Werror)
-"${cc[@]}" packaging/linux/child.c -o "$app/lib/child"
 "${cc[@]}" networking/packet/linux/tun.c -o "$app/bin/twinferry-tun"
 install -m 755 networking/packet/linux/tun-network "$app/bin/twinferry-tun-network"
-install -m 755 packaging/linux/lib/native-node "$app/lib/"
-objects=("$app"/{runtime/node,lib/child,lib/twinferry-identity,bin/uu-host,bin/cloudflared,bin/twinferry-tun})
-# Node 26 的 GNU 发行文件可能依赖 libatomic，精简系统不一定预装。
-if [[ $(readelf -d "$app/runtime/node") == *'[libatomic.so.1]'* ]]; then
-  atomic=$("$compiler" -print-file-name=libatomic.so.1)
-  [[ $atomic == /* && -f $atomic ]] || { echo '编译工具链缺少 libatomic.so.1' >&2; exit 1; }
-  install -Dm 644 "$atomic" "$app/runtime/lib/libatomic.so.1"
-  objects+=("$app/runtime/lib/libatomic.so.1")
-fi
-for executable in "${objects[@]}"; do
+for executable in "$app"/bin/{twinferry,uu-host,cloudflared,twinferry-tun} "$app/lib/twinferry-identity"; do
   readelf -h "$executable" | grep -Ei "Machine:.*$machine" ||
     { echo "目标架构不符: $executable" >&2; exit 1; }
 done
-locked_node=$(python3 -IB -c 'import json; print(json.load(open("packaging/runtime/lock.json"))["node"]["version"])')
-[[ "$("$app/lib/native-node" --version)" == "$locked_node" ]] ||
-  { echo "内置 Node.js 与锁定版本 $locked_node 不符" >&2; exit 1; }
+# 手册写明的系统要求：glibc 2.34 和 libgcc_s。更换构建镜像不得悄悄抬高它。
+for executable in "$app"/bin/{twinferry,uu-host,twinferry-tun} "$app/lib/twinferry-identity"; do
+  extra=$(readelf -d "$executable" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' |
+    grep -Ev '^(libc|libm)\.so\.6$|^libgcc_s\.so\.1$|^ld-linux-') || true
+  newest=$(readelf -V "$executable" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+  [[ -z "$extra" && "$(printf '%s\nGLIBC_2.34\n' "$newest" | sort -V | tail -1)" == GLIBC_2.34 ]] ||
+    { echo "系统要求超出手册: $executable 需要 ${newest/_/ } $extra" >&2; exit 1; }
+done
+[[ "$(cd "$app/bin" && exec -a twinferry-core ./twinferry version)" == "$version" ]] ||
+  { echo "内核版本与 VERSION 不符" >&2; exit 1; }
 
-install -m 755 packaging/linux/bin/{twinferry,twinferry-server} "$app/bin/"
-install -m 644 packaging/linux/lib/*.js "$app/lib/"
 install -m 644 packaging/linux/systemd/twinferry.service "$app/systemd/"
 install -m 644 packaging/linux/examples/cloudflared.yml "$app/examples/"
-install -m 644 packaging/linux/package.json "$app/"
-install -m 644 core/server.js "$app/core/"
-install -m 644 core/src/control/channel.js "$app/core/src/control/"
-for dir in server shared tunnel packet; do
-  mkdir "$app/core/src/$dir"
-  install -m 644 core/src/"$dir"/*.js "$app/core/src/$dir/"
-done
 install -m 644 VERSION docs/linux-tun.md "$app/"
 install -m 644 docs/linux.md "$app/README.md"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \

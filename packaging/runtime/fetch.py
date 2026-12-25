@@ -1,4 +1,4 @@
-"""获取已固定的官方运行时，不执行目标平台的二进制。"""
+"""获取已固定的官方 cloudflared，不执行目标平台的二进制。"""
 
 import argparse
 import hashlib
@@ -9,7 +9,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import tarfile
 from tempfile import TemporaryDirectory
 
 
@@ -93,7 +92,7 @@ def build_darwin(arch, output, cache):
     go = LOCK["go"]
     compiler = f"{go['version']}.{sys.platform}-{arch}.tar.gz"
     if compiler not in go["sha256"]:
-        raise ValueError(f"不支持在 {sys.platform}/{platform.machine()} 上构建 macOS 运行时")
+        raise ValueError(f"不支持在 {sys.platform}/{platform.machine()} 上构建 macOS 版 cloudflared")
     toolchain = acquire(go, compiler, cache, False)
     with TemporaryDirectory() as work:
         root = Path(work)
@@ -114,35 +113,19 @@ def build_darwin(arch, output, cache):
         })
 
 
-def unpack(archive, member, output):
-    # 只取指定的普通文件，忽略上游目录、权限、符号链接和 npm 工具。
-    with tarfile.open(archive, "r|gz") as bundle:
-        for item in bundle:
-            if item.name == member and item.isfile():
-                with bundle.extractfile(item) as source, output.open("xb") as dest:
-                    shutil.copyfileobj(source, dest)
-                return
-    raise ValueError(f"{archive}: 找不到 {member}")
-
-
 def stage(platform, arch, directory, cache, offline):
-    node_arch = "arm64" if arch == "arm64" else "x64"
-    cf_arch = "arm64" if arch == "arm64" else "amd64"
-    node_base = f"node-{LOCK['node']['version']}-{platform}-{node_arch}"
-    cf_name = f"cloudflared-{platform}-{cf_arch}"
-    node = acquire(LOCK["node"], node_base + ".tar.gz", cache, offline)
+    cpu = "arm64" if arch == "arm64" else "amd64"
+    name = f"cloudflared-{platform}-{cpu}"
     spec = LOCK["cloudflared"]
     if platform == "darwin":
         connector = cached(
-            cache / spec["version"] / cf_name, spec["sha256"][cf_name], offline,
-            lambda out: build_darwin(cf_arch, out, cache),
+            cache / spec["version"] / name, spec["sha256"][name], offline,
+            lambda out: build_darwin(cpu, out, cache),
         )
     else:
-        connector = acquire(spec, cf_name, cache, offline)
-    unpack(node, node_base + "/bin/node", directory / "node")
+        connector = acquire(spec, name, cache, offline)
     binary = directory / "cloudflared"
     shutil.copyfile(connector, binary)
-    (directory / "node").chmod(0o755)
     binary.chmod(0o755)
 
 
@@ -157,7 +140,7 @@ def main():
     args = parser.parse_args()
     native = native_arch()
     if ("arm64" if args.arch == "arm64" else "x86_64") != native:
-        parser.error(f"只能获取本机原生架构 {native} 的运行时")
+        parser.error(f"只能获取本机原生架构 {native} 的组件")
     output = args.output
     if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
         parser.error(f"输出位置已被占用: {output}")
@@ -169,11 +152,11 @@ def main():
         ready.mkdir()
         stage(args.platform, args.arch, ready, cache, offline)
         ready.rename(output)
-    print(f"{output}: Node.js {LOCK['node']['version']}, cloudflared {LOCK['cloudflared']['version']}")
+    print(f"{output}: cloudflared {LOCK['cloudflared']['version']}")
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
-        raise SystemExit(f"获取运行时失败: {error}") from error
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"获取 cloudflared 失败: {error}") from error

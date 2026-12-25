@@ -51,41 +51,30 @@ def check_architecture(path, system, arm):
 
 def check(system, arch, cache, work):
     arm = arch == "arm64"
-    node_name = f"node-{LOCK['node']['version']}-{system}-{'arm64' if arm else 'x64'}.tar.gz"
-    cloud_name = f"cloudflared-{system}-{'arm64' if arm else 'amd64'}"
+    version = LOCK["cloudflared"]["version"]
+    name = f"cloudflared-{system}-{'arm64' if arm else 'amd64'}"
     invalid = work / "invalid"
     output = work / "empty directory"
     output.mkdir()
 
     fetch(system, arch, invalid, output, "离线缓存缺失")
-    bad_node = invalid / LOCK["node"]["version"] / node_name
-    bad_node.parent.mkdir(parents=True)
-    bad_node.write_bytes(b"not an archive")
+    damaged = invalid / version / name
+    damaged.parent.mkdir(parents=True)
+    damaged.write_bytes(b"not cloudflared")
     fetch(system, arch, invalid, output, "SHA256")
-    bad_node.unlink()
-    bad_node.symlink_to(cache / LOCK["node"]["version"] / node_name)
-    bad_cloud = invalid / LOCK["cloudflared"]["version"] / cloud_name
-    bad_cloud.parent.mkdir(parents=True)
-    bad_cloud.write_bytes(b"not cloudflared")
-    fetch(system, arch, invalid, output, "SHA256")
-    assert not list(output.iterdir()), "失败后不应留下半套可执行文件"
+    assert not list(output.iterdir()), "失败后不应留下可执行文件"
     fetch(system, arch, cache, output)
-    assert {path.name for path in output.iterdir()} == {"node", "cloudflared"}
+    assert [path.name for path in output.iterdir()] == ["cloudflared"]
     fetch(system, arch, invalid, output, "输出位置已被占用")
     for path in output.iterdir():
         check_architecture(path, system, arm)
 
-    for name in ("node", "cloudflared"):
-        version = subprocess.check_output(
-            [output / name, "--version"], env={"HOME": str(work), "PATH": "/usr/bin:/bin"},
-            text=True, timeout=15,
-        ).strip()
-        wanted = LOCK[name]["version"]
-        if name == "node":
-            assert version == wanted, version
-        else:
-            assert version.split()[:3] == ["cloudflared", "version", wanted], version
-        print(version)
+    reported = subprocess.check_output(
+        [output / "cloudflared", "--version"], env={"HOME": str(work), "PATH": "/usr/bin:/bin"},
+        text=True, timeout=15,
+    ).strip()
+    assert reported.split()[:3] == ["cloudflared", "version", version], reported
+    print(reported)
 
 
 if __name__ == "__main__":

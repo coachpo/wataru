@@ -10,10 +10,11 @@ import sys
 import tempfile
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "network"))
+TESTS = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(TESTS / name) for name in ("packaging", "network", "support")]
 echo = import_module("linux-echo")
 package = import_module("linux")
+tunnel_protocol = import_module("tunnel")
 
 
 def check(bundle, work):
@@ -49,16 +50,16 @@ def check(bundle, work):
         checks = run("doctor")["checks"]
         assert checks["server"]["authenticated"]["capabilities"] == {"ip": True, "udp": False}
         assert checks["ip"]["helperReady"] and checks["ip"]["activeMTU"] is None
-        with package.authenticated(profile, 7) as tunnel:
-            tunnel.sendall(package.data(struct.pack("!BH", 2, 1400)))
-            assert package.receive(tunnel, 4) == struct.pack("!BBH", 0, 2, 1350)
+        with tunnel_protocol.authenticated(profile, 7) as tunnel:
+            tunnel.sendall(tunnel_protocol.data(struct.pack("!BH", 2, 1400)))
+            assert tunnel_protocol.receive(tunnel, 4) == struct.pack("!BBH", 0, 2, 1350)
             assert run("ip", "status")["activeMTU"] == 1350
             for family in (4, 6):
                 payload = os.urandom(1350 - (28 if family == 4 else 48))
                 frame = echo.request(family, payload)
                 assert len(frame) == 1350
-                tunnel.sendall(package.data(struct.pack("!H", len(frame)) + frame))
-                reply = package.receive(tunnel, 1352)
+                tunnel.sendall(tunnel_protocol.data(struct.pack("!H", len(frame)) + frame))
+                reply = tunnel_protocol.receive(tunnel, 1352)
                 assert int.from_bytes(reply[:2], "big") == 1350
                 echo.verify(reply[2:], family, payload)
             tunnel.sendall(b"\x01\0\0")

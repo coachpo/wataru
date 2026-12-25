@@ -1,7 +1,6 @@
-"""只在 --network none 的一次性 GNU Linux 容器里运行；不安装 Node，不接触真实用户。"""
+"""只在 --network none 的一次性 GNU Linux 容器里运行，不接触真实用户。"""
 
 import base64
-from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -9,7 +8,6 @@ from pathlib import Path
 import shutil
 import signal
 import socket
-import ssl
 import struct
 import subprocess
 import sys
@@ -17,8 +15,16 @@ import tarfile
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+from tunnel import address, authenticated, data, exact, receive
+
 RUNTIME = Path(__file__).resolve().parents[2] / "packaging/runtime"
 LOCK = json.loads((RUNTIME / "lock.json").read_text())
+EXECUTABLES = {"bin/twinferry", "bin/uu-host", "bin/cloudflared", "bin/twinferry-tun", "lib/twinferry-identity"}
+FILES = EXECUTABLES | {
+    "bin/twinferry-tun-network", "systemd/twinferry.service", "examples/cloudflared.yml",
+    "VERSION", "README.md", "linux-tun.md", "uu-host-LICENSE",
+}
 
 
 def native():
@@ -41,60 +47,13 @@ def until(read, predicate):
         time.sleep(0.1)
 
 
-def exact(sock, length):
-    result = bytearray()
-    while len(result) < length:
-        data = sock.recv(length - len(result))
-        if not data:
-            raise EOFError(f"{len(result)}/{length}")
-        result.extend(data)
-    return bytes(result)
-
-
-def data(payload):
-    return struct.pack("!BH", 0, len(payload)) + payload
-
-
-def receive(tunnel, length):
-    payload = bytearray()
-    while len(payload) < length:
-        kind, size = struct.unpack("!BH", exact(tunnel, 3))
-        if kind == 2:
-            assert not size
-            continue
-        assert kind == 0 and size <= 16384, (kind, size)
-        payload.extend(exact(tunnel, size))
-    assert len(payload) == length
-    return bytes(payload)
-
-
-@contextmanager
-def authenticated(profile, version):
-    """以独立 TLS 对端验证成品，不依赖仓库客户端或只检查端口。"""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.minimum_version = ssl.TLSVersion.TLSv1_3
-    context.load_verify_locations(cafile=profile["caFile"])
-    alpn = "twinferry/7" if version == 7 else "simple-tunnel/6"
-    context.set_alpn_protocols([alpn])
-    token = base64.urlsafe_b64decode(Path(profile["tokenFile"]).read_text().strip() + "=")
-    raw = socket.create_connection((profile["address"], profile["port"]), timeout=8)
-    with context.wrap_socket(raw, server_hostname=profile["serverName"]) as tunnel:
-        assert tunnel.selected_alpn_protocol() == alpn
-        assert tunnel.cipher()[0] == "TLS_CHACHA20_POLY1305_SHA256"
-        tunnel.sendall(bytes([version]) + token + struct.pack("!I", 90000))
-        assert exact(tunnel, 5)[0] == 0
-        yield tunnel
-        assert exact(tunnel, 3) == b"\x01\0\0"
-        tunnel.unwrap().close()
-
-
 def traffic(profile, udp):
     with socket.socket(type=socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as echo:
         echo.bind(("127.0.0.1", 0))
         echo.settimeout(8)
         if not udp:
             echo.listen()
-        target = b"\x01\x7f\0\0\x01" + struct.pack("!H", echo.getsockname()[1])
+        target = address(*echo.getsockname())
         with authenticated(profile, 7 if udp else 6) as tunnel:
             tunnel.sendall(data((b"\x01\0\0" if udp else b"") + target))
             payload = os.urandom(1200)
@@ -120,36 +79,27 @@ def traffic(profile, udp):
 
 
 def verify(bundle, directory):
-    arch, _, elf_machine = native()
+    arch, _, machine = native()
     if not bundle.name.endswith(f"-linux-{arch}.tar.gz"):
         raise SystemExit(f"仅接受本机原生 linux-{arch} 软件包")
     metadata = bundle.with_name(bundle.name + ".sha256")
     with bundle.open("rb") as stream:
         assert metadata.read_text().split() == [hashlib.file_digest(stream, "sha256").hexdigest(), bundle.name]
+    # 逐项核对全部内容：不得夹带身份、运行状态、测试材料，或锁定清单以外的运行时。
     with tarfile.open(bundle) as archive:
-        for entry in archive:
-            parts = entry.name.split("/")
-            assert parts[0] == "twinferry" and ".." not in parts
-            assert entry.isdir() or entry.isfile()
-            assert not entry.name.endswith((".token", ".pem", ".account.json", ".log", ".pid", "tunnel.env"))
-            assert "test" not in parts
+        entries = [entry for entry in archive if not entry.isdir()]
+    assert sorted(entry.name for entry in entries if entry.isfile()) == sorted(f"twinferry/{name}" for name in FILES)
+    links = {entry.name: entry.linkname for entry in entries if not entry.isfile()}
+    assert links == {"twinferry/bin/twinferry-server": "twinferry"}, links
     directory.mkdir()
     subprocess.run(["tar", "-xzf", bundle, "-C", directory], check=True)
     root = directory / "twinferry"
-    assert (root / "runtime/machine").read_text().strip() == os.uname().machine
-    for path in ["bin/twinferry", "bin/twinferry-server", "bin/twinferry-tun-network", "lib/native-node"]:
-        assert os.access(root / path, os.X_OK), path
-    executables = ["runtime/node", "bin/uu-host", "bin/cloudflared", "bin/twinferry-tun",
-                   "lib/twinferry-identity", "lib/child"]
-    for path in executables:
-        assert os.access(root / path, os.X_OK), path
-    for path in [root / name for name in executables] + list((root / "runtime/lib").glob("*")):
-        with path.open("rb") as binary:
+    for name in EXECUTABLES | {"bin/twinferry-server", "bin/twinferry-tun-network"}:
+        assert os.access(root / name, os.X_OK), name
+    for name in EXECUTABLES:
+        with (root / name).open("rb") as binary:
             header = binary.read(20)
-            assert header[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", header, 18)[0] == elf_machine, path
-    assert subprocess.check_output([root / "lib/native-node", "--version"], env={}, text=True).strip() == LOCK["node"]["version"]
-    assert (root / "systemd/twinferry.service").is_file()
-    assert (root / "linux-tun.md").is_file()
+            assert header[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", header, 18)[0] == machine, name
     return root
 
 
@@ -194,10 +144,9 @@ def restore_exit(cli, destination, profile, config, identity):
 
 
 def exercise(bundle, work):
-    (work / "package.json").write_text('{"type":"module"}')
     first = verify(bundle, work / "package A")
     second = work / "package B"
-    shutil.copytree(first, second, copy_function=os.link)
+    shutil.copytree(first, second, symlinks=True, copy_function=os.link)
     user = work / "user"
     user.mkdir()
     state = user / "state"
@@ -212,7 +161,6 @@ def exercise(bundle, work):
         "TUNNEL_TOKEN_FILE": "/not/a/token", "TUNNEL_ALLOW_TARGET": "localhost:1",
         "LANG": "C.UTF-8", "LD_LIBRARY_PATH": str(user / "foreign-libraries"),
     }
-    assert not shutil.which("node", path=env["PATH"])
     secrets = [marker]
 
     def run(*args, expected=(0,), program=command, plain=False):
@@ -231,20 +179,12 @@ def exercise(bundle, work):
         assert result["manager"] is None
         assert not (state / "twinferry/manager.pid").exists()
 
-    # 只改一次性副本的机型标识，不需要构建、读取或运行其他架构的二进制。
-    machine = second / "runtime/machine"
-    machine.unlink()
-    machine.write_text("not-native\n")
-    for entry in (newer, second / "bin/twinferry-server"):
-        assert "仅支持原生" in run("version", program=entry, expected=(1,), plain=True)
-    machine.write_bytes((first / "runtime/machine").read_bytes())
-
     versions = run("version", program=cli)
     assert versions["uu"].startswith("uu-host ")
     assert versions["cloudflared"].split()[:3] == ["cloudflared", "version", LOCK["cloudflared"]["version"]]
-    assert versions["node"] == LOCK["node"]["version"]
-    arch, node_arch, _ = native()
-    assert versions["arch"] == node_arch
+    assert set(versions) == {"twinferry", "arch", "uu", "cloudflared"}
+    arch, reported, _ = native()
+    assert versions["arch"] == reported
     assert bundle.name == f'twinferry-v{versions["twinferry"]}-linux-{arch}.tar.gz'
     run("install", program=cli)
     assert command.resolve() == cli
@@ -309,11 +249,12 @@ def exercise(bundle, work):
         server = managed["components"]["server"]["pid"]
         host = managed["components"]["uu"]
         assert host["account"]["session"] == "waiting_login"
-        atomic = first / "runtime/lib/libatomic.so.1"
-        if atomic.is_file():
-            for worker in (pid, server):
-                assert str(atomic) in Path(f"/proc/{worker}/maps").read_text()
-        assert b"LD_LIBRARY_PATH=" not in Path(f"/proc/{host['pid']}/environ").read_bytes()
+        # 监管者与出口是同一个程序。用户 shell 的加载器设置和凭据不得进入任何一个后台进程。
+        for worker in (pid, server):
+            assert Path(f"/proc/{worker}/exe").resolve() == cli
+        for worker in (pid, server, host["pid"]):
+            names = {item.partition(b"=")[0] for item in Path(f"/proc/{worker}/environ").read_bytes().split(b"\0")}
+            assert not any(name.startswith((b"LD_", b"TUNNEL_")) for name in names), names
         assert run("start")["components"]["server"]["pid"] == server
         run("setup", "--no-uu", expected=(1,), plain=True)
         run("install", expected=(1,), program=newer, plain=True)
@@ -339,7 +280,7 @@ def exercise(bundle, work):
         assert restarted["manager"] == pid
         # 杀死本次启动的监管者，验证子进程不残留，并可回收旧 PID/套接字。
         assert int((state / "twinferry/manager.pid").read_text()) == pid
-        assert bytes(first / "lib/control.js") in Path(f"/proc/{pid}/cmdline").read_bytes()
+        assert Path(f"/proc/{pid}/exe").resolve() == cli
         os.kill(pid, signal.SIGKILL)
         for component in ("server", "uu"):
             child_pid = restarted["components"][component]["pid"]

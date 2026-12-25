@@ -47,7 +47,7 @@ jobs:
               /tmp/standalone/uu-host status
               cp dist/twinferry-v*-linux-${{ matrix.arch }}.tar.gz{,.sha256} /out/
             '
-      - name: Verify the package without a system Node.js or UU credentials
+      - name: Verify the package without a toolchain or UU credentials
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/packages:/packages:ro" \
