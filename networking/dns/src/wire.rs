@@ -108,6 +108,17 @@ pub fn inspect_response(packet: Bytes, query: &Query, transport: Transport) -> R
     reply(packet, query, transport).ok_or_else(invalid)
 }
 
+/// 应答里最后一条记录的末尾。有的服务器在这之后还附带多余的字节。
+pub fn records_end(packet: &[u8]) -> Option<usize> {
+    let mut at = head(packet, RESPONSE)?.end;
+    for count in [6, 8, 10] {
+        for _ in 0..u16_at(packet, count)? {
+            at = record(packet, at)?.end;
+        }
+    }
+    Some(at)
+}
+
 /// 已校验的应答里，答案段中所查类型的全部地址。不核对各条记录的名称：别名由服务器展开。
 ///
 /// 只有别名而没有地址时为空列表。名称不存在、没有相关记录和其他错误没有结果。

@@ -15,7 +15,7 @@ use twinferry_base::clock::within;
 use twinferry_dns::{Transport, wire};
 
 /// 等待一个服务器的时间，UDP 与 TCP 分别计算。
-const TIMEOUT: Duration = Duration::from_millis(1500);
+const TIMEOUT: Duration = Duration::from_secs(2);
 
 const A: u16 = 1;
 const AAAA: u16 = 28;
@@ -72,6 +72,9 @@ async fn ask_udp(server: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
     let mut buffer = vec![0; 65_535];
     loop {
         let size = socket.recv(&mut buffer).await.ok()?;
+        if is_bare(&buffer[..size], packet) {
+            return None;
+        }
         if is_answer(&buffer[..size], packet) {
             buffer.truncate(size);
             return Some(buffer);
@@ -86,6 +89,9 @@ async fn ask_tcp(server: SocketAddr, packet: &[u8]) -> Option<Vec<u8>> {
     loop {
         let mut reply = vec![0; stream.read_u16().await.ok()?.into()];
         stream.read_exact(&mut reply).await.ok()?;
+        if is_bare(&reply, packet) {
+            return None;
+        }
         if is_answer(&reply, packet) {
             return Some(reply);
         }
@@ -99,11 +105,17 @@ fn is_answer(reply: &[u8], query: &[u8]) -> bool {
         && reply[HEADER..query.len()].eq_ignore_ascii_case(&query[HEADER..])
 }
 
+/// 对这次查询的应答，却没有附上问题。服务器已经不会再回答，换下一个，不必等满期限。
+fn is_bare(reply: &[u8], query: &[u8]) -> bool {
+    reply.len() >= HEADER && reply[..2] == query[..2] && reply[2] & 0x80 != 0 && reply[4..6] == [0, 0]
+}
+
 fn is_truncated(reply: &[u8]) -> bool {
     reply[2] & 2 != 0
 }
 
-/// 记录完整的应答。放不下而截断的，只在 TCP 上才接受。
-fn validated(reply: Vec<u8>, query: &wire::Query) -> Option<Vec<u8>> {
+/// 记录完整的应答，不含末尾多余的字节。放不下而截断的，只在 TCP 上才接受。
+fn validated(mut reply: Vec<u8>, query: &wire::Query) -> Option<Vec<u8>> {
+    reply.truncate(wire::records_end(&reply)?);
     wire::inspect_response(reply.into(), query, Transport::Tcp).ok().map(|reply| reply.packet.into())
 }

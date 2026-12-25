@@ -112,6 +112,18 @@ fn truncated(query: &[u8]) -> Vec<Vec<u8>> {
     vec![reply(query, TRUNCATED, &[a(1)])]
 }
 
+/// 只有首部的 REFUSED，不附上问题。
+fn bare(query: &[u8]) -> Vec<Vec<u8>> {
+    let mut packet = reply(&query[..12], 0x8185, &[]);
+    packet[5] = 0;
+    vec![packet]
+}
+
+/// 最后一条记录之后还有多余的字节。
+fn padded(query: &[u8]) -> Vec<Vec<u8>> {
+    vec![[reply(query, NOERROR, &[a(7)]), vec![0; 16]].concat()]
+}
+
 /// 事务号差一位。
 fn misnumbered(mut packet: Vec<u8>) -> Vec<u8> {
     packet[1] ^= 1;
@@ -143,7 +155,7 @@ const SEVEN: Option<&[&str]> = Some(&["198.51.100.7"]);
 const EIGHT: Option<&[&str]> = Some(&["198.51.100.8"]);
 
 async fn check(cases: Vec<Case>) {
-    let limit = Duration::from_millis(1500);
+    let limit = Duration::from_secs(2);
     let run = async |case: Case| {
         let servers = join_all(case.servers.iter().map(|(udp, tcp)| upstream(*udp, *tcp))).await;
         let addresses: Vec<_> = servers.iter().map(|server| server.address).collect();
@@ -289,6 +301,9 @@ async fn unrelated_packets_are_ignored_and_broken_servers_are_skipped() {
             SEVEN,
             &[(1, 0)],
         ),
+        case("只有首部的错误应答", &[(bare, None), (good, None)], SEVEN, &[(1, 0), (1, 0)]),
+        case("唯一的服务器只回首部", &[(bare, None)], None, &[(1, 0)]),
+        case("末尾有多余的字节", &[(padded, None), (other, None)], SEVEN, &[(1, 0), (0, 0)]),
         case(
             "记录不完整",
             &[(|q| vec![reply(q, NOERROR, &[a(7)[..12].to_vec()])], None), (other, None)],
@@ -311,6 +326,8 @@ async fn a_truncated_answer_is_asked_again_over_tcp_from_then_on() {
         case("TCP 上仍然截断", &[(truncated, Some(partial))], Some(&["198.51.100.9"]), &[(1, 1)]),
         case("没有监听 TCP", &[(truncated, None), (good, Some(other))], EIGHT, &[(1, 0), (0, 1)]),
         case("TCP 提前关闭", &[(truncated, Some(silent)), (good, Some(other))], EIGHT, &[(1, 1), (0, 1)]),
+        case("TCP 上只回首部", &[(truncated, Some(bare)), (good, Some(other))], EIGHT, &[(1, 1), (0, 1)]),
+        case("TCP 报文末尾有多余的字节", &[(truncated, Some(padded)), (good, Some(other))], SEVEN, &[(1, 1), (0, 0)]),
         case(
             "TCP 报文无效",
             &[(truncated, Some(|q| vec![reply(q, NOERROR, &[a(7)[..12].to_vec()])])), (good, Some(other))],
