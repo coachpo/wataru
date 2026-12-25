@@ -161,10 +161,11 @@ async function download(get, { id, size } = {}) {
 }
 
 // 使用内置 HTTPS 解析器，规则下载不依赖无 JIT 运行时禁用的 WebAssembly。
-async function request(url, headers, signal) {
+async function request(url, headers, signal, { agent, validateURL, readBody = buffer } = {}) {
   for (let redirects = 0;; redirects++) {
+    validateURL?.(url);
     const response = await new Promise((resolve, reject) => {
-      const req = https.get(url, { signal, headers: { 'User-Agent': 'TwinFerry', ...headers } }, resolve);
+      const req = https.get(url, { agent, signal, headers: { 'User-Agent': 'TwinFerry', ...headers } }, resolve);
       const timer = setTimeout(() => req.destroy(Object.assign(new Error('等待规则响应超时'), { code: 'ETIMEDOUT' })), 10_000);
       req.once('response', () => clearTimeout(timer));
       req.once('close', () => clearTimeout(timer));
@@ -184,17 +185,17 @@ async function request(url, headers, signal) {
       response.destroy();
       throw new Error('获取规则失败：HTTP ' + status);
     }
-    return { status, contentRange: fields['content-range'], finalURL: url, bytes: await buffer(response) };
+    return { status, contentRange: fields['content-range'], finalURL: url, bytes: await readBody(response, headers) };
   }
 }
 
-async function fetchRelease(signal, current) {
+async function fetchRelease(signal, current, transport) {
   const controller = new AbortController();
   const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(150_000), ...(signal ? [signal] : [])]);
   async function get(url, headers) {
     for (let attempt = 0;; attempt++) {
       try {
-        return await request(url, headers, combined);
+        return await request(url, headers, combined, transport);
       } catch (error) {
         combined.throwIfAborted();
         const code = error.code;
