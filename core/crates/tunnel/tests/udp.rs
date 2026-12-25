@@ -1,0 +1,149 @@
+//! UDP 会话：边界、目标不可达、下行丢弃与结束。
+
+mod support;
+
+use bytes::Bytes;
+use std::time::Duration;
+use support::*;
+use tokio::net::UdpSocket;
+use twinferry_base::{Abort, Fault, Result, Target, resolve::Resolver};
+use twinferry_tunnel::{
+    Protocol, Tunnel,
+    meter::Meter,
+    packet::{Framer, payloads, udp},
+};
+
+fn framed(payload: &[u8]) -> Vec<u8> {
+    [&(payload.len() as u16).to_be_bytes()[..], payload].concat()
+}
+
+/// 返回（客户端隧道，目标套接字，会话结果）。
+async fn session(address: &str, stall: Duration) -> (Tunnel, UdpSocket, tokio::task::JoinHandle<Result<()>>) {
+    let target = UdpSocket::bind((address, 0)).await.unwrap();
+    let endpoint = Target::new(address, target.local_addr().unwrap().port());
+    let socket = udp::connect(&endpoint, &Resolver::new(Duration::ZERO), &Abort::new()).await.unwrap();
+    let (client, server) = tunnels(Protocol::Packet, SECOND, SECOND).await;
+    let task = async move { udp::relay(server, socket, stall, &Meter::default()).await };
+    (client, target, tokio::spawn(task))
+}
+
+async fn next_packets(tunnel: &Tunnel, framer: &mut Framer, count: usize) -> Vec<Bytes> {
+    let mut found = Vec::new();
+    while found.len() < count {
+        let chunk = soon(tunnel.read()).await.unwrap().expect("会话提前结束");
+        found.extend(payloads(framer.accept(chunk).unwrap()));
+    }
+    found
+}
+
+#[tokio::test]
+async fn datagrams_keep_their_boundaries_in_both_families() {
+    for address in ["127.0.0.1", "::1"] {
+        let (client, target, task) = session(address, SECOND).await;
+        let sizes = [0, 1, 1200, 16_384, 32_000, 65_507];
+        for (index, size) in sizes.into_iter().enumerate() {
+            let payload = pattern(size, index as u32);
+            // 拆开长度前缀，确认不依赖到达方式。
+            let wire = framed(&payload);
+            client.write(Bytes::copy_from_slice(&wire[..1])).await.unwrap();
+            client.write(Bytes::copy_from_slice(&wire[1..])).await.unwrap();
+            let mut buffer = vec![0; 65_535];
+            let (length, peer) = soon(target.recv_from(&mut buffer)).await.unwrap();
+            assert_eq!(buffer[..length], payload);
+            target.send_to(&buffer[..length], peer).await.unwrap();
+            assert_eq!(next_packets(&client, &mut Framer::udp(), 1).await, [payload]);
+        }
+        // UDP 没有半关闭：发送完就结束，不再等待回包。
+        client.finish();
+        assert_eq!(soon(collect(&client)).await.unwrap(), b"");
+        assert_eq!(soon(task).await.unwrap(), Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_target_ends_the_session() {
+    let (client, target, task) = session("127.0.0.1", SECOND).await;
+    drop(target);
+    client.write(framed(b"anyone?")).await.unwrap();
+    assert_eq!(soon(task).await.unwrap().unwrap_err().code(), "ECONNREFUSED");
+    assert_eq!(soon(client.failed()).await.code(), "ERR_PACKET_CANCELLED");
+}
+
+#[tokio::test]
+async fn invalid_streams_never_reach_the_target() {
+    for wire in [vec![0xff, 0xff], framed(&vec![0; 65_508]), [framed(b"ok"), vec![0, 9, 1]].concat()] {
+        let (client, target, task) = session("127.0.0.1", SECOND).await;
+        client.write(wire).await.unwrap();
+        client.finish();
+        assert_eq!(soon(task).await.unwrap().unwrap_err().code(), "ERR_PACKET_PROTOCOL");
+        // 截断之前的完整报文可以送达，残缺部分不能。
+        let mut buffer = [0; 16];
+        while let Ok(length) = target.try_recv(&mut buffer) {
+            assert_eq!(&buffer[..length], b"ok");
+        }
+    }
+}
+
+#[tokio::test]
+async fn downstream_pressure_drops_whole_datagrams() {
+    let (client, target, task) = session("127.0.0.1", PATIENCE).await;
+    client.write(framed(b"hello")).await.unwrap();
+    let mut buffer = [0; 16];
+    let (_, peer) = soon(target.recv_from(&mut buffer)).await.unwrap();
+    // 客户端不读，回包很快填满一路缓冲。
+    for index in 0..20_000_u32 {
+        let mut datagram = vec![0; 1_200];
+        datagram[..4].copy_from_slice(&index.to_be_bytes());
+        target.send_to(&datagram, peer).await.unwrap();
+        if index % 64 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let mut framer = Framer::udp();
+    let mut received = Vec::new();
+    while let Ok(chunk) = tokio::time::timeout(Duration::from_millis(200), client.read()).await {
+        for datagram in payloads(framer.accept(chunk.unwrap().unwrap()).unwrap()) {
+            assert_eq!(datagram.len(), 1_200);
+            received.push(u32::from_be_bytes(datagram[..4].try_into().unwrap()));
+        }
+    }
+    assert!(received.len() < 20_000 && received.is_sorted(), "应丢弃而不是无限累积");
+    // 恢复后继续可用。
+    target.send_to(b"again", peer).await.unwrap();
+    assert_eq!(next_packets(&client, &mut framer, 1).await, ["again"]);
+    client.finish();
+    assert_eq!(soon(task).await.unwrap(), Ok(()));
+}
+
+#[tokio::test]
+async fn a_blocked_downstream_is_bounded() {
+    let (client, target, task) = session("127.0.0.1", Duration::from_millis(100)).await;
+    client.write(framed(b"hello")).await.unwrap();
+    let (_, peer) = soon(target.recv_from(&mut [0; 16])).await.unwrap();
+    while !task.is_finished() {
+        let _ = target.send_to(&[0; 32_000], peer).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(soon(task).await.unwrap().unwrap_err().to_string(), "UDP 回包排空超时");
+}
+
+#[tokio::test]
+async fn cancelling_a_lookup_opens_no_socket() {
+    let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| {
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(vec!["127.0.0.1:0".parse().unwrap()])
+    });
+    let target = Target::new("slow.test", 9);
+    for (reason, code, message) in [
+        (Fault::timed_out("期限"), "ERR_TARGET_DNS", "UDP 目标解析超时"),
+        (Fault::aborted("离开"), "ABORT_ERR", "离开"),
+    ] {
+        let signal = Abort::new();
+        let (result, ()) = tokio::join!(udp::connect(&target, &resolver, &signal), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            signal.abort(reason);
+        });
+        let fault = result.unwrap_err();
+        assert_eq!((fault.code(), fault.to_string()), (code, message.into()));
+    }
+}

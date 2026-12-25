@@ -1,0 +1,209 @@
+//! 出口的能力探测、UDP 与虚拟接口。
+
+mod support;
+
+use bytes::Bytes;
+use std::time::Duration;
+use support::*;
+use tokio::net::UdpSocket;
+use twinferry_base::{Fault, Target};
+use twinferry_tunnel::{
+    Tunnel,
+    open::{Exit, open_packet, stage},
+    packet::{Capabilities, Framer, Grant, Request, payloads},
+};
+
+async fn open(exit: &Exit, request: &Request) -> Result<(Tunnel, Grant), Fault> {
+    soon(open_packet(exit, request, &signal(), &quiet)).await
+}
+
+fn udp(host: &str, port: u16) -> Request {
+    Request::Udp(Target::new(host, port))
+}
+
+fn framed(packet: &[u8]) -> Vec<u8> {
+    [&(packet.len() as u16).to_be_bytes()[..], packet].concat()
+}
+
+fn ipv4(length: usize) -> Vec<u8> {
+    let mut packet = vec![0; length];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+    packet
+}
+
+fn ipv6(length: usize) -> Vec<u8> {
+    let mut packet = vec![0; length];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&((length - 40) as u16).to_be_bytes());
+    packet
+}
+
+async fn next(tunnel: &Tunnel, framer: &mut Framer) -> Bytes {
+    loop {
+        let chunk = soon(tunnel.read()).await.unwrap().expect("会话提前结束");
+        if let Some(packet) = payloads(framer.accept(chunk).unwrap()).next() {
+            return packet;
+        }
+    }
+}
+
+const ECHO: &str = "printf '\\000\\000'; exec cat";
+
+#[tokio::test]
+async fn probing_reports_capabilities_without_touching_anything() {
+    let helper = Helper::new(ECHO);
+    for (args, expected) in [
+        (vec![], Grant { capabilities: Capabilities::default(), mtu: 0 }),
+        (
+            vec!["--udp=1".to_owned(), helper.argument(), "--mtu=1400".to_owned()],
+            Grant { capabilities: Capabilities { udp: true, ip: true }, mtu: 1400 },
+        ),
+    ] {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let exit = TestExit::start(&args).await;
+        assert_eq!(open(&exit.exit(), &Request::Probe).await.unwrap().1, expected);
+        assert!(exit.names.asked().is_empty() && helper.opened().is_empty());
+        exit.drained().await;
+    }
+}
+
+#[tokio::test]
+async fn disabled_features_are_refused_without_a_lookup() {
+    let exit = TestExit::start(&[]).await;
+    for request in [udp("target.test", 53), Request::Ip { mtu: 1280 }] {
+        let fault = open(&exit.exit(), &request).await.err().unwrap();
+        assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_TUNNEL_CAPABILITY", Some(stage::OPEN)));
+    }
+    assert!(exit.names.asked().is_empty());
+    exit.drained().await;
+}
+
+#[tokio::test]
+async fn udp_targets_are_resolved_at_the_exit() {
+    let exit = TestExit::start(&["--udp=1"]).await;
+    let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (tunnel, _) = open(&exit.exit(), &udp("only-at-exit.test", site.local_addr().unwrap().port())).await.unwrap();
+    tunnel.write(framed(b"question")).await.unwrap();
+    let mut buffer = [0; 64];
+    let (length, peer) = soon(site.recv_from(&mut buffer)).await.unwrap();
+    assert_eq!(&buffer[..length], b"question");
+    site.send_to(b"answer", peer).await.unwrap();
+    assert_eq!(next(&tunnel, &mut Framer::udp()).await, "answer");
+    assert_eq!(exit.names.asked(), ["only-at-exit.test"]);
+    drop(tunnel);
+    exit.drained().await;
+}
+
+#[tokio::test]
+async fn udp_lookup_failures_are_not_line_failures() {
+    let exit = TestExit::start(&["--udp=1", "--connect-timeout=60"]).await;
+    let missing = open(&exit.exit(), &udp("missing.test", 53)).await.err().unwrap();
+    exit.names.hold();
+    let expired = open(&exit.exit(), &udp("slow.test", 53)).await.err().unwrap();
+    for fault in [missing, expired] {
+        assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_TARGET_DNS", Some(stage::DNS)));
+    }
+    exit.drained().await;
+}
+
+#[tokio::test]
+async fn leaving_during_a_udp_lookup_opens_no_socket() {
+    let exit = TestExit::start(&["--udp=1"]).await;
+    let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    exit.names.hold();
+    let (view, request, cancel) = (exit.exit(), udp("target.test", site.local_addr().unwrap().port()), signal());
+    let (opened, ()) = soon(async {
+        tokio::join!(open_packet(&view, &request, &cancel, &quiet), async {
+            exit.names.wait_asked().await;
+            cancel.abort(Fault::aborted("离开"));
+        })
+    })
+    .await;
+    assert_eq!(opened.err().unwrap().to_string(), "离开");
+    exit.drained().await;
+}
+
+#[tokio::test]
+async fn ip_sessions_negotiate_the_mtu_and_keep_packets_intact() {
+    let helper = Helper::new(ECHO);
+    let exit = TestExit::start(&[&helper.argument(), "--mtu=1400"]).await;
+    for (requested, granted) in [(1280, 1280), (9000, 1400)] {
+        let (tunnel, grant) = open(&exit.exit(), &Request::Ip { mtu: requested }).await.unwrap();
+        assert_eq!(grant.mtu, granted);
+        let mut framer = Framer::ip(granted);
+        for packet in [ipv4(20), ipv6(40), ipv4(granted.into()), ipv6(1280)] {
+            tunnel.write(framed(&packet)).await.unwrap();
+            assert_eq!(next(&tunnel, &mut framer).await, packet);
+        }
+        // 组件排空输入并正常退出之后，出口才结束会话。
+        tunnel.finish();
+        assert_eq!(soon(tunnel.read()).await.unwrap(), None);
+        assert_eq!(soon(tunnel.closed()).await, Ok(()));
+        exit.drained().await;
+        helper.gone().await;
+    }
+    assert_eq!(helper.opened(), ["1280", "1400"]);
+}
+
+#[tokio::test]
+async fn an_unready_interface_is_never_reported_as_usable() {
+    for script in ["exit 3", "printf '\\000\\001'; exec cat", "exec sleep 60"] {
+        let helper = Helper::new(script);
+        let exit = TestExit::start(&[&helper.argument(), "--connect-timeout=200"]).await;
+        let fault = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.err().unwrap();
+        assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_TUN_DEVICE", Some(stage::OPEN)), "{script}");
+        exit.drained().await;
+        helper.gone().await;
+        open(&exit.exit(), &Request::Probe).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_interface_that_fails_while_draining_is_not_a_clean_end() {
+    for script in ["printf '\\000\\000'; cat >/dev/null; exit 4", "printf '\\000\\000'; sleep 0.05; exit 0"] {
+        let helper = Helper::new(script);
+        let exit = TestExit::start(&[&helper.argument()]).await;
+        let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();
+        tunnel.write(framed(&ipv4(20))).await.unwrap();
+        if script.contains("exit 4") {
+            tunnel.finish();
+        }
+        assert_eq!(soon(tunnel.failed()).await.code(), "ERR_PACKET_CANCELLED");
+        exit.drained().await;
+        helper.gone().await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_packets_and_lost_clients_release_the_interface() {
+    let mut wrong = ipv4(40);
+    wrong[3] = 41;
+    for wire in [Some(framed(&wrong)), Some(framed(&ipv4(1281))), Some(vec![0, 19]), None] {
+        let helper = Helper::new(ECHO);
+        let exit = TestExit::start(&[&helper.argument()]).await;
+        let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();
+        match wire {
+            Some(wire) => {
+                tunnel.write(wire).await.unwrap();
+                soon(tunnel.failed()).await;
+            }
+            None => drop(tunnel),
+        }
+        exit.drained().await;
+        helper.gone().await;
+    }
+}
+
+/// 接口被另一方占住不读时，不能让会话无限挂起。
+#[tokio::test]
+async fn a_blocked_interface_is_released_after_the_stall_limit() {
+    let helper = Helper::new("printf '\\000\\000'; exec sleep 60");
+    let exit = TestExit::start(&[&helper.argument(), "--stall-timeout=150"]).await;
+    let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();
+    let body = Bytes::from(framed(&ipv4(1280)).repeat(50));
+    soon(async { while tunnel.write(body.clone()).await.is_ok() {} }).await;
+    exit.drained().await;
+    helper.gone().await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+}

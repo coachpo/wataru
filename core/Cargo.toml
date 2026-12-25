@@ -15,6 +15,8 @@ publish = false
 [workspace.dependencies]
 twinferry-base = { path = "crates/base" }
 twinferry-tls = { path = "crates/tls" }
+twinferry-tunnel = { path = "crates/tunnel" }
+twinferry-server = { path = "crates/server" }
 
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.22"

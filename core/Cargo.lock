@@ -904,6 +904,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "twinferry-server"
+version = "1.0.0"
+dependencies = [
+ "bytes",
+ "rustix",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "twinferry-base",
+ "twinferry-tls",
+ "twinferry-tunnel",
+]
+
+[[package]]
 name = "twinferry-tls"
 version = "1.0.0"
 dependencies = [
@@ -919,6 +933,22 @@ dependencies = [
  "twinferry-base",
  "webpki-roots",
  "x509-parser",
+]
+
+[[package]]
+name = "twinferry-tunnel"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "libc",
+ "rustls",
+ "serde",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "twinferry-base",
+ "twinferry-tls",
 ]
 
 [[package]]

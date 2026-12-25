@@ -1,0 +1,158 @@
+//! 单次建链：拨号、认证、OPEN。
+//!
+//! 不重试也不换线，由选路根据失败阶段决定下一步。任何阶段被取消都会在 TLS 内通知出口，
+//! 不会把未完成的 OPEN 或已提交的业务数据交给别的线路。
+
+use crate::{
+    Protocol, Tunnel,
+    handshake::login,
+    packet::{self, Grant, Request, TARGET_DNS},
+    proto::{Exact, TARGET, encode_target, status},
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use twinferry_base::{
+    Abort, Fault, Result, Target,
+    clock::within,
+    config::{Token, check_identity, read_file},
+    dial::Dial,
+    fault::RESET,
+    resolve::Resolver,
+};
+use twinferry_tls::{ClientTls, TlsDial, Trust};
+
+/// 失败阶段。只有前两个阶段的线路错误允许换线。
+pub mod stage {
+    pub const CONNECT: &str = "TCP/TLS";
+    pub const AUTH: &str = "AUTH";
+    pub const OPEN: &str = "OPEN/RESULT";
+    pub const DNS: &str = "DNS";
+}
+
+/// 出口的身份：预期名称、信任集合与客户端凭据。同一出口的各条线路共用一份。
+#[derive(Clone)]
+pub struct Identity {
+    /// 证书中应有的 DNS 名或 IP，独立于实际拨号地址。
+    pub name: Arc<str>,
+    pub tls: ClientTls,
+    pub token: Token,
+}
+
+impl Identity {
+    /// `ca_file` 省略时使用内置的公共 CA，不读取系统或环境中的信任设置。
+    pub fn load(name: &str, ca_file: Option<&str>, token: Token) -> Result<Self> {
+        check_identity(name)?;
+        let trust = match ca_file {
+            Some(path) => Trust::from_pem(&read_file(path)?),
+            None => Trust::bundled(),
+        };
+        Ok(Self { name: name.into(), tls: ClientTls::new(&trust), token })
+    }
+}
+
+/// 一次建链所用的线路端点与出口身份。
+#[derive(Clone)]
+pub struct Exit {
+    pub server: Target,
+    pub identity: Identity,
+    /// 本地监听地址，端口相同时剔除会回到自身的候选。
+    pub avoid: Option<Target>,
+    pub connect: Duration,
+    pub heartbeat: Duration,
+}
+
+/// 建链进度，每进入一个阶段调用一次。进入 [`stage::OPEN`] 表示认证已通过、尚未提交目标。
+pub type Observer<'a> = &'a (dyn Fn(&'static str) + Sync);
+
+struct Steps<'a> {
+    current: Mutex<&'static str>,
+    observer: Observer<'a>,
+}
+
+impl<'a> Steps<'a> {
+    fn new(observer: Observer<'a>) -> Self {
+        observer(stage::CONNECT);
+        Self { current: Mutex::new(stage::CONNECT), observer }
+    }
+
+    fn enter(&self, stage: &'static str) {
+        *self.current.lock().expect("阶段锁") = stage;
+        (self.observer)(stage);
+    }
+
+    fn mark(&self, fault: Fault) -> Fault {
+        fault.at(*self.current.lock().expect("阶段锁"))
+    }
+}
+
+async fn authenticate(exit: &Exit, protocol: Protocol, signal: &Abort, steps: &Steps<'_>) -> Result<Tunnel> {
+    let resolver = Resolver::new(Duration::ZERO);
+    let dial =
+        Dial { target: &exit.server, timeout: exit.connect, resolver: &resolver, avoid: exit.avoid.as_ref(), signal };
+    let packet = protocol == Protocol::Packet;
+    let Identity { name, tls, token } = &exit.identity;
+    let tls = TlsDial { dial, name, tls, packet }.connect().await?;
+    steps.enter(stage::AUTH);
+    let tunnel = login(tls, protocol, token, exit.heartbeat).await?;
+    steps.enter(stage::OPEN);
+    // 观察者可能刚刚取消，此时不能再提交目标。
+    signal.check()?;
+    Ok(tunnel)
+}
+
+/// 建立一条 TCP 隧道。返回时目标已接通，存活检测已启动。
+pub async fn open_tcp(exit: &Exit, target: &Target, signal: &Abort, observer: Observer<'_>) -> Result<Tunnel> {
+    let steps = Steps::new(observer);
+    let work = async {
+        let tunnel = authenticate(exit, Protocol::Tcp, signal, &steps).await?;
+        tunnel.push(encode_target(target)?)?;
+        let code = tunnel.read_exact(1).await?[0];
+        if code != status::OK {
+            let label = status::label(code).map_or_else(|| format!("0x{code:x}"), str::to_owned);
+            return Err(Fault::new(TARGET, format!("服务器返回 {label}")).with_status(code));
+        }
+        // 状态可能与非法的后续字节同批到达，不能交出已失败的隧道。
+        tunnel.failure().map_or(Ok(()), Err)?;
+        tunnel.monitor();
+        Ok(tunnel)
+    };
+    signal.attempt(work).await.map_err(|fault| steps.mark(fault))
+}
+
+/// 建立一个数据报会话，或完成一次能力探测。探测返回时会话已正常关闭。
+pub async fn open_packet(
+    exit: &Exit,
+    request: &Request,
+    signal: &Abort,
+    observer: Observer<'_>,
+) -> Result<(Tunnel, Grant)> {
+    let hello = request.encode()?;
+    let steps = Steps::new(observer);
+    let work = async {
+        let tunnel = authenticate(exit, Protocol::Packet, signal, &steps).await?;
+        tunnel.push(hello)?;
+        let answer = tunnel.read_exact(4).await?;
+        let grant = Grant::decode(answer[..].try_into().expect("刚读取的 4 字节"), request)?;
+        tunnel.failure().map_or(Ok(()), Err)?;
+        if *request == Request::Probe {
+            tunnel.finish();
+            if tunnel.read().await?.is_some() {
+                return Err(Fault::new(packet::PROTOCOL, "能力探测不能附带业务数据"));
+            }
+            tunnel.closed().await?;
+        } else if tunnel.received_end() {
+            return Err(Fault::new(RESET, "数据报会话在交接前已关闭"));
+        }
+        Ok((tunnel, grant))
+    };
+    let result = within(exit.connect, signal.attempt(work)).await;
+    let result = result.unwrap_or_else(|| Err(Fault::timed_out("数据报建链超时")));
+    result.map_err(|fault| match fault.code() {
+        // 调用方自己的取消原因不属于任何阶段。
+        _ if signal.is_aborted() => fault,
+        TARGET_DNS => fault.at(stage::DNS),
+        _ => steps.mark(fault),
+    })
+}
