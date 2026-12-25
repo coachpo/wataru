@@ -1,34 +1,43 @@
 # 内核贡献与回归
 
-从仓库根执行 `npm --prefix core test`，或在 [全仓隔离环境](../CONTRIBUTING.md#验证命令)使用 `bin/test-core`。跨模块改动必须运行此套件。单文件命令先在隔离源码副本中执行 `cd core`，不要只复制内核而漏掉上层 `networking/` 和 `rules/`。手工双端脚本和成品管理器有不同的环境文件与归属规则。
+在[全仓隔离环境](../CONTRIBUTING.md#验证命令)从仓库根执行 `bin/test-core`。跨模块改动必须运行此套件：格式、静态检查、除分流与 DNS 外的全部测试，以及内核与[独立协议实现](../tests/integration/wire.py)的双向互通。分流和 DNS 分别由 `bin/test-policy`、`bin/test-dns` 检查。给出参数时 `bin/test-core` 只运行 `cargo test`，不能代替完整套件。源码要整仓提供，不要只复制内核目录：工作区成员还在上层的 `networking/`、`packaging/linux/manager/` 和 `tests/lab/`，规则库取自 `rules/`。手工双端脚本和成品管理器有不同的环境文件与归属规则。
 
 ## 内核不变量
 
-- 每条 SOCKS5 / CONNECT 连接和每个普通 HTTP 请求独立建链。代理目标域名交出口解析；固定 TCP 是出口侧目标，不做业务策略分流。拨号地址与证书身份独立，转发器不参与认证。不要自动重放业务数据。
-- 服务端 TLS 握手前的 FIN 要及时回收；校验完成后保留双向半关闭。解析和接管之间保留早到数据与失败状态。精确读取与流式读取互斥。双向 END 前发生的底层关闭按失败处理。END 后只允许空心跳。双向 END 后等待实际 TLS 关闭，等待期仍传播错误。
-- 心跳发送与接收计时独立。主动停读由 TCP 排空或 HTTP 进展期限约束。等待对端时，不能把本端写成功当作对端进展。心跳不能刷新业务期限。
-- 背压解除后继续发送剩余字节。取消时移除等待监听，当前与排队的写入、结束及 `finished()` 恰好一次收尾。正常源关闭保留对端排空机会。TCP 最后写入排空前不得提前 shutdown，禁止对 TLSWrap 或已请求 shutdown 的 socket 使用 TCP reset。
-- 从创建起为 socket 和分帧流保留异步错误监听。拨号完成和实际交接时检查取消与两端状态。未交接的迟到连接要回收，取消后返回的 DNS 结果不能污染缓存。未排空的上游仍占出口名额。
-- 普通 HTTP 按请求路由。安全方法组有限并行，其他方法独占。前序正文及响应决定后序请求和 CONNECT 能否开始。提前响应后排空剩余上传或关闭连接。错误行不能混入未完成的报文。
+- **独立建链。** 每条 SOCKS5、CONNECT 和固定 TCP 连接、每个普通 HTTP 请求独立建链，不重放业务数据。代理目标域名交出口解析；固定 TCP 是出口侧目标，不做业务策略分流。拨号地址与证书身份独立，转发器不参与认证。[单次建链](crates/tunnel/src/open.rs)不重试；[换线](../networking/routing/src/connect.rs)只发生在目标还没有被访问时。
+- **一条隧道一个驱动任务。** [link.rs](crates/tunnel/src/link.rs) 的驱动任务独占 TLS 连接，读、写、心跳和关闭互不等待，应用侧停读或停写不影响对端判断存活。上层只经 `Tunnel` 交换应用字节，同一方向同时只能有一处等待。
+- **结束必须完整。** 双向 END 都完成后，TLS 结束才算正常关闭，其余提前结束都是截断，必须报错。整批解码合法后才公布 END，END 后只允许空心跳。等待 TLS 关闭期间仍传播错误、取消和超时。服务端 TLS 握手完成前的 FIN 要及时回收。
+- **丢弃即取消。** 双向 END 未完成时丢弃 `Tunnel` 就是取消：送出已经排队的数据，再在 TLS 内通知对端，绝不补发 END；对端停读、写不出去时直接断开。取消原因由 [Abort](crates/base/src/abort.rs) 传递，被取消的 future 直接丢弃，需要收尾的资源在各自的 `Drop` 里处理。取消与结果同时就绪时以取消为准；[期限](crates/base/src/clock.rs)与结果同时就绪时以结果为准。
+- **取消安全。** 会被 `select!` 丢弃后重来的分支，只能放中途丢弃也不留半截进度的等待；[Tunnel](crates/tunnel/src/link.rs) 的 `read`、`take`、`writable`、`write` 和 [Tcp](crates/tunnel/src/channel.rs) 的 `read` 都满足。`Tunnel::read_exact` 和 `Tcp::write` 会丢失进度，只能用在随后放弃整条连接的分支。
+- **发送按 TLS 记录对齐。** [frame.rs](crates/tunnel/src/frame.rs) 把发送的 DATA 载荷限制为 16381 字节，连同帧头恰好装满一条 TLS 记录。帧只能整批交给 TLS，因此库内发送缓冲不设上限，积压由 `link.rs` 的水位控制，写入后必须 flush。接收端不能依赖这种对齐。
+- **心跳不代替业务进展。** 心跳发送与接收计时独立。主动停读期间不判断对端静默，由 TCP 写入、半关闭或 HTTP 进展期限约束，心跳不能刷新这些期限。静默检查排在读取之后，停顿恢复时已经到达的数据优先。期限和心跳只用 [clock.rs](crates/base/src/clock.rs)：标准库与 tokio 的时钟在 macOS 睡眠期间停走。
+- **关闭方式表达完整性。** 数据不完整的 TCP 以 RST 关闭，写侧已经结束的只能普通关闭；两者由 [sock.rs](crates/base/src/sock.rs) 的 `reset` 区分。接收缓冲非空时直接关闭也会触发 RST，对端可能读不到刚写出的内容，因此最后的应答用 `finish` 发送，隧道发出取消通知后先读空已到达的数据再释放。因背压停读时，另用 `broken` 等待对端复位：它不把 FIN 当成取消，也不取走系统记录的错误，剩余的数据和连接的结局由读取如实报告。一端失效后，它送达的数据先[交付](crates/tunnel/src/relay.rs)给另一端，再取消两端。
+- **迟到结果不外泄。** 未交接的连接随 future 丢弃；无人等待的[解析](crates/base/src/resolve.rs)结果不写缓存，也不交给其他请求。会话返回后才归还[名额](crates/base/src/service.rs)，未排空的上游仍占出口名额。
+- **HTTP 按序应答。** 普通 HTTP 按请求路由，安全方法组有限并行，其他方法独占。前序正文及响应决定后序请求和 CONNECT 能否开始。提前响应后排空剩余上传或关闭连接。错误行不能混入未完成的报文。一条本地连接的读取、处理和写出都在[同一个任务](crates/client/src/http.rs)里推进，返回时它占用的上游已经释放。
+- **错误码是契约。** [Fault](crates/base/src/fault.rs) 的 `code` 跨进程、跨语言使用，不随底层库改名。证书、协议、认证和目标错误不能映射成[线路故障码](../networking/routing/src/faults.rs)，否则会触发自动换线。
+- **派生子进程的角色只用一个线程。** [监管者](crates/supervisor/src/lib.rs)、[控制台适配器](crates/control/src/adapter.rs)和 [Linux 管理器](../packaging/linux/manager/src/lib.rs)的子进程都从主线程派生：Linux 的父进程死亡信号跟随派生它的线程；macOS 上另一线程同时派生会继承尚未设为 CLOEXEC 的描述符，父子通道断开就无法被发现。UU 和 TUN 组件把标准输入关闭当作停止信号，而 tokio 等待子进程退出前会先关闭仍由它持有的标准输入，因此派生后要立即取出。入口的通道读尽后才[处理退出](crates/supervisor/src/worker.rs)，最后一条消息往往就是退出原因。启动者遗留的状态由可执行文件在入口处[统一清除](crates/base/src/process.rs)：忽略 SIGCHLD 会让子进程的退出无从得知，多余的描述符会被后台实例长期占着。
 
 ## 按改动选择检查
 
 | 验证范围 | 命令 |
 | --- | --- |
-| TLS 入口、拨号、证书、ALPN 与授权前副作用 | `node --test test/tls-transport.test.js test/tls-security.test.js` |
-| AUTH、控制帧、截断、背压与双向关闭 | `node --test test/tunnel.test.js` |
-| 建链、取消、目标交接与 DNS | `node --test test/client-tunnel.test.js test/server-cancel.test.js test/dns.test.js` |
-| 固定 TCP 入口、出口目标限制、自指、半关闭与映射恢复 | `node --test test/fixed-forward.test.js` |
-| HTTP 逐请求路由、并发顺序、停顿、提前响应和 CONNECT | `node --test test/http-proxy.test.js test/http-failure.test.js` |
-| 真实角色进程、代理协议和大流量 | `node --test test/e2e.test.js` |
-| 两种 TCP 通路的身份、故障、恢复、资源和慢读行为 | `node --test test/recovery.test.js` |
-| 后台启动、状态、退出、退避与重启 | `node --test test/supervision.test.js` |
-| 本地控制桥与实例交接 | `node --test test/desktop-control.test.js test/desktop-supervision.test.js` |
-| 内置 UU 组件的预检、启动顺序、崩溃与断线恢复、失败归因、登录和停止 | `node --test test/desktop-uu.test.js` |
-| 代理及固定建链检查、事件、流量与排空 | `node --test test/desktop-probe.test.js test/desktop-metrics.test.js` |
-| 单文件语法 | `node --check client.js`、`bash -n bin/tunnel`、`bash -n tunnel.env.example` |
-| 多线路入口、学习、切网与按应用真实落点 | `node --test test/routing.test.js test/route-selection.test.js test/bridge*.test.js` |
-| 组件退出、会话恢复和诊断归因 | `node --test test/transports*.test.js` |
-| UDP、IP、能力协商与主动取消 | `node --test test/packet*.test.js` |
+| 地址、选项、配置、解析、拨号、自指与名额 | `bin/test-core -p twinferry-base` |
+| 证书、主机身份、ALPN、握手期限与授权前副作用 | `bin/test-core -p twinferry-tls` |
+| AUTH、控制帧、截断、取消、心跳与双向关闭 | `bin/test-core -p twinferry-tunnel --test session` |
+| 双向转发的背压、半关闭、复位与无进展期限 | `bin/test-core -p twinferry-tunnel --test relay` |
+| 出口目标限制、解析、取消、名额与排空 | `bin/test-core -p twinferry-server --test tcp` |
+| UDP、IP、能力协商与主动取消 | `bin/test-core -p twinferry-tunnel -p twinferry-server` |
+| 固定 TCP 与 SOCKS5 入口、目标先发数据、建链期限与取消 | `bin/test-core -p twinferry-client --test streams` |
+| HTTP 报文解析、定界与重新生成 | `bin/test-core -p twinferry-http1` |
+| HTTP 逐请求路由、并发顺序、停顿、提前响应和 CONNECT | `bin/test-core -p twinferry-client --test http --test http_pipeline --test http_failures` |
+| 代理及固定建链检查、事件与流量 | `bin/test-core -p twinferry-client --test checks --test http_checks --test http_events` |
+| 多线路选择、学习、切网、DNS 与直连落点 | `bin/test-core -p twinferry-routing` |
+| 后台启动、状态、退避、重启、控制通道与实例交接 | `bin/test-core -p twinferry-supervisor` |
+| 内置组件的预检、登录、崩溃恢复、停止与失败归因 | `bin/test-core -p twinferry-transports` |
+| 控制台适配器、启动预检和 `bin/tunnel`，使用完整可执行文件 | `bin/test-core -p twinferry-app` |
+| 规则下载的 TLS 信任、重定向与中断 | `bin/test-core -p twinferry-fetch` |
+| 本机桥的认证、按应用落点、撤销、换代与 DNS | `bin/test-network bridge`，先满足[隔离要求](../CONTRIBUTING.md#网络恢复和资源) |
+| 两种 TCP 通路在延迟、丢包和中断下的恢复 | `bin/test-network tcp`，先满足[隔离要求](../CONTRIBUTING.md#网络恢复和资源) |
+| 脚本语法 | `bash -n core/bin/tunnel`、`bash -n core/tunnel.env.example` |
 
 本机桥变更另按[独立进程验证](../apps/macos/CONTRIBUTING.md#验证边界)核对 Swift 对端；旧客户端与出口的互通不能只靠同一版本的两端自测。

@@ -12,6 +12,8 @@
 | [GNU Linux 出口](docs/linux.md) | 组装和管理出口、UU、连接器及有界权限的 IP helper | 不接管已有外部组件或自动改变整机转发与防火墙 |
 | [出口身份工具](packaging/linux/identity/Cargo.toml) | 为新身份目录签发 CA 和服务端证书，供出口管理器调用 | 不维护在线 CA，不负责客户端令牌和传输账号 |
 
+内核、[分流](networking/policy/)、[解析](networking/dns/)、[选路](networking/routing/)和 [Linux 管理命令](packaging/linux/manager/)编译为同一个可执行文件，按启动名称或第一个参数区分角色：应用内名为 `twinferry-core`，Linux 包内是 `twinferry` 和指向它的 `twinferry-server`。UU 组件与 cloudflared 始终是独立进程。
+
 ## 数据路径
 
 ```text
@@ -34,11 +36,12 @@
 
 ## 状态与演进
 
-应用和 Linux 包内置[锁定运行时](docs/runtime.md)，用户配置、授权、恢复记录和身份文件不跟随程序目录替换。设备授权、Cloudflare Access、出口证书、内层凭据与本机桥身份相互独立；[安全边界](docs/security.md)说明各方能看到什么及每种限制实际约束的对象。
+应用和 Linux 包自带内核、UU 组件与[锁定版本的 cloudflared](docs/runtime.md)，用户配置、授权、恢复记录和身份文件不跟随程序目录替换。设备授权、Cloudflare Access、出口证书、内层凭据与本机桥身份相互独立；[安全边界](docs/security.md)说明各方能看到什么及每种限制实际约束的对象。
 
 - [接管和分流为什么必须分开](docs/adr/0001-capture-boundary.md)
 - [保留 v6，独立协商 v7](docs/adr/0002-packet-transport.md)
 - [本机桥为何使用逐代证书与独立令牌](docs/adr/0003-local-bridge.md)
+- [内核为何是一个 Rust 程序](docs/adr/0005-rust-core.md)
 
 ## 开发、部署与验收
 

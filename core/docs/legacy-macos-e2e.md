@@ -1,6 +1,6 @@
 # Simple Tunnel 原生入口验收记录（历史）
 
-以下为旧应用的历史证据，原命令、目录及组件名称按记录当时的工作树理解，不代表 TwinFerry 已通过验收。正文链接指向单仓内对应材料。下列 SHA 是工作树基线，不是已提交版本的通过证据。
+以下为旧应用的历史证据，原命令、目录及组件名称按记录当时的工作树理解，不代表 TwinFerry 已通过验收。正文链接指向单仓内对应材料；以路径标出的 Node.js 文件已不在工作树中，用 `git show a2967b002e53291d14c48794756001b870fa0ee6:<路径>` 查看。下列 SHA 是工作树基线，不是已提交版本的通过证据。
 
 [TwinFerry 使用说明](../../apps/macos/docs/operations.md) · [本地接口](../../docs/control.md) · [复验方法](../../CONTRIBUTING.md) · [当前验收](../../docs/product-e2e.md)
 
@@ -38,7 +38,7 @@
 
 | 验证 | 结果与边界 |
 | --- | --- |
-| 一次性容器、无外网、Node 24.24.0：`npm test` | 256 项通过，0 失败。[组件替身](../test/fixtures/uu-helper.js)覆盖预检、启动顺序、会话中断与归因、两个进程分别崩溃、组件文件被移走、命令超过期限、取消、强制停止和登录。 |
+| 一次性容器、无外网、Node 24.24.0：`npm test` | 256 项通过，0 失败。组件替身（`core/test/fixtures/uu-helper.js`）覆盖预检、启动顺序、会话中断与归因、两个进程分别崩溃、组件文件被移走、命令超过期限、取消、强制停止和登录。 |
 | Node 24.22.1 和 26.12.1：桌面、固定转发与监管测试 | 两个受支持系列的最低版本各 63 项通过。 |
 | 四进程：桌面适配器、监管者、`client.js`、真实 `uu-client` ⇄ 未改动的 v0.1.0 `uu-host`、`server.js`、独立目标 | 在 Linux 容器和 macOS 上均通过。环境和逐项结果见 [uu-transport 验收记录](../../transports/uu/docs/legacy-e2e.md#uu-client-离线互通--2026-12-23)。 |
 | Apple Silicon、macOS 26.7.3、Command Line Tools（Swift 6.4、macOS 26.5 SDK）：`bin/test-macos` | 10 组、85 项通过，包含经真实 Node 适配器和组件替身的扫码、选择设备、固定检查、业务流量、重开接管与停止，以及等待和拒绝文件夹权限。 |
@@ -72,7 +72,7 @@
 | Apple Silicon、macOS 26.7.3、Swift 6.3.3：`bin/test-macos` | 8 组、63 项通过。含配置和探测状态、旧代理、固定 TCP 端到端原生回环、目标 HTTP 响应标记、流量统计及重开。 |
 | 源码副本：`bin/build-macos`、`codesign --verify --strict`、`plutil -lint` | 本地 Release 应用构建、临时签名及 Info.plist 通过。未注册登录项、未安装，未进行本轮交互式 UI 复验。 |
 
-测试使用 [Swift 回环联调](../../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift) 和 [Node 夹具](../test/fixtures/desktop-native.js)。其中 `.uu` 当时表示外部 TCP 映射类型，不代表实际网易会话。固定目标检查只到 OPEN/RESULT；真正的 HTTP 应用响应由独立业务请求验证。
+测试使用 [Swift 回环联调](../../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift) 和 Node 夹具（`core/test/fixtures/desktop-native.js`）。其中 `.uu` 当时表示外部 TCP 映射类型，不代表实际网易会话。固定目标检查只到 OPEN/RESULT；真正的 HTTP 应用响应由独立业务请求验证。
 
 ### Mac 到 Linux 四进程联调
 
@@ -106,19 +106,19 @@
 | 图号 / 状态 | 界面和接口 | 验收条件与证据 |
 |---|---|---|
 | 13–16、22 · F1–F6 | Forms/Setup、Model/Wizard；C1–C3 | 空目标保存不访问目标；校验失败保留输入；改目标、实例或配置不能复用旧成功。FormsSetupTests、LifecycleTests、NativeIntegrationTests。 |
-| 01、17–19、21、30、36 · P1–P9 | Presentation/OverviewView、ServiceHeader，Model/Monitoring、Service；C1、C4、C5 | 刷新只读，首轮失败不报退避，动态端口按回执，启动取消回收迟到监听，退避与重启期间禁止重复启动，停止核对代次。LifecycleTests、[监管测试](../test/desktop-supervision.test.js)。休眠与真实网络变化另行复验。 |
-| 03、08–10、29、31、32、34、35、37 · R1–R7、R10 | Forms/RoutesView、Editors、Model/Changes；C1、C2 | 删除仅移动焦点而不替换实际选择；同名操作仍显示出口和拨号地址；检查文件和自指；切线前再次预检，停止失败不启动，恢复不覆盖无关改动。ConfigurationTests、FormsNavigationTests、LifecycleTests、[控制桥测试](../test/desktop-control.test.js)。 |
+| 01、17–19、21、30、36 · P1–P9 | Presentation/OverviewView、ServiceHeader，Model/Monitoring、Service；C1、C4、C5 | 刷新只读，首轮失败不报退避，动态端口按回执，启动取消回收迟到监听，退避与重启期间禁止重复启动，停止核对代次。LifecycleTests、监管测试（`core/test/desktop-supervision.test.js`）。休眠与真实网络变化另行复验。 |
+| 03、08–10、29、31、32、34、35、37 · R1–R7、R10 | Forms/RoutesView、Editors、Model/Changes；C1、C2 | 删除仅移动焦点而不替换实际选择；同名操作仍显示出口和拨号地址；检查文件和自指；切线前再次预检，停止失败不启动，恢复不覆盖无关改动。ConfigurationTests、FormsNavigationTests、LifecycleTests、控制桥测试（`core/test/desktop-control.test.js`）。 |
 | 11、12、40、41 · R8–R10 | Forms/SettingsView、Configuration；C2、C6 | 显示秒、无损换算毫秒；监听 0、转发端口范围、IPv6、非回环警告与草稿保护。ConfigurationTests、LifecycleTests、实机端口编辑。 |
-| 04、19、20、22、25、26、38 · D1–D8 | Diagnostics、Model/ProbeActions；C3、C5 | 逐项有效响应、失败后未知步骤不冒充成功；自动复检限显式开启的临时故障；仅重试新检查，不恢复旧请求。ProbeTests、[检查测试](../test/desktop-probe.test.js)、NativeIntegrationTests。 |
-| 05 · O1–O3 | Activity/ConnectionsView、ActivityStore；C4 | 业务每条独立计数，排空前不丢活动行；排除检查与协议控制字节；断档不补速率；暂停不停止业务。ActivityTests、[指标测试](../test/desktop-metrics.test.js)、NativeIntegrationTests。 |
-| 07 · O4–O6 | Activity/LogsView、RawLogView；C5 | 筛选交集、原始日志末尾预览、缺口可见、分项定位、脱敏输出。ActivityTests、[事件测试](../test/desktop-supervision.test.js)、实机暂停与搜索。 |
+| 04、19、20、22、25、26、38 · D1–D8 | Diagnostics、Model/ProbeActions；C3、C5 | 逐项有效响应、失败后未知步骤不冒充成功；自动复检限显式开启的临时故障；仅重试新检查，不恢复旧请求。ProbeTests、检查测试（`core/test/desktop-probe.test.js`）、NativeIntegrationTests。 |
+| 05 · O1–O3 | Activity/ConnectionsView、ActivityStore；C4 | 业务每条独立计数，排空前不丢活动行；排除检查与协议控制字节；断档不补速率；暂停不停止业务。ActivityTests、指标测试（`core/test/desktop-metrics.test.js`）、NativeIntegrationTests。 |
+| 07 · O4–O6 | Activity/LogsView、RawLogView；C5 | 筛选交集、原始日志末尾预览、缺口可见、分项定位、脱敏输出。ActivityTests、事件测试（`core/test/desktop-supervision.test.js`）、实机暂停与搜索。 |
 | 02、23–28、42 · M1–M4 | Presentation/TunnelMenu、MenuBranch，Platform/Clipboard；C1–C3、C6 | 共用主窗口动作；地址与转发端口分离，动态地址未分配不可复制。AssetTests、LifecycleTests、离屏面板。系统浮层交互不由离屏检查证明。 |
 | 06、33、39 · M5–M8 | Platform/SimpleTunnelApp、Preferences，Presentation/ConfirmationView；C1、C6 | 退出保留或等待停机，已运行不重复启动，用户停止不误触异常通知，菜单系统回写同值不反复保存。LifecycleTests、实机保留退出和重开；系统授权不由模拟触发证明。 |
 | 全部 · 公共视觉组件 | Presentation/Style、Artwork、Resources | 七张插画按可见框对齐；模板使用单色 1×/2×，独立于彩色品牌图。AssetTests、实绘及当前 SDK 的符号可用性抽查。 |
 
 ### 分层验证
 
-- [原生回环集成](../../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift) 实际穿过 Swift → 匿名管道 → Node 适配器 → 监管者 → 客户端 → TLS 出口 → 测试目标。使用[公开夹具](../test/fixtures/desktop-native.js)，目标 HTTPS 只在测试进程中附加测试 CA，不关闭证书校验。检查三种协议、完整检查部分失败、关联日志、取消、业务计数、切换释放旧连接、凭据拒绝、重开与停止。
+- [原生回环集成](../../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift) 实际穿过 Swift → 匿名管道 → Node 适配器 → 监管者 → 客户端 → TLS 出口 → 测试目标。使用公开夹具（`core/test/fixtures/desktop-native.js`），目标 HTTPS 只在测试进程中附加测试 CA，不关闭证书校验。检查三种协议、完整检查部分失败、关联日志、取消、业务计数、切换释放旧连接、凭据拒绝、重开与停止。
 - **实机操作**：在临时应用中检查环境识别、空字段禁用、稍后配置、⌘,、无效端口、⌘W 放弃提示与 Esc 保留、监听端口 0 禁用未分配地址复制、⌘F、检查选项未保存提示。另一组本地测试配置验证动态监听、切线确认不被裸回车触发、切换后实际地址变化、仅退出后重开接回同一端口、停止及事件跳转、日志暂停和无匹配提示。未用真实转发器或代理数据。
 - **离屏检查**：NSHostingView 加载同一组 SwiftUI 视图和临时模拟状态。抽查浅深色、默认宽、760 × 520、折叠与手动展开侧栏、长主机名、IPv6、菜单、确认和行内错误；另以 17 pt 环境字号模拟约 130% 正文。该模拟不等于系统全局字号缩放；已验证重新排版后端口与凭据错误滚入可见区。
 - **复核裁定**：C5 分项包含 probeID 和 caseID，汇总不带 caseID；0x04 只表示目标主机不可达；自动复检与后台重启分开；未认证身份不画已认证盾牌。相同路径换证书或凭据要显式重载；启动与查询并发不会用旧回执覆盖新实例；恢复上次配置不恢复已删除的无关线路。

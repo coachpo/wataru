@@ -4,20 +4,20 @@
 
 | 工作流 | 可核对的结果 |
 | --- | --- |
-| [core](../.github/workflows/core.yml) | [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1) 上的 `bin/test-core`、`bin/test-policy`、`bin/test-dns`，含旧 TCP、新版协议和规则更新 |
+| [core](../.github/workflows/core.yml) | Rust 1.100.1 上的 `bin/test-core`、`bin/test-policy`、`bin/test-dns`：格式、Clippy、内核与 Linux 管理命令的测试、规则更新和 DNS。另用[独立协议实现](../tests/integration/wire.py)双向核对旧 TCP 协议和新版协议的线上字节，包括遇到只支持 TCP 的出口时不降级 |
 | [uu](../.github/workflows/uu.yml) | Rust 1.100.1、格式、Clippy、工作区测试、可执行文件依赖；非特权 Chromium 独立验证直连及 TURN UDP/TCP/TLS；两种 Mac 分别原生构建客户端并检查无登录状态 |
-| [integration](../.github/workflows/integration.yml) | 新旧内核双向 v6 互通、出口 DNS 双栈检查、旧出口拒绝新版能力；当前 UU 客户端分别与独立构建的新旧主机互通，运行真实四进程、断线恢复、UDP、QUIC 和 Linux TUN 实验。账号、信令、TURN 均为本地测试服务 |
-| [networking](../.github/workflows/networking.yml) | 专用容器内的弱网、双栈、Linux TUN 及 QUIC 行为，启用分流后的转发性能、规则库加载与查询、双栈路由投影；真实 cloudflared 客户端连接回环 WSS 模型，不使用 Cloudflare 账号或线上 Access 服务 |
-| [linux](../.github/workflows/linux.yml) | GNU amd64、arm64 原生构建，检查内置组件、独立 uu-host 包和身份工具，在未预装 Node.js 的容器中验证完整软件包。另在专用容器中仅给包内 TUN helper 授予网络管理能力，检查普通用户启动、双栈收发、MTU 协商及会话释放 |
-| [macos](../.github/workflows/macos.yml) | 在 [macOS 26 的 Apple 芯片和 Intel 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)上用合成描述文件检查团队、证书、有效期和扩展能力匹配；运行 Swift 测试、编译并嵌入系统扩展，分别构建和验证普通版及 Loopback 版应用与磁盘映像。仅在原生 Intel Mac 上使用包内 Node 执行 `NODE_OPTIONS=--jitless bin/test-policy` |
+| [integration](../.github/workflows/integration.yml) | 当前 UU 客户端分别与独立构建的新旧主机互通，运行真实四进程、断线恢复、UDP、QUIC 和 Linux TUN 实验，以及 UU 与官方 cloudflared 并行的双线路检查。账号、信令、TURN 和 WebSocket 边缘均为本地测试服务 |
+| [networking](../.github/workflows/networking.yml) | 专用容器内的弱网、双栈、Linux TUN 及 QUIC 行为，本机扩展桥的认证、按应用选路与 DNS，启用分流后的转发性能、规则库加载与查询、双栈路由投影；真实 cloudflared 客户端连接回环 WSS 模型，不使用 Cloudflare 账号或线上 Access 服务 |
+| [linux](../.github/workflows/linux.yml) | GNU amd64、arm64 原生构建，检查内置组件、独立 uu-host 包和身份工具，在不含 Rust 工具链和 UU 凭据的容器中验证完整软件包。另在专用容器中仅给包内 TUN helper 授予网络管理能力，检查普通用户启动、双栈收发、MTU 协商及会话释放 |
+| [macos](../.github/workflows/macos.yml) | 在 [macOS 26 的 Apple 芯片和 Intel 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)上用合成描述文件检查团队、证书、有效期和扩展能力匹配；运行 Swift 测试、编译并嵌入系统扩展，分别构建和验证普通版及 Loopback 版应用与磁盘映像 |
 
 ## 复现和环境
 
-- 内核、网络、UU 主机与集成测试使用 Linux arm64。内核和网络镜像共用 [Node.js 26.15.1 Bookworm](https://github.com/docker-library/official-images/blob/master/library/node) 构建阶段，版本必须匹配[内置运行时清单](../packaging/runtime/lock.json)。Mac 原生测试使用该清单解包的 Node，不依赖运行器预装版本。
-- 各包只在对应的[原生运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)构建和运行。Linux arm64、amd64 分别使用 `ubuntu-24.04-arm`、`ubuntu-24.04`；Mac arm64、x64 分别使用 `macos-26`、`macos-26-intel`。本地在 Apple 芯片上只验证 arm64，Intel 留给对应 CI，不使用转译或交叉编译。Intel Mac 内置 Node 用 `--jitless`，验包同时检查未授予 JIT 等额外权限。
-- 命令入口及本机测试边界见[贡献指南](../CONTRIBUTING.md)。Linux CI 用[多阶段镜像](../.github/scripts/ci.Dockerfile)准备依赖；正式检查使用[独立状态目录](../.github/scripts/isolated.env)、只读源码挂载或源码副本，以及 `docker run --rm --init --network none`。网络相关作业只在各自容器内开启 `NET_ADMIN`、`/dev/net/tun` 和双栈转发；不要在宿主或共享命名空间复现。
-- 集成作业需要完整历史，两份基线均须是当前提交的祖先。用 `git archive` 从 `a55fe83182269b6cacee4f7c778f04aef53c67a3` 提取旧版内核及其测试夹具至 `legacy/`，供[双向 TCP](../tests/integration/compatibility.js) 和[双栈 DNS](../tests/dns/compatibility.js) 检查使用。
-- [bin/test-integration](../bin/test-integration) 的 `--archive-legacy-host` 核对 UU v0.1.0 原提交 `f0147e55583e8eca0d2e586cca447f2c0a88c9b1` 是 HEAD 的祖先，并输出它的源码归档。工作流将归档展开至 `.legacy/`，两个版本在不同目录独立构建。浅克隆或缺少对象时应补齐本仓历史，不能以当前源码替代。见[无标签克隆对照](history-e2e.md#无标签克隆和原版主机)。
+- 内核、网络、UU 主机与集成测试使用 Linux arm64，编译用的镜像都来自同一个 Rust 1.100.1 Bookworm 阶段；macOS 作业安装相同版本的工具链。Rust 依赖按锁文件、cloudflared 按[清单](../packaging/runtime/lock.json)预先取得，正式构建和检查不再联网获取。
+- 各包只在对应的[原生运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)构建和运行。Linux arm64、amd64 分别使用 `ubuntu-24.04-arm`、`ubuntu-24.04`；Mac arm64、x64 分别使用 `macos-26`、`macos-26-intel`。本地在 Apple 芯片上只验证 arm64，Intel 留给对应 CI，不使用转译或交叉编译。Mac 验包同时检查内置程序都没有放宽强化运行时。
+- 命令入口及本机测试边界见[贡献指南](../CONTRIBUTING.md)。Linux CI 用[多阶段镜像](../.github/scripts/ci.Dockerfile)准备依赖；正式检查使用[独立状态目录](../.github/scripts/isolated.env)、只读源码挂载或源码副本，以及 `docker run --rm --init --network none`，构建产物写入容器内的 `/build`。网络相关作业只在各自容器内开启 `NET_ADMIN`、`/dev/net/tun` 和双栈转发；不要在宿主或共享命名空间复现。
+- 集成和网络作业先在断网的构建容器里编译一次内核与测试对端，再用 `--binaries` 交给各项检查。[bin/test-network](../bin/test-network) 的目录须有 `twinferry-core` 和 `twinferry-lab`；[bin/test-integration](../bin/test-integration) 另需 `uu-client`、`relay-fixture`、`current/uu-host` 和 `released/uu-host`。省略该选项时两个脚本自行构建。
+- 集成作业需要完整历史。`bin/test-integration` 的 `--archive-legacy-host` 核对 UU v0.1.0 原提交 `f0147e55583e8eca0d2e586cca447f2c0a88c9b1` 是 HEAD 的祖先，并输出它的源码归档。工作流将归档展开至 `.legacy/`，两个版本在不同目录独立构建。浅克隆或缺少对象时应补齐本仓历史，不能以当前源码替代。见[无标签克隆对照](history-e2e.md#无标签克隆和原版主机)。
 - [双线路检查](../transports/uu/tests/dual.py)分别将当前主机的 UU 直连、旧主机的 TURN/TLS 与官方 `cloudflared access tcp` 放在同一监管进程下。两条线路使用相同出口身份，按实际目标连接核对故障切换、手动锁定和不重放；IP 会话经真实 Linux TUN 核对双栈回包。账号、信令、TURN、WSS 边缘和系统 `packetFlow` 为隔离夹具，不代表线上账号或 Apple 接管验收。
 - macOS 作业在独立 Mac 运行器上使用公开测试材料。普通版包含 UU 的服务描述，Loopback 版包含回环描述；[两种验包](../tests/packaging/macos.sh)都使用临时用户目录、合成 Access 助手及回环出口，并另以独立 Swift 可执行文件验证同代本机桥。CI 不启用系统扩展、改动系统网络偏好、进行真实登录或连接线上出口。临时签名不验证 Developer ID 分发能力，也不验证 Mac 系统真实接管路径。
 

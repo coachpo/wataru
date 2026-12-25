@@ -1,7 +1,7 @@
 # 安全边界
 
 > **读取时机**：改动出口信任、授权范围或身份轮换之前
-> **适用路径**：`core/src/shared/config.js`、`core/src/tunnel/tls-transport.js`、`core/src/tunnel/handshake.js`、`packaging/linux/identity/**`、`packaging/linux/lib/settings.js`
+> **适用路径**：`core/crates/base/src/config.rs`、`core/crates/tls/**`、`core/crates/tunnel/src/handshake.rs`、`packaging/linux/identity/**`、`packaging/linux/manager/src/check.rs`、`packaging/linux/manager/src/settings.rs`、`packaging/linux/manager/src/setup.rs`
 
 [架构与专题](../ARCHITECTURE.md) · [身份配置](../core/docs/identity.md) · [协议定义](../core/docs/tcp.md)
 
@@ -16,26 +16,26 @@
 | 出口到目标 | 由应用协议决定，普通 HTTP 为明文 | 应用自身使用 HTTPS 等协议并校验目标身份 |
 | DNS 和日志 | 系统解析器可见查询，角色日志包含来源、目标、错误和文件路径 | 控制解析环境、日志访问和保留范围 |
 
-代理分支的隧道 TLS 在 `client.js` 和 `server.js` 之间建立。无论 Cloudflare 路由还是 TCP 映射，中间转发器都不能代替隧道身份检查。转发器可以中断、拖延或拒绝传输。直连分支不经过此隧道，机密性取决于应用协议。项目不隐藏流量特征，不保证匿名性。
+代理分支的隧道 TLS 在内核的入口（`client` 角色）和出口（`server` 角色）之间建立。无论 Cloudflare 路由还是 TCP 映射，中间转发器都不能代替隧道身份检查。转发器可以中断、拖延或拒绝传输。直连分支不经过此隧道，机密性取决于应用协议。项目不隐藏流量特征，不保证匿名性。
 
 ## 身份与授权
 
-- 客户端要求 TLS 1.3、可信服务器证书、匹配的 DNS 名或 IP SAN 及精确 ALPN。DNS 身份用于 SNI，IP 身份不发送为 SNI。显式 CA 文件定义客户端使用的信任集合。校验失败时终止，禁止发送客户端凭据。参见 [Node.js TLS 身份检查](https://nodejs.org/api/tls.html#tlscheckserveridentityhostname-cert)。
+- 客户端要求 TLS 1.3、可信服务器证书、匹配的 DNS 名或 IP SAN 及精确 ALPN。DNS 身份用于 SNI，IP 身份不发送为 SNI。显式 CA 文件（`--ca-file` 或 `TUNNEL_TLS_CA_FILE`）定义客户端使用的信任集合；省略时使用随程序发布的公共根证书，不读取系统信任库或 `SSL_CERT_FILE` 等通用环境变量。校验失败时终止，禁止发送客户端凭据。证书链和名称的判断分别见[信任判断](../core/crates/tls/src/trust.rs)和[身份匹配](../core/crates/tls/src/names.rs)。
 - 服务器私钥只在出口。客户端持有的是独立、随机的 32 字节凭据，以规范的 43 字符 base64url 文本保存。格式不能证明熵。文件比进程环境更容易控制分发和读取范围。
-- 服务器在 TLS 内用恒定时间比较验证固定长度凭据。没有 mTLS，服务端 `TLSSocket.authorized` 不能作为应用认证结果。通过 AUTH 且完整取得 OPEN 前不得解析或连接应用目标。
+- 服务器在 TLS 内用恒定时间比较验证固定长度凭据。没有 mTLS，TLS 握手成功不能作为应用认证结果。通过 AUTH 且完整取得 OPEN 前不得解析或连接应用目标。
 - 默认情况下，一份凭据对应共享出口访问权，持有者可访问出口可达的网络。客户端 `--target` 不缩小此权限。服务端 `--allow-target` 才能把经该实例的 TCP 请求限制为单个目标；它与 `--udp 1`、`--tun-helper` 互斥。没有按用户撤销或多租户隔离。凭据泄露时更换两端凭据并重启，私钥泄露时按签发体系撤销或替换证书和私钥。
-- UDP 会话只与协商的目标收发报文。IP 隧道的访问范围还取决于出口网络的路由、转发与防火墙设置。权限仅授予专用 TUN 组件，不让 Node 进程以管理员身份运行。操作和恢复见 [Linux IP 出口](linux-tun.md)。
+- UDP 会话只与协商的目标收发报文。IP 隧道的访问范围还取决于出口网络的路由、转发与防火墙设置。权限仅授予专用 TUN 组件，不让出口进程以管理员身份运行。操作和恢复见 [Linux IP 出口](linux-tun.md)。
 - 目标检查要求端口相同，IPv6 按地址比较，域名忽略大小写，其余拼写不作别名转换。`localhost:8080` 与 `127.0.0.1:8080` 不等价。允许域名并不固定解析结果；若只允许出口 IPv4 回环服务，两端都填写 `127.0.0.1:8080`。拒绝不依赖 DNS。
 - `core/bin/tunnel` 会在 Bash 中执行配置文件。只使用受信任的文件和私有状态目录。运行进程不会在正常日志中输出客户端凭据或转发正文。日志仍可能包含敏感的网络与诊断信息。
-- UU 线路的访问范围由 UU 账号和 `uu-host` 决定。能用这个账号连接该设备的主控端，可以经 `uu-host` 访问 Linux 可达的任意 TCP 地址，不受 `--allow-target` 限制。`--allow-target` 只约束经过该 `server.js` 的请求。
-- [macOS 控制台](../apps/macos/docs/operations.md) 使用包内 Node、内核和辅助组件。配置和草稿保存证书及凭据文件路径，不保存文件内容；检查网址及预期片段属于本地配置，不应包含密钥。结构化事件和原始日志可能包含目标、应用标识和路径；内置报告与事件摘要只复制允许的诊断字段。代理配置复制功能则会按命令类型写入地址或测试网址。
+- UU 线路的访问范围由 UU 账号和 `uu-host` 决定。能用这个账号连接该设备的主控端，可以经 `uu-host` 访问 Linux 可达的任意 TCP 地址，不受 `--allow-target` 限制。`--allow-target` 只约束经过该出口实例的请求。
+- [macOS 控制台](../apps/macos/docs/operations.md) 使用包内的内核和辅助组件。配置和草稿保存证书及凭据文件路径，不保存文件内容；检查网址及预期片段属于本地配置，不应包含密钥。结构化事件和原始日志可能包含目标、应用标识和路径；内置报告与事件摘要只复制允许的诊断字段。代理配置复制功能则会按命令类型写入地址或测试网址。
 - [本机控制接口](control.md)与扩展的 `twinferry/local-2` 回环数据通道不是对外代理。扩展只信任固定的本代回环叶证书。在发送目标元数据之前，先核对 TLS 1.3 及协议，再单独向入口提交会话令牌并取得确认。不公开包含密钥的原始控制快照，不把它当作出口凭据、UU 登录或 Access 会话。
 
 ## 完整性与失败
 
-TLS 的密钥交换、认证加密和记录保护交给 Node.js 与 OpenSSL。套件固定为 `TLS_CHACHA20_POLY1305_SHA256`。密钥用量受 [TLS 1.3 第 5.5 节](https://datatracker.ietf.org/doc/html/rfc9846#section-5.5)约束。更改套件时需要单独核对其记录预算和运行时的密钥更新行为。
+TLS 的密钥交换、认证加密和记录保护交给 rustls 与 aws-lc-rs。套件固定为 `TLS_CHACHA20_POLY1305_SHA256`。密钥用量受 [TLS 1.3 第 5.5 节](https://datatracker.ietf.org/doc/html/rfc9846#section-5.5)约束。更改套件时需要单独核对其记录预算和 rustls 的密钥更新行为。
 
-隧道使用受 TLS 保护的 END 标记应用方向结束。双向 END 完成前的底层关闭意味着取消或截断。仅凭 TLS 的 `end` 事件不能证明已收到 `close_notify`。方向结束后允许心跳，禁止后续 DATA。协议错误不能追溯撤回已交付的字节。详见 [TCP 半关闭与资源回收](../core/docs/tcp.md#半关闭与资源回收)及[数据报会话取消](packet.md#帧和会话)。
+隧道使用受 TLS 保护的 END 标记应用方向结束。双向 END 完成前的底层关闭意味着取消或截断。读到 TLS 结束不能证明已收到 `close_notify`：只有 TCP 关闭时也会读到结束，是否截断由双向 END 判断。方向结束后允许心跳，禁止后续 DATA。协议错误不能追溯撤回已交付的字节。详见 [TCP 半关闭与资源回收](../core/docs/tcp.md#半关闭与资源回收)及[数据报会话取消](packet.md#帧和会话)。
 
 正常 HTTP 消息可以依照自己的长度或分块边界完成并释放对应隧道。TCP 写入完成、END、HTTP 成功应答和目标业务持久化各自表达不同的结果。传输中断后，应用需根据自身语义判断能否重新发起请求。代理不会自动重放。
 

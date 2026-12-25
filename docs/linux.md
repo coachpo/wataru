@@ -1,10 +1,17 @@
 # TwinFerry Linux 出口
 
-Linux GNU 软件包内含 Node.js 26.15.1 LTS、出口内核、`uu-host`、`cloudflared`、身份工具和 IP 隧道组件。Node 需要的 `libatomic.so.1` 随包提供。基础使用只需系统提供 glibc、libstdc++、常用 shell 工具和证书信任库，不需要安装 Node、Cargo、OpenSSL 命令行程序或官方 UU 客户端。普通 TCP 和 UDP 不需要 root 权限。完整 IP 出口还需要管理员准备专用网络，见 [Linux IP 出口](linux-tun.md)。
+Linux GNU 软件包内含出口与管理命令、`uu-host`、`cloudflared`、身份工具和 IP 隧道组件，不需要另装 OpenSSL 命令行程序或官方 UU 客户端。普通 TCP 和 UDP 不需要 root 权限。完整 IP 出口还需要管理员准备专用网络，见 [Linux IP 出口](linux-tun.md)。
+
+系统需要提供：
+
+- glibc 2.34 或更高版本，用 `ldd --version` 查看。Debian 12、Ubuntu 22.04 和 RHEL 9 起满足，不支持 musl 系统。
+- `libgcc_s.so.1`。通常已经安装，缺少时安装 Debian 的 `libgcc-s1` 或 RHEL 的 `libgcc`。
+- tar、gzip、sha256sum、tail 等常用 shell 工具。
+- 证书信任库，例如 `ca-certificates`，供 `cloudflared` 使用。出口和 `uu-host` 使用随程序提供的公共根证书，不读取它。
 
 ## 解压与安装
 
-以运行服务的普通用户操作。只使用对应原生架构的软件包，不使用架构翻译。用 `uname -m` 判断架构：`aarch64` 用 arm64，`x86_64` 用原生 Intel CI 构建的 amd64 包。管理命令和出口程序启动前会核对机型。使用同一版本的校验清单，在全新目录解压。例如：
+以运行服务的普通用户操作。只使用对应原生架构的软件包，不使用架构翻译。用 `uname -m` 判断架构：`aarch64` 用 arm64，`x86_64` 用原生 Intel CI 构建的 amd64 包。在 Linux 6.1 及更高版本上，管理命令和出口程序启动前会核对系统内核记录的机型，经转译层运行时拒绝启动。使用同一版本的校验清单，在全新目录解压。例如：
 
 ```bash
 archive=twinferry-v1.0.0-linux-arm64.tar.gz
@@ -18,7 +25,7 @@ bin/twinferry install
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-使用合并的 `SHA256SUMS` 时，改用 `sha256sum --strict --check --ignore-missing SHA256SUMS`，确认正在安装的包显示 `OK`。安装操作只创建当前用户的 `~/.local/bin/twinferry` 与 `~/.local/bin/twinferry-server` 命令链接，通过 `~/.local/opt/twinferry-current` 指向解压目录。不要移动该目录。不安装链接也可从软件包根目录直接执行 `bin/twinferry`。首次使用开发构建前应核对对应构建记录，包名中的版本并非已发布或已完成跨网验收的证明。
+使用合并的 `SHA256SUMS` 时，改用 `sha256sum --strict --check --ignore-missing SHA256SUMS`，确认正在安装的包显示 `OK`。安装操作只创建当前用户的 `~/.local/bin/twinferry` 与 `~/.local/bin/twinferry-server` 命令链接，通过 `~/.local/opt/twinferry-current` 指向解压目录。不要移动该目录。两个命令是同一个程序，按启动时的名称区分管理命令和出口：不要改名，也不要用链接解析后的路径启动出口，那样执行的是管理命令。不安装链接也可从软件包根目录直接执行 `bin/twinferry`。首次使用开发构建前应核对对应构建记录，包名中的版本并非已发布或已完成跨网验收的证明。
 
 ## 初始化与连接
 
@@ -36,7 +43,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 签发用的 CA 私钥不会保存。服务器证书有效期为一年；到期前停服，执行 `twinferry setup --new-identity` 在新目录生成一套身份并切换配置。将新 CA 和客户端凭据同步给 Mac，重启服务后检查链路。旧目录 `previousIdentity` 会保留；回退到仍有效的旧身份时，用下面的 `--identity` 方式并同步恢复 Mac 上的信任和凭据。
 
-沿用已有出口时先在旧服务管理器中停用旧进程，不导入其 PID、环境文件或控制套接字。用 `twinferry setup --identity /absolute/path/identity --name exit.tunnel.test` 引用原目录；该目录需包含 `server-chain.pem`、`server-key.pem`、`client.token` 和私有 CA 场景下的 `ca.pem`。使用公开受信任证书时可省略 CA 文件。已有文件不会被改写。TLS 身份是证书中的 DNS 名或 IP，不是转发器地址或 Cloudflare 主机名；国际化域名使用 Punycode。
+沿用已有出口时先在旧服务管理器中停用旧进程，不导入其 PID、环境文件或控制套接字。用 `twinferry setup --identity /absolute/path/identity --name exit.tunnel.test` 引用原目录；该目录需包含 `server-chain.pem`、`server-key.pem`、`client.token` 和私有 CA 场景下的 `ca.pem`。使用公开受信任证书时可省略 CA 文件；只装入系统信任库的私有 CA 不算公开受信任，仍须提供 `ca.pem`。已有文件不会被改写。TLS 身份是证书中的 DNS 名或 IP，不是转发器地址或 Cloudflare 主机名；国际化域名使用 Punycode。
 
 `setup` 保存前、启动出口前及 `doctor` 诊断时，会在回环地址的临时端口进行 TLS 握手，按客户端实际使用的 CA 与服务器名核对证书链和身份，不发送客户端凭据或访问目标。验证失败不会提交新配置。
 
@@ -115,6 +122,29 @@ systemctl --user status twinferry.service
 
 ## 升级、回退与卸载
 
-1. 停用原管理器的服务。升级时保留完整旧软件包；IP 出口先按专门指南处理现有会话和 helper 权限。
+1. 用当前安装的版本停止服务；由 systemd 管理时停止对应的用户服务。另一目录中的软件包不能停止它，服务未停止时也不能切换安装。升级时保留完整旧软件包；IP 出口先按专门指南处理现有会话和 helper 权限。
 2. 将新包校验后解压到独立目录，运行新目录的 `bin/twinferry install` 切换命令。无需重新生成身份或覆盖账号。按需更新用户服务文件、核对网络权限，重新启动并检查链路。回退时先停止服务，在保留的旧版本目录再次执行安装命令。切回原先独立部署的 `uu-host` 或 TCP 出口时，使用其原有管理方式和保留的文件。
 3. 卸载时先停止服务；若使用用户服务，运行 `systemctl --user disable --now twinferry.service`，核对并移除自己安装的单元文件，再执行 `systemctl --user daemon-reload`。按 [Linux IP 出口](linux-tun.md) 撤销专门配置。执行 `twinferry uninstall` 撤销当前版本的命令链接，然后核对并删除不再使用的解压目录。配置、身份、UU 账号、连接器令牌与日志保留；不要误删其他独立程序仍在使用的文件。
+
+### 从 1.0.0 旧版升级与退回
+
+这里的旧版指根目录带有 `runtime/` 和 `core/` 的 1.0.0 软件包。两版的配置、身份、UU 授权和连接器令牌通用，不需要重新初始化，也不要复制运行状态目录。
+
+升级：
+
+1. 用 `ldd --version` 确认 glibc 不低于 2.34。旧版出口在更旧的 glibc 上也能运行，本版不能。
+2. 用旧版停止服务：执行 `twinferry stop`，由 systemd 管理时执行 `systemctl --user stop twinferry.service`。
+3. 把新包解压到另一个目录并保留旧目录，两个软件包同名时换一个目录名。在新目录执行 `bin/twinferry install`。用户服务文件没有变化，不必重新安装。
+4. 使用 IP 出口时，在新目录重新授予 helper 权限，见 [Linux IP 出口](linux-tun.md)。
+5. 重新启动服务，用 `twinferry doctor` 核对证书指纹、地址和能力，再从 Mac 检查链路。
+
+退回时，旧版的安装命令不认识本版目录，直接执行会报告 `无法核对原安装`。停止服务后先由本版撤销链接，再装回旧版：
+
+```bash
+twinferry stop
+twinferry uninstall
+/absolute/path/old/twinferry/bin/twinferry install
+twinferry start
+```
+
+由 systemd 管理时，首尾两步改用 `systemctl --user stop twinferry.service` 和 `systemctl --user start twinferry.service`。

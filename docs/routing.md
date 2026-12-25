@@ -1,7 +1,7 @@
 # 连接路径和故障切换
 
 > **读取时机**：改动建链回退、线路健康、切换或路径学习之前
-> **适用路径**：`networking/routing/**`、`core/src/client/open-tunnel.js`、`core/src/client/packet-routes.js`、`core/src/shared/dial.js`
+> **适用路径**：`networking/routing/**`、`core/crates/client/src/open.rs`、`core/crates/client/src/ip_routes.rs`、`core/crates/base/src/dial.rs`
 
 ## 从接管到出口
 
@@ -32,4 +32,4 @@ TUN 在接管前把策略转换为双栈 IP 路由。已接管的每个包经同
 
 ## 诊断依据
 
-可复核的实现分别在[选路和学习](../networking/routing/)、[入口建链](../core/src/client/open-tunnel.js)、[传输监管](../core/src/control/transports.js)与[用户接口](control.md)。[业务路径测试](../core/test/routing.test.js)检查真实落点、DNS 和不重放；[扩展桥测试](../core/test/bridge.test.js)使用同一主机名、不同应用标识和可区分的回环服务验证 TCP、UDP。[切网测试](../core/test/route-selection.test.js)在等待会话、拨号和迟到交接三种时点改动策略。实际 Apple 交付哪些流和应用标识须另行验证。
+可复核的实现分别在[选路和学习](../networking/routing/)、[入口建链](../core/crates/client/src/open.rs)、[传输监管](../core/crates/transports/src/pool.rs)与[用户接口](control.md)。[业务路径测试](../networking/routing/tests/routing/business.rs)检查真实落点和不重放，[解析测试](../networking/routing/tests/routing/dns.rs)检查查询的去向与失效；[扩展桥检查](../tests/integration/bridge.py)使用同一目标、不同应用标识，按实际套接字所属的进程验证 TCP、UDP。[建链测试](../networking/routing/src/connect.rs)在等待会话、拨号和迟到交接三种时点切换网络并改动策略。实际 Apple 交付哪些流和应用标识须另行验证。

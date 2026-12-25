@@ -1,7 +1,7 @@
 # 出口与传输线路
 
 > **读取时机**：改动 UU 或 Cloudflare 组件监管、Access 或外层端点发现之前
-> **适用路径**：`core/src/control/transports.js`、`core/src/control/uu.js`、`core/src/control/cloudflare.js`、`apps/macos/Sources/TwinFerry/Model/AccessLogin.swift`、`packaging/linux/lib/services.js`
+> **适用路径**：`core/crates/transports/**`、`apps/macos/Sources/TwinFerry/Model/AccessLogin.swift`、`packaging/linux/manager/src/cloudflared.rs`、`packaging/linux/manager/src/service.rs`、`packaging/linux/manager/src/uu.rs`、`packaging/linux/manager/src/worker.rs`
 
 出口代表一套 TLS 服务器身份、可信 CA 和独立客户端凭据。线路决定**如何到达这个出口**。只有确实指向同一出口、使用相同身份的线路才作为彼此的备用。若不同本地代理端口必须各自固定线路，请按[多入口管理](../apps/macos/docs/operations.md#管理多个入口)分别设置。
 
@@ -47,12 +47,14 @@ Mac 内置 `uu-client`，Linux 运行 `uu-host`，两端使用同一 UU 账号�
 
 ## 离线验证
 
-在[隔离测试环境](../CONTRIBUTING.md)中执行 `cd core && node --test test/transports*.test.js`，覆盖模拟 Access 登录和重新认证提示、子进程归属、取消、异常退出与独立恢复。探测回归经实际桌面控制链路核对进度、错误码、故障阶段和日志，不访问真实账号。
+在[隔离测试环境](../CONTRIBUTING.md#验证命令)中执行 `bin/test-core -p twinferry-transports -p twinferry-supervisor`，覆盖模拟 Access 登录和重新认证提示、子进程归属、取消、异常退出与独立恢复。监管测试经实际控制通道核对检查进度、错误码、故障阶段和事件记录，不访问真实账号。
 
-[网络工作流](../.github/workflows/networking.yml)的 Cloudflare 步骤使用专属 `--network none` 容器、仅容器内信任的临时证书和 `edge.twinferry.test` 回环地址。按该步骤准备依赖和网络空间后，在容器里运行：
+[网络工作流](../.github/workflows/networking.yml)的 Cloudflare 步骤使用专属 `--network none` 容器和仅容器内信任的临时证书。容器的 hosts 须把 `edge.twinferry.test` 和 `only-at-exit.test` 指向 `127.0.0.1`。按该步骤准备依赖、内核构建产物、证书和网络空间后，在容器里运行：
 
 ```bash
-node core/test/fixtures/cloudflare-edge.js /helpers/cloudflared /tmp/twinferry-tun
+python3 -IB tests/integration/cloudflare.py --core /bin-test/twinferry-core \
+  --cloudflared /helpers/cloudflared --tun-helper /tmp/twinferry-tun \
+  --edge-certificate /etc/ssl/certs/twinferry-edge.pem --edge-key /tmp/edge.key
 ```
 
-该[检查](../core/test/fixtures/cloudflare-edge.js)运行真实 cloudflared 客户端，**只用本地 WSS 转发点代替云端边缘和连接器**。它核验错误凭据、TCP 和双栈 UDP，带第二个参数时还通过 Linux TUN 及 QUIC 双端检查 IP 会话。不提供第二个参数只检查 TCP 和 UDP，不要求虚拟接口。不能据此推断公网 Tunnel、真实 Access 登录、跨网络稳定性或 Apple 系统扩展已经可用。
+该[检查](../tests/integration/cloudflare.py)运行真实 cloudflared 客户端，**只用本地 WSS 转发点代替云端边缘和连接器**。它核验错误凭据、切网期间的 TCP 半关闭和双栈 UDP，再让 QUIC 双端分别经过 UDP 会话和 Linux TUN 上的 IP 会话。五个参数都是必需的，容器须具备 `/dev/net/tun`、`NET_ADMIN` 和双栈转发。不能据此推断公网 Tunnel、真实 Access 登录、跨网络稳定性或 Apple 系统扩展已经可用。

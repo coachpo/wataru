@@ -1,7 +1,7 @@
 # 智能分流与规则库
 
 > **读取时机**：改动规则语义、优先级、地址投影、数据源或导入导出之前
-> **适用路径**：`networking/policy/**`、`rules/**`、`apps/macos/Sources/TwinFerry/Policy/**`
+> **适用路径**：`networking/policy/**`、`rules/**`、`core/crates/fetch/**`、`apps/macos/Sources/TwinFerry/Policy/**`
 
 先选[接管方式](../apps/macos/docs/capture.md)，再选业务策略。系统代理、手动代理、透明代理和 TUN 的可见信息不同。开启 TUN 不等于把所有连接都交给出口；手动监听开启也不等于其他应用已经使用它。
 
@@ -60,20 +60,16 @@
 
 ## 数据来源和更新
 
-应用内置[离线快照](../rules/database.json)，无需联网初始化。在「DNS 与数据库」查看版本或点「在线更新」。公开更新源是 [Loyalsoldier/v2ray-rules-dat 的 GitHub Releases](https://github.com/Loyalsoldier/v2ray-rules-dat/releases)。控制组件需要能访问 GitHub API 和发行件下载地址。版本、各组和来源摘要一起保存；不能将这些分类当作网站所在地、CDN 实际机房或当前可达性的证明。
+应用内置[离线快照](../rules/database.json)，无需联网初始化。在「DNS 与数据库」查看版本或点「在线更新」。公开更新源是 [Loyalsoldier/v2ray-rules-dat 的 GitHub Releases](https://github.com/Loyalsoldier/v2ray-rules-dat/releases)。控制组件需要能直接访问 GitHub API 和发行件下载地址，更新不使用系统、环境变量或双渡自身的代理设置。版本、各组和来源摘要一起保存；不能将这些分类当作网站所在地、CDN 实际机房或当前可达性的证明。
 
 - 域名取同一版本的 `direct-list.txt` 和 `proxy-list.txt`，分别对应 `cn`、`foreign`。普通条目按标签后缀匹配，`full:` 精确匹配；不执行上游正则表达式。两组可能有重叠，智能默认规则优先采用大陆分类。
 - `geoip.dat` 按 [GeoIPList、GeoIP、CIDR 的公开定义](https://github.com/v2fly/v2ray-core/blob/master/app/router/routercommon/common.proto)读取。仅使用两字母国家或地区组，非 CN 组归并后扣除 CN 覆盖的范围；不把 ASN、服务商或 PRIVATE 条目当成境外地址。
-- 通过 [GitHub 的发行件接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)获取同一版的三个文件，逐一核对大小及 SHA-256。校验全部分组后，在状态目录中原子替换 `rules.json`，不改动应用包。下载取消、传输中断、校验或写入失败不替换上次有效文件。运行客户端重新载入后清理旧 DNS 与学习结果；如果存储版本与运行版本不同，请核对后台状态再重载或重启。
+- 通过 [GitHub 的发行件接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)获取同一版的三个文件，逐一核对大小及 SHA-256。校验全部分组后，在状态目录中原子替换 `rules.json`，不改动应用包。下载取消、传输中断、校验或写入失败不替换上次有效文件。`rules.json` 损坏时预检会报错，不静默改用内置快照，重新更新即可修复。运行客户端重新载入后清理旧 DNS 与学习结果；如果存储版本与运行版本不同，请核对后台状态再重载或重启。
 
-开发时从仓库根执行 `node rules/build.js 输出文件` 可生成最新版。在隔离环境中复现某一版本，可将对应 [Release 元数据](https://docs.github.com/en/rest/releases/releases#get-a-release-by-tag-name)保存为 `release.json`，连同三个同版发行件放在一个目录，再运行 `node rules/build.js 输出文件 发行数据目录`。生成文件的 `twinferry.geo/1` 格式按 `geosite`、`geoip` 和地域分块；每组拼接 Base64 后以 gzip 解压，首行是版本与组名，后续为域名或十六进制左闭右开地址区间，IPv6 键加 2 的 128 次方。分组按需建索引，不要手工修改压缩数据。
+开发时用构建好的内核执行 `twinferry-core rules 输出文件` 可生成最新版。在隔离环境中复现某一版本，可将对应 [Release 元数据](https://docs.github.com/en/rest/releases/releases#get-a-release-by-tag-name)保存为 `release.json`，连同三个同版发行件放在一个目录，再运行 `twinferry-core rules 输出文件 发行数据目录`。仓库里的快照编入内核，更新后须重新构建才生效。生成文件的 `twinferry.geo/1` 格式按 `geosite`、`geoip` 和地域分块；每组拼接 Base64 后以 gzip 解压，首行是版本与组名，后续为域名或十六进制左闭右开地址区间，IPv6 键加 2 的 128 次方。分组按需建索引，不要手工修改压缩数据。
 
 ### 开发验证
 
-在[一次性测试容器](../CONTRIBUTING.md)中执行 `bin/test-policy`，可检查离线分类、冲突、更新失败保留旧库，以及 TUN 投影是否与双栈地址规则一致。
+在[一次性测试容器](../CONTRIBUTING.md#验证命令)中执行 `bin/test-policy`，可检查离线分类、冲突、更新失败保留旧库，以及 TUN 投影是否与双栈地址规则一致。分块重取、取消和总期限在这里用替身下载检查。
 
-所有架构统一通过 `node:https` 更新，不要求 WebAssembly。使用回环 HTTPS 服务检查 TLS 信任、跨主机 HTTPS 重定向、Range、下载中断与取消。macOS x64 的内置 Node 采用 `--jitless`，不为运行时增加可执行内存权限；由[原生 Intel CI](ci.md)使用包内解释器执行：
-
-```bash
-NODE_OPTIONS=--jitless bin/test-policy
-```
+[下载](../core/crates/fetch/src/lib.rs)由内核直接发起，只信任内置的公共根证书。`bin/test-core -p twinferry-fetch` 用回环 HTTPS 服务检查 TLS 信任、重定向、分段请求和传输中断。

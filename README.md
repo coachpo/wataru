@@ -1,6 +1,6 @@
 # TwinFerry · 双渡
 
-TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以用 UU 远程、Cloudflare Tunnel，或已有的 TCP 通道连接同一出口。App 内置 [Node.js 26 LTS](docs/runtime.md)、代理内核、uu-client、cloudflared 和离线规则库。Linux 只需一份对应架构的软件包。
+TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以用 UU 远程、Cloudflare Tunnel，或已有的 TCP 通道连接同一出口。App 内置代理内核、uu-client、[cloudflared](docs/runtime.md) 和离线规则库。Linux 只需一份对应架构的软件包。
 
 **先选接管方式，再选分流策略。** 希望浏览器按域名分流，可以先用手动或系统代理；希望按来源应用处理 TCP / UDP，选透明代理；需要传送原始 IPv4 / IPv6 包，在 Linux 上准备 IP 出口后选 TUN。全机接管与全局代理是两个不同的选项。
 
