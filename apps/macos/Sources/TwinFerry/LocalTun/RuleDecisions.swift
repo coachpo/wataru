@@ -93,3 +93,160 @@ struct LocalTunDecisionSummary {
         }
     }
 }
+
+private struct DecisionRow: View {
+    let summary: LocalTunDecisionSummary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(summary.path)
+                .fontWeight(.semibold)
+                .foregroundStyle(summary.failed ? Palette.failure : Palette.text)
+            if !summary.detail.isEmpty {
+                Text(summary.detail).font(.callout).foregroundStyle(Palette.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .textSelection(.enabled)
+    }
+}
+
+struct LocalTunRecentDecisions: View {
+    let settings: LocalTunSettings
+    let collection: EntryCollection
+
+    var body: some View {
+        let decisions = collection.localTun.recentDecisions
+        DisclosureGroup("最近命中（\(decisions.count)）") {
+            if decisions.isEmpty {
+                Text("尚未收到连接。").foregroundStyle(Palette.secondary)
+            } else {
+                GroupCard {
+                    ForEach(Array(decisions.enumerated()), id: \.offset) { index, decision in
+                        if index > 0 { Divider() }
+                        DecisionRow(summary: LocalTunDecisionSummary(
+                            decision, settings: settings, collection: collection, preview: false
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct LocalTunRulePreview: View {
+    private struct Input: Equatable {
+        var host = ""
+        var port = "443"
+        var sourcePort = ""
+        var process = ""
+        var bundle = ""
+
+        var valid: Bool {
+            !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                validPort(port) && (sourcePort.isEmpty || validPort(sourcePort))
+        }
+
+        func validPort(_ value: String) -> Bool {
+            value.utf8.allSatisfy { (48...57).contains($0) } && (1...65535).contains(Int(value) ?? 0)
+        }
+
+        func optional(_ value: String) -> String? {
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }
+    }
+
+    @State private var draft = Input()
+    @State private var request: Input?
+    @State private var result: LocalTunDecision?
+    @State private var issue: String?
+    let settings: LocalTunSettings
+    let collection: EntryCollection
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("TCP 规则预览").font(.title2.bold())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    GroupCard {
+                        field("域名或 IP", text: $draft.host, example: "example.com")
+                        Divider()
+                        portField("目标端口", text: $draft.port)
+                        Divider()
+                        portField("来源端口（可选）", text: $draft.sourcePort, optional: true)
+                        Divider()
+                        field("进程名（可选）", text: $draft.process, example: LocalTunRuleKind.process.example)
+                        Divider()
+                        field("Bundle ID（可选）", text: $draft.bundle, example: LocalTunRuleKind.bundle.example)
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    FieldNote("使用当前草稿，不会拨号或测速。来源留空表示未知。")
+                    if request != nil { ProgressView().controlSize(.small) }
+                    if let issue { FieldNote(issue, warning: true) }
+                    if let result {
+                        DecisionRow(summary: LocalTunDecisionSummary(
+                            result, settings: settings, collection: collection, preview: true
+                        ))
+                        .background(Palette.hint, in: .rect(cornerRadius: 10))
+                    }
+                }
+                .padding(3)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .onSubmit { run() }
+            FormFooter(saveTitle: "预览结果", canSave: draft.valid && request == nil, action: run) {
+                Button("关闭", action: close).keyboardShortcut(.cancelAction)
+                Spacer()
+            }
+        }
+        .frame(width: 550, height: 440)
+        .padding(20)
+        .background(Palette.canvas)
+        .onChange(of: draft) { invalidate() }
+        .onChange(of: settings) { invalidate() }
+        .task(id: request) {
+            guard let input = request, let port = Int(input.port) else { return }
+            do {
+                let decision = try await collection.localTun.preview(
+                    settings, in: collection, host: input.host.trimmingCharacters(in: .whitespacesAndNewlines),
+                    port: port, process: input.optional(input.process), bundle: input.optional(input.bundle),
+                    sourcePort: Int(input.sourcePort)
+                )
+                guard !Task.isCancelled, request == input else { return }
+                result = decision
+            } catch {
+                guard !Task.isCancelled, request == input else { return }
+                issue = error.localizedDescription
+            }
+            request = nil
+        }
+    }
+
+    private func field(_ title: String, text: Binding<String>, example: String) -> some View {
+        SettingRow(title: title) { TextField(title, text: text, prompt: Text(example)).labelsHidden() }
+    }
+
+    private func portField(_ title: String, text: Binding<String>, optional: Bool = false) -> some View {
+        let valid = optional && text.wrappedValue.isEmpty || draft.validPort(text.wrappedValue)
+        return SettingRow(title: title, error: valid ? nil : "端口应为 1–65535。") {
+            TextField(title, text: text).labelsHidden().frame(width: 108)
+        }
+    }
+
+    private func invalidate() {
+        request = nil
+        result = nil
+        issue = nil
+    }
+
+    private func run() {
+        guard draft.valid && request == nil else { return }
+        result = nil
+        issue = nil
+        request = draft
+    }
+}

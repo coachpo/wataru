@@ -3,6 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 arch=$(python3 -IB packaging/macos/verify.py --native-arch)
+integration=
+if [ "${1:-}" = --with-local-tun ]; then
+  # 仅从本轮隔离副本的构件取普通用户程序，不连接、安装或启动系统服务。
+  shift
+  integration="$PWD/apps/macos/.build/TwinFerry.app/Contents/Helpers"
+fi
 for option in "$@"; do
   case "$option" in
     --arch|--arch=*|--triple|--triple=*|--destination|--destination=*|--swift-sdk|--swift-sdk=*|-target|-target=*)
@@ -19,6 +25,17 @@ expected=$(plutil -extract node.version raw packaging/runtime/lock.json)
 actual=$(env -i HOME="$work/user" PATH=/usr/bin:/bin TMPDIR="$work/tmp" "$node_bin" --version)
 [ "$actual" = "$expected" ] || { echo "需要 Node.js $expected，当前为 $actual" >&2; exit 1; }
 python3 -IB packaging/macos/stage.py "$work/project"
+local_tun=
+if [ -n "$integration" ]; then
+  local_tun="$work/project/Helpers"
+  mkdir "$local_tun"
+  for helper in node local-tun-stack rule-import; do
+    test ! -L "$integration/$helper" && test -x "$integration/$helper" || exit 1
+    lipo "$integration/$helper" -verify_arch "$arch"
+    cp "$integration/$helper" "$local_tun/"
+  done
+  cp networking/local-tun/stack/tests/utun.py tests/packaging/local-tun-session.py "$local_tun/"
+fi
 COPYFILE_DISABLE=1 tar -cf - apps/macos/{Package.swift,Sources,Tests,Extensions} \
   core/test/fixtures/*.js core/test/fixtures/tls-*.pem |
   tar -xf - -C "$work/project"
@@ -39,4 +56,5 @@ env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" XDG_STATE_HOME="$work/xdg" \
   CLANG_MODULE_CACHE_PATH="$work/cache/modules" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
   SIMPLE_TUNNEL_FIXTURE_ROOT="$work/project/core" SIMPLE_TUNNEL_TEST_NODE="$node_bin" \
+  TWINFERRY_TEST_LOCAL_TUN="$local_tun" \
   swift test "${args[@]}" "$@"

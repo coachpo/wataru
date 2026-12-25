@@ -19,8 +19,8 @@ struct PolicyDataView: View {
                                 errors: draft.resolverError.map { ["dnsServers": $0] } ?? [:], icon: "network")
                 }
                 FieldNote("独立 DNS 代理按分流规则选择本地或出口解析。出口 DNS 留空时使用 1.1.1.1 和 2606:4700:4700::1111。")
-                FieldNote("TUN 使用 UU、Cloudflare 或按域名拨号的通用 TCP 时，需在「设置 → 入口」启用独立 DNS 代理，防止断线后无法解析线路地址。仅使用 IP 拨号时可不选，系统 DNS 将通过隧道到出口。")
-                FieldNote("没有需要接管的 IP 路由时无法建立 TUN，请更改策略或切换接管方式。")
+                FieldNote("远端 IP 隧道使用 UU、Cloudflare 或按域名拨号的通用 TCP 时，需在「设置 → 入口」启用独立 DNS 代理，防止断线后无法解析线路地址。仅使用 IP 拨号时可不选，系统 DNS 将通过隧道到出口。")
+                FieldNote("没有需要接管的 IP 路由时无法建立远端 IP 隧道，请更改策略或切换接管方式。")
                 FieldNote("手动与系统代理收到域名后，代理目标交给出口系统解析。透明代理本身不接管 DNS。可在「设置 → 入口」单独配置。")
                 FormCaption("GeoSite 与 GeoIP")
                 GroupCard {

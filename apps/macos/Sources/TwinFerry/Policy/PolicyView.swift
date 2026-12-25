@@ -89,7 +89,7 @@ private struct PolicyEditor: View {
                 if model.config.proxy.isFixed {
                     FieldNote("固定 TCP 映射由出口直接连接固定目标，不应用分流规则。")
                 } else if model.config.capture.mode == .tun {
-                    FieldNote("TUN 在接管前按 IP 路由分流，进入虚拟接口的包都送往出口。需要按应用或域名分流时请选择透明代理。")
+                    FieldNote("远端 IP 隧道按 IP 路由分流，进入虚拟接口的包都送往出口。需要按应用或域名选择代理入口时，请单独配置本地 TUN。")
                 }
                 sectionContent
                 if let error = validationError { problem(error, retry: validationIssue != nil) }
