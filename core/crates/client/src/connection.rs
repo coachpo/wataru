@@ -5,12 +5,15 @@ use crate::{
     metrics::{Flow, Protocol},
     open::{Entry, Origin},
 };
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 use twinferry_base::{Fault, Target, log::log, sock};
 use twinferry_tunnel::{
     Channel, Tcp,
     relay::{Stall, relay},
 };
+
+/// 应用连接的两端：（应用，入口）。
+pub type Ends = (SocketAddr, SocketAddr);
 
 pub struct Local {
     pub tcp: Tcp,
@@ -21,7 +24,7 @@ pub struct Local {
 
 impl Local {
     pub fn origin(&self, protocol: Protocol) -> Origin<'_> {
-        Origin { peer: &self.peer, check: self.check.as_ref(), protocol }
+        Origin { peer: &self.peer, ends: ends(&self.tcp), check: self.check.as_ref(), protocol }
     }
 
     /// 应用已复位连接。只结束写侧不算离开，它仍可能在等待响应。
@@ -37,4 +40,10 @@ impl Local {
             log(format_args!("中断 [{}] {} → {target}: {fault}", protocol.label(), self.peer));
         }
     }
+}
+
+/// 从套接字读出 [`Ends`]，应用已经离开时可能读不到。
+pub fn ends(tcp: &Tcp) -> Option<Ends> {
+    let stream = tcp.stream();
+    stream.peer_addr().ok().zip(stream.local_addr().ok())
 }

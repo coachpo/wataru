@@ -138,6 +138,128 @@ async fn the_status_of_a_session_reaches_the_snapshot() {
     run.pool.stop().await;
 }
 
+/// 诊断只转交认识的分类、标志和计数，其余内容不能随控制快照流出。没有报告的一项没有证据，不能当作零。
+#[tokio::test]
+async fn session_diagnostics_keep_only_what_is_known() {
+    let stage = Stage::new();
+    let uu = stage.fake("uu-client", "");
+    let mut run = Run::new(vec![uu_route("uu", &uu.path, &stage.path("UU")), tcp_route("tcp", 9)], guard());
+    assert_eq!(run.pool.session("uu"), None);
+    let mut client = uu.started().await;
+    let private = "synthetic-private-field";
+    let streams = |extra: Value| {
+        let mut streams = report(json!({"active": 2, "connecting": 1, "draining": 0, "extra": private}));
+        streams.extend(report(extra));
+        streams
+    };
+    let failed = streams(json!({"mapping": {"last_target_failure": "ack_timeout"}}));
+    // 当前活动数取自流的计数，但只随映射诊断一起给出。
+    let counted = json!({"active": 2});
+    let huge = 1_u64 << 53;
+    for (generation, (changes, expected, problem)) in (1..).zip([
+        // 旧组件只有流的计数。
+        (json!({}), json!({"targetState": "accepted"}), None),
+        (
+            json!({
+                "target_state": "timeout",
+                "channels": {
+                    "stage": "opening_channels", "control_ack": true, "file_ack": false, "control_received": true,
+                    "tool_status": false, "syn_written": 2, "ack_received": 1, "ignored": 0, "invalid": 4.0,
+                    "last_ack_keys": [private],
+                },
+                "streams": streams(json!({
+                    "opened": 5, "failed": 6, "bytes_sent": huge - 1, "bytes_received": 8,
+                    "mapping": {
+                        "syn_queued": 11, "ack_matched": 12, "ack_rejected": 13, "remote_timeouts": 14,
+                        "ack_unmatched": 15, "malformed": 16, "waiting_timeouts": 17, "ack_timeouts": 18,
+                        "cancelled": 19, "first_failure": "malformed", "last_failure": "local_busy",
+                        "last_target_failure": "remote_timeout", "key": private,
+                    },
+                })),
+            }),
+            json!({
+                "targetState": "timeout", "targetFailure": "remote_timeout",
+                "channels": {
+                    "stage": "opening_channels", "controlAck": true, "fileAck": false, "controlReceived": true,
+                    "toolStatus": false, "synWritten": 2, "ackReceived": 1, "ignored": 0, "invalid": 4,
+                },
+                "mapping": {
+                    "synQueued": 11, "ackMatched": 12, "ackRejected": 13, "remoteTimeouts": 14, "ackUnmatched": 15,
+                    "malformed": 16, "waitingTimeouts": 17, "ackTimeouts": 18, "cancelled": 19,
+                    "firstFailure": "malformed", "lastFailure": "local_busy", "active": 2, "opened": 5, "failed": 6,
+                    "bytesSent": huge - 1, "bytesReceived": 8,
+                },
+            }),
+            Some("ERR_UU_TARGET_TIMEOUT"),
+        ),
+        // 认不出的内容逐项省略，不影响其他各项。
+        (
+            json!({
+                "target_state": "refused",
+                "channels": {
+                    "stage": private, "control_ack": private, "file_ack": 1, "control_received": null,
+                    "syn_written": -1, "ack_received": 1.5, "ignored": huge, "invalid": "3", "tool_status": true,
+                },
+                "streams": streams(json!({
+                    "active": 0.5, "opened": true, "failed": null, "bytes_sent": [], "bytes_received": {},
+                    "mapping": {
+                        "syn_queued": "1", "first_failure": private, "last_failure": 7, "last_target_failure": private,
+                        "cancelled": 0,
+                    },
+                })),
+            }),
+            json!({"targetState": "refused", "channels": {"toolStatus": true}, "mapping": {"cancelled": 0}}),
+            Some("ERR_UU_TARGET_REFUSED"),
+        ),
+        (
+            json!({"channels": private, "streams": streams(json!({"mapping": private}))}),
+            json!({"targetState": "accepted"}),
+            None,
+        ),
+        (
+            json!({"target_state": "busy", "channels": {}, "streams": failed}),
+            json!({"targetState": "busy", "targetFailure": "ack_timeout", "channels": {}, "mapping": counted}),
+            Some("ERR_UU_TARGET_BUSY"),
+        ),
+        // 新的请求已经成功或还没有结果，累计的失败不能用来解释它。
+        (
+            json!({"target_state": "accepted", "streams": failed}),
+            json!({"targetState": "accepted", "mapping": counted}),
+            None,
+        ),
+        (
+            json!({"target_state": "unknown", "streams": failed}),
+            json!({"targetState": "unknown", "mapping": counted}),
+            None,
+        ),
+        // 会话已经中断，目标的结论随之作废。
+        (
+            json!({"session": "reconnecting", "target_state": "timeout", "streams": failed, "channels": {"stage": "ice"}}),
+            json!({"channels": {"stage": "ice"}, "mapping": counted}),
+            Some("ERR_UU_CONNECTING"),
+        ),
+        // 组件升级后可能出现新的结论，仍要让人看出目标没有接通。
+        (json!({"target_state": private, "streams": failed}), json!({"mapping": counted}), Some("ERR_UU_TARGET_FAILED")),
+        (json!({"target_state": "failed"}), json!({"targetState": "failed"}), Some("ERR_UU_TARGET_FAILED")),
+    ]) {
+        let mut changes = report(changes);
+        changes.insert("generation".into(), generation.into());
+        client.print(state(4000, 0, changes.into())).await;
+        run.until(|states| states[0].uu.as_ref().is_some_and(|uu| uu.generation == generation)).await;
+        let session = run.pool.session("uu").unwrap();
+        let shown = |names: &[&str]| -> Report {
+            names.iter().filter_map(|name| Some(((*name).to_owned(), session.get(*name)?.clone()))).collect()
+        };
+        assert_eq!(Value::Object(shown(&["targetState", "targetFailure", "channels", "mapping"])), expected);
+        assert_eq!(session.get("problem").and_then(Value::as_str), problem, "{expected}");
+        assert_eq!((&session["id"], session.get("outside")), (&json!("uu"), None));
+        assert!(!json!([session, run.history()]).to_string().contains(private), "{expected}");
+    }
+    assert_eq!(run.pool.session("tcp"), None);
+    run.pool.stop().await;
+    assert_eq!(run.pool.session("uu"), None);
+}
+
 #[tokio::test]
 async fn failures_of_the_uu_session_are_explained_and_others_are_kept() {
     let stage = Stage::new();

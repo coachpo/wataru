@@ -44,6 +44,14 @@ async fn preflight_names_the_field_and_leaves_nothing_behind() {
     routes[0]["serverName"] = "other.test".into();
     let duplicate = json!([config(json!({}))["routes"][0], config(json!({}))["routes"][0]]);
     let rule = |extra: Value| json!({"mode": "smart", "rules": [merge(json!({"id": "r", "type": "domain", "value": "a.test", "action": "proxy"}), &extra)]});
+    let uu = |changes: Value| {
+        let settings = json!({
+            "helper": "/nonexistent", "stateDir": "/nonexistent", "deviceID": "device", "exitHost": HOST, "exitPort": 57723,
+        });
+        let route =
+            merge(config(json!({}))["routes"][0].clone(), &json!({"kind": "uu", "uu": merge(settings, &changes)}));
+        json!({"routes": [route]})
+    };
     for (changes, field) in [
         (json!({"listenPort": 1}), "dialPort"),
         (json!({"selectedRouteID": "missing"}), "routes"),
@@ -57,9 +65,17 @@ async fn preflight_names_the_field_and_leaves_nothing_behind() {
         (json!({"capture": {"mode": "unknown"}}), "capture"),
         (json!({"capture": {"mode": "transparent"}, "fixedTarget": "a.test:1"}), "capture"),
         (json!({"routePolicy": "unknown"}), "routePolicy"),
+        (uu(json!({"deviceID": " "})), "device"),
+        (uu(json!({"exitPort": 0})), "exitHost"),
+        (uu(json!({"exitHost": "a b"})), "exitHost"),
     ] {
         let reply = console.send("preflight", json!({"config": config(changes.clone())})).await;
         assert_eq!(failure(&reply), ("ERR_CONFIG", Some(field)), "{changes}");
+        // 被控设备不一定是 Linux，出口也可能在它能访问的另一台机器上。
+        if field == "exitHost" {
+            let advice = "出口端点不正确，请填写被控设备可访问的隧道服务主机和端口。";
+            assert_eq!(reply["error"]["message"], advice);
+        }
     }
     assert_eq!(console.expect("snapshot", json!({})).await["state"], "absent");
     console.close().await;
@@ -190,6 +206,7 @@ async fn an_instance_outlives_the_console_and_is_found_again() {
     // 固定目标不受分流规则影响，回环地址也交给出口。
     let fixed = json!({"fixedTarget": format!("{HOST}:{}", target.port)});
     let live = first.start(&scratch.config(exit.port, &fixed)).await;
+    assert_eq!(live["outside"], json!([HOST]), "控制台据此让本地 TUN 避开线路自己的拨号");
     let entry = u16::try_from(live["boundPort"].as_u64().unwrap()).unwrap();
     round_trip(entry, b"before").await;
     first.close().await;
@@ -197,7 +214,7 @@ async fn an_instance_outlives_the_console_and_is_found_again() {
 
     let mut second = Console::open(CORE, &scratch.state());
     let current = second.expect("snapshot", json!({})).await;
-    for key in ["runID", "supervisorID", "childPID", "boundPort"] {
+    for key in ["runID", "supervisorID", "childPID", "boundPort", "outside"] {
         assert_eq!(current[key], live[key], "{key}");
     }
     assert_eq!(current["metrics"]["proxyUpBytes"], 31);
@@ -287,6 +304,26 @@ async fn a_full_entry_fails_checks_at_once_and_keeps_its_business() {
     business.write_all(b"after.").await.unwrap();
     soon(business.read_exact(&mut echoed)).await.unwrap();
     assert_eq!(&echoed, b"after.");
+    let current = console.expect("snapshot", json!({})).await;
+    let (metrics, own) = (&current["metrics"], business.local_addr().unwrap().port());
+    let mut row = metrics["tunnels"][0].clone();
+    assert_eq!((&row["peerPort"], &row["localPort"]), (&json!(own), &live["boundPort"]));
+    assert_eq!([&metrics["activeCount"], &metrics["upBytes"], &metrics["downBytes"]], [1, 12, 12]);
+    assert_eq!(metrics["recentClosed"], json!([]), "检查不留回执");
+    // 业务在两次采样之间结束，仍能得知它的最终结果。
+    drop(business);
+    let mut metrics = soon(async {
+        loop {
+            let metrics = console.expect("snapshot", json!({})).await["metrics"].take();
+            if metrics["activeCount"] == 0 {
+                return metrics;
+            }
+        }
+    })
+    .await;
+    let receipts = metrics["recentClosed"].take();
+    (row["phase"], row["elapsedMs"]) = (json!("closed"), receipts[0]["elapsedMs"].clone());
+    assert_eq!(receipts, json!([row]));
     console.stop().await;
     console.close().await;
 }

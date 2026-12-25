@@ -6,7 +6,7 @@ mod lab;
 mod support;
 
 use lab::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::time::Duration;
 use support::*;
 
@@ -48,9 +48,12 @@ async fn every_request_is_counted_as_its_own_tunnel() {
     let rows = live["tunnels"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0]["tunnelID"], rows[1]["tunnelID"]);
+    let (own, entry) = (app.stream.local_addr().unwrap().port(), app.stream.peer_addr().unwrap().port());
     for row in rows {
         assert_eq!((&row["protocol"], &row["host"], &row["port"]), (&"HTTP".into(), &"h.test".into(), &8080.into()));
         assert_eq!((&row["phase"], &row["upBytes"]), (&"forwarding".into(), &sent.into()));
+        // 两条请求出自同一条应用连接。
+        assert_eq!((&row["peerPort"], &row["localPort"]), (&own.into(), &entry.into()));
     }
     let response = answer("ok");
     first.reply(&response).await;
@@ -62,6 +65,12 @@ async fn every_request_is_counted_as_its_own_tunnel() {
     let total = sample(&lab);
     assert_eq!((&total["activeCount"], &total["upBytes"]), (&0.into(), &(2 * sent).into()));
     assert_eq!(total["downBytes"], 2 * response.len());
+    let ids = |rows: &Value| {
+        let mut ids: Vec<_> = rows.as_array().unwrap().iter().map(|row| row["tunnelID"].to_string()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&total["recentClosed"]), ids(&live["tunnels"]));
     app.leave().await;
 }
 
@@ -203,7 +212,9 @@ async fn early_data_behind_a_waiting_request_survives_unless_the_application_lea
             let sent = app.fill_up(&payload).await;
             assert_eq!(sample(&lab)["activeCount"], 1);
             if leaves {
-                app.leave().await;
+                // 应用写满了窗口时，macOS 偶尔会丢弃它的复位，要到保活探测（30 秒）才能得知。
+                let limit = Duration::from_secs(if cfg!(target_os = "macos") { 40 } else { 10 });
+                tokio::time::timeout(limit, app.depart()).await.expect("入口没有释放连接").unwrap();
                 first.cancelled().await;
                 let events = lab.events_until("tunnel.interrupted").await;
                 assert_eq!((events.len(), &events[1]["code"]), (2, &"ABORT_ERR".into()));
@@ -295,6 +306,10 @@ async fn connect_counts_only_application_bytes() {
     let row = &live["tunnels"][0];
     assert_eq!((&row["protocol"], &row["tunnelID"]), (&"CONNECT".into(), &opened["tunnelID"]));
     assert_eq!((&row["upBytes"], &row["downBytes"], &row["phase"]), (&6.into(), &5.into(), &"forwarding".into()));
+    let (own, entry) = (app.stream.local_addr().unwrap(), app.stream.peer_addr().unwrap());
+    let addresses = ["peerHost", "peerPort", "localHost", "localPort"].map(|name| &row[name]);
+    assert_eq!(addresses, [&json!(own.ip()), &json!(own.port()), &json!(entry.ip()), &json!(entry.port())]);
+    assert_eq!(row.get("realIP"), None, "出口的地址不是目标的地址");
     app.finish().await;
     assert_eq!(soon(session.tunnel.read()).await, Ok(None));
     assert_eq!(sample(&lab)["tunnels"][0]["phase"], "halfClosed");
@@ -302,9 +317,14 @@ async fn connect_counts_only_application_bytes() {
     let (rest, ended) = app.rest().await;
     assert_eq!((&rest[..], ended), (&b"!"[..], Ended::Fin));
     app.released().await;
-    assert_eq!(lab.event().await["kind"], "tunnel.closed");
+    let closed = lab.event().await;
+    assert_eq!((&closed["kind"], &closed["tunnelID"]), (&"tunnel.closed".into(), &row["tunnelID"]));
     let total = sample(&lab);
     assert_eq!((&total["upBytes"], &total["downBytes"]), (&6.into(), &6.into()));
+    let mut receipt = row.clone();
+    (receipt["phase"], receipt["downBytes"]) = ("closed".into(), 6.into());
+    receipt["elapsedMs"] = closed["elapsedMs"].clone();
+    assert_eq!(total["recentClosed"], json!([receipt]));
 }
 
 /// CONNECT 隧道中断时应用看到复位，事件带着原因。

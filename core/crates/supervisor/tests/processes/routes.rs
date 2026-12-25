@@ -119,6 +119,7 @@ pub async fn a_managed_worker_learns_its_routes_first() {
     assert_eq!((first.get("runID"), first.get("code")), (None, None));
     assert_eq!(live["events"][1]["kind"], "service.starting");
     assert!(live.get("transport").is_none() && live.get("bridge").is_none());
+    assert_eq!(live["outside"], json!(["192.0.2.1"]));
     fixture.stop(&live).await.unwrap();
     fixture.finish().await;
 }
@@ -138,6 +139,7 @@ pub async fn direct_profiles_start_their_routes_only_for_a_probe() {
     let live = fixture.launch_managed(&network, json!({})).await;
     assert_eq!(fixture.received("network")[0]["states"][0]["state"], "stopped");
     assert!(events(&live, "route.state").is_empty());
+    assert_eq!(live["outside"], json!([]), "没有启动的线路不会拨号");
     let result = json!({"probeID": "check", "results": []});
     let probe = json!({"probeID": "check", "replies": [{"type": "probeResult", "data": result}]});
     let check = Control { expected: Some(live.clone()), probe: Some(probe), ..fixture.control("probe") };
@@ -147,7 +149,8 @@ pub async fn direct_profiles_start_their_routes_only_for_a_probe() {
     let routes = order.iter().position(|kind| kind == "routes").unwrap();
     assert!(routes < order.iter().position(|kind| kind == "probe").unwrap(), "{order:?}");
     assert_eq!(fixture.received("routes")[0]["states"][0]["state"], "ready");
-    assert_eq!(events(&fixture.snapshot().await, "route.state").len(), 1);
+    let checked = fixture.snapshot().await;
+    assert_eq!((events(&checked, "route.state").len(), &checked["outside"]), (1, &json!(["192.0.2.1"])));
     fixture.stop(&live).await.unwrap();
     fixture.finish().await;
 }
@@ -162,6 +165,7 @@ pub async fn the_bridge_identity_lives_as_long_as_its_supervisor() {
     kill(first["childPID"].as_u64().unwrap());
     let waiting = fixture.until("退避", |now| now["state"] == "backoff").await;
     assert!(waiting.get("bridge").is_none(), "没有入口时桥不可用");
+    assert!(waiting.get("outside").is_none(), "没有入口时不给出外层地址");
     let next = fixture.until("重新监听", |now| now["state"] == "listening").await;
     assert_eq!(next["supervisorID"], first["supervisorID"]);
     assert_eq!(next["bridge"], first["bridge"], "入口换代沿用端口、证书和令牌");
@@ -186,7 +190,7 @@ pub async fn the_bridge_identity_lives_as_long_as_its_supervisor() {
     fixture.finish().await;
 }
 
-pub async fn the_selected_session_is_reported_without_outside_addresses() {
+pub async fn the_selected_session_is_reported_apart_from_outside_addresses() {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({"outside": ["198.51.100.7"]}));
     let network = network(json!([helper.route()]), "proxy", "manual");
@@ -195,7 +199,7 @@ pub async fn the_selected_session_is_reported_without_outside_addresses() {
     let transport = &connected["transport"];
     assert_eq!((&transport["id"], &transport["path"]), (&json!("uu"), &json!("p2p")));
     assert_eq!((&transport["generation"], transport.get("problem")), (&json!(1), None));
-    // 外层地址只交给入口用于防环，不进入快照和事件。
+    // 外层地址只用于防环：交给入口，并在快照中单独列出，不混入会话状态、事件和日志。
     let replies = json!([{"type": "refreshOutside"}, {"type": "probeResult", "data": {}}]);
     let ask =
         Control { expected: Some(live.clone()), probe: Some(json!({"replies": replies})), ..fixture.control("probe") };
@@ -203,7 +207,14 @@ pub async fn the_selected_session_is_reported_without_outside_addresses() {
     let outside = eventually("外层地址", async || fixture.received("outside").pop()).await;
     assert_eq!(outside["states"][0]["outside"], json!(["198.51.100.7"]));
     assert!(transport.get("outside").is_none());
-    assert!(!fixture.snapshot().await.to_string().contains("198.51.100.7"));
+    let mut shown = fixture.snapshot().await;
+    assert_eq!(shown.as_object_mut().unwrap().remove("outside"), Some(json!(["198.51.100.7"])));
+    assert!(!fixture.log("client").contains("198.51.100.7"));
+    // 设备一侧的映射目标和组件的参数不是本机的外层地址，快照的任何部分都不给出。
+    let (program, state) = (helper.program.to_str().unwrap(), helper.state.to_str().unwrap());
+    for private in ["198.51.100.7", "127.0.0.1:57723", program, state] {
+        assert!(!shown.to_string().contains(private), "{private}");
+    }
 
     helper.set(json!({"session": "reconnecting", "error": {"code": "session_lost"}}));
     let lost = fixture.until("会话中断", |now| now["transport"]["session"] == "reconnecting").await;
@@ -223,6 +234,77 @@ pub async fn the_selected_session_is_reported_without_outside_addresses() {
     assert!(!alive(helper.runs()[0]));
     let last: Vec<_> = stopped["events"].as_array().unwrap().iter().rev().take(3).map(|e| &e["message"]).collect();
     assert_eq!(last, ["本地监听已停止", "uu · stopped", "正在停止本地监听"]);
+    fixture.finish().await;
+}
+
+/// 控制快照会被复制进诊断报告，组件给出的其他内容不能随之流出。
+pub async fn mapping_diagnostics_reach_the_console_without_private_text() {
+    let fixture = Fixture::new();
+    let private = "synthetic-private-field";
+    let channels = json!({
+        "stage": "ready", "control_ack": true, "file_ack": true, "control_received": true, "tool_status": false,
+        "syn_written": 2, "ack_received": 1, "ignored": 0, "invalid": 1, "payload": private,
+    });
+    let mapping = json!({
+        "syn_queued": 2, "ack_matched": 0, "ack_rejected": 0, "remote_timeouts": 0, "ack_unmatched": 1, "malformed": 1,
+        "waiting_timeouts": 0, "ack_timeouts": 2, "cancelled": 0, "first_failure": "malformed",
+        "last_failure": "ack_timeout", "last_target_failure": "ack_timeout", "key": private,
+    });
+    let script = json!({
+        "target_state": "timeout", "channels": channels,
+        "streams": {
+            "active": 0, "connecting": 0, "draining": 0, "mapping": mapping, "opened": 0, "failed": 2, "bytes_sent": 0,
+            "bytes_received": 0, "extra": private,
+        },
+    });
+    let helper = Helper::new(&fixture, script.clone());
+    let network = network(json!([helper.route()]), "proxy", "manual");
+    fixture.launch_managed(&network, json!({})).await;
+    let first = fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
+    let transport = &first["transport"];
+    assert_eq!(transport["problem"], "ERR_UU_TARGET_TIMEOUT");
+    assert_eq!((&transport["targetState"], &transport["targetFailure"]), (&json!("timeout"), &json!("ack_timeout")));
+    assert_eq!(
+        transport["channels"],
+        json!({
+            "stage": "ready", "controlAck": true, "fileAck": true, "controlReceived": true, "toolStatus": false,
+            "synWritten": 2, "ackReceived": 1, "ignored": 0, "invalid": 1,
+        })
+    );
+    assert_eq!(
+        transport["mapping"],
+        json!({
+            "synQueued": 2, "ackMatched": 0, "ackRejected": 0, "remoteTimeouts": 0, "ackUnmatched": 1, "malformed": 1,
+            "waitingTimeouts": 0, "ackTimeouts": 2, "cancelled": 0, "firstFailure": "malformed",
+            "lastFailure": "ack_timeout", "active": 0, "opened": 0, "failed": 2, "bytesSent": 0, "bytesReceived": 0,
+        })
+    );
+    assert!(!first.to_string().contains(private));
+
+    let mut lost = script.clone();
+    (lost["session"], lost["error"]) = (json!("reconnecting"), json!({"code": "session_lost"}));
+    helper.set(lost);
+    let down = fixture.until("会话重连", |now| now["transport"]["session"] == "reconnecting").await;
+    assert_eq!((down["transport"].get("targetState"), down["transport"].get("targetFailure")), (None, None));
+
+    let mut restored = script;
+    restored["target_state"] = json!("accepted");
+    for (name, value) in [("stage", json!(private)), ("control_ack", json!(private)), ("invalid", json!(-1))] {
+        restored["channels"][name] = value;
+    }
+    for (name, value) in [("first_failure", json!(private)), ("ack_matched", json!(1))] {
+        restored["streams"]["mapping"][name] = value;
+    }
+    helper.set(restored);
+    let back = fixture.until("新会话", |now| now["transport"]["generation"] == 2).await;
+    let transport = &back["transport"];
+    assert_eq!((&transport["targetState"], transport.get("targetFailure")), (&json!("accepted"), None));
+    let mapping = &transport["mapping"];
+    assert_eq!((&mapping["lastFailure"], &mapping["ackMatched"]), (&json!("ack_timeout"), &json!(1)));
+    assert_eq!((transport["channels"].get("invalid"), transport.get("problem")), (None, None));
+    assert!(!back.to_string().contains(private));
+    assert!(!fixture.log("client").contains(private));
+    fixture.stop(&back).await.unwrap();
     fixture.finish().await;
 }
 

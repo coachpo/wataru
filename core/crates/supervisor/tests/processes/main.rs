@@ -93,7 +93,8 @@ tests! {
         a_start_must_name_the_selected_route
         direct_profiles_start_their_routes_only_for_a_probe
         the_bridge_identity_lives_as_long_as_its_supervisor
-        the_selected_session_is_reported_without_outside_addresses
+        the_selected_session_is_reported_apart_from_outside_addresses
+        mapping_diagnostics_reach_the_console_without_private_text
         outer_failures_are_attributed_once_per_item
         a_sample_handled_after_the_worker_exited_is_not_a_success
         workers_and_components_are_replaced_independently

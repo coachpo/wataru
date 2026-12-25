@@ -7,7 +7,7 @@
 use crate::{
     desktop::Desktop,
     ip_routes::{IpRoutes, with_ok},
-    metrics::{Flow, Protocol, Trace},
+    metrics::{Addresses, Flow, Protocol, Trace},
     open::{Egress, Entry, Opened, Origin, open},
 };
 use aws_lc_rs::constant_time::verify_slices_are_equal;
@@ -212,7 +212,7 @@ impl Bridge {
     }
 
     async fn connect(&self, mut tls: TlsStream, destination: Destination, slot: Slot) {
-        let origin = Origin { peer: "NE", check: None, protocol: Protocol::Tcp };
+        let origin = Origin { peer: "NE", ends: None, check: None, protocol: Protocol::Tcp };
         let leaving = async {
             abandoned(&mut tls).await;
             gone()
@@ -263,7 +263,7 @@ impl Bridge {
             }
         };
         let meter = Arc::new(Meter::default());
-        let flow = trace.hand_over(&meter);
+        let flow = trace.hand_over(&meter, Addresses::default());
         let accepted = plan.map_or_else(|| ACCEPTED.to_owned(), |plan| format!("{}\n", with_ok(&plan)));
         // IP 和 UDP 只有完整数据报，不采用 TCP 的独立半关闭，直接使用 TLS 明文。
         let Ok(extension) = self.accept(tls, Framing::Raw, &accepted, slot).await else { return };
@@ -389,7 +389,7 @@ fn destination(hello: &Hello) -> Result<Destination> {
     Ok(Destination { target: Target::new(name, port), ip, app: hello.app.clone(), capture: Some("transparent") })
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::time::Instant;

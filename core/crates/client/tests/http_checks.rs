@@ -109,8 +109,9 @@ async fn http_checks_finish_their_tunnel_before_the_next_one() {
             assert_eq!((other.code.as_deref(), other.result_byte), (Some("ERR_TARGET"), Some(5)));
         }
         exit.drained().await;
-        // 检查不进入业务统计，也不产生业务事件。
-        assert_eq!(lab.entry.metrics.as_ref().unwrap().sample()["activeCount"], 0);
+        // 检查不进入业务统计，也不留下回执。
+        let sample = lab.entry.metrics.as_ref().unwrap().sample();
+        assert_eq!((&sample["activeCount"], &sample["recentClosed"]), (&json!(0), &json!([])));
     }
 }
 

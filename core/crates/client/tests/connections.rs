@@ -1,0 +1,275 @@
+//! 连接列表中的地址，以及连接结束后留下的回执。
+
+#[path = "support/lab.rs"]
+mod lab;
+#[path = "support/http.rs"]
+mod support;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use lab::*;
+use rustls::{
+    ClientConfig, RootCertStore, crypto::aws_lc_rs::default_provider, pki_types::CertificateDer, version::TLS13,
+};
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Arc};
+use support::*;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use twinferry_base::{Target, config::Common, ipc, service::listen};
+use twinferry_client::{bridge, connection::Local, desktop::Desktop, fixed, http, metrics::Metrics, socks5};
+use twinferry_routing::{Network, Options};
+use twinferry_tls::BridgeIdentity;
+use twinferry_tunnel::Tcp;
+
+const HOST: &str = "127.0.0.1";
+/// 只有连接列表才有的地址字段。
+const ADDRESSES: [&str; 5] = ["peerHost", "peerPort", "localHost", "localPort", "realIP"];
+
+fn sample(metrics: &Metrics) -> Value {
+    metrics.sample().into()
+}
+
+fn addresses(row: &Value) -> [&Value; 5] {
+    ADDRESSES.map(|name| row.get(name).unwrap_or(&Value::Null))
+}
+
+/// 应用连接的两端在列表中的写法。
+fn endpoints(app: &TcpStream) -> [Value; 4] {
+    let (own, entry) = (app.local_addr().unwrap(), app.peer_addr().unwrap());
+    [json!(own.ip()), json!(own.port()), json!(entry.ip()), json!(entry.port())]
+}
+
+/// 已结束的连接：除阶段和时长外与最后一次采样相同，字段次序也固定。
+fn receipt(row: &Value, closed: &Value) -> Value {
+    let mut fields = row.as_object().unwrap().clone();
+    let (Some(_), Some(_)) = (fields.shift_remove("elapsedMs"), fields.shift_remove("phase")) else { panic!("{row}") };
+    fields.insert("phase".into(), "closed".into());
+    fields.insert("elapsedMs".into(), closed["elapsedMs"].clone());
+    fields.into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Protocol {
+    Tcp,
+    Socks5,
+    Connect,
+    Http,
+}
+
+/// 以一种协议请求访问 `host:port`。固定 TCP 没有请求。
+fn request(protocol: Protocol, host: &str, port: u16) -> Vec<u8> {
+    match protocol {
+        Protocol::Tcp => Vec::new(),
+        Protocol::Socks5 => {
+            let length = host.len() as u8;
+            [&[5, 1, 0, 5, 1, 0, 3, length][..], host.as_bytes(), &port.to_be_bytes()].concat()
+        }
+        Protocol::Connect => format!("CONNECT {host}:{port} HTTP/1.1\r\n\r\n").into(),
+        Protocol::Http => format!("GET http://{host}:{port}/ HTTP/1.1\r\nHost: h\r\n\r\n").into(),
+    }
+}
+
+/// 应用经入口建立一条连接，直到它出现在列表里。
+async fn enter(lab: &mut TestEntry, protocol: Protocol, host: &str, port: u16) -> (TcpStream, Value) {
+    let (mut app, local) = local().await;
+    let (entry, target) = (lab.entry.clone(), Target::new(host, port));
+    tokio::spawn(async move {
+        match protocol {
+            Protocol::Tcp => fixed::serve(&entry, local, &target).await,
+            Protocol::Socks5 => socks5::serve(&entry, local).await,
+            Protocol::Connect | Protocol::Http => http::serve(entry, local).await,
+        }
+    });
+    app.write_all(&request(protocol, host, port)).await.unwrap();
+    let opened = lab.event().await;
+    assert_eq!(opened["kind"], "tunnel.opened", "{opened}");
+    (app, opened)
+}
+
+/// 列表给出应用连接的两端；直连另给出实际连到的地址，经出口时不能用转发器或出口冒充。事件里都没有。
+#[tokio::test]
+async fn addresses_stay_in_the_list_and_never_name_a_relay() {
+    let mut gateway = Gateway::start(LONG).await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let near = site.local_addr().unwrap().port();
+    for protocol in [Protocol::Tcp, Protocol::Socks5, Protocol::Connect, Protocol::Http] {
+        for direct in [false, true] {
+            // 固定目标总是经过出口。
+            if direct && protocol == Protocol::Tcp {
+                continue;
+            }
+            // 目标端口恰好等于隧道的对端端口，也不能把隧道的对端当作目标。
+            let (mut lab, host, port) = if direct {
+                (support::direct(), "localhost", near)
+            } else {
+                (patient(gateway.address), "h.test", gateway.address.port())
+            };
+            let opening = enter(&mut lab, protocol, host, port);
+            // 上游要保留到采样之后。
+            let accepting = async {
+                if direct {
+                    let mut stream = Wire::new(soon(site.accept()).await.unwrap().0, usize::MAX);
+                    if protocol == Protocol::Http {
+                        stream.until("\r\n\r\n").await;
+                    }
+                    (Some(stream), None)
+                } else {
+                    let mut session = gateway.next().await;
+                    session.grant();
+                    if protocol == Protocol::Http {
+                        session.until("\r\n\r\n").await;
+                    }
+                    (None, Some(session))
+                }
+            };
+            let ((app, opened), upstream) = tokio::join!(opening, accepting);
+            let metrics = lab.entry.metrics.clone().unwrap();
+            let live = sample(&metrics);
+            let row = &live["tunnels"][0];
+            let real = if direct { json!(HOST) } else { Value::Null };
+            let [peer, peer_port, local, local_port] = &endpoints(&app);
+            assert_eq!(addresses(row), [peer, peer_port, local, local_port, &real], "{protocol:?} {direct}");
+            assert_eq!((&row["host"], &row["port"]), (&json!(host), &json!(port)));
+            let names: Vec<_> = row.as_object().unwrap().keys().skip_while(|name| *name != "openedAt").collect();
+            let real = if direct { &ADDRESSES[4..] } else { &[] };
+            let expected =
+                [&["openedAt", "openMs"], &ADDRESSES[..4], real, &["upBytes", "downBytes", "elapsedMs", "phase"]];
+            assert_eq!(names, expected.concat());
+            assert_eq!(live["recentClosed"], json!([]), "进行中的连接没有回执");
+
+            drop((app, upstream));
+            let closed = lab.event().await;
+            assert_eq!(closed["tunnelID"], row["tunnelID"]);
+            let total = sample(&metrics);
+            assert_eq!(total["activeCount"], 0);
+            assert_eq!(total["recentClosed"].to_string(), json!([receipt(row, &closed)]).to_string());
+            for event in [opened, closed] {
+                assert_eq!(addresses(&event), [&Value::Null; 5], "{event}");
+            }
+        }
+    }
+}
+
+/// 双栈监听看到的是映射地址。控制台按套接字查找来源进程，写法须与系统接口一致。
+#[tokio::test]
+async fn a_dual_stack_listener_reports_mapped_addresses() {
+    let mut gateway = Gateway::start(LONG).await;
+    let lab = patient(gateway.address);
+    let listening = listen("::", 0).await.unwrap();
+    let port = listening.address.port();
+    let (mut app, accepted) = tokio::join!(TcpStream::connect((HOST, port)), listening.socket.accept());
+    let app = app.as_mut().unwrap();
+    let (stream, peer) = accepted.unwrap();
+    let local = Local { tcp: Tcp::new(stream), peer: peer.to_string(), check: None };
+    let entry = lab.entry.clone();
+    tokio::spawn(async move { socks5::serve(&entry, local).await });
+    app.write_all(&request(Protocol::Socks5, "h.test", 443)).await.unwrap();
+    let session = gateway.next().await;
+    session.grant();
+    soon(app.read_exact(&mut [0; 12])).await.unwrap();
+    let live = sample(lab.entry.metrics.as_ref().unwrap());
+    let mapped = [json!("::ffff:127.0.0.1"), json!(app.local_addr().unwrap().port()), json!(port), Value::Null];
+    let [host, own, listener, real] = &mapped;
+    assert_eq!(addresses(&live["tunnels"][0]), [host, own, host, listener, real]);
+}
+
+/// 系统扩展经本机桥接入的一侧。
+struct Extension {
+    metrics: Arc<Metrics>,
+    messages: ipc::Receiver,
+    bridge: Value,
+}
+
+impl Extension {
+    /// `mode` 是没有命中规则时的去向，`exit` 是唯一一条线路的端点。
+    async fn start(mode: &str, exit: SocketAddr) -> Self {
+        let ((_, messages), peer) = ipc::pair().unwrap();
+        let desktop = Desktop::new(ipc::adopt(peer).unwrap().0);
+        let line =
+            json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": exit.ip(), "dialPort": exit.port()});
+        let profile = json!({
+            "routes": [line], "endpointID": "exit", "selectedRouteID": "tcp", "routePolicy": "locked",
+            "policy": {"mode": mode}, "capture": {"mode": "transparent"},
+        });
+        let mut state = line;
+        (state["state"], state["componentGeneration"]) = (json!("ready"), json!(1));
+        let common =
+            Common { host: HOST.into(), port: 0, connect: LONG, heartbeat: LONG, stall: LONG, max_connections: 0 };
+        let options =
+            Options { common: common.clone(), identity: Some(identity(TOKEN)), rules_file: None, notify: None };
+        let states = serde_json::from_value(json!([state])).unwrap();
+        let network = Network::new(serde_json::from_value(profile).unwrap(), states, options).unwrap();
+        let metrics = desktop.metrics.clone();
+        let bridge = bridge::start(&common, network, desktop, 0, &BridgeIdentity::create()).await.unwrap();
+        Self { metrics, messages, bridge }
+    }
+
+    /// 发出一个请求，等到内核确认接管。
+    async fn open(&self, request: Value) -> TlsStream<TcpStream> {
+        let decode = |key: &str| STANDARD.decode(self.bridge[key].as_str().unwrap()).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(decode("certificate"))).unwrap();
+        let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"twinferry/local-2".to_vec()];
+        let port = self.bridge["bridgePort"].as_u64().unwrap() as u16;
+        let stream = TcpStream::connect((HOST, port)).await.unwrap();
+        let connecting = TlsConnector::from(Arc::new(config)).connect(HOST.try_into().unwrap(), stream);
+        let mut tls = soon(connecting).await.unwrap();
+        tls.write_all(&decode("token")).await.unwrap();
+        assert_eq!(soon(tls.read_u8()).await.unwrap(), 0, "令牌没有得到确认");
+        tls.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        let mut answer = [0; 12];
+        soon(tls.read_exact(&mut answer)).await.unwrap();
+        assert_eq!(&answer, b"{\"ok\":true}\n");
+        tls
+    }
+
+    async fn event(&mut self) -> Value {
+        soon(self.messages.recv::<Value>()).await.unwrap()["event"].take()
+    }
+}
+
+/// 桥上看到的是扩展自己的连接，不是应用的，拿它的端口会查到错误的来源进程。数据报会话两样都不给出。
+#[tokio::test]
+async fn flows_from_the_extension_carry_no_socket_of_their_own() {
+    let mut gateway = Gateway::start(LONG).await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let datagrams = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (tcp, udp) = (site.local_addr().unwrap().port(), datagrams.local_addr().unwrap().port());
+    let exit = gateway.address;
+    for (mode, request, protocol, real) in [
+        ("direct", json!({"kind": "tcp", "host": HOST, "port": tcp, "domain": "h.test"}), "TCP", json!(HOST)),
+        ("direct", json!({"kind": "udp", "host": HOST, "port": udp}), "UDP", Value::Null),
+        // 端口与出口相同，也不能把出口当作目标。
+        ("proxy", json!({"kind": "tcp", "host": "192.0.2.1", "port": exit.port()}), "TCP", Value::Null),
+    ] {
+        let mut extension = Extension::start(mode, exit).await;
+        let granting = async {
+            if mode == "proxy" {
+                let session = gateway.next().await;
+                session.grant();
+                return Some(session);
+            }
+            None
+        };
+        let (tls, session) = tokio::join!(extension.open(request.clone()), granting);
+        let live = sample(&extension.metrics);
+        let row = &live["tunnels"][0];
+        assert_eq!((&row["protocol"], &row["capture"]), (&json!(protocol), &json!("transparent")), "{request}");
+        let nothing = &Value::Null;
+        assert_eq!(addresses(row), [nothing, nothing, nothing, nothing, &real], "{request}");
+        drop((tls, session));
+        let events = [extension.event().await, extension.event().await];
+        assert_eq!(sample(&extension.metrics)["recentClosed"], json!([receipt(row, &events[1])]));
+        for event in events {
+            assert_eq!(addresses(&event), [nothing; 5], "{event}");
+        }
+    }
+}

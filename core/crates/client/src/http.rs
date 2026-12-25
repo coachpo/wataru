@@ -12,7 +12,7 @@ mod target;
 
 use crate::{
     checks::Check,
-    connection::Local,
+    connection::{Ends, Local, ends},
     metrics::{Protocol, reject},
     open::{Entry, Opened, open},
 };
@@ -51,7 +51,7 @@ const BAD_TARGET: &str = "ERR_HTTP_TARGET";
 /// 接管一条已判定为 HTTP 的本地连接，返回时连接与全部上游都已释放。
 pub async fn serve(entry: Arc<Entry>, local: Local) {
     let Local { tcp, peer, check } = local;
-    let session = Session::new(&entry, &peer, check.as_ref());
+    let session = Session::new(&entry, &peer, ends(&tcp), check.as_ref());
     let mut exchanges = Exchanges::default();
     let ending = session.converse(&tcp, &mut exchanges).await;
     // 普通请求到此为止，仍在途的全部取消。关闭连接不必等它们收尾。
@@ -114,6 +114,7 @@ impl From<Fault> for Stop {
 struct Session<'a> {
     entry: &'a Entry,
     peer: &'a str,
+    ends: Option<Ends>,
     check: Option<&'a Arc<Check>>,
     /// 安全方法占一个名额，其他方法占全部名额。
     slots: Semaphore,
@@ -124,9 +125,9 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(entry: &'a Entry, peer: &'a str, check: Option<&'a Arc<Check>>) -> Self {
+    fn new(entry: &'a Entry, peer: &'a str, ends: Option<Ends>, check: Option<&'a Arc<Check>>) -> Self {
         let (slots, last) = (Semaphore::new(MAX_ACTIVE as usize), watch::Sender::new(u64::MAX));
-        Self { entry, peer, check, slots, last, broken: Notify::new() }
+        Self { entry, peer, ends, check, slots, last, broken: Notify::new() }
     }
 
     fn reject(&self, protocol: Option<Protocol>, code: &str) {

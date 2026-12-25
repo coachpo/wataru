@@ -8,7 +8,7 @@ use crate::{
     cloudflare::{self, BROWSER, CONNECT, DENIED, LOGIN_REQUIRED},
     expired, text, uu,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::{Component as Part, PathBuf},
@@ -86,6 +86,8 @@ struct Batch {
 struct Entry {
     route: Route,
     status: RouteStatus,
+    /// UU 组件的映射诊断，与 `status` 一同更替。
+    diagnostics: Report,
     /// 组件正在使用的外层地址。
     outside: Vec<String>,
     /// 正在运行的组件。
@@ -157,11 +159,13 @@ impl Component {
 impl Entry {
     fn new(route: Route) -> Self {
         let status = blank(&route, 0, RouteState::Stopped);
-        Self { route, status, outside: Vec::new(), link: None, early: None, failures: 0 }
+        let (diagnostics, outside) = (Report::new(), Vec::new());
+        Self { route, status, diagnostics, outside, link: None, early: None, failures: 0 }
     }
 
     /// 换成新的状态，只保留线路标识和代次。
     fn enter(&mut self, state: RouteState) -> &mut RouteStatus {
+        self.diagnostics.clear();
         self.status = blank(&self.route, self.status.component_generation, state);
         &mut self.status
     }
@@ -315,6 +319,16 @@ impl Pool {
     /// 全部线路此刻的状态，次序与配置相同。
     pub fn snapshot(&self) -> Vec<RouteStatus> {
         self.0.snapshot(&self.0.lock())
+    }
+
+    /// 控制台显示的 UU 会话：线路状态和映射诊断，不含只用于防环的外层地址。其他线路和还没有会话的线路为 `None`。
+    pub fn session(&self, route_id: &str) -> Option<Report> {
+        let state = self.0.lock();
+        let entry = state.entries.iter().find(|entry| entry.route.id == route_id && entry.status.uu.is_some())?;
+        let Value::Object(mut session) = json!(entry.status) else { unreachable!("线路状态是对象") };
+        session.remove("outside");
+        session.extend(entry.diagnostics.clone());
+        Some(session)
     }
 
     /// 切换网络后立即重试退避中的线路，并更新其余线路的状态。
@@ -574,6 +588,7 @@ impl Shared {
                     status.path = report.path();
                     status.code.clone_from(&uu.problem);
                     status.uu = Some(uu);
+                    entry.diagnostics = report.diagnostics();
                 }
                 Event::Port(port) => {
                     let status = entry.enter(RouteState::Ready);

@@ -105,8 +105,9 @@ async fn a_fixed_check_sends_nothing_to_the_target() {
     assert!(received.is_empty());
     drop(upstream);
     exit.drained().await;
-    // 检查不进入业务统计。
-    assert_eq!(lab.entry.metrics.as_ref().unwrap().sample()["activeCount"], 0);
+    // 检查不进入业务统计，也不留下回执。
+    let sample = lab.entry.metrics.as_ref().unwrap().sample();
+    assert_eq!((&sample["activeCount"], &sample["recentClosed"]), (&json!(0), &json!([])));
 }
 
 #[tokio::test]

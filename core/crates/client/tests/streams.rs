@@ -47,6 +47,8 @@ async fn a_fixed_target_may_speak_first() {
     assert_eq!(received, b"bye");
     let sample = lab.entry.metrics.as_ref().unwrap().sample();
     assert_eq!((&sample["activeCount"], &sample["tunnels"][0]["phase"]), (&1.into(), &"halfClosed".into()));
+    assert_eq!(sample["tunnels"][0]["peerPort"], app.local_addr().unwrap().port());
+    assert_eq!(sample["recentClosed"], serde_json::json!([]));
     drop(upstream);
     soon(session).await.unwrap();
     let events = lab.events_until("tunnel.closed").await;
@@ -58,6 +60,9 @@ async fn a_fixed_target_may_speak_first() {
     let sample = lab.entry.metrics.as_ref().unwrap().sample();
     assert_eq!((&sample["upBytes"], &sample["downBytes"], &sample["activeCount"]), (&3.into(), &11.into(), &0.into()));
     assert_eq!(sample["proxyUpBytes"], 3);
+    let receipt = &sample["recentClosed"][0];
+    assert_eq!((&receipt["tunnelID"], &receipt["phase"]), (&events[1]["tunnelID"], &"closed".into()));
+    assert_eq!((&receipt["upBytes"], &receipt["downBytes"]), (&3.into(), &11.into()));
 }
 
 #[tokio::test]
@@ -96,6 +101,12 @@ async fn socks5_keeps_optimistic_data_and_reports_half_close() {
     soon(app.read_to_end(&mut reply)).await.unwrap();
     assert_eq!(reply, [&GRANTED[..], b"world"].concat());
     soon(session).await.unwrap();
+    // 没有赶上采样的短连接也留下来源端口和最终字节数。
+    let sample = lab.entry.metrics.as_ref().unwrap().sample();
+    let receipt = &sample["recentClosed"][0];
+    assert_eq!((&receipt["protocol"], &receipt["host"]), (&"SOCKS5".into(), &"127.0.0.1".into()));
+    assert_eq!(receipt["peerPort"], app.local_addr().unwrap().port());
+    assert_eq!((&receipt["upBytes"], &receipt["downBytes"]), (&5.into(), &5.into()));
 }
 
 #[tokio::test]

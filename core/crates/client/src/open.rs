@@ -4,7 +4,8 @@
 
 use crate::{
     checks::Check,
-    metrics::{Flow, Metrics, Protocol, Trace},
+    connection::Ends,
+    metrics::{Addresses, Flow, Metrics, Protocol, Trace},
 };
 use std::{pin::pin, sync::Arc};
 use twinferry_base::{
@@ -41,6 +42,8 @@ pub enum Egress {
 pub struct Origin<'a> {
     /// 应用的地址，只用于日志。
     pub peer: &'a str,
+    /// 见 [`Addresses::ends`]。
+    pub ends: Option<Ends>,
     pub check: Option<&'a Arc<Check>>,
     pub protocol: Protocol,
 }
@@ -65,7 +68,7 @@ pub async fn open(
     destination: &Destination,
     gone: impl Future<Output = Fault>,
 ) -> Result<Opened, Refused> {
-    let Origin { peer, check, protocol } = origin;
+    let Origin { peer, ends, check, protocol } = origin;
     let target = &destination.target;
     let trace = Trace::begin(entry.metrics.as_ref(), check, target, protocol);
     let signal = Abort::new();
@@ -85,7 +88,11 @@ pub async fn open(
     match outcome.unwrap_or_else(expired) {
         Ok(Ready { channel, learned }) => {
             learned.commit();
-            let flow = trace.hand_over(channel.meter());
+            let upstream = match &channel {
+                Channel::Tcp(tcp) => tcp.stream().peer_addr().ok(),
+                Channel::Tunnel(_) => None,
+            };
+            let flow = trace.hand_over(channel.meter(), Addresses { ends, upstream });
             Ok(Opened { channel, flow })
         }
         Err(fault) => {

@@ -308,7 +308,7 @@ impl LaunchConfig {
         }
         let target = Target::new(exit_host, *exit_port).to_string();
         parse_fixed_target(&target, "--target")
-            .map_err(|_| field("exitHost", "出口端点不正确，请填写 Linux 设备上隧道服务的主机和端口。"))?;
+            .map_err(|_| field("exitHost", "出口端点不正确，请填写被控设备可访问的隧道服务主机和端口。"))?;
         let (helper, state_dir) = (helper.clone().unwrap_or_default(), state_dir.clone().unwrap_or_default());
         uu::check(&helper, &state_dir).await?;
         Ok(UuRoute { helper, state_dir, device_id: device_id.clone(), target, listen_port: self.listen_port })

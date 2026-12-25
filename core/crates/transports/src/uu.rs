@@ -5,7 +5,7 @@
 
 use crate::{Event, Exit, Report, expired, log_refusal, terminate, text};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     env, io,
     net::SocketAddr,
@@ -48,10 +48,47 @@ const TEMPORARY: [&str; 11] = [
     "ERR_UU_TARGET_BUSY",
     "ERR_UU_TARGET_FAILED",
 ];
+/// 设备对最近一次映射请求的答复。
+const TARGET_STATES: [&str; 6] = ["unknown", "accepted", "refused", "timeout", "busy", "failed"];
+/// 建立数据会话的各个步骤。
+const CHANNEL_STAGES: [&str; 10] =
+    ["joining", "room", "tool_granted", "offer", "answer", "ice", "dtls", "sctp", "opening_channels", "ready"];
+/// 映射没有开通的原因。
+const MAPPING_FAILURES: [&str; 9] = [
+    "waiting_timeout",
+    "ack_timeout",
+    "remote_timeout",
+    "remote_rejected",
+    "malformed",
+    "unexpected_reply",
+    "cancelled",
+    "local_busy",
+    "stream_failure",
+];
+/// 再大的整数经过双精度数字就不准确了。
+const MAX_COUNT: f64 = ((1_u64 << 53) - 1) as f64;
 
 /// 组件给出的蛇形名称对应的错误码。
 fn code(name: &str) -> String {
     format!("ERR_UU_{}", name.to_ascii_uppercase())
+}
+
+/// 只认已知的名称。
+fn known(name: Option<&str>, names: &[&'static str]) -> Option<&'static str> {
+    names.iter().copied().find(|known| name == Some(*known))
+}
+
+/// 只认非负整数。数字不一定写成整数的形式。
+fn count(value: &Value) -> Option<u64> {
+    let count = value.as_f64()?;
+    (count.fract() == 0.0 && (0.0..=MAX_COUNT).contains(&count)).then_some(count as u64)
+}
+
+/// 用对象字面量构造一组状态，值为 `null` 的字段视为没有。
+fn present(value: Value) -> Report {
+    let Value::Object(mut fields) = value else { unreachable!("状态是对象") };
+    fields.retain(|_, value| !value.is_null());
+    fields
 }
 
 /// 一次性命令。
@@ -224,6 +261,9 @@ pub(crate) struct State {
     /// Unix 毫秒。
     retry_at: Option<u64>,
     streams: Streams,
+    /// 本次协商的通道统计。旧组件没有。
+    #[serde(default)]
+    channels: Value,
     version: Option<String>,
     /// 组件此刻使用的外层地址，只在管道上输出。
     pub outside: Option<Vec<String>>,
@@ -240,6 +280,9 @@ struct Streams {
     active: f64,
     connecting: f64,
     draining: f64,
+    /// 建流结果和流量。发出过映射请求之后还有 `mapping`，旧组件没有。
+    #[serde(flatten)]
+    totals: Value,
 }
 
 impl State {
@@ -251,12 +294,13 @@ impl State {
         }
         match self.target_state.as_str() {
             "unknown" | "accepted" => None,
-            state => Some(code(&format!("target_{state}"))),
+            state if TARGET_STATES.contains(&state) => Some(code(&format!("target_{state}"))),
+            _ => Some("ERR_UU_TARGET_FAILED".to_owned()),
         }
     }
 
     pub fn status(&self) -> UuStatus {
-        let Streams { active, connecting, draining } = &self.streams;
+        let Streams { active, connecting, draining, .. } = &self.streams;
         UuStatus {
             session: self.session.clone(),
             identity: self.identity.clone(),
@@ -267,6 +311,42 @@ impl State {
             connections: (active + connecting + draining) as u64,
             version: self.version.clone(),
         }
+    }
+
+    /// 映射停在哪一步，供控制台诊断。
+    ///
+    /// 控制快照也是诊断报告的来源，只转交分类、标志和计数，不转交组件的原始消息、流标识和错误文本。组件没有报告
+    /// 或无法识别的一律省略：没有证据不等于零。
+    pub fn diagnostics(&self) -> Report {
+        let (Streams { active, totals, .. }, channels) = (&self.streams, &self.channels);
+        let mapping = &totals["mapping"];
+        let failure = |name: &str| known(mapping[name].as_str(), &MAPPING_FAILURES);
+        let target = known(Some(&self.target_state), &TARGET_STATES).filter(|_| self.session == "connected");
+        // 会话中断或新的请求已经成功时，累计的最近一次失败解释不了当前会话。
+        let refused = target.filter(|target| !matches!(*target, "unknown" | "accepted"));
+        present(json!({
+            "targetState": target,
+            "targetFailure": refused.and_then(|_| failure("last_target_failure")),
+            "channels": channels.is_object().then(|| present(json!({
+                "stage": known(channels["stage"].as_str(), &CHANNEL_STAGES),
+                "controlAck": channels["control_ack"].as_bool(), "fileAck": channels["file_ack"].as_bool(),
+                "controlReceived": channels["control_received"].as_bool(),
+                "toolStatus": channels["tool_status"].as_bool(),
+                "synWritten": count(&channels["syn_written"]), "ackReceived": count(&channels["ack_received"]),
+                "ignored": count(&channels["ignored"]), "invalid": count(&channels["invalid"]),
+            }))),
+            "mapping": mapping.is_object().then(|| present(json!({
+                "synQueued": count(&mapping["syn_queued"]), "ackMatched": count(&mapping["ack_matched"]),
+                "ackRejected": count(&mapping["ack_rejected"]), "remoteTimeouts": count(&mapping["remote_timeouts"]),
+                "ackUnmatched": count(&mapping["ack_unmatched"]), "malformed": count(&mapping["malformed"]),
+                "waitingTimeouts": count(&mapping["waiting_timeouts"]),
+                "ackTimeouts": count(&mapping["ack_timeouts"]), "cancelled": count(&mapping["cancelled"]),
+                "firstFailure": failure("first_failure"), "lastFailure": failure("last_failure"),
+                "active": count(&json!(active)), "opened": count(&totals["opened"]),
+                "failed": count(&totals["failed"]), "bytesSent": count(&totals["bytes_sent"]),
+                "bytesReceived": count(&totals["bytes_received"]),
+            }))),
+        }))
     }
 
     /// 组件下一次重试的时间。

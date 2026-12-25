@@ -23,7 +23,7 @@ use twinferry_base::{
     Fault,
     clock::{Tick, Timer, iso, iso_now},
     ipc,
-    profile::{Network, RouteKind, RouteStatus},
+    profile::{Network, RouteStatus},
 };
 use twinferry_transports::{Pool, Program};
 use uuid::Uuid;
@@ -118,14 +118,18 @@ struct Snapshot<'a> {
     restart_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_at: Option<&'a str>,
+    /// 各线路此刻的外层拨号与引导端点，控制台据此避免本地 TUN 接管代理自己的流量。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_exit: Option<&'a LastExit>,
     #[serde(flatten)]
     bound: Option<&'a Bound>,
     #[serde(skip_serializing_if = "Option::is_none")]
     metrics: Option<Value>,
+    /// 所选线路是 UU 且已有会话时的状态。
     #[serde(skip_serializing_if = "Option::is_none")]
-    transport: Option<&'a Value>,
+    transport: Option<Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bridge: Option<&'a Value>,
     #[serde(flatten)]
@@ -180,8 +184,6 @@ pub struct Session {
     bound: Option<Bound>,
     bridge: Option<Value>,
     routes: Vec<RouteStatus>,
-    /// 所选线路是 UU 且已有会话时的状态，不含只供防环使用的外层地址。
-    transport: Option<Value>,
     restart_count: u64,
     retry_at: Option<String>,
     last_exit: Option<LastExit>,
@@ -201,6 +203,17 @@ fn report(value: Value) -> Report {
 /// 枚举在通道和事件中的写法。
 fn name(value: impl Serialize) -> String {
     json!(value).as_str().expect("线路类型与状态都写成字符串").to_owned()
+}
+
+/// 各线路的外层地址，去重后保持先后。不含组件的参数、登录文件和设备一侧的映射目标。
+fn outside(routes: &[RouteStatus]) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for host in routes.iter().flat_map(|route| &route.outside) {
+        if !hosts.contains(host) {
+            hosts.push(host.clone());
+        }
+    }
+    hosts
 }
 
 /// 状态中值得记录一条事件的部分。计数和重试时间的变化不算。
@@ -225,7 +238,6 @@ impl Session {
             bound: None,
             bridge: None,
             routes: Vec::new(),
-            transport: None,
             restart_count: 0,
             retry_at: None,
             last_exit: None,
@@ -263,7 +275,10 @@ impl Session {
         if self.state == State::Absent {
             return absent(&self.journal, cursor);
         }
+        // 线路状态取自线路池，先记下它已经通知的变化，事件才不会落在状态之后。
+        self.absorb_routes();
         self.snapshots += 1;
+        let pool = self.managed.as_ref().map(|managed| &managed.pool);
         json!(Snapshot {
             owner: &self.owner,
             state: self.state,
@@ -273,10 +288,11 @@ impl Session {
             child_pid: self.worker.as_ref().map(|worker| worker.pid),
             restart_count: self.restart_count,
             retry_at: self.retry_at.as_deref(),
+            outside: pool.filter(|_| self.state == State::Listening).map(|pool| outside(&pool.snapshot())),
             last_exit: self.last_exit.as_ref(),
             bound: self.bound.as_ref(),
             metrics,
-            transport: self.transport.as_ref(),
+            transport: pool.and_then(|pool| pool.session(&self.owner.route_id)),
             bridge: self.bridge.as_ref().filter(|_| self.state == State::Listening),
             page: self.journal.read(cursor),
         })
@@ -382,12 +398,6 @@ impl Session {
     }
 
     fn routes_changed(&mut self, states: Vec<RouteStatus>) {
-        let selected = states.iter().find(|route| route.id == self.owner.route_id);
-        self.transport = selected.filter(|route| route.kind == RouteKind::Uu && route.uu.is_some()).map(|route| {
-            let mut status = json!(route);
-            status.as_object_mut().expect("线路状态是对象").remove("outside");
-            status
-        });
         self.send(&ToWorker::Routes { states: &states });
         for route in &states {
             let old = self.routes.iter().find(|old| old.id == route.id);
@@ -802,6 +812,34 @@ mod tests {
             let message = inbox.next().await;
             assert_eq!((&message["type"], &message["states"][0]["state"]), (&json!(kind), &json!(state)));
         }
+    }
+
+    /// 本地 TUN 据此排除代理自己的流量。没有监听就没有需要排除的流量，过时的地址也不能再留在快照里。
+    #[tokio::test]
+    async fn outer_addresses_are_listed_once_and_only_while_listening() {
+        let line = |id: &str, host: &str| json!({"id": id, "endpointID": "exit", "kind": "tcp", "dialHost": host, "dialPort": 1});
+        let profile = serde_json::from_value(json!({
+            "routes": [line("route-1", "192.0.2.1"), line("b", "relay.test"), line("c", "192.0.2.1")],
+            "endpointID": "exit", "selectedRouteID": "route-1", "routePolicy": "automatic", "capture": {"mode": "manual"},
+        }));
+        let kernel = Kernel { program: "/core/program".into(), directory: "/core".into(), identity: || Value::Null };
+        let mut stage = Stage::with(Some(Managed::new(&kernel, profile.unwrap())));
+        let outside = |stage: &mut Stage| stage.session.snapshot(None, None).get("outside").cloned();
+        let _first = stage.listen();
+        assert_eq!(outside(&mut stage), Some(json!([])), "还没有启动的线路不会拨号");
+        stage.session.start_routes();
+        assert_eq!(outside(&mut stage), Some(json!(["192.0.2.1", "relay.test"])));
+        stage.session.exited(Exit { code: Some(1), signal: None });
+        stage.session.retry(Duration::from_secs(1), 1);
+        assert_eq!(outside(&mut stage), None);
+        let _second = stage.spawn();
+        assert_eq!(outside(&mut stage), None);
+        stage.session.stopping();
+        assert_eq!(outside(&mut stage), None);
+
+        let mut unmanaged = Stage::new();
+        let _inbox = unmanaged.listen();
+        assert_eq!(outside(&mut unmanaged), None);
     }
 
     #[tokio::test]
