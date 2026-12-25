@@ -4,16 +4,12 @@
 
 mod support;
 
-use std::time::Duration;
 use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
 };
-use twinferry_base::{
-    Target,
-    config::{HANDSHAKE, Token},
-};
+use twinferry_base::{Target, config::Token};
 use twinferry_tunnel::{
     frame::{CANCEL_FRAME, END_FRAME, data_header},
     packet::Request,
@@ -101,6 +97,9 @@ async fn an_incomplete_or_unknown_request_is_never_acted_upon() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_unfinished_request_is_dropped_after_the_idle_limit() {
+    use std::time::Duration;
+    use twinferry_base::config::HANDSHAKE;
+
     let exit = TestExit::start(&[]).await;
     let open = encode_target(&Target::new("target.test", 80)).unwrap();
     let mut tls = exit.raw(false).await;
