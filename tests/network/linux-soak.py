@@ -16,19 +16,21 @@ PAYLOAD = 1200
 
 
 def children(parent):
-    pids = Path(f"/proc/{parent}/task/{parent}/children").read_text().split()
-    return [int(pid) for pid in pids]
+    # 内核按派生它的线程登记子进程。
+    lists = [task.joinpath("children").read_text() for task in Path(f"/proc/{parent}/task").iterdir()]
+    return [int(pid) for pids in lists for pid in pids.split()]
 
 
-def managed_roles(parent):
-    # 只遍历实验进程的子树。控制桥测试驱动代替 packetFlow，不计入产品进程。
-    roots = {}
-    for pid in children(parent):
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
-        roots[Path(os.fsdecode(argv[1])).stem] = pid
-    worker, = children(roots["supervisor"])
-    helper, = children(roots["server"])
-    return {"client": worker, "server": roots["server"], "helper": helper, "supervisor": roots["supervisor"]}
+def managed_roles():
+    # 监管者独立于启动它的适配器，不在实验进程的子树里。专属容器的 PID 空间中只有这一套产品进程。
+    roles = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            argv = (entry / "cmdline").read_bytes().split(b"\x00")
+            if Path(os.fsdecode(argv[0])).name == "twinferry-core":
+                assert roles.setdefault(os.fsdecode(argv[1]), int(entry.name)) == int(entry.name), argv
+    helper, = children(roles["server"])
+    return {"client": roles["client"], "server": roles["server"], "helper": helper, "supervisor": roles["supervise"]}
 
 
 def sample(pid):
@@ -62,9 +64,9 @@ def exchange(proc, count, first):
 
 def soak(helper, seconds):
     lab.require_lab()
-    with lab.session("node", "tests/network/managed-tun.js", helper) as proc:
+    with lab.session(*lab.CLIENTS["managed"], helper) as proc:
         exchange(proc, 32, 0)
-        roles = managed_roles(proc.pid)
+        roles = managed_roles()
         initial = {role: sample(pid) for role, pid in roles.items()}
         print(json.dumps({"seconds": 0, "roles": initial}))
         started = time.monotonic()

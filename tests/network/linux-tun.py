@@ -16,6 +16,11 @@ import time
 
 
 echo = importlib.import_module("linux-echo")
+# 实验对端与受管实例都承载 IP 会话，标准输入输出与 TUN 组件的格式相同。
+CLIENTS = {
+    "managed": [sys.executable, "-IB", "tests/network/managed-tun.py"],
+    "direct": [os.environ.get("TWINFERRY_LAB", "twinferry-lab"), "tun"],
+}
 NETWORK = "networking/packet/linux/tun-network"
 INTERFACE = Path("/sys/class/net/twinferry0")
 UNPRIVILEGED = dict(user=65534, group=65534, extra_groups=[])
@@ -233,7 +238,7 @@ def nat(proc, dev, version, client_port):
 def recovery(helper):
     # 先让持有 helper 管道的真实服务端崩溃，随后新建会话并正常完成双向关闭。
     for mode in ("crash", "finish"):
-        with session("node", "tests/network/linux-client.js", helper, mode) as proc:
+        with session(*CLIENTS["direct"], helper, mode) as proc:
             body = os.urandom(64)
             proc.stdin.write(frame(echo.request(4, body)))
             proc.stdin.flush()
@@ -242,7 +247,7 @@ def recovery(helper):
 
 
 def tunnel(helper, dev, entry, client_port):
-    with session("node", f"tests/network/{entry}.js", helper) as proc:
+    with session(*CLIENTS[entry], helper) as proc:
         assert int((INTERFACE / "mtu").read_text()) == 1280
         assert "正在使用" in command(NETWORK, "down", success=False)
         for version in (4, 6):
@@ -290,8 +295,8 @@ def main(helper):
         try:
             recovery(helper)
             # 不复用上一条会话的 conntrack 映射。
-            tunnel(helper, dev, "linux-client", 40123)
-            tunnel(helper, dev, "managed-tun", 40124)
+            tunnel(helper, dev, "direct", 40123)
+            tunnel(helper, dev, "managed", 40124)
             command("nft", "add", "chain", "inet", "twinferry", "changed")
             assert "已被修改" in command(NETWORK, "down", success=False)
             command("nft", "delete", "chain", "inet", "twinferry", "changed")

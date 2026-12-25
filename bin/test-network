@@ -6,31 +6,45 @@ cd "$(dirname "$0")/.."
   echo '需要隔离的 Docker --network none' >&2
   exit 1
 }
+usage='用法: bin/test-network [--binaries 目录] [all|tcp|bridge|packet [秒数]|weak|outage|performance [policy|rules]|soak [秒数]|soak-udp [秒数]]'
+if [[ ${1:-} == --binaries ]]; then
+  # 目录内已有同一源码构建的 twinferry-core 与 twinferry-lab，多项实验不必各自构建。
+  binaries=$(realpath "${2:?$usage}")
+  shift 2
+else
+  target=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
+  cargo build --locked --offline --release --manifest-path core/Cargo.toml --target-dir "$target" \
+    -p twinferry-app -p twinferry-lab
+  binaries="$target/release"
+fi
+export TWINFERRY_CORE="$binaries/twinferry-core" TWINFERRY_LAB="$binaries/twinferry-lab"
+# 只有出口需要解析的目标名称。它不是回环名称，分流规则会把它交给出口。
+grep -qw only-at-exit.test /etc/hosts || echo '127.0.0.1 only-at-exit.test' >> /etc/hosts
 case "${1:-all}" in
   all)
-    for suite in tcp packet weak outage performance; do bin/test-network "$suite"; done ;;
+    for suite in tcp bridge packet weak outage performance; do bin/test-network --binaries "$binaries" "$suite"; done ;;
   tcp)
-    for mode in A B; do (cd core && node test/netem.js "$mode"); done ;;
+    for model in A B; do "$TWINFERRY_LAB" tcp "$model"; done ;;
+  bridge)
+    python3 -IB tests/integration/bridge.py --core "$TWINFERRY_CORE" ;;
   packet)
     bash tests/network/linux-check "${@:2}" ;;
   weak|outage)
     work=$(mktemp -d)
     trap 'if [[ -f $work/twinferry-tun ]]; then unlink "$work/twinferry-tun"; fi; rmdir "$work"' EXIT
     cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o "$work/twinferry-tun"
-    script=weak
-    if [[ $1 == outage ]]; then script=weak-outage; fi
-    node "tests/network/$script.js" "$work/twinferry-tun" ;;
+    "$TWINFERRY_LAB" "$1" "$work/twinferry-tun" ;;
   performance)
     case "${2:-}" in
-      ""|policy) node tests/network/performance.js core "${@:2}" ;;
-      rules) node --expose-gc tests/network/performance-rules.js ;;
-      *) echo '用法: bin/test-network performance [policy|rules]' >&2; exit 2 ;;
+      ""|policy) "$TWINFERRY_LAB" performance "${@:2}" ;;
+      rules) "$TWINFERRY_LAB" rules ;;
+      *) echo "$usage" >&2; exit 2 ;;
     esac ;;
   soak)
-    for mode in A B; do (cd core && node test/soak.js "$mode" "${2:-1800}"); done ;;
+    for model in A B; do "$TWINFERRY_LAB" soak "$model" "${2:-1800}"; done ;;
   soak-udp)
-    node tests/network/performance-udp.js "${2:-1800}" ;;
+    "$TWINFERRY_LAB" soak-udp "${2:-1800}" ;;
   *)
-    echo '用法: bin/test-network [all|tcp|packet [秒数]|weak|outage|performance [policy|rules]|soak [秒数]|soak-udp [秒数]]' >&2
+    echo "$usage" >&2
     exit 2 ;;
 esac

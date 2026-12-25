@@ -1,4 +1,17 @@
 #!/usr/bin/env bash
+# 内核的格式、静态检查、测试，以及与独立协议实现的互通。在已预取锁文件依赖的一次性容器内运行。
+# 给出参数时只运行 cargo test，参数原样传入，例如 bin/test-core -p twinferry-tunnel。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec npm --prefix core test "$@"
+export CARGO_NET_OFFLINE=true
+CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
+export CARGO_TARGET_DIR
+manifest=(--locked --manifest-path core/Cargo.toml)
+if [[ $# -gt 0 ]]; then exec cargo test "${manifest[@]}" "$@"; fi
+cargo fmt --manifest-path core/Cargo.toml --all -- --check
+cargo clippy "${manifest[@]}" --workspace --all-targets -- -D warnings
+# 分流规则与 DNS 由 bin/test-policy 和 bin/test-dns 运行。
+cargo test "${manifest[@]}" --workspace --all-targets --exclude twinferry-policy --exclude twinferry-dns
+cargo build "${manifest[@]}" -p twinferry-app -p twinferry-lab
+python3 -IB tests/integration/wire.py \
+  --core "$CARGO_TARGET_DIR/debug/twinferry-core" --lab "$CARGO_TARGET_DIR/debug/twinferry-lab"

@@ -8,12 +8,20 @@ RUN cargo fetch --locked --manifest-path transports/uu/Cargo.toml \
 FROM rust AS checks
 RUN rustup component add clippy rustfmt
 
-FROM rust AS integration
+FROM checks AS core
+COPY core/ core/
+COPY networking/ networking/
+COPY packaging/linux/manager/ packaging/linux/manager/
+COPY tests/lab/ tests/lab/
+RUN cargo fetch --locked --manifest-path core/Cargo.toml \
+    --target "$(rustc -vV | sed -n 's/^host: //p')"
+
+FROM core AS integration
 COPY .legacy/ /legacy/
 RUN cargo fetch --locked --manifest-path /legacy/Cargo.toml \
     --target "$(rustc -vV | sed -n 's/^host: //p')"
 
-FROM checks AS linux
+FROM core AS linux
 ENV TWINFERRY_RUNTIME_CACHE=/runtime
 COPY packaging/linux/identity/ packaging/linux/identity/
 COPY packaging/runtime/ packaging/runtime/
@@ -24,10 +32,6 @@ RUN cargo fetch --locked --manifest-path packaging/linux/identity/Cargo.toml \
 FROM python:3.11-bookworm AS linux-verify
 RUN apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends libcap2-bin
-
-FROM node:26.15.1-bookworm AS core
-COPY packaging/runtime/lock.json /runtime-lock.json
-RUN node -e "require('node:assert/strict').equal(process.version, require('/runtime-lock.json').node.version)"
 
 FROM core AS network
 RUN apt-get update -qq && \

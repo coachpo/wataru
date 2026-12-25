@@ -45,21 +45,27 @@ if [[ -z "$lab" ]]; then
     --target-dir "$target" -p uu-rtc --example relay-fixture
   cargo build --locked --release --manifest-path "$work/Cargo.toml" \
     --target-dir "$target/legacy" -p uu-host
+  cargo build --locked --release --manifest-path core/Cargo.toml \
+    --target-dir "$target" -p twinferry-app -p twinferry-lab
   client="$target/release/uu-client"
   relay="$target/release/examples/relay-fixture"
+  kernel=(--core "$target/release/twinferry-core" --peer "$target/release/twinferry-lab")
   hosts=("$target/legacy/release/uu-host" "$target/release/uu-host")
 else
-  # CI 分开使用含 Rust 的构建容器和只带 Node.js 的离线运行容器。
+  # CI 分开使用构建容器和离线运行容器。
   client="$lab/uu-client"
   relay="$lab/relay-fixture"
+  kernel=(--core "$lab/twinferry-core" --peer "$lab/twinferry-lab")
   hosts=("$lab/released/uu-host" "$lab/current/uu-host")
 fi
+# 只有出口需要解析的目标名称。它不是回环名称，分流规则会把它交给出口。
+grep -qw only-at-exit.test /etc/hosts || echo '127.0.0.1 only-at-exit.test' >> /etc/hosts
 
 if cmp -s "${hosts[@]}"; then
   echo 'The released and current hosts must be independently built' >&2
   exit 1
 fi
-sha256sum "$client" "$relay" "${hosts[@]}"
+sha256sum "$client" "$relay" "${kernel[1]}" "${hosts[@]}"
 tests=transports/uu/tests
 failures=()
 check() {
@@ -85,11 +91,11 @@ for host in "${hosts[@]}"; do
   check client far --route udp
   check client faults
   check client frozen --route tcp
-  check four_process managed
+  check four_process managed "${kernel[@]}"
   for route in direct udp tls; do
-    check four_process proxy --route "$route"
-    check four_process recovery --route "$route"
-    check four_process packets --route "$route" "${packet_options[@]}"
+    check four_process proxy --route "$route" "${kernel[@]}"
+    check four_process recovery --route "$route" "${kernel[@]}"
+    check four_process packets --route "$route" "${kernel[@]}" "${packet_options[@]}"
   done
 done
 if ((${#failures[@]})); then

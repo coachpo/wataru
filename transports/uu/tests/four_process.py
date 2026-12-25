@@ -1,8 +1,8 @@
 """TwinFerry core over uu-client and uu-host: four real processes and their supervisor.
 
-application -> client.js -> uu-client <-> uu-host -> server.js -> target
+application -> core client -> uu-client <-> uu-host -> core server -> target
 
-TCP uses desktop.js exactly as the console does. Packet tests drive the
+TCP uses the desktop adapter exactly as the console does. Packet tests drive the
 authenticated packet client through the real loopback mapping.
 The account service, signaling rooms and optional TURN relay are local fixtures.
 """
@@ -13,7 +13,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import queue
 import secrets
 import shutil
 import signal
@@ -25,68 +24,23 @@ import tempfile
 import threading
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+REPOSITORY = Path(__file__).resolve().parents[3]
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(REPOSITORY / "tests/support")]
+from console import Console
 from direct import LO, NAME, OTHER, TIMEOUT, require, stop, wait_until
 from lab import Client, Lab, Target, everything, exactly, isolated, pattern, reset
 
 
-REPOSITORY = Path(__file__).resolve().parents[3]
-CORE = REPOSITORY / "core"
+FIXTURES = REPOSITORY / "core/test/fixtures"
+# Resolves to this machine through the container's hosts file. Unlike a loopback
+# address, the policy sends it through the exit.
+SITE = "only-at-exit.test"
 
 
-def copy_runtime(root):
-    """Keep process ownership scoped to this test, without copying runtime state."""
-    runtime = root / "core"
-    runtime.mkdir()
-    for name in ("client.js", "server.js", "desktop.js", "daemon.js", "package.json"):
-        shutil.copyfile(CORE / name, runtime / name)
-    for subtree in ("core/src", "networking", "rules"):
-        for source in (REPOSITORY / subtree).rglob("*"):
-            if source.suffix in {".js", ".json"} and source.is_file():
-                output = root / source.relative_to(REPOSITORY)
-                output.parent.mkdir(exist_ok=True, parents=True)
-                shutil.copyfile(source, output)
-    return runtime
-
-
-class Bridge:
-    """desktop.js, spoken to over its pipes like the console does."""
-
-    def __init__(self, stack, node, tunnel, state):
-        self.process = subprocess.Popen([node, tunnel / "desktop.js", "--state-dir", state],
-                                        env={"PATH": f"{node.parent}:/usr/bin:/bin", "LANG": "C.UTF-8"},
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        stack.callback(self.close)
-        self.replies = {}
-        self.number = 0
-        threading.Thread(target=self.read, daemon=True).start()
-
-    def read(self):
-        for line in self.process.stdout:
-            packet = json.loads(line)
-            self.replies[packet["requestID"]].put(packet)
-
-    def request(self, action, on_progress=None, **fields):
-        self.number += 1
-        name = f"request-{self.number}"
-        inbox = self.replies[name] = queue.Queue()
-        self.process.stdin.write(json.dumps({"requestID": name, "action": action, **fields}).encode() + b"\n")
-        self.process.stdin.flush()
-        while True:
-            packet = inbox.get(timeout=100)
-            if "progress" not in packet:
-                return packet
-            if on_progress:
-                on_progress(packet["progress"])
-
-    def expect(self, action, **fields):
-        packet = self.request(action, **fields)
-        require(packet["outcome"] == "succeeded", f"{action}: {packet}")
-        return packet["data"]
-
-    def close(self):
-        self.process.stdin.close()
-        self.process.wait(10)
+def copy_core(source, directory):
+    """A private copy, so that this test's processes can be told apart by their path."""
+    directory.mkdir()
+    return Path(shutil.copy2(source, directory / "twinferry-core"))
 
 
 class Site(http.server.ThreadingHTTPServer):
@@ -163,17 +117,14 @@ class Joint:
         self.lab = Lab(stack, root, args.host, args.client, args.relay, args.route)
         self.tun_helper = args.tun_helper
         self.quic = args.quic
-        # Pin every subprocess to the same executable even if /usr/local/bin
-        # also contains another Node installation.
-        self.node = Path(shutil.which("node")).resolve(strict=True)
-        self.runtime = subprocess.check_output([self.node, "--version"], text=True).strip()
-        # Only the program and its public test certificates; no user files.
-        self.tunnel = copy_runtime(root)
-        fixtures = CORE / "test/fixtures"
+        self.peer = args.peer
+        # The entrance and the exit run separate copies: only the entrance belongs to the supervisor.
+        self.core = copy_core(args.core, root / "entrance")
+        self.exit_core = copy_core(args.core, root / "exit")
         self.ca = root / "tunnel-ca.pem"
-        shutil.copyfile(fixtures / "tls-ca.pem", self.ca)
+        shutil.copyfile(FIXTURES / "tls-ca.pem", self.ca)
         for name in ("tls-server.pem", "tls-server-key.pem"):
-            shutil.copyfile(fixtures / name, root / name)
+            shutil.copyfile(FIXTURES / name, root / name)
         self.token = root / "client.token"
         self.token.write_text(secrets.token_urlsafe(32))
         self.server_log = root / "server.log"
@@ -191,13 +142,18 @@ class Joint:
         shutil.copyfile(root / "ca.pem", self.uu / "ca.pem")
         if args.route == "tls":
             shutil.copyfile(root / "turn-ca.pem", self.uu / "turn-ca.pem")
-        self.bridge = Bridge(stack, self.node, self.tunnel, self.state)
+        self.console = self.attach()
         self.revision = 0
+
+    def attach(self):
+        console = Console(self.core, self.state)
+        self.stack.callback(console.close)
+        return console
 
     def abandon(self):
         """A failed check leaves the service running, just as a closed console does."""
         for line in processes(self.root):
-            if "supervisor.js" in line:
+            if line.endswith(" supervise"):
                 os.kill(int(line.split()[0]), signal.SIGTERM)
         wait_until(lambda: not processes(self.root), "the service to end")
 
@@ -206,9 +162,9 @@ class Joint:
         port = self.exit_port if port is None else port
         with self.server_log.open("ab") as log:
             service = subprocess.Popen(
-                [self.node, "server.js", "--host", LO, "--port", str(port), "--token-file", self.token,
+                [self.exit_core, "server", "--host", LO, "--port", str(port), "--token-file", self.token,
                  "--cert-file", self.root / "tls-server.pem", "--key-file", self.root / "tls-server-key.pem",
-                 *options], cwd=self.tunnel, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                 *options], cwd=self.root, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                 env={"PATH": "/usr/bin:/bin"})
         self.stack.callback(stop, service)
         if port == self.exit_port:
@@ -217,12 +173,12 @@ class Joint:
         def listening():
             with contextlib.suppress(OSError), socket.create_connection((LO, port), 1):
                 return True
-        wait_until(listening, "server.js: " + self.server_log.read_text()[-300:])
+        wait_until(listening, "the exit to listen: " + self.server_log.read_text()[-300:])
         return service
 
     def uu_command(self, command, **fields):
-        return self.bridge.request("uu", uu={"command": command, "helper": str(self.helper),
-                                             "stateDir": str(self.uu)}, **fields)
+        return self.console.request("uu", uu={"command": command, "helper": str(self.helper),
+                                              "stateDir": str(self.uu)}, **fields)
 
     def sign_in(self):
         self.lab.accounts.confirm.clear()
@@ -234,19 +190,27 @@ class Joint:
         require(reply["outcome"] == "succeeded", reply)
 
     def config(self, **changes):
-        return {"listenHost": LO, "listenPort": 0, "serverName": "localhost", "caFile": str(self.ca),
-                "tokenFile": str(self.token), "connectTimeoutMs": 15000, "heartbeatTimeoutMs": 6000,
-                "stallTimeoutMs": 300000, "maxConnections": 1024,
-                "uu": {"helper": str(self.helper), "stateDir": str(self.uu), "deviceID": "host",
-                       "exitHost": LO, "exitPort": self.exit_port}, **changes}
+        identity = {"serverName": "localhost", "caFile": str(self.ca), "tokenFile": str(self.token)}
+        identity = {key: changes.pop(key, value) for key, value in identity.items()}
+        uu = {"helper": str(self.helper), "stateDir": str(self.uu), "deviceID": "host",
+              "exitHost": LO, "exitPort": self.exit_port}
+        return {"listenHost": LO, "listenPort": 0, **identity, "endpointID": "exit", "selectedRouteID": "uu",
+                "routes": [{"id": "uu", "kind": "uu", "endpointID": "exit", **identity, "uu": uu}],
+                "routePolicy": "locked", "policy": {"mode": "proxy"}, "capture": {"mode": "manual"},
+                "networkID": "other/test", "connectTimeoutMs": 15000, "heartbeatTimeoutMs": 6000,
+                "stallTimeoutMs": 300000, "maxConnections": 1024, **changes}
 
     def start(self, **changes):
         self.revision += 1
-        return self.bridge.expect("start", routeID="uu", configRevision=f"v{self.revision}",
+        return self.console.call("start", routeID="uu", configRevision=f"v{self.revision}",
                                   config=self.config(**changes))
 
     def snapshot(self):
-        return self.bridge.expect("snapshot")
+        return self.console.call("snapshot")
+
+    def warnings(self):
+        """The latest reasons the core reported, to explain a failure."""
+        return [event for event in self.snapshot()["events"] if event["level"] != "INFO"][-4:]
 
     def until(self, check, note):
         def ready():
@@ -270,22 +234,22 @@ class Joint:
     def halt(self):
         current = self.snapshot()
         started = time.monotonic()
-        require(self.bridge.expect("stop", expected=current)["state"] == "absent", "stop")
+        require(self.console.call("stop", expected=current)["state"] == "absent", "stop")
         require(time.monotonic() - started < 5, "a child had to be killed")
 
     def probe(self, *cases):
         items = [{"caseID": protocol, "protocol": protocol, "url": url} for protocol, url in cases]
         mode = {"mode": "fixed", "cases": [{"caseID": "TCP", "protocol": "TCP"}]} if not items else {
             "mode": "full" if len(items) == 3 else "quick", "cases": items}
-        reply = self.bridge.expect("probe", expected=self.snapshot(), probe={"probeID": "check", **mode})
+        reply = self.console.call("probe", expected=self.snapshot(), probe={"probeID": "check", **mode})
         return {r["caseID"]: r for r in reply["results"]}
 
 
 def processes(root):
-    """Command lines of everything running below `root`, except the console's own bridge."""
+    """Command lines of everything running below `root`, except the console's own adapter."""
     running = subprocess.check_output(["ps", "-eww", "-o", "pid=,args="], text=True).splitlines()
     return [line.strip() for line in running
-            if str(root) in line and "four_process.py" not in line and "desktop.js" not in line]
+            if str(root) in line and "four_process.py" not in line and " desktop --state-dir " not in line]
 
 
 def proxy(joint, stack):
@@ -306,10 +270,10 @@ def proxy(joint, stack):
     state = joint.connected()
     require(state["transport"]["route"] == joint.lab.route and state["runID"] == first["runID"], state)
 
-    require(fetch(socks(port, "localhost", web), "/socks") == (200, b"/socks"), "SOCKS5 by name")
-    require(fetch(connect(port, LO, web), "/connect") == (200, b"/connect"), "CONNECT")
+    require(fetch(socks(port, SITE, web), "/socks") == (200, b"/socks"), "SOCKS5 by name")
+    require(fetch(connect(port, SITE, web), "/connect") == (200, b"/connect"), "CONNECT")
     plain = socket.create_connection((LO, port), TIMEOUT)
-    require(fetch(plain, f"http://{LO}:{web}/plain", f"{LO}:{web}") == (200, b"/plain"), "plain HTTP")
+    require(fetch(plain, f"http://{SITE}:{web}/plain", f"{SITE}:{web}") == (200, b"/plain"), "plain HTTP")
     require(site.seen == ["/socks", "/connect", "/plain"], site.seen)
     # Many at once share the one session.
     failures = []
@@ -317,7 +281,7 @@ def proxy(joint, stack):
     def one(index):
         try:
             size = 200_000 + index
-            require(fetch(socks(port, LO, web), f"/bytes/{size}")[1] == pattern(size), "body")
+            require(fetch(socks(port, SITE, web), f"/bytes/{size}")[1] == pattern(size), "body")
         except Exception as error:
             failures.append(repr(error))
     threads = [threading.Thread(target=one, args=(i,)) for i in range(40)]
@@ -325,22 +289,22 @@ def proxy(joint, stack):
         thread.start()
     for thread in threads:
         thread.join()
-    require(not failures, failures[:3])
+    require(not failures, (failures[:3], not failures or joint.warnings()))
     # The application ends its side first. The answer must still arrive whole.
-    with socks(port, LO, raw.port) as connection:
+    with socks(port, SITE, raw.port) as connection:
         connection.sendall(b"send half 5242880 3\n")
         connection.shutdown(socket.SHUT_WR)
         require(everything(connection) == pattern(5 << 20, 3), "truncated after a half close")
     # Slower than any buffer on the way, across several heartbeats.
     size = 48 << 20
-    with socks(port, LO, raw.port) as connection:
+    with socks(port, SITE, raw.port) as connection:
         connection.sendall(f"send slow {size} 4\n".encode())
         data = bytearray()
         while block := connection.recv(1 << 20):
             data += block
             time.sleep(0.15)
         require(bytes(data) == pattern(size, 4), "truncated slow response")
-    with connect(port, LO, raw.port) as connection:
+    with connect(port, SITE, raw.port) as connection:
         connection.sendall(b"sink upload 16777216 0\n" + pattern(16 << 20, 5))
         require(everything(connection) == b"16777216\n", "upload")
     state = joint.snapshot()
@@ -397,10 +361,10 @@ def recovery(joint, stack):
     joint.start_exit()
 
     def works(path):
-        require(fetch(socks(port, LO, web), path) == (200, path.encode()), path)
+        require(fetch(socks(port, SITE, web), path) == (200, path.encode()), path)
 
     def hold(name):
-        connection = socks(port, LO, web)
+        connection = socks(port, SITE, web)
         connection.sendall(f"GET /hold/{name} HTTP/1.1\r\nHost: site\r\n\r\n".encode())
         seen = b""
         while f"/hold/{name}".encode() not in seen:
@@ -441,26 +405,25 @@ def recovery(joint, stack):
     require(current["transport"]["generation"] == 3, current["transport"])
     port = current["boundPort"]
     works("/four")
-    # Without its helper the client starts over on a new endpoint.
+    # A new helper has another endpoint and starts a session of its own. The entrance stays.
     helper = next(int(p.split()[0]) for p in processes(joint.uu) if " run " in p)
     subprocess.run(["kill", "-9", str(helper)], check=True)
-    before = current["runID"]
-    current = joint.until(lambda s: s["state"] == "listening" and s["runID"] != before
-                          and s["transport"]["session"] == "connected", "helper restart")
-    port = current["boundPort"]
+    joint.until(lambda s: not s.get("transport"), "the helper to be missed")
+    renewed = joint.connected()
+    require(all(renewed[k] == current[k] for k in ("runID", "boundPort")), "the entrance restarted with its helper")
     works("/five")
     results = joint.probe(("SOCKS5", url + "/s"), ("HTTP", url + "/h"), ("CONNECT", "https://localhost:1/"))
     require(results["SOCKS5"]["outcome"] == results["HTTP"]["outcome"] == "succeeded", results)
 
     # The console may go away and come back while everything keeps running.
-    joint.bridge.close()
+    joint.console.close()
     works("/six")
-    joint.bridge = Bridge(stack, joint.node, joint.tunnel, joint.state)
+    joint.console = joint.attach()
     require(joint.snapshot()["runID"] == current["runID"], "the running instance was not found again")
     joint.halt()
     # The supervisor answers just before it ends itself.
     # Neither it nor the client names the state directory on its command line.
-    wait_until(lambda: not processes(joint.state) + processes(joint.tunnel), "the processes to end")
+    wait_until(lambda: not processes(joint.state) + processes(joint.core), "the processes to end")
     with contextlib.closing(socket.socket()) as probe:
         require(probe.connect_ex((LO, port)) != 0, "the proxy port is still open")
     # A saved login needs no code, and the old port is free again.
@@ -518,12 +481,10 @@ def managed(joint, stack):
              {"id": "local-name", "type": "domain", "value": local, "action": "direct"}]
     config = joint.config()
     identity = {key: config[key] for key in ("caFile", "tokenFile", "serverName")}
-    routes = [{"id": "uu", "kind": "uu", "endpointID": "exit", **identity, "uu": config["uu"]},
-              {"id": "spare", "kind": "tcp", "endpointID": "exit", **identity,
-               "dialHost": LO, "dialPort": backup_port}]
-    profile = dict(uu=None, endpointID="exit", selectedRouteID="uu", routes=routes, capture={"mode": "manual"},
-                   policy={"mode": "smart", "rules": rules}, networkID="wifi/test",
-                   routePolicies={"ethernet": "locked"})
+    spare_route = {"id": "spare", "kind": "tcp", "endpointID": "exit", **identity,
+                   "dialHost": LO, "dialPort": backup_port}
+    profile = dict(routes=[*config["routes"], spare_route], policy={"mode": "smart", "rules": rules},
+                   networkID="wifi/test", routePolicies={"ethernet": "locked"})
     first = joint.start(routePolicy="preferUU", **profile)
     port = first["boundPort"]
     joint.connected()
@@ -589,7 +550,7 @@ def managed(joint, stack):
     visit("/replacement", "spare")
     joint.connected()
     visit("/replaced", "uu")
-    joint.bridge.expect("networkChanged", expected=joint.snapshot(), networkID="ethernet/test")
+    joint.console.call("networkChanged", expected=joint.snapshot(), networkID="ethernet/test")
     summary = joint.snapshot()
     require(summary["metrics"]["routePolicy"] == "locked" and summary["metrics"]["networkID"] == "ethernet/test",
             "network policy was not re-evaluated")
@@ -625,8 +586,7 @@ def managed(joint, stack):
 
 
 def packet_command(joint, port, request):
-    script = Path(__file__).resolve().with_name("packet-peer.js")
-    return [joint.node, script, str(port), joint.ca, joint.token, json.dumps(request)]
+    return [joint.peer, "stream", str(port), joint.ca, joint.token, json.dumps(request)]
 
 
 @contextlib.contextmanager
@@ -636,13 +596,12 @@ def packet_session(joint, port, **request):
         stack.enter_context(peer)
         stack.enter_context(app)
         app.settimeout(TIMEOUT)
-        node = subprocess.Popen(packet_command(joint, port, request),
-                                cwd=joint.tunnel, stdin=peer, stdout=peer, env=joint.lab.bare)
-        stack.callback(stop, node)
+        client = subprocess.Popen(packet_command(joint, port, request), stdin=peer, stdout=peer, env=joint.lab.bare)
+        stack.callback(stop, client)
         peer.close()
         yield app
         app.shutdown(socket.SHUT_WR)
-        require(node.wait(10) == 0, "packet client failed")
+        require(client.wait(10) == 0, "packet client failed")
 
 
 def frame(payload):
@@ -657,7 +616,7 @@ def cancel_packet(joint, client, port, **request):
     """The UU protocol does not carry TCP FIN, so check both endpoints after CANCEL."""
     for mode in ("destroy", "abort"):
         command = packet_command(joint, port, {**request, "cancel": mode})
-        subprocess.run(command, cwd=joint.tunnel, env=joint.lab.bare, timeout=TIMEOUT, check=True)
+        subprocess.run(command, env=joint.lab.bare, timeout=TIMEOUT, check=True)
         client.idle()
         wait_until(lambda: not joint.lab.host_status()["streams"]["active"], "host streams to close")
         if request["kind"] == "ip":
@@ -667,9 +626,9 @@ def cancel_packet(joint, client, port, **request):
 def quic(joint, client, port):
     """Re-use the network lab's actual QUIC peers, targeting this UU listener."""
     before = client.current()["streams"]
-    command = [joint.node, REPOSITORY / "tests/network/quic.js", str(port), "--token-file", joint.token]
+    command = [joint.peer, "quic", str(port), joint.token]
     if joint.tun_helper:
-        command.append("--ip")
+        command.append("ip")
     result = subprocess.run(command, env=joint.lab.bare, check=True, stdout=subprocess.PIPE,
                             timeout=480, text=True)
     reports = [json.loads(line) for line in result.stdout.splitlines()]
@@ -744,6 +703,8 @@ def main():
     parser.add_argument("group", choices=groups)
     parser.add_argument("--host", type=Path, required=True)
     parser.add_argument("--client", type=Path, required=True)
+    parser.add_argument("--core", type=Path, required=True, help="twinferry-core under test")
+    parser.add_argument("--peer", type=Path, help="twinferry-lab, required by the packets group")
     parser.add_argument("--relay", type=Path)
     parser.add_argument("--tun-helper", type=Path, help="real Linux TUN helper for the packets group")
     parser.add_argument("--quic", action="store_true", help="run aioquic through the mapping as well")
@@ -753,15 +714,17 @@ def main():
         parser.error("--tun-helper and --quic require the packets group in an isolated Linux container")
     if args.group == "managed" and sys.platform != "linux":
         parser.error("managed requires Linux socket accounting")
+    if args.group == "packets" and not args.peer:
+        parser.error("the packets group requires --peer")
     isolated()
+    require(socket.gethostbyname(SITE) == LO, f"add {SITE} to the hosts file as {LO}")
     with tempfile.TemporaryDirectory(prefix="uu-") as work, contextlib.ExitStack() as stack:
         joint = Joint(stack, Path(work), args)
         started = time.monotonic()
         groups[args.group](joint, stack)
         require(not joint.lab.accounts.errors and not joint.lab.rooms.errors,
                 f"service: {joint.lab.accounts.errors} {joint.lab.rooms.errors}")
-        versions = [subprocess.check_output([args.host, "version"], text=True).strip(),
-                    f"{joint.node} {joint.runtime}"]
+        versions = [subprocess.check_output([program, "version"], text=True).strip() for program in (args.host, args.core)]
         print(f"PASS {args.group} {args.route} with {', '.join(versions)} in {time.monotonic() - started:.1f}s")
 
 

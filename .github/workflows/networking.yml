@@ -14,39 +14,54 @@ jobs:
           persist-credentials: false
       - name: Prepare network tools, QUIC peers and the locked cloudflared binary
         run: docker build --target connector -t twinferry-network -f .github/scripts/ci.Dockerfile .
+      - name: Build the kernel and the measuring peers once
+        run: |
+          mkdir "$RUNNER_TEMP/lab"
+          docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/out" twinferry-network bash -ec '
+              cargo build --locked --release --manifest-path core/Cargo.toml -p twinferry-app -p twinferry-lab
+              install /build/release/twinferry-{core,lab} /out/
+            '
       - name: Run real packet and traffic-control tests in a private namespace
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
             --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-            -v "$PWD:/src:ro" -w /src twinferry-network bin/test-network
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
+            twinferry-network bin/test-network --binaries /bin-test
       - name: Compare proxy throughput and latency with policy enabled
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-network bash -ec '
-              bin/test-network performance policy
-              bin/test-network performance rules
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" twinferry-network bash -ec '
+              bin/test-network --binaries /bin-test performance policy
+              bin/test-network --binaries /bin-test performance rules
             '
       - name: Exercise cloudflared against a synthetic WebSocket edge and a real exit
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
             --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-            --add-host edge.twinferry.test:127.0.0.1 -v "$PWD:/src:ro" -w /src twinferry-network bash -ec '
+            --add-host edge.twinferry.test:127.0.0.1 --add-host only-at-exit.test:127.0.0.1 -v "$PWD:/src:ro" -w /src \
+            -v "$RUNNER_TEMP/lab:/bin-test:ro" twinferry-network bash -ec '
               openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=edge.twinferry.test \
                 -addext subjectAltName=DNS:edge.twinferry.test -keyout /tmp/edge.key \
                 -out /etc/ssl/certs/twinferry-edge.pem
               cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/twinferry-tun
-              timeout 480 node core/test/fixtures/cloudflare-edge.js /helpers/cloudflared /tmp/twinferry-tun
+              timeout 480 python3 -IB tests/integration/cloudflare.py --core /bin-test/twinferry-core \
+                --cloudflared /helpers/cloudflared --tun-helper /tmp/twinferry-tun \
+                --edge-certificate /etc/ssl/certs/twinferry-edge.pem --edge-key /tmp/edge.key
             '
       - name: Monitor resource recovery for 30 minutes per TCP model, UDP and IP
         if: github.event_name == 'workflow_dispatch'
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-network bin/test-network soak 1800
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
+            twinferry-network bin/test-network --binaries /bin-test soak 1800
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-network bin/test-network soak-udp 1800
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
+            twinferry-network bin/test-network --binaries /bin-test soak-udp 1800
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
             --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-            -v "$PWD:/src:ro" -w /src twinferry-network bin/test-network packet 1800
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
+            twinferry-network bin/test-network --binaries /bin-test packet 1800

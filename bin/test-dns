@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# DNS 报文、缓存与查询路径。在已预取锁文件依赖的一次性容器内运行，参数传给 cargo test。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec node --test "$@" 'tests/dns/*.test.js' core/test/dns.test.js
+export CARGO_NET_OFFLINE=true
+CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
+export CARGO_TARGET_DIR
+exec cargo test --locked --manifest-path core/Cargo.toml -p twinferry-dns --all-targets "$@"
