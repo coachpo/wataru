@@ -4,6 +4,9 @@
 resolver = "3"
 members = [
     "crates/*",
+    "../networking/policy",
+    "../networking/dns",
+    "../networking/routing",
 ]
 
 [workspace.package]
@@ -17,6 +20,9 @@ twinferry-base = { path = "crates/base" }
 twinferry-tls = { path = "crates/tls" }
 twinferry-tunnel = { path = "crates/tunnel" }
 twinferry-server = { path = "crates/server" }
+twinferry-policy = { path = "../networking/policy" }
+twinferry-dns = { path = "../networking/dns" }
+twinferry-routing = { path = "../networking/routing" }
 
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.22"

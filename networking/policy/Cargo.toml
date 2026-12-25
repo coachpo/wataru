@@ -1,0 +1,23 @@
+[package]
+name = "twinferry-policy"
+description = "分流规则、离线规则库与 IP 路由投影"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+workspace = "../../core"
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+flate2.workspace = true
+idna.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+twinferry-base.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
