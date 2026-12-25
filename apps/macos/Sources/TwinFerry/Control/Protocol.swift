@@ -96,6 +96,9 @@ struct ServiceSnapshot: Decodable, Equatable, Sendable {
     var state: ServiceState
     var seq = 0
     var restartCount = 0
+    var childPID: Int32?
+    // Not part of diagnostics, backup or the event journal.
+    var outside: [String]?
     var supervisorID: String?
     var runID: String?
     var requestID: String?

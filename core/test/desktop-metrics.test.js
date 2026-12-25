@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { on, once } = require('node:events');
+const { EventEmitter, on, once } = require('node:events');
 const { finished } = require('node:stream/promises');
 const net = require('node:net');
 const tls = require('node:tls');
@@ -53,6 +53,74 @@ async function localPair(t) {
   t.after(() => app.socket.destroy());
   return { app, client: await accepted.promise };
 }
+
+test('桌面端点只出现在内存采样，直连取实际对端，代理、扩展桥及报文不能推断应用四元组或目标 IP', async (t) => {
+  const { client, app } = await localPair(t);
+  const { app: upstream } = await localPair(t);
+  const events = [];
+  const metrics = createMetrics((e) => events.push(e), createProbeRegistry());
+  const server = upstream.socket;
+  const target = { host: 'unit.test', port: server.remotePort };
+  const trace = metrics.begin(client, target, 'SOCKS5');
+  trace.path({ action: 'direct', capture: 'manual' });
+  trace.handoff(server);
+  const [live] = metrics.sample().tunnels;
+  assert.deepEqual([live.peerHost, live.peerPort, live.localHost, live.localPort],
+    [app.socket.localAddress, app.socket.localPort, app.socket.remoteAddress, app.socket.remotePort]);
+  assert.equal(live.realIP, server.remoteAddress);
+  const closed = Promise.all([once(client, 'close'), once(server, 'close')]);
+  client.destroy();
+  server.destroy();
+  await closed;
+  const [receipt] = metrics.sample().recentClosed;
+  assert.deepEqual(receipt, { ...live, phase: 'closed', elapsedMs: events.at(-1).elapsedMs });
+  for (const [protocol, capture] of [['TCP', 'transparent'], ['UDP', 'transparent'], ['IP', 'tun']]) {
+    const bridge = Object.assign(new EventEmitter(), { remoteAddress: HOST, remotePort: 30001,
+      localAddress: HOST, localPort: 30002 });
+    const flow = metrics.begin(bridge, { ...target, capture }, protocol);
+    flow.path({ action: 'proxy', capture });
+    const tunnel = Object.assign(new EventEmitter(), { remoteAddress: HOST, remotePort: target.port });
+    flow.handoff(tunnel, { upBytes: 2, downBytes: 3 });
+    bridge.emit('close');
+    tunnel.emit('close');
+  }
+  for (const item of [...metrics.sample().recentClosed.slice(1), ...events]) {
+    for (const key of ['peerHost', 'peerPort', 'localHost', 'localPort', 'realIP']) {
+      assert.equal(item[key], undefined);
+    }
+  }
+});
+
+test('短连接回执按时间、条数和编码字节限量，重复采样不计重，换代不沿用', (t) => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const make = () => createMetrics(() => {}, createProbeRegistry());
+  const metrics = make();
+  function finish(port, reason = '') {
+    const tunnel = new EventEmitter();
+    const trace = metrics.begin(new EventEmitter(), { host: 'test.invalid', port }, 'HTTP');
+    trace.path({ action: 'proxy', reason });
+    trace.handoff(tunnel, { upBytes: 12, downBytes: 42 });
+    trace.requestFinished();
+    tunnel.emit('close');
+  }
+  for (let i = 1; i <= 130; i++) finish(i);
+  const { recentClosed } = metrics.sample();
+  assert.equal(recentClosed.length, 128);
+  assert.equal(recentClosed[0].port, 3);
+  assert.equal(recentClosed.at(-1).port, 130);
+  assert.deepEqual(make().sample().recentClosed, []);
+  now += 1_000;
+  assert.deepEqual(metrics.sample().recentClosed, recentClosed);
+  for (let i = 131; i <= 150; i++) finish(i, '中'.repeat(4096));
+  const clipped = metrics.sample().recentClosed;
+  assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= 96 * 1024);
+  assert.equal(clipped.at(-1).port, 150);
+  now += 5_000;
+  const expired = metrics.sample();
+  assert.deepEqual(expired.recentClosed, []);
+  assert.deepEqual([expired.activeCount, expired.upBytes, expired.downBytes], [0, 150 * 12, 150 * 42]);
+});
 
 test('桌面固定 TCP：应用 FIN 后停止观察读取队列，保留反向响应', { timeout: 10000 }, async (t) => {
   const exit = await controlledExit(t);
@@ -464,6 +532,8 @@ test('固定入口：检查与真实业务并发，取消、接入满员不会�
   assert.deepEqual(await transfer.readExactly(1), Buffer.from('B'));
   const metrics = await sample();
   assert.equal(metrics.tunnels[0].protocol, 'TCP');
+  assert.equal(metrics.tunnels[0].peerPort, app.socket.localPort);
+  assert.deepEqual(metrics.recentClosed, []);
   assert.deepEqual([metrics.activeCount, metrics.upBytes, metrics.downBytes], [1, 1, 1]);
   assert.deepEqual(events.filter((e) => e.kind.startsWith('tunnel.')).map((e) => e.kind), ['tunnel.opened']);
 });
@@ -491,6 +561,8 @@ test('桌面 CONNECT 计数含乐观发送和同帧早到的业务数据，半�
   assert.equal(row.tunnelID, event.tunnelID);
   assert.equal(row.protocol, 'CONNECT');
   assert.equal(row.host, TARGET.host);
+  assert.deepEqual([row.peerHost, row.peerPort, row.localHost, row.localPort], [HOST, app.socket.localPort, HOST, port]);
+  assert.equal(row.realIP, undefined);
   assert.equal(row.phase, 'forwarding');
   assert.deepEqual([row.upBytes, row.downBytes], [early.length, reply.length]);
   assert.ok(Number.isInteger(row.elapsedMs) && Number.isInteger(row.openMs));
@@ -508,6 +580,8 @@ test('桌面 CONNECT 计数含乐观发送和同帧早到的业务数据，半�
   const total = await sample();
   assert.equal(total.activeCount, 0);
   assert.deepEqual([total.upBytes, total.downBytes], [early.length, reply.length + 1]);
+  assert.deepEqual(total.recentClosed, [{ ...row, phase: 'closed', elapsedMs: closed.event.elapsedMs,
+    downBytes: reply.length + 1 }]);
 });
 
 test('桌面业务与相同目标的检查并发，取消检查不影响在途连接或计数', { timeout: 10000 }, async (t) => {
@@ -529,6 +603,7 @@ test('桌面业务与相同目标的检查并发，取消检查不影响在途�
   const live = await sample();
   assert.equal(live.activeCount, 1);
   assert.equal(live.tunnels[0].protocol, 'SOCKS5');
+  assert.equal(live.tunnels[0].peerPort, app.socket.localPort);
   assert.equal(live.upBytes, payload.length);
   client.send({ type: 'cancelProbe', id: 'check' });
   const { data } = await receive('probeResult');
@@ -625,11 +700,13 @@ test('桌面普通 HTTP：同一 socket 上的两条请求各自占用隧道，�
   assert.equal(tunnels.length, 2);
   assert.notEqual(tunnels[0].tunnelID, tunnels[1].tunnelID);
   assert.ok(tunnels.every((row) => row.protocol === 'HTTP'));
+  assert.ok(tunnels.every((row) => row.peerPort === app.socket.localPort && row.localPort === port));
   const response = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok';
   for (const peer of peers) peer.end(response);
   for (let i = 0; i < 2; i++) await receive('event', ({ event }) => event.kind === 'tunnel.closed');
   const total = await sample();
   assert.deepEqual([total.activeCount, total.upBytes, total.downBytes], [0, uploads[0] + uploads[1], 2 * response.length]);
+  assert.deepEqual(total.recentClosed.map((row) => row.tunnelID).sort(), tunnels.map((row) => row.tunnelID).sort());
 });
 
 test('桌面普通 HTTP：后序响应等候写回时仍占一行，取消不先报正常关闭', { timeout: 10000 }, async (t) => {

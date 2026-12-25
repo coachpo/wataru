@@ -41,6 +41,10 @@ class DesktopSession {
     return {
       ...this.owner, state: this.state, runID: this.runID, seq: ++this.seq, pid: process.pid,
       childPID: this.worker?.pid, restartCount: this.restartCount, retryAt: this.retryAt,
+      // 当前外层拨号和引导端点只经私有控制通道交给 GUI，用于排除本地 TUN 回环。
+      // 不包含受管组件的命令行、登录文件或被控设备一侧的映射目标。
+      outside: this.state === 'listening' && this.pool
+        ? [...new Set(this.pool.snapshot().flatMap((route) => route.outside ?? []))] : undefined,
       lastExit: this.lastExit, ...this.bound, metrics, transport: this.transport?.snapshot() ?? this.selectedUU,
       bridge: this.state === 'listening' ? this.bridge : undefined,
       ...this.journal.read(cursor),
