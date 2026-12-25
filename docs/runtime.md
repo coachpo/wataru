@@ -5,6 +5,8 @@
 
 [Mac](../bin/build-macos) 与 [Linux](../bin/build-linux) 打包脚本共用 [fetch.py](../packaging/runtime/fetch.py) 和 [lock.json](../packaging/runtime/lock.json)。构建机需要 Python 3.9+，联网准备还需要 [curl 7.71+](https://curl.se/docs/manpage.html#--retry-all-errors) 和系统 CA；编译 Darwin 目标还需要 tar。最终用户不必安装这些构建工具。预取输出是新目录或空目录中的两个独立可执行文件 `node` 与 `cloudflared`，不会携带 npm、编译器或用户配置。
 
+运行时预取不包含本地 TUN 栈和规则解析器。这两个程序分别从[栈锁文件](../networking/local-tun/stack/Cargo.lock)和[导入器锁文件](../networking/rule-import/Cargo.lock)构建。特权服务与普通身份查询工具由 [SwiftPM](../apps/macos/Package.swift) 生成，按[Mac 组装要求](../apps/macos/CONTRIBUTING.md)分别签名。不要给栈、解析器或身份工具授予网络管理权限。
+
 ## 在线准备与离线复用
 
 从仓库根执行。下例用于一次性 ARM64 构建环境，缓存与输出目录分开。`python3 -IB packaging/runtime/fetch.py --native-arch` 输出 `arm64` 或 `x86_64`。获取脚本在读取缓存之前检查目标 CPU，拒绝跨架构获取以及 [macOS 转译进程](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment)。在 ARM64 上可预取 `linux arm64` 或 `darwin arm64` 供同架构目标使用；Intel 目标 `linux amd64` 和 `darwin x64` 分别由原生 Intel CI 构建、验收。

@@ -8,7 +8,7 @@
 - **完整**：一个应用管理多个入口；用户能保存、重开、换机、升级、停用和恢复。允许应用监管子进程，不用两份手工启动的客户端替代。
 - **可控**：用户能查到业务的实际去向，故障时不会错误直连、串线或重放。停止只影响所选服务及其拥有的资源；系统恢复不能覆盖后续外部修改。
 
-**结论：本机已分别验证双内置和外部 UU 配合内置 Cloudflare，整体验收仍有待验项。** 内置 UU 连接官方 macOS 被控端、原端口恢复、并发和故障隔离见[专项实测](../transports/uu/docs/official-macos.md)。托管身份、外部映射落点及第二个主控加入失败见[身份迁移与实机切换](entry-switch-e2e.md)。干净系统安装、其他网络条件、系统接管、升级与系统重启仍需现场证据；临时签名成品不等于正式分发件。
+**结论：本机已分别验证双内置和外部 UU 配合内置 Cloudflare，整体验收仍有待验项。** 内置 UU 连接官方 macOS 被控端、原端口恢复、并发和故障隔离见[专项实测](../transports/uu/docs/official-macos.md)。托管身份、外部映射落点及第二个主控加入失败见[身份迁移与实机切换](entry-switch-e2e.md)。干净系统安装、其他网络条件、系统接管、升级与系统重启仍需现场证据；临时签名成品不等于正式分发件。新增的独立本地 TUN 另按 [H](#h--本地-tun-与连接管理) 核对；这些实机代理验收没有启用它。
 
 ## 如何判定
 
@@ -90,7 +90,7 @@
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
 | F1 DNS 和业务分流（5.7） | [策略](../networking/policy/)、[解析](../networking/dns/) | 是 | [解析实测](dns-e2e.md)、[落点实测](routing-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 预览不证明实际落点 | 区分接管范围与业务策略 | 手动、系统、透明分别覆盖强制直连、代理、智能、自动与自定义规则；比对本地和出口 A/AAAA、IPv4/IPv6 及实际请求 | 已验：手动 SOCKS5h 域名交付与真实代理落点；待验：解析器侧对照和各系统模式 |
-| F2 系统接管（5.2、5.7） | [接管控制器](../apps/macos/Sources/TwinFerry/Capture/)、[扩展](../apps/macos/Extensions/) | 仅主入口 | [设置对象及本机桥](extensions-e2e.md)、[跨包](native-pair-e2e.md) | 多入口争写、转发器回环、错误恢复 | 主入口独占，附加入口只手动；按归属恢复 | 系统代理、透明、DNS Proxy、TUN 逐项授权；附加入口操作不改全机，检查外层排除、双栈、DNS 互斥、回程和他人改动 | 受阻：签名、系统批准与实机 |
+| F2 原有系统接管（5.2、5.7） | [接管控制器](../apps/macos/Sources/TwinFerry/Capture/)、[扩展](../apps/macos/Extensions/) | 仅主入口 | [设置对象及本机桥](extensions-e2e.md)、[跨包](native-pair-e2e.md) | 多入口争写、转发器回环、错误恢复 | 主入口独占，附加入口只手动；按归属恢复 | 系统代理、透明、DNS Proxy、TUN 逐项授权；附加入口操作不改全机，检查外层排除、双栈、DNS 互斥、回程和他人改动 | 受阻：签名、系统批准与实机 |
 | F3 日常应用等价（5.8、5.9） | [应用入口](../apps/macos/docs/operations.md)、[连接](../apps/macos/Sources/TwinFerry/Activity/ConnectionsView.swift) | 需业务应用 | [隔离网络](network-e2e.md) | 合成业务不能代表用户工作流 | 按入口分别核对实际应用 | 授权后测试 Codex 流式响应、GitHub CLI、Git 读取、浏览器 HTTPS、HTTP API、并发与长连接；用请求标记排除重放 | 受阻：专用业务账号及跨网授权 |
 | F4 长期运行与背压（5.7、5.8） | [TCP](../core/docs/tcp.md)、[UU](transports.md) | GUI 观察 | [压力采样](network-e2e.md)、[旧主机反例](../transports/uu/docs/legacy-upload-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 旧主机慢目标上传可能截断 | 逐流背压需主控和主机共同支持 | 并行大文件双向传输、慢目标与断流；校验字节、连接数、资源趋势及退出释放 | 已验：官方 macOS 被控端并发、慢读写与有限回显；待验：实网长期大流量和其他对端 |
 
@@ -103,3 +103,17 @@
 | G3 卸载与独立资源（5.6、5.7） | [接管与恢复](../apps/macos/docs/capture.md)、[退役边界](retirement.md) | 停服务后用 Finder | [恢复事务](extensions-e2e.md) | 误删身份、误停外部进程或遗留系统配置 | 先恢复所属网络设置，再移除应用 | 检查监听、扩展、登录项、DNS、代理、虚拟接口、日志与用户数据；独立 UU、cloudflared、后续他改保持不变 | 受阻：真实卸载与系统权限 |
 
 产品验收与一次切换授权分离：正式接管之前逐路核对当前占用、材料与可回退点。先验证新入口再迁移使用者；固定端口不能同时绑定，也不能继承现有 TCP 连接。任一路失败只回退该路；不因隔离通过而移除原服务或材料。
+
+## H · 本地 TUN 与连接管理
+
+[本地 TUN 专项](local-tun-e2e.md)按层记录工作树实测，不以模拟结果替代管理员安装。以下按用户行为判断，均与旧远端 IP 隧道的授权和验收分开。
+
+| 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
+|---|---|---|---|---|---|---|---|
+| H1 安装、修复、停用与升级 | [服务](../apps/macos/Sources/LocalTunService/)、[IPC](../apps/macos/Sources/LocalTunIPC/) | 系统服务 | [签名测试](../tests/packaging/TunPeer.swift) | 版本冲突或错误控制权 | 固定构件和安装用户，租约只交付 fd | 初次批准、异主拒绝、重复启停、卸载 | 已验：受限签名和匿名 XPC；待验：系统授权和真实 launchd |
+| H2 不改远端复用代理 | [数据面](../networking/local-tun/stack/) | 接管与入口 | [真实 TCP 测试](../networking/local-tun/stack/tests/utun.py) | 误拨映射端口或回环 | 核验入口和接受连接的进程 | 双栈、并发、慢读、程序重绑、交接后失败 | 已验：虚拟帧与动态监听；待验：macOS 真实接口 |
+| H3 域名与规则 | [本地策略](../networking/local-tun/) | DNS、规则与诊断 | [DNS 测试](../tests/local-tun/dns.test.js) | 假地址误投、未授权解析 | 授权分离、按首条决定 | 核对 TTL、清理、真实落点、未知身份拒绝 | 已验：合成应答、实际进程套接字；待验：系统解析器选择 |
+| H4 组与稳定出口 | [策略组](local-tun.md#策略组) | 策略组 | [组测试](../tests/local-tun/groups.test.js) | 静默直连或重复交付 | 按新连接调度，健康独立核对 | 主备切断、抖动、恢复、固定组和轮转 | 已验：回环业务和故障；待验：跨网长期行为 |
+| H5 规则订阅和推荐 | [规则来源](rule-sources.md) | 规则订阅、推荐方案 | [解析器](../networking/rule-import/tests/)、[更新测试](../tests/local-tun/) | 错误映射和非预期外部访问 | 关联审批、候选验证和保留上版 | 断网首启、模拟 HTTPS、原子切换和一键恢复 | 已验：离线快照与合成来源；待验：公网持续更新 |
+| H6 连接归属和快捷覆盖 | [连接中心](../apps/macos/docs/connections.md) | 连接、概览 | [计量](../apps/macos/Tests/TwinFerryTests/CenterTests.swift)、[运行验证](../apps/macos/Tests/TwinFerryTests/LocalTunRuntimeTests.swift) | 跨代串线、旧连接被重放 | 核对实际落点、按层计数、新连接更新 | 短连接、端口复用、未知应用、热覆盖 | 已验：临时进程和受控端点；待验：受保护进程和真实浏览器 |
+| H7 异常释放和防回环 | [工作区控制](../apps/macos/Sources/TwinFerry/LocalTun/Runtime.swift) | 状态和诊断 | [租约与系统待验项](live-e2e.md#本地-tun-系统服务) | 失败留下错误网络设置 | 监测归属、续租、隔离失败成员 | 休眠、换网、退出、意外终止与系统重启 | 已验：进程结束、仿真租约；受阻：独立测试机与授权 |
