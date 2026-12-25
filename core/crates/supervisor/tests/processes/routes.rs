@@ -1,0 +1,442 @@
+//! 带线路的桌面会话：线路组件与入口并列监管，外层故障归因，本机桥身份。
+
+use crate::{
+    desktop::Starter,
+    kernel,
+    support::{Fixture, alive, eventually, kill},
+};
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf, time::Duration};
+use twinferry_base::{Abort, Fault, profile::Network};
+use twinferry_supervisor::{Command as Control, Launch, command, launch};
+
+/// UU 组件替身，行为由状态目录中的脚本决定，运行中可以改写。
+struct Helper {
+    program: PathBuf,
+    state: PathBuf,
+}
+
+impl Helper {
+    fn new(fixture: &Fixture, script: Value) -> Self {
+        let program = fixture.root.join("uu-client");
+        let state = fixture.root.join("uu");
+        fs::create_dir(&state).unwrap();
+        // 组件只得到 PATH 和 LANG，角色由包装脚本传入。
+        let exe = kernel().program;
+        let body = format!("#!/bin/sh\n{}=1 exec '{}' uu-helper \"$@\"\n", crate::ROLES, exe.display());
+        fs::write(&program, body).unwrap();
+        fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let helper = Self { program, state };
+        helper.set(script);
+        helper
+    }
+
+    fn set(&self, script: Value) {
+        fs::write(self.state.join("next.json"), script.to_string()).unwrap();
+        fs::rename(self.state.join("next.json"), self.state.join("script.json")).unwrap();
+    }
+
+    fn route(&self) -> Value {
+        json!({"id": "uu", "endpointID": "exit", "kind": "uu", "uu": {
+            "helper": self.program, "stateDir": self.state, "deviceID": "linux", "target": "127.0.0.1:57723",
+            "listenPort": 0,
+        }})
+    }
+
+    /// 启动过的每一代组件。
+    fn runs(&self) -> Vec<u32> {
+        let text = fs::read_to_string(self.state.join("runs")).unwrap_or_default();
+        text.lines().map(|line| line.parse().unwrap()).collect()
+    }
+}
+
+fn plain() -> Value {
+    json!({
+        "id": "plain", "endpointID": "exit", "kind": "tcp", "dialHost": "192.0.2.1", "dialPort": 57723,
+        "tokenFile": "/identity/client.token",
+    })
+}
+
+fn network(routes: Value, policy: &str, capture: &str) -> Network {
+    let selected = routes[0]["id"].clone();
+    serde_json::from_value(json!({
+        "routes": routes, "endpointID": "exit", "selectedRouteID": selected, "routePolicy": "automatic",
+        "policy": {"mode": policy}, "capture": {"mode": capture, "mtu": 1280, "dnsProxy": false},
+        "networkID": "wifi/one",
+    }))
+    .unwrap()
+}
+
+impl Fixture {
+    fn managed(&self, network: &Network, behave: Value) -> Launch {
+        self.start_with(0, behave, Some(network.clone()))
+    }
+
+    async fn launch_managed(&self, network: &Network, behave: Value) -> Value {
+        launch(&kernel(), self.managed(network, behave), &Abort::new()).await.unwrap()
+    }
+
+    async fn act(&self, action: &str, expected: &Value, network_id: Option<&str>) -> Value {
+        let control = Control {
+            expected: Some(expected.clone()),
+            network_id: network_id.map(str::to_owned),
+            ..self.control(action)
+        };
+        self.send(control).await.unwrap()
+    }
+}
+
+fn events<'a>(snapshot: &'a Value, kind: &str) -> Vec<&'a Value> {
+    snapshot["events"].as_array().unwrap().iter().filter(|event| event["kind"] == kind).collect()
+}
+
+fn pid(value: &Value) -> u32 {
+    value.as_u64().unwrap() as u32
+}
+
+pub async fn a_managed_worker_learns_its_routes_first() {
+    let fixture = Fixture::new();
+    let network = network(json!([plain()]), "smart", "manual");
+    let live = fixture.launch_managed(&network, json!({})).await;
+    let [worker] = &fixture.workers()[..] else { panic!("应当只有一个入口") };
+    assert_eq!((&worker["desktop"], &worker["network"]), (&json!("1"), &json!("1")));
+    let [message] = &fixture.received("network")[..] else { panic!("运行配置只发一次") };
+    assert_eq!(message["profile"], json!(network));
+    assert_eq!(message["rulesFile"], json!(fixture.file("rules.json")));
+    let state = &message["states"][0];
+    assert_eq!((&state["id"], &state["state"]), (&json!("plain"), &json!("ready")));
+    assert_eq!((&state["dialHost"], &state["dialPort"]), (&json!("192.0.2.1"), &json!(57723)));
+    assert!(state.get("tokenFile").is_none());
+    assert!(message.get("bridgePort").is_none() && message.get("bridgeIdentity").is_none());
+
+    // 线路先于入口启动，此时还没有任何一代入口。
+    let first = &live["events"][0];
+    assert_eq!((&first["kind"], &first["message"]), (&json!("route.state"), &json!("tcp · ready")));
+    assert_eq!(
+        (&first["source"], &first["routeID"], &first["level"]),
+        (&json!("tcp"), &json!("plain"), &json!("INFO"))
+    );
+    assert_eq!((first.get("runID"), first.get("code")), (None, None));
+    assert_eq!(live["events"][1]["kind"], "service.starting");
+    assert!(live.get("transport").is_none() && live.get("bridge").is_none());
+    fixture.stop(&live).await.unwrap();
+    fixture.finish().await;
+}
+
+pub async fn a_start_must_name_the_selected_route() {
+    let fixture = Fixture::new();
+    let network = network(json!([plain()]), "smart", "manual");
+    let start = Launch { route_id: "other".into(), ..fixture.managed(&network, json!({})) };
+    let refused = launch(&kernel(), start, &Abort::new()).await.unwrap_err();
+    assert_eq!((refused.code(), refused.to_string().as_str()), ("ERR_CONFIG", "启动线路与所选线路不一致"));
+    assert!(fixture.files().is_empty());
+}
+
+pub async fn direct_profiles_start_their_routes_only_for_a_probe() {
+    let fixture = Fixture::new();
+    let network = network(json!([plain()]), "direct", "manual");
+    let live = fixture.launch_managed(&network, json!({})).await;
+    assert_eq!(fixture.received("network")[0]["states"][0]["state"], "stopped");
+    assert!(events(&live, "route.state").is_empty());
+    let result = json!({"probeID": "check", "results": []});
+    let probe = json!({"probeID": "check", "replies": [{"type": "probeResult", "data": result}]});
+    let check = Control { expected: Some(live.clone()), probe: Some(probe), ..fixture.control("probe") };
+    assert_eq!(fixture.send(check).await.unwrap(), result);
+    // 入口开始检查时线路必须已经可用。
+    let order: Vec<_> = fixture.messages().iter().map(|message| message["type"].clone()).collect();
+    let routes = order.iter().position(|kind| kind == "routes").unwrap();
+    assert!(routes < order.iter().position(|kind| kind == "probe").unwrap(), "{order:?}");
+    assert_eq!(fixture.received("routes")[0]["states"][0]["state"], "ready");
+    assert_eq!(events(&fixture.snapshot().await, "route.state").len(), 1);
+    fixture.stop(&live).await.unwrap();
+    fixture.finish().await;
+}
+
+pub async fn the_bridge_identity_lives_as_long_as_its_supervisor() {
+    let fixture = Fixture::new();
+    let network = network(json!([plain()]), "direct", "transparent");
+    let first = fixture.launch_managed(&network, json!({})).await;
+    let mut fields: Vec<_> = first["bridge"].as_object().unwrap().keys().cloned().collect();
+    fields.sort();
+    assert_eq!(fields, ["bridgePort", "certificate", "token"]);
+    kill(first["childPID"].as_u64().unwrap());
+    let waiting = fixture.until("退避", |now| now["state"] == "backoff").await;
+    assert!(waiting.get("bridge").is_none(), "没有入口时桥不可用");
+    let next = fixture.until("重新监听", |now| now["state"] == "listening").await;
+    assert_eq!(next["supervisorID"], first["supervisorID"]);
+    assert_eq!(next["bridge"], first["bridge"], "入口换代沿用端口、证书和令牌");
+    let messages = fixture.received("network");
+    assert_eq!(messages[0]["bridgeIdentity"], messages[1]["bridgeIdentity"]);
+    assert_eq!((messages[0].get("bridgePort"), &messages[1]["bridgePort"]), (None, &first["bridge"]["bridgePort"]));
+    fixture.stop(&next).await.unwrap();
+
+    let fresh = fixture.launch_managed(&network, json!({})).await;
+    assert_ne!(fresh["supervisorID"], first["supervisorID"]);
+    for field in ["certificate", "token"] {
+        assert_ne!(fresh["bridge"][field], first["bridge"][field], "{field}");
+    }
+    for snapshot in [&first, &waiting, &next, &fresh] {
+        assert!(!snapshot.to_string().contains("PRIVATE KEY"));
+        for token in [&first["bridge"]["token"], &fresh["bridge"]["token"]] {
+            assert!(!snapshot["events"].to_string().contains(token.as_str().unwrap()));
+        }
+    }
+    assert!(!fixture.log("client").contains("PRIVATE KEY"));
+    fixture.stop(&fresh).await.unwrap();
+    fixture.finish().await;
+}
+
+pub async fn the_selected_session_is_reported_without_outside_addresses() {
+    let fixture = Fixture::new();
+    let helper = Helper::new(&fixture, json!({"outside": ["198.51.100.7"]}));
+    let network = network(json!([helper.route()]), "proxy", "manual");
+    let live = fixture.launch_managed(&network, json!({})).await;
+    let connected = fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
+    let transport = &connected["transport"];
+    assert_eq!((&transport["id"], &transport["path"]), (&json!("uu"), &json!("p2p")));
+    assert_eq!((&transport["generation"], transport.get("problem")), (&json!(1), None));
+    // 外层地址只交给入口用于防环，不进入快照和事件。
+    let replies = json!([{"type": "refreshOutside"}, {"type": "probeResult", "data": {}}]);
+    let ask =
+        Control { expected: Some(live.clone()), probe: Some(json!({"replies": replies})), ..fixture.control("probe") };
+    fixture.send(ask).await.unwrap();
+    let outside = eventually("外层地址", async || fixture.received("outside").pop()).await;
+    assert_eq!(outside["states"][0]["outside"], json!(["198.51.100.7"]));
+    assert!(transport.get("outside").is_none());
+    assert!(!fixture.snapshot().await.to_string().contains("198.51.100.7"));
+
+    helper.set(json!({"session": "reconnecting", "error": {"code": "session_lost"}}));
+    let lost = fixture.until("会话中断", |now| now["transport"]["session"] == "reconnecting").await;
+    assert_eq!(lost["transport"]["problem"], "ERR_UU_SESSION_LOST");
+    assert_eq!((&lost["runID"], &lost["boundPort"]), (&live["runID"], &live["boundPort"]));
+    let event = *events(&lost, "route.state").last().unwrap();
+    assert_eq!(event["message"], "uu · ready · reconnecting · ERR_UU_SESSION_LOST");
+    assert_eq!((&event["level"], &event["code"]), (&json!("WARN"), &json!("ERR_UU_SESSION_LOST")));
+    assert_eq!((&event["source"], &event["runID"]), (&json!("uu"), &live["runID"]));
+
+    helper.set(json!({"route": "relay"}));
+    let back = fixture.until("会话恢复", |now| now["transport"]["generation"] == 2).await;
+    assert_eq!(back["transport"]["path"], "relay");
+    assert_eq!(events(&back, "route.state").last().unwrap()["message"], "uu · ready · connected · relay");
+    assert_eq!(helper.runs().len(), 1);
+    let stopped = fixture.stop(&back).await.unwrap();
+    assert!(!alive(helper.runs()[0]));
+    let last: Vec<_> = stopped["events"].as_array().unwrap().iter().rev().take(3).map(|e| &e["message"]).collect();
+    assert_eq!(last, ["本地监听已停止", "uu · stopped", "正在停止本地监听"]);
+    fixture.finish().await;
+}
+
+pub async fn outer_failures_are_attributed_once_per_item() {
+    let fixture = Fixture::new();
+    let helper = Helper::new(&fixture, json!({}));
+    let network = network(json!([helper.route(), plain()]), "proxy", "manual");
+    let live = fixture.launch_managed(&network, json!({})).await;
+    fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
+    let item = |case: &str, stage: &str, code: Option<&str>| {
+        let mut data = json!({"probeID": "check", "caseID": case, "protocol": "HTTP", "stage": stage});
+        if let Some(code) = code {
+            for (name, value) in [("code", json!(code)), ("outcome", json!("failed")), ("retryable", json!(false))] {
+                data[name] = value;
+            }
+        }
+        let event = json!({"source": "probe", "kind": "probe.stage", "message": "检查", "probeID": "check", "caseID": case,
+            "stage": stage, "code": code});
+        json!({"type": "probeProgress", "data": data, "event": event})
+    };
+    let business = |route: Option<&str>| {
+        let mut event = json!({"source": "client", "kind": "tunnel.interrupted", "message": "隧道中断",
+            "stage": "RESPONSE", "code": "ECONNRESET"});
+        if let Some(route) = route {
+            event["routeID"] = route.into();
+        }
+        json!({"type": "event", "event": event})
+    };
+    let probe = json!({
+        "probeID": "check",
+        // 第一项由目标截断。它有了结论之后，会话才中断。
+        "replies": [item("cut", "RESPONSE", Some("ERR_INCOMPLETE_RESPONSE"))],
+        "later": [
+            item("lost", "TCP/TLS", None), item("lost", "TCP/TLS", Some("ECONNRESET")),
+            item("certificate", "TCP/TLS", Some("CERT_HAS_EXPIRED")),
+            business(Some("uu")), business(Some("plain")), business(None),
+            {"type": "probeResult", "data": {"probeID": "check", "results": ["入口自己的结论不采用"]}},
+        ],
+    });
+    let mut progress = Vec::new();
+    let kernel = kernel();
+    let signal = Abort::new();
+    let control = Control { expected: Some(live.clone()), probe: Some(probe), ..fixture.control("probe") };
+    let check = command(&kernel, control, &signal, |item| progress.push(item));
+    let disturb = async {
+        fixture.until("第一项结束", |now| !events(now, "probe.stage").is_empty()).await;
+        helper.set(json!({"session": "reconnecting", "error": {"code": "session_lost"}}));
+        fixture.until("会话中断", |now| now["transport"]["problem"] == "ERR_UU_SESSION_LOST").await;
+        fixture.act("clearLearning", &live, None).await;
+    };
+    let (result, ()) = tokio::join!(check, disturb);
+    let summary = |item: &Value| json!([item["caseID"], item["stage"], item["code"], item["retryable"]]);
+    let results: Vec<_> = result.unwrap()["results"].as_array().unwrap().iter().map(summary).collect();
+    assert_eq!(
+        results,
+        [
+            json!(["cut", "RESPONSE", "ERR_INCOMPLETE_RESPONSE", false]),
+            json!(["lost", "UU", "ERR_UU_SESSION_LOST", true]),
+            json!(["certificate", "TCP/TLS", "CERT_HAS_EXPIRED", false]),
+        ]
+    );
+    // 会话恢复之前，这一步不能显示为正在连接出口。
+    let steps: Vec<_> = progress.iter().map(|item| json!([item["caseID"], item["stage"], item["code"]])).collect();
+    assert_eq!(steps[1], json!(["lost", "UU", null]));
+    let current = fixture.snapshot().await;
+    let logged: Vec<_> =
+        events(&current, "probe.stage").iter().map(|e| json!([e["caseID"], e["stage"], e["code"]])).collect();
+    assert_eq!(logged, steps, "日志与进度来自同一次归因");
+    let traffic: Vec<_> = events(&current, "tunnel.interrupted")
+        .iter()
+        .map(|event| json!([event["routeID"], event["stage"], event["code"]]))
+        .collect();
+    assert_eq!(
+        traffic,
+        [
+            json!(["uu", "UU", "ERR_UU_SESSION_LOST"]),
+            json!(["plain", "RESPONSE", "ECONNRESET"]),
+            // 没有经过线路的业务不能记到所选线路上。
+            json!([null, "RESPONSE", "ECONNRESET"]),
+        ]
+    );
+    fixture.stop(&live).await.unwrap();
+    fixture.finish().await;
+}
+
+/// 归因要等组件答复，入口的样本可能在它退出之后才轮到处理。此时已经知道它不在了，不能报告启动成功。
+pub async fn a_sample_handled_after_the_worker_exited_is_not_a_success() {
+    let fixture = Fixture::new();
+    let helper = Helper::new(&fixture, json!({"silent": true}));
+    let network = network(json!([helper.route()]), "proxy", "manual");
+    let broken = json!({"type": "event", "event": {"source": "client", "kind": "tunnel.interrupted",
+        "message": "隧道中断", "routeID": "uu", "stage": "RESPONSE", "code": "ECONNRESET"}});
+    // 组件不答复，每条事件最多等一秒。入口早在轮到样本之前就已退出。
+    let mut words = vec![broken; 5];
+    words.push(json!({"type": "metrics", "metrics": {"activeCount": 0}}));
+    let mut starter = Starter::spawn(&fixture);
+    let offer = starter.offer(&fixture.managed(&network, json!({"exitOnSample": 44, "lastWords": words}))).await;
+    fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
+    let began = std::time::Instant::now();
+    starter.send(json!({"accept": offer}));
+    assert_eq!(starter.receive().await, json!({"error": {"code": "ERR_STARTUP", "unknown": true}}));
+    assert!(began.elapsed() < Duration::from_secs(4), "入口退出之后不再为归因等待");
+    starter.exit_code().await;
+    let view = fixture.snapshot().await;
+    assert_eq!(events(&view, "tunnel.interrupted").len(), 5, "退出之前的事件仍要记录");
+    assert!(events(&view, "service.listening").is_empty());
+    assert!(!helper.runs().into_iter().any(alive));
+    fixture.finish().await;
+}
+
+pub async fn workers_and_components_are_replaced_independently() {
+    let fixture = Fixture::new();
+    let helper = Helper::new(&fixture, json!({}));
+    let network = network(json!([helper.route()]), "proxy", "manual");
+    fixture.launch_managed(&network, json!({})).await;
+    let first = fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
+    kill(first["childPID"].as_u64().unwrap());
+    let second = fixture.until("入口恢复", |now| now["state"] == "listening" && now["runID"] != first["runID"]).await;
+    assert_eq!(helper.runs().len(), 1);
+    let port = &second["transport"]["dialPort"];
+    assert_eq!((&second["transport"]["generation"], port), (&json!(1), &first["transport"]["dialPort"]));
+    assert_eq!(fixture.received("network")[1]["states"][0]["dialPort"], *port);
+
+    // 组件文件暂时不在，重新拉起会一直失败。
+    let moved = helper.program.with_extension("moved");
+    fs::rename(&helper.program, &moved).unwrap();
+    kill(helper.runs()[0].into());
+    let down = fixture.until("组件退出", |now| now.get("transport").is_none()).await;
+    let event = *events(&down, "route.state").last().unwrap();
+    assert_eq!((&event["code"], &event["level"]), (&json!("ERR_UU_HELPER"), &json!("WARN")));
+    fs::rename(&moved, &helper.program).unwrap();
+    let third = fixture.until("组件恢复", |now| now["transport"]["session"] == "connected").await;
+    assert_eq!(helper.runs().len(), 2);
+    assert!(third["transport"]["componentGeneration"].as_u64() > second["transport"]["componentGeneration"].as_u64());
+    // 组件换代不重启本地入口，也不影响其他连接。
+    for field in ["runID", "childPID", "boundPort", "restartCount"] {
+        assert_eq!(third[field], second[field], "{field}");
+    }
+    fixture.stop(&third).await.unwrap();
+    assert!(!helper.runs().into_iter().any(alive));
+    fixture.finish().await;
+}
+
+pub async fn a_killed_supervisor_leaves_no_process_behind() {
+    let fixture = Fixture::new();
+    let helper = Helper::new(&fixture, json!({}));
+    let network = network(json!([helper.route()]), "proxy", "manual");
+    let live = fixture.launch_managed(&network, json!({})).await;
+    kill(live["pid"].as_u64().unwrap());
+    eventually("入口与组件退出", async || {
+        (!alive(pid(&live["childPID"])) && !helper.runs().into_iter().any(alive)).then_some(())
+    })
+    .await;
+    // 遗留的记录不影响下一次启动。
+    let next = fixture.launch_managed(&network, json!({})).await;
+    fixture.stop(&next).await.unwrap();
+    fixture.finish().await;
+}
+
+pub async fn a_stuck_component_delays_the_stop_answer() {
+    let fixture = Fixture::new();
+    let helper = Helper::new(&fixture, json!({"stubborn": true}));
+    let network = network(json!([helper.route()]), "proxy", "manual");
+    let live = fixture.launch_managed(&network, json!({})).await;
+    eventually("组件启动", async || helper.runs().pop()).await;
+    fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
+    let began = std::time::Instant::now();
+    assert_eq!(fixture.stop(&live).await.unwrap()["state"], "absent");
+    assert!(began.elapsed() >= Duration::from_millis(4_400));
+    assert!(!alive(pid(&live["childPID"])) && !alive(helper.runs()[0]));
+    fixture.finish().await;
+}
+
+pub async fn a_start_that_fails_takes_its_components_down() {
+    let fixture = Fixture::new();
+    let helper = Helper::new(&fixture, json!({}));
+    let network = network(json!([helper.route()]), "proxy", "manual");
+    let start = fixture.managed(&network, json!({"fail": "EADDRINUSE"}));
+    let refused = launch(&kernel(), start, &Abort::new()).await.unwrap_err();
+    assert_eq!((refused.code(), refused.unknown), ("EADDRINUSE", false));
+    assert!(!helper.runs().into_iter().any(alive));
+
+    let signal = Abort::new();
+    let kernel = kernel();
+    let started = helper.runs().len();
+    let cancel = async {
+        eventually("组件启动", async || (helper.runs().len() > started).then_some(())).await;
+        signal.abort(Fault::aborted("用户取消"));
+    };
+    let (cancelled, ()) =
+        tokio::join!(launch(&kernel, fixture.managed(&network, json!({"mute": true})), &signal), cancel);
+    assert_eq!(cancelled.unwrap_err().code(), "ABORT_ERR");
+    assert!(!helper.runs().into_iter().any(alive));
+    assert_eq!(fixture.snapshot().await["state"], "absent");
+    fixture.finish().await;
+}
+
+pub async fn network_actions_reach_this_and_the_next_generation() {
+    let fixture = Fixture::new();
+    let network = network(json!([plain()]), "smart", "manual");
+    let live = fixture.launch_managed(&network, json!({})).await;
+    assert_eq!(fixture.act("networkChanged", &live, Some("wired/two")).await, json!({}));
+    assert_eq!(fixture.act("clearLearning", &live, None).await, json!({}));
+    assert_eq!(fixture.act("reloadRules", &live, None).await, json!({}));
+    assert_eq!(fixture.received("networkChanged")[0]["networkID"], "wired/two");
+    kill(live["childPID"].as_u64().unwrap());
+    let next = fixture.until("入口恢复", |now| now["state"] == "listening" && now["runID"] != live["runID"]).await;
+    assert_eq!(fixture.received("network")[1]["profile"]["networkID"], "wired/two");
+    assert_eq!(fixture.act("networkChanged", &next, None).await, json!({}));
+    assert!(fixture.received("networkChanged")[1].get("networkID").is_none());
+    // 退避期间没有入口，停止只需等线路结束。
+    kill(next["childPID"].as_u64().unwrap());
+    let waiting = fixture.until("退避", |now| now["state"] == "backoff").await;
+    assert_eq!(fixture.stop(&waiting).await.unwrap()["state"], "absent");
+    assert_eq!(fixture.workers().len(), 2);
+    fixture.finish().await;
+}

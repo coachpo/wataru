@@ -1,0 +1,243 @@
+//! 守卫的应答与换代、切网和停止交错的情形，主要是外层地址的采集批次。守卫由木偶扮演，应答的次序完全由
+//! 用例决定。
+
+use crate::stage::{Fake, Frozen, Puppet, Run, Stage, cloudflare_route, settle, state, uu_route};
+use serde_json::json;
+use twinferry_base::profile::{RouteState, RouteStatus};
+use twinferry_transports::Report;
+
+fn outside(states: &[RouteStatus]) -> Vec<Vec<&str>> {
+    states.iter().map(|status| status.outside.iter().map(String::as_str).collect()).collect()
+}
+
+fn are_ready(states: &[RouteStatus]) -> bool {
+    states.iter().all(|status| status.state == RouteState::Ready)
+}
+
+/// 守卫收到一次采样请求。
+async fn sampled(guard: &mut Puppet) {
+    assert_eq!(guard.heard().await.as_deref(), Some("\"outside\""));
+}
+
+/// 两条已就绪的 Cloudflare 线路，各有自己的假守卫。
+async fn pair(stage: &Stage) -> (Run, Fake, Puppet, Puppet) {
+    let guard = stage.fake("guard", "");
+    let access = stage.path("Access");
+    let routes = ["first", "second"].map(|id| cloudflare_route(id, "/bin/false", &access)).to_vec();
+    let mut run = Run::eager(routes, guard.program());
+    let (mut first, mut second) = (guard.started().await, guard.started().await);
+    if first.args()[1] == "second.example.test" {
+        std::mem::swap(&mut first, &mut second);
+    }
+    first.print(json!({"port": 57_725})).await;
+    second.print(json!({"port": 57_726})).await;
+    run.until(are_ready).await;
+    (run, guard, first, second)
+}
+
+#[tokio::test]
+async fn a_new_network_replaces_all_addresses_at_once_and_ignores_late_samples() {
+    let stage = Stage::new();
+    let (run, _, mut first, mut second) = pair(&stage).await;
+    let original = async {
+        sampled(&mut first).await;
+        sampled(&mut second).await;
+        first.print(json!({"outside": ["192.0.2.10", "192.0.2.10"]})).await;
+        second.print(json!({"outside": ["2001:db8::1"]})).await;
+    };
+    // 同一网络的并发请求共用一次采集。
+    let (original, same, ()) = tokio::join!(run.pool.refresh_outside(), run.pool.refresh_outside(), original);
+    assert_eq!(outside(&original), [["first.example.test", "192.0.2.10"], ["second.example.test", "2001:db8::1"]]);
+    assert_eq!(same, original);
+    assert_eq!(run.pool.snapshot(), original);
+
+    // 旧网络的采样返回之前就切换了网络。
+    let before = run.history().len();
+    let pending = run.pool.refresh_outside();
+    let change = async {
+        sampled(&mut first).await;
+        sampled(&mut second).await;
+        let answers = async {
+            // 应答不带标识。每个守卫同时只有一次采样，看到新的请求就说明旧的结果已经送达。
+            settle().await;
+            assert!(first.is_quiet().await && second.is_quiet().await);
+            for (guard, address) in [(&mut first, "192.0.2.99"), (&mut second, "2001:db8::99")] {
+                guard.print(json!({"outside": [address]})).await;
+                sampled(guard).await;
+            }
+            first.print(json!({"outside": ["192.0.2.11"]})).await;
+            first.assert_running().await;
+            assert_eq!(run.pool.snapshot(), original, "全部返回之前保留在用的地址");
+            assert_eq!(run.history().len(), before);
+            // 采样失败的组件保留旧值。
+            second.print(json!({"outside": null})).await;
+        };
+        tokio::join!(run.pool.network_changed(), answers);
+    };
+    let (pending, ()) = tokio::join!(pending, change);
+    let updated = run.pool.snapshot();
+    assert_eq!(outside(&updated), [["first.example.test", "192.0.2.11"], ["second.example.test", "2001:db8::1"]]);
+    assert_eq!(pending, updated, "旧网络的请求要等到新网络的结果");
+    assert_eq!(run.history()[before..], [updated]);
+
+    // 空集是有效的结果。
+    let cleared = async {
+        for guard in [&mut first, &mut second] {
+            sampled(guard).await;
+            guard.print(json!({"outside": []})).await;
+        }
+    };
+    tokio::join!(run.pool.network_changed(), cleared);
+    assert_eq!(outside(&run.pool.snapshot()), [["first.example.test"], ["second.example.test"]]);
+}
+
+#[tokio::test]
+async fn the_sample_of_a_dead_component_never_reaches_its_successor() {
+    let stage = Stage::new();
+    let (mut run, guard, mut first, mut second) = pair(&stage).await;
+    let pool = run.pool.clone();
+    let restart = async {
+        sampled(&mut first).await;
+        sampled(&mut second).await;
+        first.print(json!({"outside": ["192.0.2.10"]})).await;
+        // 守卫没有回报就退出，线路随即换代。
+        first.exit(1).await;
+        let mut successor = guard.started().await;
+        successor.print(json!({"port": 57_727})).await;
+        let states = run.until(are_ready).await;
+        assert_eq!((states[0].component_generation, states[0].dial_port), (2, Some(57_727)));
+        second.print(json!({"outside": ["2001:db8::1"]})).await;
+        successor
+    };
+    let (states, mut successor) = tokio::join!(pool.refresh_outside(), restart);
+    assert_eq!(outside(&states), [vec!["first.example.test"], vec!["second.example.test", "2001:db8::1"]]);
+    assert_eq!(pool.snapshot(), states);
+
+    let (states, ()) = tokio::join!(pool.refresh_outside(), async {
+        sampled(&mut successor).await;
+        successor.print(json!({"outside": ["192.0.2.11"]})).await;
+        sampled(&mut second).await;
+        second.print(json!({"outside": null})).await;
+    });
+    assert_eq!(outside(&states), [["first.example.test", "192.0.2.11"], ["second.example.test", "2001:db8::1"]]);
+    // 没有应答就退出的守卫算作采样失败，不会让整批一直等待。
+    let (states, ()) = tokio::join!(pool.refresh_outside(), async {
+        sampled(&mut successor).await;
+        successor.exit(1).await;
+        sampled(&mut second).await;
+        second.print(json!({"outside": ["2001:db8::2"]})).await;
+    });
+    assert_eq!(outside(&states)[1], ["second.example.test", "2001:db8::2"]);
+    // 它用过的地址在退出处理完后作废，不带给下一代。
+    let states = run.until(|states| states[0].component_generation == 3).await;
+    assert_eq!(outside(&states), [vec!["first.example.test"], vec!["second.example.test", "2001:db8::2"]]);
+}
+
+#[tokio::test]
+async fn only_the_latest_of_several_network_changes_is_announced() {
+    let stage = Stage::new();
+    let (run, _, mut first, mut second) = pair(&stage).await;
+    tokio::join!(run.pool.refresh_outside(), async {
+        for guard in [&mut first, &mut second] {
+            sampled(guard).await;
+            guard.print(json!({"outside": []})).await;
+        }
+    });
+    let before = run.history().len();
+    tokio::join!(run.pool.network_changed(), run.pool.network_changed(), async {
+        for guard in [&mut first, &mut second] {
+            for address in ["192.0.2.1", "192.0.2.2"] {
+                sampled(guard).await;
+                guard.print(json!({"outside": [address]})).await;
+            }
+        }
+    });
+    let announced = &run.history()[before..];
+    assert_eq!(announced.len(), 1);
+    assert_eq!(outside(&announced[0]), [["first.example.test", "192.0.2.2"], ["second.example.test", "192.0.2.2"]]);
+}
+
+#[tokio::test]
+async fn hints_are_not_used_when_the_guard_dies_before_confirming_them() {
+    let stage = Stage::new();
+    // 时钟不走动，可见守卫退出后不必等到期限。
+    let _clock = Frozen::new();
+    let (mut run, _, mut first, _second) = pair(&stage).await;
+    first.print(json!({"code": "ERR_CLOUDFLARE_DENIED"})).await;
+    run.until(|states| states[0].code.is_some()).await;
+    let reset: Report = serde_json::from_value(json!({"stage": "TCP/TLS", "code": "ECONNRESET"})).unwrap();
+    let death = async {
+        assert_eq!(first.heard().await.as_deref(), Some("{\"sync\":1}"));
+        first.exit(1).await;
+    };
+    let (kept, ()) = tokio::join!(run.pool.explain(Some("first"), reset.clone()), death);
+    assert_eq!(kept, reset);
+}
+
+#[tokio::test]
+async fn uu_addresses_follow_the_session_but_wait_for_a_running_batch() {
+    let stage = Stage::new();
+    let (guard, uu) = (stage.fake("guard", ""), stage.fake("uu-client", ""));
+    let routes =
+        vec![uu_route("uu", &uu.path, &stage.path("UU")), cloudflare_route("cf", "/bin/false", &stage.path("Access"))];
+    let _clock = Frozen::new();
+    let mut run = Run::new(routes, guard.program());
+    let (mut client, mut tunnel) = tokio::join!(uu.started(), guard.started());
+    // 尚未就绪的组件没有地址，也不会应答，采集不等它们。
+    assert_eq!(outside(&run.pool.refresh_outside().await), [vec![], vec!["cf.example.test"]]);
+    let session = |asked, address: &str| state(4000, asked, json!({"outside": [address], "generation": asked + 1}));
+    client.print(session(0, "192.0.2.1")).await;
+    tunnel.print(json!({"port": 57_725})).await;
+    let states = run.until(are_ready).await;
+    assert_eq!(outside(&states), [["192.0.2.1"], ["cf.example.test"]], "没有采集时立即采用");
+
+    let pool = run.pool.clone();
+    let batch = async {
+        sampled(&mut tunnel).await;
+        assert_eq!(client.heard().await.as_deref(), Some(""));
+        client.print(session(1, "192.0.2.2")).await;
+        let states = run.until(|states| states[0].uu.as_ref().unwrap().generation == 2).await;
+        assert_eq!(outside(&states), [["192.0.2.1"], ["cf.example.test"]], "采集期间保留在用的地址");
+        tunnel.print(json!({"outside": ["198.51.100.1"]})).await;
+    };
+    let (states, ()) = tokio::join!(pool.refresh_outside(), batch);
+    assert_eq!(outside(&states), [vec!["192.0.2.2"], vec!["cf.example.test", "198.51.100.1"]]);
+}
+
+#[tokio::test]
+async fn an_endpoint_that_arrives_after_the_stop_is_never_shown() {
+    let stage = Stage::new();
+    let guard = stage.fake("guard", "");
+    let run = Run::new(vec![cloudflare_route("cf", "/bin/false", &stage.path("Access"))], guard.program());
+    let mut tunnel = guard.started().await;
+    tokio::join!(run.pool.stop(), async {
+        assert_eq!(tunnel.heard().await.as_deref(), Some("\"stop\""));
+        tunnel.print(json!({"port": 57_725})).await;
+        tunnel.assert_running().await;
+        assert_eq!(run.pool.snapshot()[0].state, RouteState::Starting);
+        tunnel.exit(1).await;
+    });
+    let states: Vec<_> = run.history().iter().map(|states| states[0].state).collect();
+    assert_eq!(states, [RouteState::Starting, RouteState::Stopped]);
+}
+
+#[tokio::test]
+async fn stopping_releases_a_request_that_is_still_waiting() {
+    let stage = Stage::new();
+    let (run, _, mut first, second) = pair(&stage).await;
+    let stop = async {
+        sampled(&mut first).await;
+        let stop = async {
+            assert_eq!(first.heard().await.as_deref(), Some("\"stop\""));
+            first.print(json!({"done": "ERR_CLOUDFLARE_HELPER"})).await;
+            first.exit(0).await;
+            second.exit(0).await;
+        };
+        tokio::join!(run.pool.stop(), stop);
+    };
+    let (states, ()) = tokio::join!(run.pool.refresh_outside(), stop);
+    assert!(states.iter().all(|status| status.outside.is_empty()));
+    let stopped = run.pool.snapshot();
+    assert!(stopped.iter().all(|status| status.state == RouteState::Stopped));
+    assert_eq!(run.pool.refresh_outside().await, stopped);
+}

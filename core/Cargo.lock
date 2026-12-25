@@ -1015,6 +1015,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "twinferry-control"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "twinferry-base",
+ "twinferry-client",
+ "twinferry-fetch",
+ "twinferry-policy",
+ "twinferry-supervisor",
+ "twinferry-tls",
+ "twinferry-transports",
+ "twinferry-tunnel",
+]
+
+[[package]]
 name = "twinferry-dns"
 version = "1.0.0"
 dependencies = [
@@ -1093,6 +1110,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "twinferry-supervisor"
+version = "1.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "twinferry-base",
+ "twinferry-transports",
+ "uuid",
+]
+
+[[package]]
 name = "twinferry-tls"
 version = "1.0.0"
 dependencies = [
@@ -1108,6 +1139,17 @@ dependencies = [
  "twinferry-base",
  "webpki-roots",
  "x509-parser",
+]
+
+[[package]]
+name = "twinferry-transports"
+version = "1.0.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "twinferry-base",
 ]
 
 [[package]]

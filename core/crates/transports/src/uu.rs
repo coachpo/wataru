@@ -1,0 +1,423 @@
+//! 内置 UU 组件 `uu-client` 的机器接口。
+//!
+//! 标准输出每行一个 JSON 事件。向标准输入写一行即索取当前状态，关闭标准输入即要求退出；监管者被强制
+//! 结束时管道随之关闭，组件同样会退出。会话断开由组件自行恢复，这里不另建重连循环。
+
+use crate::{Event, Exit, Report, expired, log_refusal, terminate, text};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    env, io,
+    net::SocketAddr,
+    process::Stdio,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader, Split},
+    process::{Child, ChildStdin, ChildStdout},
+    sync::watch,
+};
+use twinferry_base::{
+    Abort, Fault, Result,
+    clock::{Timer, iso, within},
+    profile::{UuRoute, UuStatus},
+};
+
+/// 机器接口的版本。参数、事件或字段不兼容时双方都会改变它。
+const CONTROL: u64 = 1;
+pub(crate) const HELPER: &str = "ERR_UU_HELPER";
+/// 取消后留给组件收尾和释放登录锁的时间。
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
+const REFRESH_LIMIT: Duration = Duration::from_secs(1);
+/// 连接层失败可能由外层会话造成；证书、认证和目标返回的错误与它无关。读响应正文时的中断只以
+/// `ERR_INCOMPLETE_RESPONSE` 上报。
+const CONNECTION_CODES: [&str; 6] =
+    ["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "ERR_TUNNEL_CLOSED", "ERR_INCOMPLETE_RESPONSE"];
+/// 不需要用户处理、稍后可能自行恢复的原因。
+const TEMPORARY: [&str; 11] = [
+    "ERR_UU_CONNECTING",
+    "ERR_UU_SERVICE_UNREACHABLE",
+    "ERR_UU_SERVICE_REJECTED",
+    "ERR_UU_DEVICE_OFFLINE",
+    "ERR_UU_DEVICE_UNAVAILABLE",
+    "ERR_UU_NEGOTIATION_FAILED",
+    "ERR_UU_SESSION_LOST",
+    "ERR_UU_TARGET_REFUSED",
+    "ERR_UU_TARGET_TIMEOUT",
+    "ERR_UU_TARGET_BUSY",
+    "ERR_UU_TARGET_FAILED",
+];
+
+/// 组件给出的蛇形名称对应的错误码。
+fn code(name: &str) -> String {
+    format!("ERR_UU_{}", name.to_ascii_uppercase())
+}
+
+/// 一次性命令。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Login,
+    Devices,
+    Logout,
+    Status,
+}
+
+struct Terms {
+    name: &'static str,
+    /// 比组件自己的期限长。Mac 睡眠的时间只计入这里，因此仍可能先到。
+    limit: Duration,
+    /// 到期时的错误码。联网的命令到期说明服务没有答复，不当作组件损坏。
+    overdue: Option<&'static str>,
+}
+
+impl Command {
+    fn terms(self) -> Terms {
+        let (name, seconds, overdue) = match self {
+            Self::Login => ("login", 305, Some("ERR_UU_LOGIN_TIMEOUT")),
+            Self::Devices => ("devices", 18, Some("ERR_UU_SERVICE_UNREACHABLE")),
+            Self::Logout => ("logout", 5, None),
+            Self::Status => ("status", 5, None),
+        };
+        Terms { name, limit: Duration::from_secs(seconds), overdue }
+    }
+}
+
+/// 组件能否在本机运行，并使用双方约定的接口。
+pub async fn check(helper: &str, state_dir: &str) -> Result<()> {
+    let terms = Terms { name: "version", limit: Duration::from_secs(5), overdue: None };
+    let version = execute(helper, state_dir, terms, &Abort::new(), |_| {})
+        .await
+        .map_err(|_| Fault::new(HELPER, "内置 UU 组件无法运行，请重新安装应用。"))?;
+    if version["name"] != "uu-client" || version["control"] != CONTROL {
+        return Err(Fault::new("ERR_PROJECT", "内置 UU 组件与 TwinFerry 不配套，请重新安装应用。")
+            .with_field("corePath")
+            .with_capability("uu"));
+    }
+    Ok(())
+}
+
+/// 执行一次命令并返回它的结果，途中的事件立即交给 `on_event`。
+///
+/// 组件退出后才返回，取消也不例外：否则紧接着的下一次登录会遇到仍被占用的登录锁。登录事件里的二维码
+/// 等同于凭据，调用方不得写入日志或文件。
+pub async fn run(
+    helper: &str,
+    state_dir: &str,
+    command: Command,
+    signal: &Abort,
+    on_event: impl FnMut(Value),
+) -> Result<Value> {
+    execute(helper, state_dir, command.terms(), signal, on_event).await
+}
+
+async fn execute(
+    helper: &str,
+    state_dir: &str,
+    terms: Terms,
+    signal: &Abort,
+    mut on_event: impl FnMut(Value),
+) -> Result<Value> {
+    let cancelled = || Fault::aborted("操作已取消");
+    if signal.is_aborted() {
+        return Err(cancelled());
+    }
+    let mut component = Component::start(helper, state_dir, &[terms.name], Stdio::null())
+        .map_err(|_| Fault::new(HELPER, "无法启动内置 UU 组件"))?;
+    let mut deadline = Some(Timer::after(terms.limit));
+    let mut last = None;
+    let (mut cancelling, mut overdue) = (false, false);
+    loop {
+        tokio::select! {
+            event = component.next() => match event {
+                Some(event) if matches!(event["event"].as_str(), Some("result" | "error")) => last = Some(event),
+                Some(event) => on_event(event),
+                None => break,
+            },
+            _ = signal.aborted(), if !cancelling => {
+                cancelling = true;
+                component.stdin = None;
+                deadline = Some(Timer::after(CANCEL_GRACE));
+            }
+            () = expired(&mut deadline) => {
+                deadline = None;
+                overdue = true;
+                component.kill();
+            }
+        }
+    }
+    if signal.is_aborted() {
+        return Err(cancelled());
+    }
+    match last {
+        Some(mut event) if event["event"] == "result" => Ok(event["data"].take()),
+        Some(event) => {
+            let message = event["message"].as_str().unwrap_or_default().to_owned();
+            Err(Fault::new(code(event["code"].as_str().unwrap_or_default()), message))
+        }
+        None => Err(match terms.overdue.filter(|_| overdue) {
+            Some(code) => Fault::new(code, "内置 UU 组件没有按时应答"),
+            None => Fault::new(HELPER, "内置 UU 组件没有应答"),
+        }),
+    }
+}
+
+/// 一个组件进程。
+struct Component {
+    child: Child,
+    /// 关闭它就是要求组件退出。必须单独持有：`Child::wait` 会先关闭留在 `Child` 里的标准输入。
+    stdin: Option<ChildStdin>,
+    /// 读完后为 `None`。
+    output: Option<Split<BufReader<ChildStdout>>>,
+}
+
+impl Component {
+    fn start(helper: &str, state_dir: &str, args: &[&str], stderr: Stdio) -> io::Result<Self> {
+        let mut command = tokio::process::Command::new(helper);
+        command.args(["--json", "--state-dir", state_dir]).args(args);
+        // 只保留查找程序和字符集所需的变量，组件得不到隧道凭据。
+        command.env_clear();
+        for name in ["PATH", "LANG"] {
+            if let Some(value) = env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).spawn()?;
+        let output = child.stdout.take().expect("已接管标准输出");
+        Ok(Self { stdin: child.stdin.take(), output: Some(BufReader::new(output).split(b'\n')), child })
+    }
+
+    /// 下一个事件。`None` 表示进程已经回收，此前的事件都已交出。取消安全。
+    async fn next(&mut self) -> Option<Value> {
+        while let Some(output) = &mut self.output {
+            match output.next_segment().await {
+                // 进程被强制结束时，最后一行可能不完整。
+                Ok(Some(line)) => {
+                    if let Ok(event) = serde_json::from_slice(&line) {
+                        return Some(event);
+                    }
+                }
+                _ => self.output = None,
+            }
+        }
+        let _ = self.child.wait().await;
+        None
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+/// `run` 所报告状态中用到的部分。
+#[derive(Deserialize)]
+pub(crate) struct State {
+    /// 本地端点。端口由系统在启动时分配，进程存活期间不变。
+    pub listen: SocketAddr,
+    session: String,
+    identity: String,
+    generation: u64,
+    route: String,
+    target_state: String,
+    device_online: Option<bool>,
+    error: Option<Cause>,
+    /// Unix 毫秒。
+    retry_at: Option<u64>,
+    streams: Streams,
+    version: Option<String>,
+    /// 组件此刻使用的外层地址，只在管道上输出。
+    pub outside: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Cause {
+    code: String,
+}
+
+/// 只用于展示的计数。JSON 数字不一定写成整数。
+#[derive(Deserialize)]
+struct Streams {
+    active: f64,
+    connecting: f64,
+    draining: f64,
+}
+
+impl State {
+    /// 会话或目标不可用时的错误码，外层正常时为 `None`。
+    fn problem(&self) -> Option<String> {
+        if self.session != "connected" {
+            let cause = self.error.as_ref().map_or("connecting", |cause| &cause.code);
+            return Some(code(if self.identity == "expired" { "login_expired" } else { cause }));
+        }
+        match self.target_state.as_str() {
+            "unknown" | "accepted" => None,
+            state => Some(code(&format!("target_{state}"))),
+        }
+    }
+
+    pub fn status(&self) -> UuStatus {
+        let Streams { active, connecting, draining } = &self.streams;
+        UuStatus {
+            session: self.session.clone(),
+            identity: self.identity.clone(),
+            generation: self.generation,
+            route: self.route.clone(),
+            device_online: self.device_online,
+            problem: self.problem(),
+            connections: (active + connecting + draining) as u64,
+            version: self.version.clone(),
+        }
+    }
+
+    /// 组件下一次重试的时间。
+    pub fn retry_at(&self) -> Option<String> {
+        self.retry_at.map(|ms| iso(SystemTime::UNIX_EPOCH + Duration::from_millis(ms)))
+    }
+
+    /// 已建立的会话所走的路径，未知时为 `None`。
+    pub fn path(&self) -> Option<String> {
+        (self.session == "connected" && self.route != "unknown").then(|| self.route.clone())
+    }
+}
+
+/// 一个常驻组件的共享句柄。组件换代后旧句柄仍指向原来的进程，迟到的查询不会落到新组件上。
+pub(crate) struct Link {
+    inner: Mutex<Inner>,
+    /// 组件已经应答到第几次索取，退出后为最大值。
+    answered: watch::Sender<u64>,
+}
+
+struct Inner {
+    stdin: Option<ChildStdin>,
+    /// 已发出的索取次数。
+    asked: u64,
+    /// 最近一份状态，组件退出后清空。
+    state: Option<Arc<State>>,
+}
+
+impl Link {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().expect("UU 组件状态锁")
+    }
+
+    /// 会话、目标或组件本身不可用时的错误码。
+    pub fn problem(&self) -> Option<String> {
+        self.lock().state.as_ref().map_or(Some(HELPER.to_owned()), |state| state.problem())
+    }
+
+    pub fn outside(&self) -> Option<Vec<String>> {
+        self.lock().state.as_ref().and_then(|state| state.outside.clone())
+    }
+
+    /// 索取一份不早于此刻的状态，返回它的序号。组件已被要求退出时为 `None`。
+    pub fn ask(&self) -> Option<u64> {
+        let mut inner = self.lock();
+        // 管道是非阻塞的。写不进去说明组件早已停止读取，不会有应答；只有写入的行才计数，序号因此不会错位。
+        rustix::io::write(inner.stdin.as_ref()?, b"\n").ok()?;
+        inner.asked += 1;
+        Some(inner.asked)
+    }
+
+    /// 索取并等到一份不早于此刻的状态。组件复位一条连接时已经更新了状态，但那一行可能还在管道里。
+    /// 到期或组件退出也会返回，调用方继续使用已有的状态。
+    pub async fn refresh(&self) {
+        let Some(number) = self.ask() else { return };
+        let mut answered = self.answered.subscribe();
+        let answer = async { answered.wait_for(|count| *count >= number).await.is_ok() };
+        within(REFRESH_LIMIT, answer).await;
+    }
+
+    /// 把由外层造成的连接失败归到 UU 阶段。其余报告原样返回，包括还没有拨向组件的本机接入阶段。
+    pub async fn explain(&self, mut report: Report) -> Report {
+        let connecting = text(&report, "stage") == "TCP/TLS";
+        if text(&report, "code").is_empty() && text(&report, "outcome").is_empty() {
+            // 会话建立之前，这一步仍在等待 UU，不能显示为正在连接出口。
+            if connecting && self.problem().is_some() {
+                report.insert("stage".into(), "UU".into());
+            }
+            return report;
+        }
+        if text(&report, "stage") == "LOCAL" || !CONNECTION_CODES.contains(&text(&report, "code")) {
+            return report;
+        }
+        if self.problem().is_none() {
+            self.refresh().await;
+        }
+        let Some(code) = self.problem() else { return report };
+        // 目标状态只能解释尚未建立的内层连接。
+        if code.starts_with("ERR_UU_TARGET_") && !connecting {
+            return report;
+        }
+        if report.contains_key("retryable") {
+            report.insert("retryable".into(), TEMPORARY.contains(&code.as_str()).into());
+        }
+        report.insert("stage".into(), "UU".into());
+        report.insert("code".into(), code.into());
+        report
+    }
+}
+
+/// 一次常驻的传输，拥有组件进程。
+pub(crate) struct Transport {
+    component: Component,
+    link: Arc<Link>,
+    /// 最近交出的状态应答到第几次索取。
+    answered: u64,
+    /// 组件退出前说明的原因。
+    fault: Option<String>,
+}
+
+impl Transport {
+    pub fn start(route: &UuRoute) -> Result<Self, Exit> {
+        let port = route.listen_port.to_string();
+        let args = ["run", "--device", &route.device_id, "--target", &route.target, "--avoid-port", &port];
+        let started = Component::start(&route.helper, &route.state_dir, &args, Stdio::inherit());
+        let mut component = started.map_err(|error| {
+            log_refusal("UU", route.helper.as_ref(), &error);
+            Exit::new(HELPER)
+        })?;
+        let inner = Inner { stdin: component.stdin.take(), asked: 0, state: None };
+        let link = Arc::new(Link { inner: Mutex::new(inner), answered: watch::Sender::new(0) });
+        Ok(Self { component, link, answered: 0, fault: None })
+    }
+
+    pub fn link(&self) -> Arc<Link> {
+        self.link.clone()
+    }
+
+    /// 下一份状态，或者进程已经退出。取消安全。
+    pub async fn next(&mut self) -> Event {
+        // 调用方已经采纳上一份状态，此时才放行等它的索取。
+        self.link.answered.send_replace(self.answered);
+        while let Some(mut event) = self.component.next().await {
+            match event["event"].as_str() {
+                Some("error") => self.fault = event["code"].as_str().map(code),
+                Some("state") => {
+                    if let Ok(state) = State::deserialize(event["state"].take()).map(Arc::new) {
+                        self.answered = event["asked"].as_u64().unwrap_or_default();
+                        self.link.lock().state = Some(state.clone());
+                        return Event::State(state);
+                    }
+                }
+                _ => {}
+            }
+        }
+        {
+            let mut inner = self.link.lock();
+            (inner.stdin, inner.state) = (None, None);
+        }
+        self.answered = u64::MAX;
+        self.link.answered.send_replace(self.answered);
+        Event::Exited(Exit::new(self.fault.take().unwrap_or_else(|| HELPER.to_owned())))
+    }
+
+    /// 要求组件结束会话并退出。
+    pub fn stop(&self) {
+        self.link.lock().stdin = None;
+        terminate(&self.component.child);
+    }
+
+    pub fn kill(&mut self) {
+        self.component.kill();
+    }
+}

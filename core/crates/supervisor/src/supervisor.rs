@@ -1,0 +1,562 @@
+//! 监管循环：看管一个入口和它的线路组件，直到被要求停止。
+//!
+//! 全部状态由 [`Supervisor`] 独占，在一个线程上逐个处理事件，处理过程不让出。子任务只负责等待和读写，
+//! 结果作为事件送回循环。
+
+use crate::{
+    Kernel,
+    attribution::{Attribution, relay},
+    channel::{self, Caller},
+    instance::{Identity, Instance},
+    messages::{Accept, FromWorker, LaunchReply, Listening, ToWorker},
+    session::{Managed, Owner, Session, Stop},
+    worker::{Exit, Worker},
+};
+use rustix::process::Signal;
+use serde::de::IgnoredAny;
+use serde_json::Value;
+use std::{convert::Infallible, fmt, future::pending, time::Duration};
+use tokio::{net::UnixStream, select, sync::mpsc, task::JoinSet};
+use twinferry_base::{
+    Fault, Result, Target,
+    clock::{Tick, Timer, sleep},
+    instance::Channel,
+    ipc, log,
+    process::signal_name,
+    profile::Network,
+};
+use twinferry_transports::Pool;
+use uuid::Uuid;
+
+/// 存活不到此时长就退出，按启动失败延长下次重启的等待，避免端口占用等持续错误造成密集重启。
+const FAST_EXIT: Duration = Duration::from_secs(10);
+const MAX_BACKOFF_STEPS: u32 = 10;
+/// 要求停止之后，入口超过此时长仍未退出则强制结束。
+const GRACE: Duration = Duration::from_secs(5);
+/// 接受控制连接失败后的重试间隔。描述符耗尽时会立即反复失败。
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+/// 子任务到监管循环的队列长度。积压时停止读取入口的消息，由入口按自己的规则丢弃事件。
+const QUEUE: usize = 64;
+
+pub struct Config {
+    pub identity: Identity,
+    /// 原样交给入口的参数。
+    pub args: Vec<String>,
+    pub restart_delay: Duration,
+    pub max_delay: Duration,
+}
+
+/// 桌面会话独有的启动资料。
+pub struct Desktop {
+    pub owner: Owner,
+    pub network: Option<Network>,
+}
+
+/// 启动方的一端。实例被认领之前，它断开就意味着撤销启动。
+pub struct Parent {
+    pub sender: ipc::Sender,
+    pub receiver: ipc::Receiver,
+}
+
+impl Parent {
+    /// 由启动方传入的通道。直接运行的进程没有。
+    pub fn inherited() -> Result<Option<Self>> {
+        Ok(ipc::inherited().transpose()?.map(|(sender, receiver)| Self { sender, receiver }))
+    }
+
+    /// 启动方断开时放弃尚未完成的准备工作。
+    pub async fn attempt<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        select! {
+            biased;
+            result = work => result,
+            None = self.receiver.recv::<IgnoredAny>() => Err(Fault::plain("监管启动已撤销")),
+        }
+    }
+}
+
+/// 子任务送回监管循环的事件。
+pub enum Event {
+    Request {
+        text: String,
+        caller: Caller,
+    },
+    /// 调用方在得到应答之前离开。
+    Abandoned(String),
+    Worker(FromWorker),
+    /// 入口的通道已读尽。
+    Drained,
+    PoolStopped,
+    /// 最终应答没有送到启动方。
+    Undelivered,
+}
+
+/// 尚未完成的启动交接。交接之前的任何失败都收回整个实例，不自动重启。
+struct Handoff {
+    parent: Parent,
+    stage: Stage,
+}
+
+enum Stage {
+    /// 等入口首次监听。
+    Starting,
+    /// 已向启动方提议，等它认领。
+    Offered(Listening),
+    /// 已认领，等同一代入口交出首个样本。先前的监听消息不能证明它此刻仍然存活。
+    Sampling(Listening, String),
+}
+
+/// 等全部子进程退出后才应答的停止请求。
+enum StopReply {
+    Command(Caller),
+    Desktop(Stop),
+}
+
+/// 下次重启之前的等待。
+struct Backoff {
+    base: Duration,
+    limit: Duration,
+    steps: u32,
+}
+
+impl Backoff {
+    fn next(&mut self, lifetime: Duration) -> Duration {
+        self.steps = if lifetime < FAST_EXIT { (self.steps + 1).min(MAX_BACKOFF_STEPS) } else { 0 };
+        (self.base * 2u32.pow(self.steps)).min(self.limit)
+    }
+}
+
+fn say(message: impl fmt::Display) {
+    log::log(format_args!("[daemon] {message}"));
+}
+
+struct Supervisor {
+    kernel: Kernel,
+    config: Config,
+    events: mpsc::Sender<Event>,
+    /// PID 文件可见期间必须保持可连接，否则并发的启动者会把本实例当作失效记录接管。
+    channel: Option<Channel>,
+    session: Option<Session>,
+    worker: Option<Worker>,
+    /// 组件全部停止后清空。
+    pool: Option<Pool>,
+    handoff: Option<Handoff>,
+    /// 监听成功后的状态文字。
+    ready: Option<String>,
+    /// 当前一代的拉起时间。
+    started: Tick,
+    backoff: Backoff,
+    restarts: u64,
+    restart: Option<Timer>,
+    stopping: bool,
+    force: Option<Timer>,
+    stop_reply: Option<StopReply>,
+    exit_code: i32,
+    /// 控制连接，以及发给启动方的最终应答。退出之前要等它们写完。
+    connections: JoinSet<()>,
+    /// 清理完成后开始计时，到期不再等停读的对端。
+    leave: Option<Timer>,
+}
+
+/// 监管直到停止，返回进程退出码。
+pub async fn supervise(
+    kernel: Kernel,
+    config: Config,
+    instance: Instance,
+    desktop: Option<Desktop>,
+    parent: Option<Parent>,
+) -> i32 {
+    let Instance { channel, mut interrupt, mut terminate } = instance;
+    let (events, mut inbox) = mpsc::channel(QUEUE);
+    let mut pool = None;
+    let session = desktop.map(|Desktop { owner, network }| {
+        let needed = network.as_ref().is_some_and(Network::needs_routes);
+        let managed = network.map(|profile| Managed::new(&kernel, profile));
+        pool = managed.as_ref().map(|managed| managed.pool.clone());
+        let mut session = Session::new(&config.identity, owner, managed);
+        if needed {
+            session.start_routes();
+        }
+        session
+    });
+    say(format_args!(
+        "守护启动 pid={}，监控 {}（pid 文件 {}）",
+        std::process::id(),
+        config.identity.entry,
+        config.identity.pid_file.display()
+    ));
+    let mut this = Supervisor {
+        kernel,
+        events,
+        channel: Some(channel),
+        session,
+        worker: None,
+        pool,
+        handoff: parent.map(|parent| Handoff { parent, stage: Stage::Starting }),
+        ready: None,
+        started: Tick::now(),
+        backoff: Backoff { base: config.restart_delay, limit: config.max_delay, steps: 0 },
+        config,
+        restarts: 0,
+        restart: None,
+        stopping: false,
+        force: None,
+        stop_reply: None,
+        exit_code: 0,
+        connections: JoinSet::new(),
+        leave: None,
+    };
+    this.start();
+    while !this.finished() {
+        select! {
+            // 队列已满时先不接受新连接，否则连接涌入时积压只增不减。
+            stream = accept(&this.channel), if this.events.capacity() > 0 => {
+                this.connections.spawn(channel::serve(stream, this.events.clone()));
+            }
+            Some(event) = inbox.recv() => this.handle(event),
+            () = exited(&mut this.worker) => this.settle(),
+            message = claimed(&mut this.handoff) => this.claimed(message),
+            _ = interrupt.recv() => this.shutdown(Signal::INT),
+            _ = terminate.recv() => this.shutdown(Signal::TERM),
+            () = expired(&mut this.restart) => this.start(),
+            () = expired(&mut this.force) => this.kill(),
+            Some(_) = this.connections.join_next() => {}
+            () = expired(&mut this.leave) => break,
+            never = run(&mut this.session) => match never {},
+        }
+    }
+    this.exit_code
+}
+
+/// 下一条控制连接。
+async fn accept(channel: &Option<Channel>) -> UnixStream {
+    let Some(channel) = channel else { return pending().await };
+    loop {
+        match channel.accept().await {
+            Ok(stream) => return stream,
+            Err(error) => {
+                say(format_args!("监管通信错误: {}", Fault::from(error)));
+                sleep(ACCEPT_RETRY).await;
+            }
+        }
+    }
+}
+
+async fn exited(worker: &mut Option<Worker>) {
+    match worker {
+        Some(worker) => worker.wait().await,
+        None => pending().await,
+    }
+}
+
+/// 启动方的认领，断开时为 `None`。
+async fn claimed(handoff: &mut Option<Handoff>) -> Option<Accept> {
+    match handoff {
+        Some(handoff) => handoff.parent.receiver.recv().await,
+        None => pending().await,
+    }
+}
+
+async fn expired(timer: &mut Option<Timer>) {
+    match timer {
+        Some(timer) => timer.expired().await,
+        None => pending().await,
+    }
+}
+
+async fn run(session: &mut Option<Session>) -> Infallible {
+    match session {
+        Some(session) => session.run().await,
+        None => pending().await,
+    }
+}
+
+impl Supervisor {
+    fn finished(&self) -> bool {
+        self.leave.is_some() && self.connections.is_empty()
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Request { text, caller } => self.request(&text, caller),
+            Event::Abandoned(id) => {
+                if let Some(session) = &mut self.session {
+                    session.abandon(&id);
+                }
+            }
+            Event::Worker(message) => self.receive(message),
+            Event::Drained => {
+                self.worker.as_mut().expect("通道读尽之前入口不会移除").drained();
+                self.settle();
+            }
+            Event::PoolStopped => {
+                self.pool = None;
+                self.ended();
+            }
+            Event::Undelivered => self.shutdown(Signal::TERM),
+        }
+    }
+
+    fn status(&self) -> String {
+        let state = match &self.ready {
+            _ if self.stopping => "正在停止",
+            Some(ready) => ready,
+            None => "尚未监听（启动或退避中）",
+        };
+        let child = self.worker.as_ref().and_then(Worker::pid).map(|pid| format!(" child={pid}"));
+        format!("{state} pid={}{}", std::process::id(), child.unwrap_or_default())
+    }
+
+    fn request(&mut self, text: &str, caller: Caller) {
+        let is = |action| text == self.config.identity.request(action);
+        if is("--status") {
+            caller.status(self.ready.is_some(), &self.status());
+        } else if is("--stop") && !self.stopping {
+            self.stop(StopReply::Command(caller));
+        } else if let Some(session) = self.session.as_mut().filter(|_| text.ends_with('\n')) {
+            if let Some(stop) = session.request(text, caller) {
+                self.stop(StopReply::Desktop(stop));
+            }
+        } else {
+            caller.status(false, "监管请求与当前入口或状态不符");
+        }
+    }
+
+    /// 拉起新的一代入口。
+    fn start(&mut self) {
+        self.restart = None;
+        self.started = Tick::now();
+        if let Some(session) = &mut self.session {
+            session.starting();
+        }
+        let (program, role) = (&self.kernel.program, self.config.identity.role);
+        match Worker::spawn(program, role, &self.config.args, self.session.is_some(), self.pool.is_some()) {
+            Ok((worker, messages)) => {
+                let pid = worker.pid().expect("刚派生的入口尚未回收");
+                // 参数可能含有误传的凭据，不写入日志。
+                say(format_args!("拉起 {} pid={pid}", role.file()));
+                let attribution = self.session.as_mut().and_then(|session| {
+                    session.started(pid, worker.messages.clone());
+                    let pool = self.pool.clone()?;
+                    Some(Attribution::new(pool, session.route_id().to_owned(), worker.exited()))
+                });
+                tokio::spawn(relay(messages, attribution, self.events.clone()));
+                self.worker = Some(worker);
+            }
+            Err(error) => {
+                let code = error.raw_os_error().map(|errno| -errno);
+                say(format_args!("子进程错误: spawn {} {}", program.display(), Fault::from(error)));
+                self.closed(Exit { code, signal: None });
+            }
+        }
+    }
+
+    fn receive(&mut self, message: FromWorker) {
+        match (message, &self.handoff) {
+            (FromWorker::Listening(listening), _) => self.listening(listening),
+            (
+                FromWorker::Metrics { id, metrics },
+                Some(Handoff { stage: Stage::Sampling(listening, expected), .. }),
+            ) if id == *expected => {
+                self.publish(listening.clone(), Some(metrics));
+            }
+            (message, _) => {
+                if let Some(session) = &mut self.session {
+                    session.receive(message);
+                }
+            }
+        }
+    }
+
+    fn listening(&mut self, listening: Listening) {
+        if self.stopping {
+            return;
+        }
+        match (&self.session, &mut self.handoff) {
+            // 认领之前仍是启动中，外部查询看不到监听地址。
+            (Some(session), Some(handoff)) => {
+                handoff.parent.sender.send(&LaunchReply::Offer(session.claim()));
+                handoff.stage = Stage::Offered(listening);
+            }
+            _ => self.publish(listening, None),
+        }
+    }
+
+    /// 启动方认领了提议的一代，或者已经离开。
+    fn claimed(&mut self, message: Option<Accept>) {
+        let Some(Accept { accept }) = message else {
+            self.handoff = None;
+            return self.shutdown(Signal::TERM);
+        };
+        let (Some(session), Some(worker), Some(handoff)) = (&self.session, &self.worker, &mut self.handoff) else {
+            return;
+        };
+        let Stage::Offered(listening) = &handoff.stage else { return };
+        if accept != session.claim() {
+            return self.shutdown(Signal::TERM);
+        }
+        let id = Uuid::new_v4().to_string();
+        worker.messages.send(&ToWorker::Sample { id: &id });
+        handoff.stage = Stage::Sampling(listening.clone(), id);
+    }
+
+    /// 入口已就绪。首次启动到此完成交接，之后独立于启动方运行。
+    fn publish(&mut self, listening: Listening, metrics: Option<Value>) {
+        if self.stopping {
+            return;
+        }
+        // 入口的消息可能在它退出之后才轮到处理。报告给启动方的成功无法收回，只为此刻仍然存活的入口作出。
+        if self.handoff.is_some() && !self.worker.as_ref().is_some_and(Worker::is_alive) {
+            return self.shutdown(Signal::TERM);
+        }
+        self.ready = Some(format!("运行中 监听 {}", Target::new(listening.host.clone(), listening.port)));
+        if let Some(session) = &mut self.session {
+            session.listening(listening);
+        }
+        let Some(Handoff { parent, .. }) = self.handoff.take() else { return };
+        parent.sender.send(&match &mut self.session {
+            Some(session) => LaunchReply::Data(session.snapshot(None, metrics)),
+            None => LaunchReply::Status(self.status()),
+        });
+        let events = self.events.clone();
+        self.connections.spawn(async move {
+            parent.sender.flushed().await;
+            // 没有人知道这个实例的存在，不能让它继续运行。
+            if !parent.sender.is_open() {
+                let _ = events.send(Event::Undelivered).await;
+            }
+        });
+    }
+
+    /// 入口的进程或通道有一方结束。两者都结束才处理退出。
+    fn settle(&mut self) {
+        if let Some(exit) = self.worker.as_ref().and_then(Worker::finished) {
+            self.worker = None;
+            self.closed(exit);
+        }
+    }
+
+    fn closed(&mut self, exit: Exit) {
+        self.ready = None;
+        self.exit_code = exit.code.unwrap_or(0);
+        say(format_args!(
+            "子进程退出（code={} signal={} 存活 {:.1}s）",
+            exit.code.map_or("null".into(), |code| code.to_string()),
+            exit.signal.as_deref().unwrap_or("null"),
+            self.started.elapsed().as_secs_f64()
+        ));
+        if let Some(session) = &mut self.session {
+            session.exited(exit);
+        }
+        self.ended();
+    }
+
+    /// 入口或线路组件结束后决定下一步。停止和启动失败都要等全部子进程退出，才清理和应答。
+    fn ended(&mut self) {
+        if self.handoff.is_some() {
+            self.exit_code = 1;
+            if !self.stopping && self.pool.is_some() {
+                return self.shutdown(Signal::TERM);
+            }
+        }
+        if self.stopping || self.handoff.is_some() {
+            if self.worker.is_none() && self.pool.is_none() {
+                self.clean_up();
+            }
+            return;
+        }
+        self.exit_code = 0;
+        self.restarts += 1;
+        let delay = self.backoff.next(self.started.elapsed());
+        say(format_args!("{}ms 后拉起（累计第 {} 次重启）", delay.as_millis(), self.restarts));
+        if let Some(session) = &mut self.session {
+            session.retry(delay, self.restarts);
+        }
+        self.restart = Some(Timer::after(delay));
+    }
+
+    fn stop(&mut self, reply: StopReply) {
+        self.stop_reply = Some(reply);
+        self.shutdown(Signal::TERM);
+    }
+
+    fn shutdown(&mut self, signal: Signal) {
+        if self.stopping {
+            return;
+        }
+        self.stopping = true;
+        self.ready = None;
+        self.restart = None;
+        if let Some(session) = &mut self.session {
+            session.stopping();
+        }
+        if self.worker.is_none() && self.pool.is_none() {
+            return self.clean_up();
+        }
+        say(format_args!("收到 {}，转发给子进程并等待退出（不会再拉起）", signal_name(signal.as_raw())));
+        if let Some(worker) = &self.worker {
+            worker.signal(signal);
+        }
+        if let Some(pool) = self.pool.clone() {
+            let events = self.events.clone();
+            tokio::spawn(async move {
+                pool.stop().await;
+                let _ = events.send(Event::PoolStopped).await;
+            });
+        }
+        self.force = Some(Timer::after(GRACE));
+    }
+
+    /// 停止宽限已过。线路组件有各自的强制结束期限，这里只处理入口。
+    fn kill(&mut self) {
+        self.force = None;
+        if let Some(worker) = &self.worker {
+            say(format_args!("子进程 {}ms 内没有退出，强制结束", GRACE.as_millis()));
+            worker.signal(Signal::KILL);
+        }
+    }
+
+    /// 全部子进程已退出：释放实例，再应答停止请求和启动方。
+    fn clean_up(&mut self) {
+        self.stopping = true;
+        if let Some(session) = &mut self.session {
+            session.stopped();
+        }
+        if let Some(Err(fault)) = self.channel.take().map(Channel::close) {
+            say(format_args!("无法清理 pid 文件: {fault}"));
+        }
+        match (self.stop_reply.take(), &mut self.session) {
+            (Some(StopReply::Command(caller)), _) => caller.status(true, "已停止"),
+            (Some(StopReply::Desktop(stop)), Some(session)) => {
+                stop.caller.succeed(session.snapshot(stop.cursor.as_ref(), None));
+            }
+            _ => {}
+        }
+        if let Some(Handoff { parent, .. }) = self.handoff.take() {
+            if let Some(session) = &self.session {
+                let known = session.startup_error();
+                let code = known.unwrap_or("ERR_STARTUP").to_owned();
+                parent.sender.send(&LaunchReply::Error { code, unknown: known.is_none() });
+            }
+            self.connections.spawn(async move { parent.sender.flushed().await });
+        }
+        self.leave = Some(Timer::after(channel::LIMIT));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_fast_exits_double_the_delay_until_a_long_run_resets_it() {
+        let (base, limit) = (Duration::from_secs(1), Duration::from_secs(30));
+        let mut backoff = Backoff { base, limit, steps: 0 };
+        let mut next = |lifetime| backoff.next(Duration::from_millis(lifetime)).as_secs();
+        assert_eq!([0, 0, 0, 9_999, 0, 0].map(&mut next), [2, 4, 8, 16, 30, 30]);
+        assert_eq!([10_000, 0, 0].map(&mut next), [1, 2, 4]);
+        // 上限再高，也只按十次加倍计算。
+        let mut unbounded = Backoff { base, limit: Duration::MAX, steps: 0 };
+        let last = (0..20).map(|_| unbounded.next(Duration::ZERO)).last().unwrap();
+        assert_eq!(last, base * 1024);
+    }
+}

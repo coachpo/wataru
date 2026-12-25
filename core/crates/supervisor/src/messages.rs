@@ -1,0 +1,197 @@
+//! 监管者与入口、启动方之间的消息。
+//!
+//! 消息可能带有本机桥的令牌和私钥，因此这些类型不实现 `Debug`。
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use twinferry_base::profile::{Network, RouteStatus};
+pub use twinferry_transports::Report;
+
+/// 入口实际监听的地址。`host` 是请求监听的主机，其余来自系统。
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listening {
+    pub host: String,
+    pub port: u16,
+    pub bound_address: String,
+    pub bound_family: String,
+}
+
+/// 入口发来的消息。
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum FromWorker {
+    Listening(Listening),
+    /// 本机桥已就绪，先于 `Listening`。
+    Bridge {
+        bridge: Value,
+    },
+    /// 经某条线路的本地端口真实建链成功。
+    Connected {
+        #[serde(rename = "routeID")]
+        route_id: String,
+        dial_port: Option<u16>,
+    },
+    /// 配置系统路由之前，请求重新采集外层地址。
+    RefreshOutside,
+    Event {
+        event: Report,
+    },
+    StartupError {
+        code: String,
+    },
+    Metrics {
+        id: String,
+        metrics: Value,
+    },
+    ProbeProgress {
+        id: String,
+        data: Report,
+        event: Report,
+    },
+    ProbeResult {
+        id: String,
+        data: Option<Report>,
+        error: Option<Value>,
+    },
+    Updated {
+        id: String,
+        data: Option<Value>,
+        error: Option<Value>,
+    },
+}
+
+/// 发给入口的消息。
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ToWorker<'a> {
+    /// 运行配置。每个入口只收一次，且先于其他消息。
+    Network {
+        profile: &'a Network,
+        states: &'a [RouteStatus],
+        rules_file: &'a str,
+        /// 上一代本机桥的端口。沿用它，扩展的配置才继续有效。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bridge_port: Option<&'a Value>,
+        /// 含私钥，只经本通道交给入口。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bridge_identity: Option<&'a Value>,
+    },
+    Routes {
+        states: &'a [RouteStatus],
+    },
+    Outside {
+        states: &'a [RouteStatus],
+    },
+    Sample {
+        id: &'a str,
+    },
+    Probe {
+        id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        probe: Option<&'a Value>,
+    },
+    CancelProbe {
+        id: &'a str,
+    },
+    NetworkChanged {
+        id: &'a str,
+        #[serde(rename = "networkID", skip_serializing_if = "Option::is_none")]
+        network_id: Option<&'a str>,
+    },
+    ClearLearning {
+        id: &'a str,
+    },
+    ReloadRules {
+        id: &'a str,
+    },
+}
+
+/// 启动方核对并认领的一代实例。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    #[serde(rename = "requestID")]
+    pub request_id: String,
+    #[serde(rename = "supervisorID")]
+    pub supervisor_id: String,
+    #[serde(rename = "runID")]
+    pub run_id: String,
+}
+
+/// 启动方对提议的答复。
+#[derive(Serialize, Deserialize)]
+pub struct Accept {
+    pub accept: Claim,
+}
+
+/// 监管者在交接期间发给启动方的消息。
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchReply {
+    Offer(Claim),
+    /// 最终应答：已认领实例的完整快照。
+    Data(Value),
+    /// 命令行后台启动的最终应答：状态文字。
+    Status(String),
+    Error {
+        code: String,
+        /// 没有查明具体原因，调用方只能按结果未知处理。
+        unknown: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(message: Value) -> FromWorker {
+        serde_json::from_value(message).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    #[test]
+    fn worker_messages_keep_their_wire_names() {
+        let listening = parse(json!({
+            "type": "listening", "host": "::", "port": 57724, "boundAddress": "::", "boundFamily": "IPv6",
+        }));
+        assert!(matches!(listening, FromWorker::Listening(l) if (l.host.as_str(), l.port) == ("::", 57724)));
+        let connected = parse(json!({"type": "connected", "routeID": "cf", "dialPort": 4000}));
+        assert!(matches!(connected, FromWorker::Connected { route_id, dial_port: Some(4000) } if route_id == "cf"));
+        assert!(matches!(parse(json!({"type": "refreshOutside"})), FromWorker::RefreshOutside));
+        let failed = parse(json!({"type": "startupError", "code": "EADDRINUSE"}));
+        assert!(matches!(failed, FromWorker::StartupError { code } if code == "EADDRINUSE"));
+        let bridge = parse(json!({"type": "bridge", "bridge": {"bridgePort": 1}}));
+        assert!(matches!(bridge, FromWorker::Bridge { bridge } if bridge["bridgePort"] == 1));
+        let refused = parse(json!({"type": "probeResult", "id": "1", "error": {"code": "ERR_PROBE"}}));
+        assert!(matches!(refused, FromWorker::ProbeResult { data: None, error: Some(_), .. }));
+        for message in [
+            json!({"type": "event", "event": {}}),
+            json!({"type": "metrics", "id": "1", "metrics": {}}),
+            json!({"type": "probeProgress", "id": "1", "data": {}, "event": {}}),
+            json!({"type": "probeResult", "id": "1", "data": {}}),
+            json!({"type": "updated", "id": "1", "data": {}}),
+        ] {
+            parse(message);
+        }
+    }
+
+    #[test]
+    fn supervisor_messages_keep_their_wire_names() {
+        let probe = json!({"mode": "quick"});
+        for (message, wire) in [
+            (ToWorker::Routes { states: &[] }, json!({"type": "routes", "states": []})),
+            (ToWorker::Outside { states: &[] }, json!({"type": "outside", "states": []})),
+            (ToWorker::Sample { id: "1" }, json!({"type": "sample", "id": "1"})),
+            (ToWorker::Probe { id: "1", probe: Some(&probe) }, json!({"type": "probe", "id": "1", "probe": probe})),
+            (ToWorker::CancelProbe { id: "1" }, json!({"type": "cancelProbe", "id": "1"})),
+            (
+                ToWorker::NetworkChanged { id: "1", network_id: Some("wifi/1") },
+                json!({"type": "networkChanged", "id": "1", "networkID": "wifi/1"}),
+            ),
+            (ToWorker::ClearLearning { id: "1" }, json!({"type": "clearLearning", "id": "1"})),
+            (ToWorker::ReloadRules { id: "1" }, json!({"type": "reloadRules", "id": "1"})),
+        ] {
+            assert_eq!(json!(message), wire);
+        }
+    }
+}
