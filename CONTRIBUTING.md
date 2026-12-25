@@ -39,6 +39,7 @@
 - 内置 UU 只提供本机回环上的 TCP 字节流。组件不得获得隧道凭据或私钥，断线由组件自己恢复，进程退出由监管者恢复，不另建重连循环。UU 会话、路径和本地端口的变化不改变配置版本。
 - TUN 在接管之前配置系统路由，接管后的包只送往真实出口；不能用 Packet Tunnel 做本地代理、内容过滤或 DNS 拦截器。透明代理和 DNS 是独立 Provider。禁止在未授权的主机上启用扩展或改动系统网络。
 - 自动换线限同一身份、新建连接且无业务数据交接，证书、认证、目标和 HTTP 错误不得视为传输故障。锁定和强制规则不能被故障处理或临时学习绕过。
+- [入口与线路](docs/transports.md)分开验证：按入口核对监听、实例和实际流量。内置组件由所属入口监管；外部线路与通用 TCP 只提供拨号点，不接管外部进程，不按地址猜提供方。验证同设备切换时先释放原主控；不要用另一条线路成功代替目标线路成功。
 - 内核的交接、背压与半关闭按[内核贡献指南](core/CONTRIBUTING.md#内核不变量)核对。进程归属、状态版本、未确认操作及计量遵守[控制契约](docs/control.md)；按[安全边界](docs/security.md)隔离配置、授权、签名材料和诊断数据。
 
 ## 兼容与迁移
@@ -56,7 +57,7 @@ TwinFerry 明确要求继续支持 v6 客户端与旧 TCP 出口双向互通、v
 - 出现新的生产部署配置、部署作业、生产环境文件或其他实质性证据时，重新核对迁移基线的适用条件。
 - 已有生产部署时，不改写或合并已发布的迁移。本地数据可丢弃不构成删除迁移历史的依据。部署事实的更新本身不改变现行迁移政策。
 
-用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用只导入[已保存的业务配置](apps/macos/docs/migration.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。
+用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用只导入[已保存的业务配置](apps/macos/docs/migration.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。 验证[托管身份迁移](apps/macos/docs/migration.md#解除对外部身份文件的依赖)时同时核对当前、待处理和回退配置，原件不可用后须用新连接复验。
 
 ## 验证改动
 
@@ -127,7 +128,7 @@ cargo clippy --locked --manifest-path transports/uu/Cargo.toml --workspace --all
 cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-targets
 ```
 
-后者从原版提交独立构建旧主机，不能以当前源码替代。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/uu-e2e.md)。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。
+后者从原版提交独立构建旧主机，不能以当前源码替代。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/uu-e2e.md)。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。 官方主控连接自建主机与内置主控连接官方被控端是两个互通方向。[独立浏览器和自建主机](transports/uu/docs/testing.md)的检查不能替代[官方被控端现场验收](transports/uu/docs/official-macos.md)。
 
 ### 网络、恢复和资源
 

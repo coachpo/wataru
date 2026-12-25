@@ -8,7 +8,7 @@
 - **完整**：一个应用管理多个入口；用户能保存、重开、换机、升级、停用和恢复。允许应用监管子进程，不用两份手工启动的客户端替代。
 - **可控**：用户能查到业务的实际去向，故障时不会错误直连、串线或重放。停止只影响所选服务及其拥有的资源；系统恢复不能覆盖后续外部修改。
 
-**结论：本机双入口已接管，整体验收仍有待验项。** 内置 UU 连接官方 macOS 被控端、原端口恢复、并发和故障隔离见[专项实测](../transports/uu/docs/official-macos.md)。干净系统安装、其他网络条件、系统接管、升级与系统重启仍需现场证据；临时签名成品不等于正式分发件。
+**结论：本机已分别验证双内置和外部 UU 配合内置 Cloudflare，整体验收仍有待验项。** 内置 UU 连接官方 macOS 被控端、原端口恢复、并发和故障隔离见[专项实测](../transports/uu/docs/official-macos.md)。托管身份、外部映射落点及第二个主控加入失败见[身份迁移与实机切换](entry-switch-e2e.md)。干净系统安装、其他网络条件、系统接管、升级与系统重启仍需现场证据；临时签名成品不等于正式分发件。
 
 ## 如何判定
 
@@ -34,19 +34,19 @@
 
 验收实例：两者只监听回环，手动接入、全局代理、无额外直连规则，分别锁定所选线路，建链超时 45 秒。保留必要的系统及防循环排除；验证内网、回环等目标与所需行为是否一致。逐条核对实际服务器名、CA、客户端凭据及远端；不能由端口、同名线路或相同文件推断出口相同。
 
-| 入口 | 应用连接的本地地址 | 最终内置线路与输入 | 仅回退时使用的原外部映射 |
+| 入口 | 应用连接的本地地址 | 双内置验收的线路与输入 | 对照用的外部映射 |
 |---|---|---|---|
 | A | `127.0.0.1:57724` | Cloudflare → 内置客户端，已发布的 TCP 域名 | `127.0.0.1:57725` |
 | B | `127.0.0.1:40513` | UU 远程 → 内置客户端，兼容主机设备和设备上的出口端点 | `127.0.0.1:40512` |
 
-内置模式需通过 [C1、C2](#c--五种线路选择) 的真实登录和业务验证。先核对主机兼容性及设备占用，按[逐路切换](../apps/macos/docs/migration.md#独立命令行客户端逐路切换)操作。外部客户端复用现有映射仅验证兼容或回退路径，不是自包含验收。
+内置模式需通过 [C1、C2](#c--五种线路选择) 的真实登录和业务验证。先核对主机兼容性及设备占用，按[逐路切换](../apps/macos/docs/migration.md#独立命令行客户端逐路切换)操作。外部客户端可以长期选用，也可用于回退；通过已有映射不能证明内置模式可独立工作。
 
 以上是场景参数，不是自动探测结果。先在隔离环境用动态端口和可区分的两个出口复验；真实端口另行确认占用与回退方法。分别在两侧运行 SOCKS5h、普通 HTTP 和 HTTPS CONNECT；向相同目标提交带唯一标记的请求，对照入口、出口解析器、目标接收次数和响应。**既要证明指定路径收到，也要证明另一条路径和本机直连没有收到。**
 
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
 | B1 新增、重命名、编辑、移除（5.2） | [入口栏](../apps/macos/Sources/TwinFerry/Presentation/EntryBar.swift)、[入口集合](../apps/macos/Sources/TwinFerry/Model/EntryCollection.swift) | 是 | [管理用例](../apps/macos/Tests/TwinFerryTests/EntryCollectionTests.swift)、[多入口记录](entries-e2e.md) | 共享草稿、重名、移除运行中入口 | 入口分目录、停用后移除附加入口 | 复制配置，修改监听、连接上限、超时、出口和线路；重开比对；移除后主入口及外部文件不变 | 已验：集合、表单、配置重开；待验：真实重装 |
-| B2 同时运行及独立停止（5.2、5.6） | [控制台](../apps/macos/Sources/TwinFerry/Platform/TwinFerryApp.swift)、[归属](control.md) | 是 | [双实例用例](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 误停同名进程、错误沿用其他入口状态 | 独立控制通道、实例和日志 | 执行上表；保持 A 长连接，停止、修改并重启 B；再反向操作；交叉停止必须被拒绝 | 已验：双入口回环、本机真实双入口及单独重启 B 时 A 持续运行；待验：实网反向停 A、长连接跨操作 |
+| B2 同时运行及独立停止（5.2、5.6） | [控制台](../apps/macos/Sources/TwinFerry/Platform/TwinFerryApp.swift)、[归属](control.md) | 是 | [双实例用例](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md)、[身份迁移与实机切换](entry-switch-e2e.md) | 误停同名进程、错误沿用其他入口状态 | 独立控制通道、实例和日志 | 执行上表；保持 A 长连接，停止、修改并重启 B；再反向操作；交叉停止必须被拒绝 | 已验：回环双入口、现场逐次重启 A 和 B 时另一入口的实例不变；待验：另一入口长连接连续传输 |
 | B3 按策略选线（5.2、5.7） | [分流](policy.md)、[选路](routing.md) | 是 | [真实目标落点](routing-e2e.md)、[双线路](uu-e2e.md)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 默认智能策略改变全代理行为 | 区分手动接入和全局代理；分别配置锁定、自动及自定义规则 | 依次断开线路；锁定失败不改道，同身份自动只影响新连接；目标收到 POST 后断开也不得重放 | 已验：回环锁线和故障隔离、实机 UU 未改走 A 或直连；待验：实网自动改线与目标侧接收次数 |
 | B4 解释连接与错误（5.8、5.9） | [活动](../apps/macos/Sources/TwinFerry/Activity/)、[诊断](../apps/macos/Sources/TwinFerry/Diagnostics/) | 是 | [活动](../apps/macos/Tests/TwinFerryTests/ActivityTests.swift)、[检查](../apps/macos/Tests/TwinFerryTests/ProbeTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 混淆所选线路、实际路径和局部就绪 | 按入口查看流量、连接数、日志、实际出口、规则、组件与检查阶段 | 切换入口并比较目标记录；未知信息留空；在窄窗、深浅色、键盘与读屏下查找错误并修正 | 已验：归属、离屏显示、实机 UU 会话和映射统计；待验：完整键盘和读屏路径 |
 
@@ -58,7 +58,7 @@
 |---|---|---|---|---|---|---|---|
 | C1 内置 UU（5.3） | [UU 授权与设备](../apps/macos/Sources/TwinFerry/Forms/UUFields.swift) | 是 | [合成控制面与真实传输](uu-e2e.md)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 映射端口不是远端服务；主机有单主控约束 | 扫码选设备和设备上的出口；按实际会话显示直连或中继 | 无官方客户端配置；再在已有会话占用时检查提示、主动释放后重试，不抢占 | 已验：原授权连接官方 macOS 被控端，本机官方应用退出后重新建立 TURN 与真实业务；待验：新机首次授权及实网 P2P |
 | C2 内置 Cloudflare（5.3） | [Access](../apps/macos/Sources/TwinFerry/Model/AccessLogin.swift) | 是 | [真实组件离线 WSS](network-e2e.md#cloudflare-离线互通)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 发布主机名与出口证书名不同 | 单独授权与恢复接管 | 无外部程序登录、拒绝、过期再登录，核对浏览器和连接器，最终目标响应正确 | 已验：离线 WSS、本机内置组件公网业务和运行连续性；待验：实机 Access 拒绝、过期与重新登录 |
-| C3 外部 UU（5.3） | [线路表单](../apps/macos/Sources/TwinFerry/Forms/TransportFields.swift) | 需已有映射 | [配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 用户可能误填 Linux 地址 | 选择外部客户端，拨号至官方 UU Remote 已有端口 | 不扫码、不拉起内置客户端；关闭外部映射应提示恢复；停入口不关闭官方客户端 | 已验：界面、回环和原官方映射的实际回退；待验：GUI 外部模式全流程（回退使用原独立客户端） |
+| C3 外部 UU（5.3） | [线路表单](../apps/macos/Sources/TwinFerry/Forms/TransportFields.swift) | 需已有映射 | [配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)、[本次记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md)、[双向切换](entry-switch-e2e.md#同一窗口双向实操) | 用户可能误填被控端地址 | 选择外部客户端，拨号至官方 UU Remote 已有端口 | 不扫码、不拉起内置客户端；关闭外部映射应提示恢复；停入口不关闭官方客户端 | 已验：外部线路保存、重载、官方映射承载三种代理、GUI 内外双向切换；待验：映射意外关闭时的实机提示及完整向导 |
 | C4 外部 Cloudflare（5.3） | [同一 TCP 通路](../core/src/control/preflight.js) | 需已有映射 | [表单用例](../apps/macos/Tests/TwinFerryTests/MountedConsoleTests.swift)、[本次记录](entries-e2e.md) | 外部会话不归应用 | 保留提供方选择，拨号至独立 cloudflared | 不请求内置 Access；映射失效指向外部工具，恢复后重试；停入口不停止转发器 | 已验：界面与回环；受阻：真实转发 |
 | C5 通用 TCP（5.3、5.11） | [旧配置导入](../apps/macos/Sources/TwinFerry/Configuration/LegacyImport.swift) | 是 | [旧版兼容](protocol-e2e.md)、[配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift) | 旧地址不足以推断提供方 | 保留 TCP 类型及原拨号参数 | 旧手动映射和新通用 TCP 保存重开；无需登录，直接拨号，固定目标另按出口视角验证 | 待验：升级后的真实映射 |
 | C6 同一出口内置双线的离线切换（5.3、5.7） | [受管线路](../core/src/control/transports.js) | 自动选路 | [两组件离线记录](uu-e2e.md#真实双组件离线双线路) | 不能因另一条线能用就突破锁定 | 断开其中一侧的外层通路，不终止本地监听 | 对照真实出口套接字及目标接收次数，核对仅新请求改线、锁定失败拒绝 | 已验：仅所列 Linux arm64 组件与合成边缘，非 GUI 或实网 |
@@ -67,7 +67,7 @@
 
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
-| D1 保存与轮换身份（5.4） | [身份表单](../apps/macos/Sources/TwinFerry/Forms/FileFields.swift)、[材料库](../apps/macos/Sources/TwinFerry/Configuration/IdentityLibrary.swift) | 按出口 | [身份与移动用例](../apps/macos/Tests/TwinFerryTests/IdentityLibraryTests.swift)、[本次记录](entries-e2e.md) | 仅保存路径会依赖原件 | 区分导入托管与文件引用；明确保留要求 | 用两组测试身份，导入后移走原件，重开并重新建立连接；引用缺失须可重选；替换一份不能改变其他出口 | 已验：公开材料独立复制、轮换；待验：实际换机 |
+| D1 保存与轮换身份（5.4） | [身份表单](../apps/macos/Sources/TwinFerry/Forms/FileFields.swift)、[材料库](../apps/macos/Sources/TwinFerry/Configuration/IdentityLibrary.swift) | 按出口 | [身份与移动用例](../apps/macos/Tests/TwinFerryTests/IdentityLibraryTests.swift)、[本次记录](entries-e2e.md)、[身份迁移与实机切换](entry-switch-e2e.md) | 仅保存路径会依赖原件 | 区分导入托管与文件引用；明确保留要求 | 用两组测试身份，导入后移走原件，重开并重新建立连接；引用缺失须可重选；替换一份不能改变其他出口 | 已验：公开材料独立复制与轮换、实机双入口迁移后不依赖原件；待验：实际换机 |
 | D2 完整配置备份（5.5） | [备份格式](../apps/macos/Sources/TwinFerry/Configuration/ConfigurationBackup.swift) | 产品配置，不是规则导出 | [换机检查](entries-e2e.md) | 规则文件没有完整入口关系 | 版本化导出，剥离文件路径、账号授权及运行状态 | 检查备份没有身份材料、旧绝对路径、PID、套接字、动态端口和登录数据；对照入口、出口、线路、规则引用及偏好 | 已验：版本 1 与非法文件拒绝；待验：未来跨版本 |
 | D3 在空用户目录恢复（5.4、5.5） | [备份界面](../apps/macos/Sources/TwinFerry/Forms/BackupControls.swift)、[配置存储](../apps/macos/Sources/TwinFerry/Configuration/ConfigStore.swift) | 需重新关联材料 | [换机检查](entries-e2e.md) | 有效配置不等于已获授权 | 校验再导入；保留缺件配置；重新授权而非继承会话 | 导入未知版本、断裂引用和损坏文件不得改变旧配置；正常导入后补材料，复验 B；登录、服务选择及系统权限分别确认 | 已验：空目录重建双入口业务；待验：新设备真实恢复 |
 

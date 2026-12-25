@@ -1,6 +1,6 @@
 # 构建和验证 macOS 应用
 
-从仓库根执行构建和验收命令。构建机需要 macOS 14 或更高版本、Swift 6 / SwiftPM 和 macOS SDK、Rust 1.100.1（含 Cargo）、Python 3.9+、curl 和系统命令行工具。应用内置 [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1)、UU 组件和 cloudflared，运行时不需要开发工具、外部 Node.js、UU 客户端、cloudflared 或项目目录。
+从仓库根执行构建和验收命令。构建机需要 macOS 14 或更高版本、Swift 6 / SwiftPM 和 macOS SDK、Rust 1.100.1（含 Cargo）、Python 3.9+、curl 和系统命令行工具。应用内置 [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1)、UU 组件和 cloudflared，运行时不需要开发工具、外部 Node.js 或项目目录。只有内置模式不依赖另行运行的映射工具；外部模式须单独验证映射归属及停用后仍由原工具管理。
 
 只构建和验证本机原生目标。Apple Silicon 本机只生成 arm64，Intel x64 交给[原生 Intel CI](../../.github/workflows/macos.yml)。脚本按 [Apple 的进程转译检测](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment) 拒绝 Rosetta，不提供跨架构选项。可用 `python3 -IB packaging/macos/verify.py --native-arch` 确认当前环境。
 

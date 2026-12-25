@@ -1,6 +1,6 @@
 # macOS 控制台与系统扩展
 
-[安装、配置与排障](docs/operations.md) · [构建和验证](CONTRIBUTING.md) · [整体架构](../../ARCHITECTURE.md)
+[安装、配置与排障](docs/operations.md) · [迁移与逐路回退](docs/migration.md) · [构建和验证](CONTRIBUTING.md) · [整体架构](../../ARCHITECTURE.md)
 
 [SwiftPM 清单](Package.swift)在一个单元中生成两个独立的可执行目标：用户会话中的 TwinFerry 和系统上下文中的 TwinFerryNetwork。应用支持 macOS 14 起的原生架构，控制台、菜单栏和系统扩展不是同一个生命周期。
 

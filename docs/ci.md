@@ -5,7 +5,7 @@
 | 工作流 | 可核对的结果 |
 | --- | --- |
 | [core](../.github/workflows/core.yml) | [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1) 上的 `bin/test-core`、`bin/test-policy`、`bin/test-dns`，含旧 TCP、新版协议和规则更新 |
-| [uu](../.github/workflows/uu.yml) | Rust 1.100.1、格式、Clippy、工作区测试、可执行文件依赖；非特权 Chromium 独立验证直连及 TURN UDP/TCP/TLS；两种 Mac 分别原生构建客户端并检查无登录状态 |
+| [uu](../.github/workflows/uu.yml) | Rust 1.100.1、格式、Clippy、工作区测试、可执行文件依赖；非特权 Chromium 作为主控验证直连及 TURN UDP/TCP/TLS，作为应答端验证主动 DTLS、开流与指纹拒绝；两种 Mac 分别原生构建客户端并检查无登录状态 |
 | [integration](../.github/workflows/integration.yml) | 新旧内核双向 v6 互通、出口 DNS 双栈检查、旧出口拒绝新版能力；当前 UU 客户端分别与独立构建的新旧主机互通，运行真实四进程、断线恢复、UDP、QUIC 和 Linux TUN 实验。账号、信令、TURN 均为本地测试服务 |
 | [networking](../.github/workflows/networking.yml) | 专用容器内的弱网、双栈、Linux TUN 及 QUIC 行为，启用分流后的转发性能、规则库加载与查询、双栈路由投影；真实 cloudflared 客户端连接回环 WSS 模型，不使用 Cloudflare 账号或线上 Access 服务 |
 | [linux](../.github/workflows/linux.yml) | GNU amd64、arm64 原生构建，检查内置组件、独立 uu-host 包和身份工具，在未预装 Node.js 的容器中验证完整软件包。另在专用容器中仅给包内 TUN helper 授予网络管理能力，检查普通用户启动、双栈收发、MTU 协商及会话释放 |

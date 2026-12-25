@@ -1,6 +1,6 @@
 # 双入口、换机与本地成品验收 · 2026-12-25
 
-后续的[官方 macOS 被控端验收](../transports/uu/docs/official-macos.md)使用另一份 DMG，已覆盖本页未做的真实双入口与 UU 接管。以下摘要和测试数只适用于当时的隔离构件。
+后续的[官方 macOS 被控端验收](../transports/uu/docs/official-macos.md)使用另一份 DMG，已覆盖本页未做的真实双入口与 UU 接管。以下摘要和测试数只适用于当时的隔离构件。 入口共用身份文件、选用外部 UU 及释放原依赖的后续结果见[身份迁移与实机切换](entry-switch-e2e.md)。
 
 对应[最终产品验收矩阵](product-acceptance.md)。版本 1.0.0，基线 `717dc80a7fdb16f4ffc6fa8860d84b704dc95ede` **加本轮未提交工作树**，不是该提交或此前同版本包的结论。结果限于 macOS 原生 arm64 与 OrbStack GNU Linux arm64 隔离环境，不覆盖[真实系统](live-e2e.md)。
 
@@ -47,4 +47,4 @@ python3 -IB tests/packaging/linux-ip.py /packages/twinferry-v1.0.0-linux-arm64.t
 
 新用户目录、旧身份路径失效、显式重关联、指纹与 Mac 参数一致、v6 TCP 业务收发通过；另覆盖 v7 UDP、认证、启停归属、同版本双目录升级回退、前台、卸载、真实 Linux TUN 双栈和回收。未重编未变的 Linux 运行时代码。systemd 开机、跨版本升级、真实远端、正式签名、原生 Intel CI、真实全机接管和长期业务需分别验证。
 
-**切换条件**：先核实原 Cloudflare 发布的 TCP 主机名与源站，另核实兼容 uu-host、设备、实际目标与是否被占用。原有本地映射不是内置客户端连接目标。本轮没有操作远端、账号或运行中的代理；请按[迁移与逐路回退](../apps/macos/docs/migration.md)另行验收。
+**切换条件**：先核实原 Cloudflare 发布的 TCP 主机名与源站，另核实兼容的被控端（自建 Linux 使用 uu-host）、设备、实际目标与是否被占用。原有本地映射不是内置客户端连接目标。本轮没有操作远端、账号或运行中的代理；请按[迁移与逐路回退](../apps/macos/docs/migration.md)另行验收。

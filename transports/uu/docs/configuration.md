@@ -58,7 +58,7 @@
 | `uu-client status` | 有运行实例时返回它的状态，否则返回已保存的授权状态；`identity` 始终取自本机保存的授权。不联网。 |
 | `uu-client version` | 查看版本。加 `--json` 时返回 `name`、`version`、`control`（机器接口版本）、`application`（`service` 或 `loopback`）、`os` 和 `arch`。 |
 
-`run` 以设备 ID 而非显示名称确定主机。目标从 Linux 侧解析、拨号；监听只接受本机回环，端口为 0 时读取实际绑定结果。`--avoid-port` 给后续监听保留端口，`--half-close-timeout` 控制本地关闭写方向后的空闲期限。语法和默认值见[主控命令](../crates/uu-client/src/cli.rs)，使用示例见[快速开始](../README.md#使用)。
+`run` 以设备 ID 而非显示名称确定主机。目标从被控设备一侧解析、拨号；监听只接受本机回环，端口为 0 时读取实际绑定结果。`--avoid-port` 给后续监听保留端口，`--half-close-timeout` 控制本地关闭写方向后的空闲期限。语法和默认值见[主控命令](../crates/uu-client/src/cli.rs)，使用示例见[快速开始](../README.md#使用)。
 
 所有命令都可以指定 `--state-dir <绝对路径>`。默认目录与 `uu-host` 相同，授权文件是 `client.account.json`，权限和保管要求也相同。同一状态目录只能有一个 `run`，登录也不能同时进行两次。Ctrl-C 或 SIGTERM 停止，通常在一秒内、最多四秒结束会话。
 

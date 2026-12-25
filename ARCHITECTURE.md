@@ -43,7 +43,7 @@
 ## 开发、部署与验收
 
 - [工程计划与需求矩阵](docs/plan.md) · [持续集成](docs/ci.md) · [整体运维与恢复](docs/operations.md) · [旧项目保留与退役](docs/retirement.md)
-- [产品验收总表](docs/product-e2e.md) · [历史与独立克隆](docs/history-e2e.md) · [现场验收](docs/live-e2e.md)
+- [产品验收矩阵](docs/product-acceptance.md) · [候选证据](docs/product-e2e.md) · [多入口和换机](docs/entries-e2e.md) · [身份托管和切换](docs/entry-switch-e2e.md) · [历史与独立克隆](docs/history-e2e.md) · [现场验收](docs/live-e2e.md)
 - [TCP、协议与取消](docs/protocol-e2e.md) · [分流及选路](docs/routing-e2e.md) · [解析路径](docs/dns-e2e.md) · [UU 四进程与双线路](docs/uu-e2e.md)
 - [受控网络与性能](docs/network-e2e.md) · [Linux IP 数据面](docs/linux-tun-e2e.md) · [Linux 成品](docs/linux-e2e.md)
 - [Mac 成品](docs/macos-e2e.md) · [扩展与本机桥](docs/extensions-e2e.md) · [Mac 与 Linux 成品互通](docs/native-pair-e2e.md)
