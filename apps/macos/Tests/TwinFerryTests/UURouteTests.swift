@@ -258,6 +258,27 @@ struct UURouteTests {
         }
     }
 
+    @Test func anOnlineDeviceCanFailNegotiationBeforeAnyProbe() async throws {
+        try await withFixture { model, control in
+            model.start()
+            await model.operation?.value
+            var pending = status(.connecting, generation: 0, route: .unknown, problem: .negotiationFailed)
+            pending.deviceOnline = true
+            control.current.transport = pending
+            await model.syncStatus()
+            let ui = MountedConsole(model, content: DiagnosticsView())
+            defer { ui.unmount() }
+            let hint = UUProblem.negotiationFailed.suggestion
+            try await ui.waitUntil { ui.labels.contains(hint) }
+            #expect(model.uuSummary.status == .checking && model.probe.request == nil)
+            #expect(model.uuTargetProblem == nil)
+            control.current.transport = status(.connected)
+            await model.syncStatus()
+            try await ui.waitUntil { !ui.labels.contains(hint) }
+            #expect(model.uuSummary.status == .passed && model.probe.request == nil)
+        }
+    }
+
     @Test func sessionChangesNeverTouchConfigurationOrTheRunningInstance() async throws {
         try await withFixture { model, control in
             model.start()
@@ -320,6 +341,75 @@ struct UURouteTests {
         #expect(snapshot.transport?.identity == .unknown)
         #expect(snapshot.transport?.route == .unknown)
         #expect(try decode("").transport == nil)
+    }
+
+    @Test func lateAcknowledgementsDoNotProveTheNewTargetOpened() async throws {
+        let json = """
+        {
+          "session":"connected","identity":"authorized","generation":4,"route":"relay",
+          "targetState":"timeout","targetFailure":"ack_timeout","problem":"ERR_UU_TARGET_TIMEOUT",
+          "channels":{"stage":"ready","controlAck":true,"fileAck":true,"synWritten":2,"ackReceived":1,
+                      "ignored":0,"invalid":0,"raw":"private-test-field"},
+          "mapping":{"ackMatched":3,"ackTimeouts":2,"ackUnmatched":1,"firstFailure":"remote_timeout",
+                     "lastFailure":"ack_timeout","active":0,"opened":3,"failed":2}
+        }
+        """
+        var live = try JSONDecoder().decode(UUStatus.self, from: Data(json.utf8))
+        try await withFixture { model, control in
+            model.start()
+            await model.operation?.value
+            control.current.transport = live
+            await model.syncStatus()
+            let ui = MountedConsole(model, content: DiagnosticsView())
+            defer { ui.unmount() }
+            try await ui.waitUntil { ui.labels.contains("TCP 映射：请求已入队，未按时取得匹配应答") }
+            #expect(model.uuSummary.status == .passed && model.uuNeedsAttention)
+            let report = model.diagnosticReport
+            #expect(report.contains("写入建连请求 2") && report.contains("收到确认帧 1"))
+            #expect(report.contains("未关联应答 1") && report.contains("首次失败：被控端报告超时"))
+            #expect(!report.contains("private-test-field") && !report.contains("device-0001"))
+            live.session = .reconnecting
+            control.current.transport = live
+            await model.syncStatus()
+            #expect(model.uuStatus?.mappingHeadline == nil && model.uuStatus?.mappingAdvice == nil)
+            live.session = .connected
+            live.generation += 1
+            live.targetState = .unknown
+            live.problem = nil
+            control.current.transport = live
+            await model.syncStatus()
+            try await ui.waitUntil { ui.labels.contains("TCP 映射：尚未确认") }
+            #expect(model.uuStatus?.mappingAdvice == nil)
+            live.targetState = .accepted
+            control.current.transport = live
+            await model.syncStatus()
+            try await ui.waitUntil { ui.labels.contains("TCP 映射：最近一次已开通") }
+            #expect(!model.uuNeedsAttention && model.uuStatus?.mappingAdvice == nil)
+            #expect(model.checkedSummary(.transport).text == "未检查")
+            #expect(model.diagnosticReport.contains("最近失败：未按时取得匹配应答"))
+        }
+    }
+
+    @Test func mappingFailuresRemainDistinctAndOldHelpersDoNotSupplyCounters() {
+        var live = status(.connected)
+        #expect(live.mappingLines.isEmpty && live.mappingHeadline == nil)
+        let cases: [(UUStatus.Target, UUStatus.Failure, String)] = [
+            (.timeout, .waitingTimeout, "入队前超时"),
+            (.timeout, .remoteTimeout, "被控端报告连接出口超时"),
+            (.timeout, .ackTimeout, "未按时取得匹配应答"),
+            (.failed, .malformed, "应答格式无效"),
+            (.failed, .unexpectedReply, "建连步骤不符"),
+            (.refused, .remoteRejected, "拒绝连接出口"),
+        ]
+        for (state, failure, expected) in cases {
+            live.targetState = state
+            live.targetFailure = failure
+            #expect(live.mappingHeadline?.contains(expected) == true)
+            #expect(live.mappingAdvice != nil)
+        }
+        live.targetState = .timeout
+        live.targetFailure = .malformed
+        #expect(live.mappingHeadline == "未能按时确认" && live.mappingAdvice == nil)
     }
 
     @Test func reportsNameTheSessionButNeverTheDevice() async throws {

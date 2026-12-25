@@ -20,6 +20,44 @@ const TEMPORARY = new Set([
   'NEGOTIATION_FAILED', 'SESSION_LOST', 'TARGET_REFUSED', 'TARGET_TIMEOUT', 'TARGET_BUSY', 'TARGET_FAILED',
 ].map((name) => `ERR_UU_${name}`));
 const ROUTE_LABEL = { p2p: 'P2P', relay: 'TURN 中继' };
+const CHANNEL_STAGES = new Set([
+  'joining', 'room', 'tool_granted', 'offer', 'answer', 'ice', 'dtls', 'sctp', 'opening_channels', 'ready',
+]);
+const TARGET_STATES = new Set(['unknown', 'accepted', 'refused', 'timeout', 'busy', 'failed']);
+const MAPPING_FAILURES = new Set([
+  'waiting_timeout', 'ack_timeout', 'remote_timeout', 'remote_rejected', 'malformed', 'unexpected_reply',
+  'cancelled', 'local_busy', 'stream_failure',
+]);
+
+// 控制快照也是诊断报告的来源。只转交分类和计数，不转发原始控制消息、流标识或错误文本。
+function mappingStatus({ session, target_state: target, channels, streams }) {
+  const count = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  const flag = b => typeof b === 'boolean' ? b : undefined;
+  const failure = value => MAPPING_FAILURES.has(value) ? value : undefined;
+  const m = streams.mapping;
+  const targetState = session === 'connected' && TARGET_STATES.has(target) ? target : undefined;
+  return {
+    targetState,
+    // 连接中断或新请求已成功时，不能用累计的最近失败解释当前会话。
+    targetFailure: targetState && targetState !== 'accepted' && targetState !== 'unknown'
+      ? failure(m?.last_target_failure) : undefined,
+    channels: channels ? {
+      stage: CHANNEL_STAGES.has(channels.stage) ? channels.stage : undefined,
+      controlAck: flag(channels.control_ack), fileAck: flag(channels.file_ack),
+      controlReceived: flag(channels.control_received), toolStatus: flag(channels.tool_status),
+      synWritten: count(channels.syn_written), ackReceived: count(channels.ack_received),
+      ignored: count(channels.ignored), invalid: count(channels.invalid),
+    } : undefined,
+    mapping: m ? {
+      synQueued: count(m.syn_queued), ackMatched: count(m.ack_matched), ackRejected: count(m.ack_rejected),
+      remoteTimeouts: count(m.remote_timeouts), ackUnmatched: count(m.ack_unmatched), malformed: count(m.malformed),
+      waitingTimeouts: count(m.waiting_timeouts), ackTimeouts: count(m.ack_timeouts), cancelled: count(m.cancelled),
+      firstFailure: failure(m.first_failure), lastFailure: failure(m.last_failure),
+      active: count(streams.active), opened: count(streams.opened), failed: count(streams.failed),
+      bytesSent: count(streams.bytes_sent), bytesReceived: count(streams.bytes_received),
+    } : undefined,
+  };
+}
 
 function failure(code, message, field) {
   return Object.assign(new Error(message), { code, field });
@@ -173,7 +211,8 @@ class UUTransport {
     if (session !== 'connected') {
       return identity === 'expired' ? 'ERR_UU_LOGIN_EXPIRED' : uuCode(error?.code ?? 'connecting');
     }
-    return target === 'unknown' || target === 'accepted' ? undefined : uuCode(`target_${target}`);
+    if (target === 'unknown' || target === 'accepted') return undefined;
+    return TARGET_STATES.has(target) ? uuCode(`target_${target}`) : 'ERR_UU_TARGET_FAILED';
   }
 
   /** 把由外层造成的连接失败归到 UU 阶段。其余失败原样返回，包括还没有拨向组件的本机接入阶段。 */
@@ -194,6 +233,7 @@ class UUTransport {
       deviceOnline: state.device_online ?? undefined, problem: this.problem(),
       retryAt: state.retry_at ? new Date(state.retry_at).toISOString() : undefined,
       connections: state.streams.active + state.streams.connecting + state.streams.draining,
+      ...mappingStatus(state),
       version: state.version,
     };
   }

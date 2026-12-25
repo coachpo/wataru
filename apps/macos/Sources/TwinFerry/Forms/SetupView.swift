@@ -129,7 +129,7 @@ struct SetupView: View {
     @ViewBuilder private func welcome(compact: Bool) -> some View {
         SetupPathArt(compact: compact)
             .padding(.bottom, compact ? 4 : 20)
-        SetupHeading(title: "欢迎使用 TwinFerry 双渡", subtitle: "连接自己的 Linux 出口，选择线路和流量接管方式。")
+        SetupHeading(title: "欢迎使用 TwinFerry 双渡", subtitle: "连接自己的出口，选择线路和流量接管方式。")
             .padding(.bottom, compact ? 4 : 12)
         VStack(alignment: .leading, spacing: 12) {
             Label("准备出口的证书名称、信任证书和客户端凭据文件。", systemImage: "checkmark.seal")

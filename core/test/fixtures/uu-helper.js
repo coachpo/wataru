@@ -48,7 +48,8 @@ function run(dir, script, options) {
         role: 'client', version: 'test', control: 1, listen: `127.0.0.1:${server.address().port}`, generation,
         device: options.device, target: options.target, identity, session, route, target_state, device_online, error,
         retry_at: session === 'reconnecting' ? Date.now() + 1000 : null,
-        streams: { active: connections.size / 2, connecting: 0, draining: 0 },
+        channels: current.channels,
+        streams: { active: connections.size / 2, connecting: 0, draining: 0, ...current.streams },
       },
     });
   };

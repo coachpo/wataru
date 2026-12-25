@@ -60,7 +60,8 @@ extension AppModel {
         guard let status = uuStatus else { return probe.report }
         let line = ["UU", status.session.rawValue, status.route.rawValue, "会话 \(status.generation)", status.problem,
                     status.version.map { "uu-client \($0)" }].compactMap { $0 }.joined(separator: " · ")
-        return "\(probe.report)\n\(line)"
+        let target = status.mappingHeadline.map { ["TCP 映射：\($0)"] } ?? []
+        return ([probe.report, line] + target + status.mappingLines).joined(separator: "\n")
     }
 
     @discardableResult

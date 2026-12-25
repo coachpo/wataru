@@ -75,7 +75,10 @@ struct DiagnosticsView: View {
                             if let route = model.serviceConfig.selectedRoute, model.visibleState == .listening {
                                 transportStatus(route)
                             }
-                            if model.usesUU && model.visibleState == .listening { UUStatusLine() }
+                            if model.usesUU && model.visibleState == .listening {
+                                UUStatusLine()
+                                if let status = model.uuStatus { mappingDetails(status) }
+                            }
                             if let route = model.serviceConfig.selectedRoute, route.transport == .cloudflare,
                                model.visibleState == .listening {
                                 CloudflareStatus(route: route)
@@ -189,6 +192,10 @@ struct DiagnosticsView: View {
         let health = model.selectedHealth
         return VStack(alignment: .leading, spacing: 4) {
             Text(route.diagnosticCarrier(health))
+            if route.transport == .uu, model.uuStatus?.problem == UUProblem.negotiationFailed.rawValue,
+               probe.selectedResult?.code != UUProblem.negotiationFailed.rawValue {
+                Text(UUProblem.negotiationFailed.suggestion)
+            }
             if let health {
                 Text("出口能力：\(health.capabilitySummary)")
             }
@@ -198,6 +205,33 @@ struct DiagnosticsView: View {
         .foregroundStyle(Palette.secondary)
         .fixedSize(horizontal: false, vertical: true)
         .textSelection(.enabled)
+    }
+
+    @ViewBuilder private func mappingDetails(_ status: UUStatus) -> some View {
+        let lines = status.mappingLines
+        VStack(alignment: .leading, spacing: 6) {
+            if let headline = status.mappingHeadline {
+                Text("TCP 映射：\(headline)")
+                    .foregroundStyle(model.uuTargetProblem == nil ? Palette.text : Palette.failure)
+                    .textSelection(.enabled)
+                if let advice = status.mappingAdvice {
+                    Text(advice).foregroundStyle(Palette.secondary).textSelection(.enabled)
+                }
+            }
+            if !lines.isEmpty {
+                DisclosureGroup("通道与映射统计") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(lines, id: \.self) { line in Text(line) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(Palette.secondary)
+                    .textSelection(.enabled)
+                    .monospacedDigit()
+                }
+            }
+        }
+        .font(.callout)
+        .padding(.horizontal, 16)
     }
 
     private func caseSelector(_ request: ProbeRequest) -> some View {

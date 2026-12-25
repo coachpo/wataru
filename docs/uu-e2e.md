@@ -1,5 +1,7 @@
 # UU 传输与四进程验收 · 2026-12-24
 
+本页记录自建主机及合成控制面的验收。内置主控连接官方 macOS 被控端、排查开流确认及本机官方程序退出后的结果，见[单独的现场记录](../transports/uu/docs/official-macos.md)。
+
 ## 环境和样本
 
 测试在 OrbStack 的独立原生 Linux arm64 容器（`--network none`）中运行。Rust 1.100.1，Node.js 26.15.1 LTS，Python 3.11.2；Chromium 独立检查用 Playwright 镜像中的 Python 3.12.3。源码来自 Git 归档及本次工作区的运行文件副本，设置隔离的 HOME、XDG 与 TUNNEL 状态目录。依赖按 Cargo.lock 校验后离线构建。使用回环应用描述、公开测试证书、每次新建的合成账号服务、WSS 房间及可选 TURN。没有读取用户账号或使用远端控制服务。

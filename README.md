@@ -8,9 +8,11 @@ TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以�
 
 [当前版本](VERSION)为本地候选，未正式发布。[验收记录](docs/product-e2e.md)覆盖原生 arm64 与隔离网络；Intel 交给原生 CI，尚未实测。临时签名应用不能部署系统扩展。透明代理、DNS Proxy 与 Packet Tunnel 需要匹配的签名、能力和系统批准。真实账号、公共网络和干净系统安装仍见[现场验收](docs/live-e2e.md)。
 
-**旧主机提示**：原版 UU 主机可以继续转发 TCP，但无法可靠识别慢目标造成的上传截断。需要逐流上传背压时请一起升级主控和主机。
+**旧版自建主机提示**：原版 `uu-host` 可以继续转发 TCP，但无法可靠识别慢目标造成的上传截断。需要逐流上传背压时请一起升级主控和主机。
 
 ## 快速开始
+
+**已有运行官方 UU Remote 的远端 Mac 和兼容的隧道出口？** 可从第 2 步开始。选择内置 UU，填写原映射在远端访问的目标，不填本机转发端口。本机不必运行官方应用，但远端的 UU Remote 和出口服务仍需在线。已有映射请先看[逐路切换](apps/macos/docs/migration.md#独立命令行客户端逐路切换)和[官方 macOS 被控端实测](transports/uu/docs/official-macos.md)。
 
 1. **设置出口。** 在 GNU Linux 上按[安装说明](docs/linux.md)校验并解压软件包，在解压后的 `twinferry/` 目录运行以下命令。此例使用 UU，扫码后由同一用户启动服务：
 
@@ -23,7 +25,7 @@ TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以�
 
    只用 Cloudflare 或已有转发器时不需要 UU 登录。两条线路也可并用，见[线路配置](docs/transports.md)。只将 `ca.pem` 和 `client.token` 安全交给 Mac，服务器私钥留在出口。不要将出口私有 CA 设为系统根证书。
 
-2. **在 Mac 配置身份和线路。** 使用 macOS 14 或更高版本。打开 [TwinFerry.app](apps/macos/docs/operations.md)，按向导填写出口证书名称，选择 CA 和客户端凭据。要让应用保管副本，请点「导入到双渡」并保存。使用内置客户端时，UU 远程需扫码、选设备和设备上的出口端点；Cloudflare 需填写已发布的 Tunnel 主机名。要保留官方 UU Remote 或独立 cloudflared，请选相应的「外部客户端」，填已有映射在 Mac 上的地址和端口。
+2. **在 Mac 配置身份和线路。** 使用 macOS 14 或更高版本。打开 [TwinFerry.app](apps/macos/docs/operations.md)，按向导填写出口证书名称，选择 CA 和客户端凭据。要让应用保管副本，请点「导入到双渡」并保存。使用内置客户端时，UU 远程需扫码、选设备和设备可达的出口端点；Cloudflare 需填写已发布的 Tunnel 主机名。要复用本机官方 UU Remote 或独立 cloudflared 已建立的转发，请选相应的「外部客户端」，填本机映射地址和端口。
 
 3. **启用并核对路径。** 从手动代理开始，启动服务并检查链路。默认地址为 `127.0.0.1:57724`，可使用 SOCKS5h、HTTP 或 CONNECT。到「连接」核对实际目标、命中规则、直连或代理、出口和线路。确认后再选[接管和 DNS](apps/macos/docs/capture.md)。停止服务前先恢复本次接管；仅关闭控制台可保留后台和菜单栏。
 

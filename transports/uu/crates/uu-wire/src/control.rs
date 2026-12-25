@@ -9,6 +9,42 @@ use bytes::Bytes;
 /// A viewer on macOS.
 const PLATFORM: u64 = 4;
 
+/// Presence of a tool status message is not permission to dial any target.
+/// The room grant and the keyed SYN_ACK are checked separately.
+#[derive(Debug, Eq, PartialEq)]
+pub enum ControlKind {
+    Selection,
+    Inventory,
+    Status,
+    EchoRequest,
+    EchoReply,
+    Other,
+}
+
+pub fn control_kind(message: &[u8]) -> ControlKind {
+    let Ok(fields) = decode_wire(message) else {
+        return ControlKind::Other;
+    };
+    let mut bodies = fields.iter().filter(|field| field.number > 2);
+    let (Some(field), None) = (bodies.next(), bodies.next()) else {
+        return ControlKind::Other;
+    };
+    let WireValue::Bytes(payload) = field.value else {
+        return ControlKind::Other;
+    };
+    match field.number {
+        7 => ControlKind::Inventory,
+        8 => ControlKind::Selection,
+        13 => ControlKind::Status,
+        3 => match decode_wire(payload).and_then(|v| unique(&v, 1)) {
+            Ok(None | Some(WireValue::Varint(0))) => ControlKind::EchoRequest,
+            Ok(Some(WireValue::Varint(1))) => ControlKind::EchoReply,
+            _ => ControlKind::Other,
+        },
+        _ => ControlKind::Other,
+    }
+}
+
 /// ConnectOptions asking a host for the port mapping tool. No desktop,
 /// terminal, clipboard or media capability is advertised.
 pub fn connect_options(device: &str, version: &str) -> Vec<u8> {

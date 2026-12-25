@@ -20,8 +20,8 @@ pub enum Session {
     WaitingLogin,
     /// No data session yet since the start or since waiting for a login.
     Connecting,
-    /// The host has opened the port mapping tool. This says nothing about
-    /// the target behind it.
+    /// Both channels opened and the host spoke on CONTROL. Only a matched
+    /// positive mapping reply can confirm a connection to the target.
     Connected,
     /// The last data session was lost.
     Reconnecting,
@@ -70,8 +70,10 @@ impl From<&Error> for Fault {
 
 /// Safe to show and store: no account data, tickets, descriptions or codes
 /// for signing in.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct State {
+    #[serde(skip)]
+    pub channels: uu_rtc::Progress,
     role: &'static str,
     version: &'static str,
     control: u32,
@@ -101,6 +103,7 @@ impl State {
     pub fn new(listen: SocketAddr, identity: Identity, device: String, target: String) -> Self {
         Self {
             role: "client",
+            channels: uu_rtc::Progress::default(),
             version: VERSION,
             control: CONTROL,
             listen,

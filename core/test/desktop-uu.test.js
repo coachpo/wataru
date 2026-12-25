@@ -202,6 +202,57 @@ test('受管 UU：客户端拨向组件分配的端点，状态随会话变化�
   assert.equal(helpers().length, 1);
 });
 
+test('受管 UU：控制快照只传映射诊断白名单，恢复后不沿用旧失败', async (t) => {
+  const { set, apply, start, snapshot } = fixture(t);
+  const privateText = 'synthetic-private-field';
+  const channels = {
+    stage: 'ready', control_ack: true, file_ack: true, control_received: true, tool_status: false,
+    syn_written: 2, ack_received: 1, ignored: 0, invalid: 1, payload: privateText,
+  };
+  const mapping = {
+    syn_queued: 2, ack_matched: 0, ack_rejected: 0, remote_timeouts: 0, ack_unmatched: 1, malformed: 1,
+    waiting_timeouts: 0, ack_timeouts: 2, cancelled: 0, first_failure: 'malformed', last_failure: 'ack_timeout',
+    last_target_failure: 'ack_timeout', key: privateText,
+  };
+  const streams = { mapping, opened: 0, failed: 2, bytes_sent: 0, bytes_received: 0, extra: privateText };
+  set({ target_state: 'timeout', channels, streams });
+  const first = await start();
+  assert.equal(first.transport.problem, 'ERR_UU_TARGET_TIMEOUT');
+  assert.equal(first.transport.targetState, 'timeout');
+  assert.equal(first.transport.targetFailure, 'ack_timeout');
+  assert.deepEqual(first.transport.channels, {
+    stage: 'ready', controlAck: true, fileAck: true, controlReceived: true, toolStatus: false,
+    synWritten: 2, ackReceived: 1, ignored: 0, invalid: 1,
+  });
+  assert.deepEqual(first.transport.mapping, {
+    synQueued: 2, ackMatched: 0, ackRejected: 0, remoteTimeouts: 0, ackUnmatched: 1, malformed: 1,
+    waitingTimeouts: 0, ackTimeouts: 2, cancelled: 0, firstFailure: 'malformed', lastFailure: 'ack_timeout',
+    active: 0, opened: 0, failed: 2, bytesSent: 0, bytesReceived: 0,
+  });
+  assert.ok(!JSON.stringify(first).includes(privateText));
+  await apply({ session: 'reconnecting', error: { code: 'session_lost' } });
+  const down = await until(async () => {
+    const current = await snapshot();
+    return current.transport.session === 'reconnecting' && current;
+  }, '未观察到会话重连');
+  assert.equal(down.transport.targetState, undefined);
+  assert.equal(down.transport.targetFailure, undefined);
+  await apply({ session: 'connected', target_state: 'accepted', error: null,
+    channels: { ...channels, stage: privateText, control_ack: privateText, invalid: -1 },
+    streams: { ...streams, mapping: { ...mapping, first_failure: privateText, ack_matched: 1 } } });
+  const restored = await until(async () => {
+    const current = await snapshot();
+    return current.transport.generation === 2 && current;
+  }, '未观察到新会话');
+  assert.equal(restored.transport.targetState, 'accepted');
+  assert.equal(restored.transport.targetFailure, undefined);
+  assert.equal(restored.transport.mapping.lastFailure, 'ack_timeout');
+  assert.equal(restored.transport.mapping.ackMatched, 1);
+  assert.equal(restored.transport.channels.invalid, undefined);
+  assert.equal(restored.transport.problem, undefined);
+  assert.ok(!JSON.stringify(restored).includes(privateText));
+});
+
 test('受管 UU：检查把外层原因归到 UU 阶段，内层 TLS 失败仍归内层', async (t) => {
   const { set, apply, start, stateDir } = fixture(t);
   const { port, origin, seen } = await exit(t);

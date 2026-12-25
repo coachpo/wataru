@@ -497,6 +497,21 @@ struct ProbeTests {
         #expect(!ProbeStage.steps(fixed: false).contains(.uu) && !ProbeStage.steps(fixed: true).contains(.uu))
     }
 
+    @Test func uuNegotiationIsNeitherAnEndpointFailureNorProofOfBlockedUDP() throws {
+        let request = try #require(ProbeRequest(quick))
+        let route = Route(name: "内置 UU", transport: .uu, uu: UUDestination(deviceID: "fixture"))
+        let failure = result(request, request.cases[0], error: .uu, code: "ERR_UU_NEGOTIATION_FAILED")
+        let finding = try #require(failure.finding(for: route))
+        #expect(finding.repair == .route)
+        #expect(finding.suggestion.contains("会话描述") && finding.suggestion.contains("网络"))
+        #expect(finding.suggestion.contains("外部客户端"))
+        #expect(!finding.suggestion.contains("允许发出 UDP"))
+        let refused = result(request, request.cases[0], error: .uu, code: "ERR_UU_TARGET_REFUSED")
+        let endpoint = try #require(refused.finding(for: route))
+        #expect(endpoint.suggestion.contains("已连通") && endpoint.suggestion.contains("被控设备"))
+        #expect(!endpoint.suggestion.contains("Linux"))
+    }
+
     @Test(arguments: [Transport.cloudflare, .uu])
     func externalMappingFailureDoesNotInventManagedSessionOrObscureIdentity(provider: Transport) throws {
         let request = try #require(ProbeRequest(quick))

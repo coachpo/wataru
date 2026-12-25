@@ -8,7 +8,7 @@
 //! 时，只能由本端缓存，直至停止接收整条通道。
 
 use crate::{
-    Snapshot, Stats,
+    MappingFailure, MappingSnapshot, Snapshot, Stats,
     local::Local,
     relay::Socket,
     session::{rotation, wait_until},
@@ -146,8 +146,7 @@ impl Flow {
 struct Table<'a> {
     limits: ViewerLimits,
     target: Target,
-    /// 当前或下一个会话。它与流号组成的标识从不复用。
-    session: u64,
+    /// 跨会话单调分配。重连时重新排队的未确认请求也必须换流号。
     last_stream: u64,
     flows: BTreeMap<Key, Flow>,
     /// 没有会话时，连接最多等到此刻。
@@ -187,8 +186,36 @@ struct Work {
     deadline: Option<Instant>,
 }
 
+impl MappingSnapshot {
+    fn failed(&mut self, cause: MappingFailure) {
+        self.first_failure.get_or_insert(cause);
+        self.last_failure = Some(cause);
+        match cause {
+            MappingFailure::WaitingTimeout => self.waiting_timeouts += 1,
+            MappingFailure::AckTimeout => self.ack_timeouts += 1,
+            MappingFailure::RemoteTimeout | MappingFailure::RemoteRejected => {
+                self.ack_rejected += 1;
+                if cause == MappingFailure::RemoteTimeout {
+                    self.remote_timeouts += 1;
+                }
+            }
+            MappingFailure::Cancelled => self.cancelled += 1,
+            _ => {}
+        }
+    }
+
+    fn stream_failed(&mut self, reason: Reason) {
+        self.failed(if reason == Reason::Cancelled {
+            MappingFailure::Cancelled
+        } else {
+            MappingFailure::StreamFailure
+        });
+    }
+}
+
 impl Table<'_> {
     fn attach(&mut self) {
+        self.totals.mapping.last_target_failure = None;
         self.down = None;
         self.limited = None;
         self.refused = None;
@@ -200,7 +227,6 @@ impl Table<'_> {
     /// 全部数据都在本地，继续交付。
     fn detach(&mut self, hold: Instant) {
         self.down = Some(hold);
-        self.session += 1;
         for (key, flow) in std::mem::take(&mut self.flows) {
             match flow {
                 Flow::Opening {
@@ -209,7 +235,10 @@ impl Table<'_> {
                 Flow::Live(local) if local.host_ended => {
                     self.flows.insert(key, Flow::Live(local));
                 }
-                Flow::Live(_) => self.totals.record_failure(Reason::Cancelled),
+                Flow::Live(_) => {
+                    self.totals.mapping.failed(MappingFailure::Cancelled);
+                    self.totals.record_failure(Reason::Cancelled);
+                }
                 Flow::Closing | Flow::Closed => {}
             }
         }
@@ -217,7 +246,7 @@ impl Table<'_> {
 
     fn wait(&mut self, socket: Socket, accepted: Instant) {
         self.last_stream += 1;
-        let key = Key::numeric(self.session, RULE, self.last_stream);
+        let key = Key::mapping_v1(RULE, self.last_stream);
         let flow = Flow::Opening {
             socket,
             accepted,
@@ -231,8 +260,10 @@ impl Table<'_> {
         let _ = stream.set_nodelay(true);
         let socket = Socket::new(stream);
         if self.flows.len() >= self.limits.max_connections {
+            self.totals.mapping.failed(MappingFailure::LocalBusy);
             self.totals.record_failure(Reason::Busy);
         } else if self.down.is_some_and(|hold| now >= hold) {
+            self.totals.mapping.failed(MappingFailure::Cancelled);
             self.totals.record_failure(Reason::Cancelled);
         } else {
             self.wait(socket, now);
@@ -241,10 +272,28 @@ impl Table<'_> {
 
     /// 复位本地连接并释放主机侧的流。
     fn abort(&mut self, key: &Key, reason: Reason) {
+        self.totals.mapping.stream_failed(reason);
+        self.close_failed(key, reason);
+    }
+
+    fn close_failed(&mut self, key: &Key, reason: Reason) {
         let flow = self.flows.get_mut(key).unwrap();
         let hosted = flow.hosted();
         *flow = if hosted { Flow::Closing } else { Flow::Closed };
         self.totals.record_failure(reason);
+    }
+
+    /// 发出目标状态变更前先发布其原因；取消其他流不得覆盖这次回执。
+    fn answer(&mut self, result: Result<(), (Reason, MappingFailure)>) {
+        let mapping = &mut self.totals.mapping;
+        mapping.last_target_failure = result.err().map(|(_, cause)| cause);
+        if let Some(cause) = mapping.last_target_failure {
+            mapping.failed(cause);
+        } else {
+            mapping.ack_matched += 1;
+        }
+        self.stats.0.lock().unwrap().mapping = *mapping;
+        (self.answered)(result.map_err(|(reason, _)| reason));
     }
 
     fn expire(&mut self, now: Instant) {
@@ -271,9 +320,18 @@ impl Table<'_> {
                 Flow::Live(local) if local.host_ended && !local.waiting() => *flow = Flow::Closed,
                 Flow::Opening { asked, .. } => {
                     let answer = asked.map(|_| reason).or(full.then_some(Reason::Busy));
-                    self.abort(&key, reason);
+                    let cause = if reason == Reason::Cancelled {
+                        MappingFailure::Cancelled
+                    } else if asked.is_some() {
+                        MappingFailure::AckTimeout
+                    } else {
+                        MappingFailure::WaitingTimeout
+                    };
+                    self.close_failed(&key, reason);
                     if let Some(reason) = answer {
-                        (self.answered)(Err(reason));
+                        self.answer(Err((reason, cause)));
+                    } else {
+                        self.totals.mapping.failed(cause);
                     }
                 }
                 _ => self.abort(&key, reason),
@@ -453,7 +511,38 @@ impl Table<'_> {
                 self.steady = (Instant::now(), 0);
             }
         }
-        // 超时或已取消的流仍可能有在途帧。
+        if matches!(kind, Reply::Malformed) {
+            self.totals.mapping.malformed += 1;
+        }
+        if matches!(kind, Reply::SynAck(_) | Reply::Window(_))
+            && !matches!(
+                self.flows.get(&key),
+                Some(Flow::Opening { asked: Some(_), .. })
+            )
+        {
+            let counters = &mut self.totals.mapping;
+            counters.ack_unmatched += 1;
+            if matches!(kind, Reply::SynAck(Ok(())) | Reply::Window(_)) {
+                counters.unmatched_success += 1;
+            }
+            let mut pending = self.flows.iter().filter_map(|(key, flow)| {
+                matches!(flow, Flow::Opening { asked: Some(_), .. }).then_some(key)
+            });
+            match (pending.next(), pending.next()) {
+                (None, _) => counters.unmatched_no_pending += 1,
+                (Some(sent), None) => {
+                    for (count, differs) in counters
+                        .unmatched_fields
+                        .iter_mut()
+                        .zip(key.differences(sent))
+                    {
+                        *count += u64::from(differs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 超时或已取消的流仍可能有在途帧。不按“仅有一条待确认流”猜测归属。
         let Some(flow) = self.flows.get_mut(&key) else {
             return true;
         };
@@ -483,6 +572,7 @@ impl Table<'_> {
                     }
                     Err(reason) => {
                         *flow = Flow::Closed;
+                        self.totals.mapping.stream_failed(reason);
                         self.totals.record_failure(reason);
                     }
                 }
@@ -514,26 +604,37 @@ impl Table<'_> {
                     })
                 });
                 self.totals.opened += 1;
-                (self.answered)(Ok(()));
+                self.answer(Ok(()));
             }
             (Flow::Opening { asked, .. }, Reply::SynAck(Err(reason))) => {
                 // 主机没有留下这条流，不欠它 FIN。
-                *asked = None;
-                (self.answered)(Err(reason));
+                let cause = if asked.take().is_none() {
+                    MappingFailure::UnexpectedReply
+                } else if reason == Reason::Timeout {
+                    MappingFailure::RemoteTimeout
+                } else {
+                    MappingFailure::RemoteRejected
+                };
+                self.answer(Err((reason, cause)));
                 if reason == Reason::Busy {
                     return self.busy();
                 }
-                self.abort(&key, reason);
+                self.close_failed(&key, reason);
             }
             (Flow::Closing, Reply::Fin | Reply::End(_) | Reply::SynAck(Err(_))) => {
                 *flow = Flow::Closed
             }
             (Flow::Closing | Flow::Closed, _) => {}
-            (Flow::Opening { asked: Some(_), .. }, _) => {
+            (Flow::Opening { asked: Some(_), .. }, reply) => {
                 // A malformed ACK may follow a successful target dial. Keep
                 // the claim until the cancellation is placed on FILE.
-                (self.answered)(Err(Reason::Protocol));
-                self.abort(&key, Reason::Protocol);
+                let cause = if matches!(reply, Reply::Malformed) {
+                    MappingFailure::Malformed
+                } else {
+                    MappingFailure::UnexpectedReply
+                };
+                self.answer(Err((Reason::Protocol, cause)));
+                self.close_failed(&key, Reason::Protocol);
             }
             _ => self.abort(&key, Reason::Protocol),
         }
@@ -578,6 +679,7 @@ impl Table<'_> {
                 let kind = match flow {
                     Flow::Opening { asked, .. } if asked.is_none() && vacant => {
                         *asked = Some(Instant::now());
+                        self.totals.mapping.syn_queued += 1;
                         Command::SynWithCredit(self.target.clone())
                     }
                     Flow::Live(local) => {
@@ -611,6 +713,11 @@ impl Table<'_> {
 
 impl Drop for Table<'_> {
     fn drop(&mut self) {
+        for flow in self.flows.values() {
+            if matches!(flow, Flow::Opening { .. }) || flow.accepted() {
+                self.totals.mapping.failed(MappingFailure::Cancelled);
+            }
+        }
         *self.stats.0.lock().unwrap() = Snapshot {
             connecting: 0,
             active: 0,
@@ -649,7 +756,6 @@ pub async fn viewer(
     let mut table = Table {
         limits,
         target,
-        session: 1,
         last_stream: 0,
         flows: BTreeMap::new(),
         down: Some(now + limits.open_timeout),

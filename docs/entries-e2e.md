@@ -1,5 +1,7 @@
 # 双入口、换机与本地成品验收 · 2026-12-25
 
+后续的[官方 macOS 被控端验收](../transports/uu/docs/official-macos.md)使用另一份 DMG，已覆盖本页未做的真实双入口与 UU 接管。以下摘要和测试数只适用于当时的隔离构件。
+
 对应[最终产品验收矩阵](product-acceptance.md)。版本 1.0.0，基线 `717dc80a7fdb16f4ffc6fa8860d84b704dc95ede` **加本轮未提交工作树**，不是该提交或此前同版本包的结论。结果限于 macOS 原生 arm64 与 OrbStack GNU Linux arm64 隔离环境，不覆盖[真实系统](live-e2e.md)。
 
 ## 成品与复核

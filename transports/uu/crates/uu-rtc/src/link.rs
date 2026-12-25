@@ -3,7 +3,7 @@
 //! ICE, DTLS and SCTP below the data channels. Both roles authenticate the
 //! peer by the fingerprint in its description and close in the same order.
 use crate::{
-    Error, Network, Route,
+    Error, Network, Progress, Route, Stage,
     ice::Ice,
     sctp::{LegacyUpload, Tuned},
     session::Remote,
@@ -63,6 +63,7 @@ impl Conn for Lossy {
 
 pub(crate) struct Link {
     pub ice: Arc<Ice>,
+    pub progress: Progress,
     pub legacy: Option<LegacyUpload>,
     certificate: Certificate,
     controlling: bool,
@@ -71,7 +72,7 @@ pub(crate) struct Link {
 }
 
 impl Link {
-    /// The viewer controls ICE and is the DTLS client; the host answers.
+    /// The viewer controls ICE. DTLS roles are negotiated separately.
     pub async fn new(
         controlling: bool,
         network: Network,
@@ -86,6 +87,7 @@ impl Link {
         let ice = Ice::new(controlling, network, config, turn_ca, None).await?;
         Ok(Self {
             ice: Arc::new(ice),
+            progress: Progress::default(),
             legacy: None,
             certificate,
             controlling,
@@ -122,16 +124,18 @@ impl Link {
         };
         let pair = agent.get_selected_candidate_pair().ok_or(Error::NoRoute)?;
         let route = self.ice.selected(&pair)?;
+        self.progress.stage(Stage::Dtls);
         // WebRTC peers use self-signed certificates. Verify possession in
         // DTLS, then bind the presented leaf to this room's authenticated SDP.
         // No certificate chain can stand in for that fingerprint.
         use SrtpProtectionProfile::*;
+        let dtls_client = remote.local_dtls == crate::session::DtlsRole::Client;
         let expected = remote.fingerprint;
         let dtls_config = DtlsConfig {
             certificates: vec![self.certificate.clone()],
             extended_master_secret: ExtendedMasterSecretType::Require,
             client_auth: ClientAuthType::RequireAnyClientCert,
-            insecure_skip_verify: self.controlling,
+            insecure_skip_verify: dtls_client,
             verify_peer_certificate: Some(Arc::new(move |chain, _| {
                 let leaf = chain.first().ok_or(dtls::Error::ErrInvalidCertificate)?;
                 if Sha256::digest(leaf)[..] != expected {
@@ -141,7 +145,7 @@ impl Link {
             })),
             // libwebrtc can send use_srtp even for an application-only
             // transport. Negotiate the DTLS extension; never create RTP tracks.
-            srtp_protection_profiles: if self.controlling {
+            srtp_protection_profiles: if dtls_client {
                 Vec::new()
             } else {
                 vec![
@@ -153,11 +157,12 @@ impl Link {
             ..Default::default()
         };
         let dtls = Arc::new(
-            DTLSConn::new(conn, dtls_config, self.controlling, None)
+            DTLSConn::new(conn, dtls_config, dtls_client, None)
                 .await
                 .map_err(|_| Error::Dtls)?,
         );
         self.dtls = Some(dtls.clone());
+        self.progress.stage(Stage::Sctp);
         let config = SctpConfig {
             net_conn: if self.controlling {
                 let (tuned, legacy) = Tuned::with_upload_queue(dtls);

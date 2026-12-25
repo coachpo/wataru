@@ -56,7 +56,7 @@ async function checkTransport({ helper, stateDir, deviceID, exitHost, exitPort }
   try {
     parseFixedTarget(target);
   } catch {
-    throw fieldError('exitHost', '出口端点不正确，请填写 Linux 设备上隧道服务的主机和端口。');
+    throw fieldError('exitHost', '出口端点不正确，请填写被控设备可访问的隧道服务主机和端口。');
   }
   await checkHelper({ helper, stateDir });
   return { helper, stateDir, deviceID, target, listenPort };

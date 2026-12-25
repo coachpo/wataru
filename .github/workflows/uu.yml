@@ -21,7 +21,7 @@ jobs:
             twinferry-uu bash -ec '
               bin/test-uu
               install /build/debug/uu-host /out/
-              install /build/debug/examples/{direct-fixture,relay-fixture} /out/examples/
+              install /build/debug/examples/{direct-fixture,relay-fixture,viewer-fixture} /out/examples/
             '
       - name: Verify direct and TURN transport with an independent WebRTC peer
         run: |
@@ -35,6 +35,8 @@ jobs:
             -v "$PWD/transports/uu:/lab:ro" -v "$RUNNER_TEMP/fixture:/bin-test:ro" \
             mcr.microsoft.com/playwright:v1.65.0-noble bash -ec '
               mkdir -p /tmp/twinferry
+              python3 -IB /lab/tests/answerer.py /bin-test \
+                --chromium /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell
               for route in direct udp tcp tls; do
                 options=()
                 if [[ "$route" == direct ]]; then options+=(--retry-card); fi

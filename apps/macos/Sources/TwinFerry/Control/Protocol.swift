@@ -43,6 +43,35 @@ struct UUStatus: Decodable, Equatable, Sendable {
         case p2p, relay, unknown
     }
 
+    enum Target: String, LenientValue {
+        case accepted, refused, timeout, busy, failed, unknown
+    }
+
+    enum Failure: String, LenientValue {
+        case waitingTimeout = "waiting_timeout", ackTimeout = "ack_timeout", remoteTimeout = "remote_timeout"
+        case remoteRejected = "remote_rejected", malformed, unexpectedReply = "unexpected_reply"
+        case cancelled, localBusy = "local_busy", streamFailure = "stream_failure", unknown
+    }
+
+    /// 通道统计只属于这次会话；旧组件未报告的字段没有证据，不能当作零。
+    struct Channels: Decodable, Equatable, Sendable {
+        enum Stage: String, LenientValue {
+            case joining, room, toolGranted = "tool_granted", offer, answer, ice, dtls, sctp
+            case openingChannels = "opening_channels", ready, unknown
+        }
+        var stage: Stage?
+        var controlAck, fileAck, controlReceived, toolStatus: Bool?
+        var synWritten, ackReceived, ignored, invalid: Int?
+    }
+
+    /// 组件运行期累计量，可能跨越重连，不能据此推断当前目标已开通。
+    struct Mapping: Decodable, Equatable, Sendable {
+        var synQueued, ackMatched, ackRejected, remoteTimeouts, ackUnmatched, malformed: Int?
+        var waitingTimeouts, ackTimeouts, cancelled, active, opened, failed: Int?
+        var bytesSent, bytesReceived: Int?
+        var firstFailure, lastFailure: Failure?
+    }
+
     var session: Session
     var identity: Identity
     var generation: Int
@@ -51,6 +80,10 @@ struct UUStatus: Decodable, Equatable, Sendable {
     var problem: String?
     var retryAt: String?
     var version: String?
+    var targetState: Target?
+    var targetFailure: Failure?
+    var channels: Channels?
+    var mapping: Mapping?
 }
 
 struct ServiceSnapshot: Decodable, Equatable, Sendable {

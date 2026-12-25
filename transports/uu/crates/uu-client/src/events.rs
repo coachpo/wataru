@@ -69,6 +69,7 @@ impl Supervisor {
 /// Everything a status reader sees.
 pub fn record(state: &State, stats: &Stats) -> Value {
     let mut record = json!(state);
+    record["channels"] = json!(state.channels.snapshot());
     record["streams"] = json!(stats.snapshot());
     record
 }

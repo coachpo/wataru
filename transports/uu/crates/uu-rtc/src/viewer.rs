@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::{
-    CandidateSink, Description, Error, Network, Route, channel::Channels, link::Link, session,
+    CandidateSink, Description, Error, Network, Progress, Route, Stage, channel::Channels,
+    link::Link, session,
 };
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -29,6 +30,7 @@ impl Viewer {
 
     /// Start gathering. Candidates follow the offer as they are found.
     pub async fn offer(&self) -> Result<Description, Error> {
+        self.link.progress.stage(Stage::Offer);
         let ice = &self.link.ice;
         let candidates = ice.gather()?;
         let (ufrag, pwd) = ice.agent.get_local_user_credentials().await;
@@ -42,6 +44,10 @@ impl Viewer {
 
     pub fn route(&self) -> watch::Receiver<Route> {
         self.link.ice.route.clone()
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.link.progress.clone()
     }
 
     /// Effective STUN/TURN server hosts (possibly DNS names), plus the remote
@@ -59,11 +65,24 @@ impl Viewer {
     /// Connect to the peer whose certificate this answer names, and return
     /// once the host has spoken on the control channel.
     pub async fn connect(&mut self, answer: &str) -> Result<Route, Error> {
+        self.link.progress.stage(Stage::Answer);
         let remote = session::answered(answer, self.link.ice.network)?;
+        let role = remote.local_dtls;
         let send_limit = remote.send_limit;
+        self.link.progress.stage(Stage::Ice);
         let (route, association) = self.link.connect(remote).await?;
-        self.channels =
-            Some(Channels::dial(association, send_limit, self.link.legacy.take()).await?);
+        self.link.progress.stage(Stage::OpeningChannels);
+        self.channels = Some(
+            Channels::dial(
+                association,
+                send_limit,
+                self.link.legacy.take(),
+                role,
+                self.progress(),
+            )
+            .await?,
+        );
+        self.link.progress.stage(Stage::Ready);
         Ok(route)
     }
 

@@ -64,6 +64,10 @@
 
 ### 状态
 
+状态快照的 `channels` 是这次主控协商的证据。依次核对 `stage`、CONTROL 和 FILE 的 DCEP 确认、CONTROL 初始化和 Echo、`syn_written`（已成功交给数据通道）、`ack_received`（识别到确认帧，不表示关联成功）。未识别的外壳、非映射消息、DATA_ACK、未知类型和解码错误分开统计。`last_ack_keys` 只提供编码类型，不含任何键值。
+
+`streams.mapping` 按组件运行期累计，没有发生映射事件时可省略。先看 `syn_queued`、`ack_matched`、`ack_rejected`、`ack_unmatched`、`malformed`。区分入队前等待、已提交但未取得匹配应答、被控端明确报告超时。未匹配的正应答不增加 `opened`；只有一个已提交待建流时，`unmatched_fields` 记录各位置差异次数，仅供诊断。没有待建流时的迟到帧单独计数。结合 `target_state` 和 `last_target_failure` 判断最近目标，而不是把历史取消或重连前的错误当成本次失败。最后仍需验证 TLS、认证和应用响应。
+
 没有运行实例时，`status` 只报告角色、`session=stopped` 与本地授权状态。有实例时，`identity` 仍以本地保存的授权为准，运行实例对登录和退出的观察可能稍后更新。完整输出见[状态结构](../crates/uu-client/src/state.rs)和[命令处理](../crates/uu-client/src/cli.rs)。
 
 - 监听端口在进程期间保持不变；会话可以在其后更换，代次递增。实际 ICE 候选决定 P2P 或中继；设备在线、会话已连、目标接受 TCP、目标业务成功互不等价。未得到在线状态时不能显示离线。

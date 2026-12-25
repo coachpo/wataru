@@ -253,7 +253,10 @@ async fn an_answer_must_match_the_single_data_section_offered() {
         answer.replace("m=application 9", "m=application 0"),
         answer.replace("m=application", "m=video"),
         answer.replace("a=mid:0", "a=mid:1"),
-        answer.replace("a=setup:passive", "a=setup:active"),
+        answer.replace("a=setup:passive", "a=setup:actpass"),
+        answer.replace("a=setup:passive", "a=setup:holdconn"),
+        answer.replace("a=setup:passive\r\n", ""),
+        answer.replace("a=setup:passive", "a=setup:active\r\na=setup:passive"),
         answer.replace("a=fingerprint:", "a=unused:"),
         answer.replace("a=sctp-port:5000", "a=sctp-port:0"),
         format!("{answer}{audio}"),
@@ -265,6 +268,8 @@ async fn an_answer_must_match_the_single_data_section_offered() {
         ));
     }
     // Without trickle, an answer that lists no candidate cannot connect.
+    let active = answer.replace("a=setup:passive", "a=setup:active");
+    assert!(matches!(viewer.connect(&active).await, Err(Error::NoRoute)));
     assert!(matches!(viewer.connect(&answer).await, Err(Error::NoRoute)));
     let _ = tokio::join!(viewer.close(), host.close());
 }

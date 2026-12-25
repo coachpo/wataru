@@ -4,6 +4,24 @@
 
 ## 独立 WebRTC 端到端检查
 
+### 主控接收主动应答 · 2026-12-25
+
+在 OrbStack 原生 arm64 的 `--network none` 环境，使用 Rust 1.100.1 构建 [viewer-fixture](../crates/uu-rtc/examples/viewer-fixture.rs)。[Chromium 应答端](../tests/answerer.js)由 Playwright 1.65.0 镜像中的非 root 浏览器运行，使用回环 STUN。运行 `python3 -IB tests/answerer.py /path/to/target/debug --chromium "$CHROME"`。只在管道内交换合成描述，不输出原文。
+
+- 基线 `a2967b0` 配同一测试夹具：Chromium 选择 `active`，主控在解析应答时返回 `Error: Description`。旧 Linux 主机和当前自建主机都回复 `passive`，因此仅测试这两者看不到此缺陷。
+- 修复后工作树：浏览器实际完成 DTLS、SCTP、DCEP，观察到 CONTROL 和 FILE 是两条不同的奇数编号可靠有序通道，双向 DATA 内容一致。单独更换应答中的证书指纹，主控返回 DTLS 错误，浏览器未收到任何数据通道。MID 不符、额外媒体段、缺少或不确定的角色仍拒绝。
+- `bin/test-uu` 通过（118 项，含格式、Clippy 及两端依赖核对）。新主控分别对当前主机及由原提交 `f0147e5` 独立构建的主机运行 `tests/client.py`，直连 credit / legacy 与 TURN/TLS traffic 均通过。没有部署远端，也不能把独立浏览器的应答等同于某一官方客户端版本的实际应答。
+
+### 官方 macOS 被控端：会话阶段基线 · 2026-12-25
+
+Mac 主控使用本地临时签名 arm64 1.0.0 工作树包（DMG SHA-256 `9e6db4b4ed215ff075991aa9870cc0959e58ed85bf0044f732be902ab49e9bd9`）。没有改变远端或采集真实 SDP。此前的错误在应答解析或候选处理阶段，无法仅凭旧错误确定对端具体字段。
+
+- 释放官方主控的原映射后，修复版内置主控实际进入 `session=connected`，`generation=1`，选中 `relay`。这证明会话已建立，不代表目标 TCP 已打开。
+- 通过原代理入口发起 HTTPS CONNECT，返回 HTTP 502。采样见 `target_state=timeout`、`opened=0`、`last_failure=timeout`。未确认收到可关联的映射成功应答，不能据此判定是远端拒绝、帧格式差异还是未及时收到应答。不要通过放宽证书校验或重放业务排障。
+- 已自动停止内置 UU 入口、恢复原监听并关闭该入口的自动启动。用户重新启用官方映射后，HTTPS CONNECT 和 SOCKS5h 均实际返回 200，证书和页面内容通过。独立 Cloudflare 入口的监管者、监听进程及运行代次保持不变。**该版未通过接管**，后续结果见[官方 macOS 端口映射实测](official-macos.md)。
+
+### 主机接收浏览器发起的会话
+
 使用只有回环网络的临时容器（`--network none`）。复制源码默认构建的 `uu-host`、`examples/direct-fixture`、`examples/relay-fixture`、`tests` 目录和 `crates/uu-identity/assets`（保持相对路径）。运行用户须有可用的 Chromium 沙箱，可使用 Playwright 容器的 `pwuser` 与支持用户命名空间的 seccomp 配置。下例假设 `CHROME` 为 Chromium headless shell 的绝对路径；可安装 `zbar-tools` 并加 `--decode-qr` 独立解码合成二维码。
 
 ```sh

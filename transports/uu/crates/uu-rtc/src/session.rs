@@ -68,8 +68,21 @@ struct Section {
     rejected: String,
 }
 
+/// Local role, independent of which peer sent the ICE offer (RFC 8842 §5).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DtlsRole {
+    Client,
+    Server,
+}
+
+enum Received {
+    Offer,
+    Answer,
+}
+
 /// The peer's transport, as stated by its offer or answer.
 pub(crate) struct Remote {
+    pub local_dtls: DtlsRole,
     pub fingerprint: [u8; 32],
     pub ufrag: String,
     pub password: String,
@@ -133,7 +146,7 @@ fn remote(
     data: &[&str],
     session: &[&str],
     bundled: &[&str],
-    setup: &[&str],
+    received: Received,
     scope: Network,
 ) -> Result<Remote, Error> {
     let inherited = |prefix: &str| {
@@ -141,9 +154,12 @@ fn remote(
             .or(one(session, prefix)?)
             .ok_or(Error::Description)
     };
-    if !setup.contains(&inherited("a=setup:")?) {
-        return Err(Error::Description);
-    }
+    let local_dtls = match (received, inherited("a=setup:")?) {
+        (Received::Offer, "actpass" | "active") => DtlsRole::Server,
+        (Received::Answer, "active") => DtlsRole::Server,
+        (Received::Answer, "passive") => DtlsRole::Client,
+        _ => return Err(Error::Description),
+    };
     let port = one(data, "a=sctp-port:")?
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|p| *p > 0)
@@ -168,6 +184,7 @@ fn remote(
         }
     }
     Ok(Remote {
+        local_dtls,
         fingerprint: parse_digest(inherited("a=fingerprint:")?)?,
         ufrag: inherited("a=ice-ufrag:")?.into(),
         password: inherited("a=ice-pwd:")?.into(),
@@ -219,8 +236,8 @@ pub(crate) fn offer(
     }
 }
 
-/// Accept only an answer to [offer]: its single data section, with the host
-/// as the DTLS server.
+/// Accept the offered data section only. Our actpass offer lets the
+/// answerer initiate DTLS (active) or wait for our ClientHello (passive).
 pub(crate) fn answered(sdp: &str, scope: Network) -> Result<Remote, Error> {
     let (session, media) = split(sdp)?;
     let [data] = media.as_slice() else {
@@ -235,7 +252,7 @@ pub(crate) fn answered(sdp: &str, scope: Network) -> Result<Remote, Error> {
     {
         return Err(Error::Description);
     }
-    remote(data, &session, &[], &["passive"], scope)
+    remote(data, &session, &[], Received::Answer, scope)
 }
 
 impl Offer {
@@ -316,7 +333,7 @@ impl Offer {
             }
         }
         let heading = anchor.as_ref().map_or(&[][..], |(i, _)| &media[*i]);
-        let remote = remote(data, &session, heading, &["actpass", "active"], scope)?;
+        let remote = remote(data, &session, heading, Received::Offer, scope)?;
         Ok(Self {
             anchor,
             index,
