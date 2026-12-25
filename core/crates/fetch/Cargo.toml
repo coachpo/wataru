@@ -1,6 +1,6 @@
 [package]
 name = "twinferry-fetch"
-description = "直接连接的 HTTPS GET，供规则更新使用"
+description = "规则更新和订阅下载使用的 HTTPS GET"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

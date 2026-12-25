@@ -1,38 +1,65 @@
-//! 直接连接的 HTTPS GET，供规则更新使用。
+//! 规则更新和订阅下载使用的 HTTPS GET。
 //!
 //! 只信任内置的公共 CA，不读取系统、环境或本应用的代理设置：更新规则不能依赖正在被更新的规则。
+//! 默认直接连接，需要经过指定的入口时由调用方给出 [`Route`]。
 
-use bytes::BytesMut;
+mod connection;
+
+pub use connection::Connection;
+
 use std::{
-    sync::{Mutex, atomic::AtomicBool},
+    future::Future,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
-use tokio_rustls::client::TlsStream;
-use twinferry_base::{Abort, Fault, Result, Target, clock::within, dial::Dial, fault::RESET, resolve::Resolver};
-use twinferry_http1::{Body, BodyReader, Framing, HeadReader, ResponseHead, Version};
+use tokio::net::TcpStream;
+use twinferry_base::{Abort, Fault, Result, Target, clock::within, dial::Dial, resolve::Resolver};
+use twinferry_http1::ResponseHead;
 use twinferry_policy::{Fetch, Reply};
-use twinferry_tls::{Trust, WebTls, received};
-use url::{Position, Url};
+use twinferry_tls::{Trust, WebTls};
+use url::Url;
 
 /// 从发起请求到收到完整响应头的期限。
 const HEAD_LIMIT: Duration = Duration::from_secs(10);
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
-/// 分块下载会向同一主机发起几十个请求，空闲连接留作复用。
-pub struct Https {
-    web: WebTls,
-    resolver: Resolver,
-    idle: Mutex<Vec<(Target, Connection)>>,
+/// 下载经过的线路，以及允许访问的地址。
+pub trait Route: Send + Sync {
+    /// 在发出每个请求之前核对地址，重定向得到的也不例外。
+    fn check(&self, url: &Url) -> Result<()>;
+    /// 接通目标，不含 TLS。等待响应头的期限从这里算起。
+    fn open(&self, target: &Target, signal: &Abort) -> impl Future<Output = Result<TcpStream>> + Send;
+    /// 期限已到仍未接通时的错误。
+    fn timed_out(&self) -> Fault;
 }
 
-struct Connection {
-    stream: TlsStream<TcpStream>,
-    input: BytesMut,
+/// 由系统解析，直接连接。
+pub struct Direct(Resolver);
+
+impl Route for Direct {
+    fn check(&self, _: &Url) -> Result<()> {
+        Ok(())
+    }
+
+    async fn open(&self, target: &Target, signal: &Abort) -> Result<TcpStream> {
+        let dial = Dial { target, timeout: HEAD_LIMIT, resolver: &self.0, avoid: None, signal };
+        dial.open(&AtomicBool::new(false)).await
+    }
+
+    fn timed_out(&self) -> Fault {
+        no_response()
+    }
+}
+
+/// 分块下载会向同一主机发起几十个请求，空闲连接留作复用。
+pub struct Https<R = Direct> {
+    web: WebTls,
+    route: R,
+    idle: Mutex<Vec<(Target, Connection)>>,
 }
 
 impl Default for Https {
@@ -41,24 +68,50 @@ impl Default for Https {
     }
 }
 
-impl Fetch for Https {
-    async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> Result<Reply> {
-        signal.attempt(Box::pin(self.follow(url, headers, signal))).await
+impl Https {
+    pub fn with_trust(trust: &Trust) -> Self {
+        Self::via(Direct(Resolver::new(Duration::ZERO)), trust)
     }
 }
 
-impl Https {
-    pub fn with_trust(trust: &Trust) -> Self {
-        Self { web: WebTls::new(trust), resolver: Resolver::new(Duration::ZERO), idle: Mutex::default() }
+impl<R: Route> Fetch for Https<R> {
+    async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> Result<Reply> {
+        self.get_admitted(url, headers, signal, |_| Ok(())).await
+    }
+}
+
+impl<R: Route> Https<R> {
+    pub fn via(route: R, trust: &Trust) -> Self {
+        Self { web: WebTls::new(trust), route, idle: Mutex::default() }
     }
 
-    async fn follow(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> Result<Reply> {
+    /// 同 [`Fetch::get`]。每收到一段正文，先把长度交给 `admit`，它返回错误时放弃下载。
+    pub async fn get_admitted(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        signal: &Abort,
+        admit: impl FnMut(usize) -> Result<()> + Send,
+    ) -> Result<Reply> {
+        signal.attempt(Box::pin(self.follow(url, headers, signal, admit))).await
+    }
+
+    async fn follow(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        signal: &Abort,
+        admit: impl FnMut(usize) -> Result<()> + Send,
+    ) -> Result<Reply> {
         let refused = || Fault::plain("规则下载重定向无效");
         let mut url = Url::parse(url).map_err(|_| refused())?;
         for _ in 0..=MAX_REDIRECTS {
-            let (head, connection, target) = within(HEAD_LIMIT, self.request(&url, headers, signal))
+            self.route.check(&url)?;
+            let opening = AtomicBool::new(false);
+            let expired = || if opening.load(Ordering::Relaxed) { self.route.timed_out() } else { no_response() };
+            let (head, mut connection, target) = within(HEAD_LIMIT, self.request(&url, headers, signal, &opening))
                 .await
-                .unwrap_or_else(|| Err(Fault::timed_out("等待规则响应超时")))?;
+                .unwrap_or_else(|| Err(expired()))?;
             let location = head.headers.get("location").filter(|_| matches!(head.status, 301 | 302 | 303 | 307 | 308));
             if let Some(location) = location {
                 let next = std::str::from_utf8(location).ok().and_then(|location| url.join(location).ok());
@@ -67,66 +120,42 @@ impl Https {
                     .ok_or_else(refused)?;
                 continue;
             }
-            let body = self.receive(&head, connection, target).await?;
             let content_range = head.headers.get("content-range").map(|value| String::from_utf8_lossy(value).into());
-            return Ok(Reply { status: head.status, content_range, final_url: url.into(), body });
+            let mut reply = Reply { status: head.status, content_range, final_url: url.into(), body: Vec::new() };
+            // 失败的应答只看状态码。它的正文没有用处，也不该等它收完。
+            if (200..300).contains(&head.status) {
+                reply.body = connection.body(&head, admit).await?;
+                if connection.is_reusable(&head) {
+                    self.idle.lock().expect("空闲连接锁").push((target, connection));
+                }
+            }
+            return Ok(reply);
         }
         Err(refused())
     }
 
-    /// 发出请求并读到响应头。
+    /// 发出请求并读到响应头。`opening` 标出当前是否在等待线路接通。
     async fn request(
         &self,
         url: &Url,
         headers: &[(&str, &str)],
         signal: &Abort,
+        opening: &AtomicBool,
     ) -> Result<(ResponseHead, Connection, Target)> {
         let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
         let target = Target::new(host, url.port_or_known_default().unwrap_or(443));
-        let mut request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: TwinFerry\r\n",
-            &url[Position::BeforePath..Position::AfterQuery],
-            &url[Position::BeforeHost..Position::AfterPort],
-        );
-        for (name, value) in headers {
-            request += &format!("{name}: {value}\r\n");
-        }
-        request += "\r\n";
+        let fields = [&[("User-Agent", "TwinFerry")], headers].concat();
         // 空闲连接可能刚被对端关闭。GET 可以安全重发，换新连接再试一次。
         if let Some(idle) = self.reuse(&target)
-            && let Ok((head, connection)) = idle.exchange(&request).await
+            && let Ok((head, connection)) = idle.get(url, &fields, MAX_HEAD).await
         {
             return Ok((head, connection, target));
         }
-        let dial = Dial { target: &target, timeout: HEAD_LIMIT, resolver: &self.resolver, avoid: None, signal };
-        let stream = dial.open(&AtomicBool::new(false)).await?;
-        let connection = Connection { stream: self.web.connect(stream, host).await?, input: BytesMut::new() };
-        let (head, connection) = connection.exchange(&request).await?;
+        opening.store(true, Ordering::Relaxed);
+        let stream = self.route.open(&target, signal).await?;
+        opening.store(false, Ordering::Relaxed);
+        let (head, connection) = Connection::open(&self.web, stream, host).await?.get(url, &fields, MAX_HEAD).await?;
         Ok((head, connection, target))
-    }
-
-    /// 收全正文，连接还能使用时留作复用。
-    async fn receive(&self, head: &ResponseHead, mut connection: Connection, target: Target) -> Result<Vec<u8>> {
-        let mut reader = BodyReader::new(head.framing, None);
-        let mut body = Vec::new();
-        loop {
-            let part = match reader.next(&mut connection.input)? {
-                Some(part) => part,
-                None if connection.fill().await? => continue,
-                // 只有靠关闭定界的正文可以在这里结束。
-                None => reader.finish().map_err(|_| cut_short())?,
-            };
-            let Body::Data(data) = part else { break };
-            body.extend_from_slice(&data);
-        }
-        let reusable = head.version == Version::Http11
-            && head.framing != Framing::Close
-            && !head.headers.has_token("connection", "close")
-            && connection.input.is_empty();
-        if reusable {
-            self.idle.lock().expect("空闲连接锁").push((target, connection));
-        }
-        Ok(body)
     }
 
     fn reuse(&self, target: &Target) -> Option<Connection> {
@@ -136,27 +165,6 @@ impl Https {
     }
 }
 
-impl Connection {
-    async fn exchange(mut self, request: &str) -> Result<(ResponseHead, Self)> {
-        self.stream.write_all(request.as_bytes()).await?;
-        self.stream.flush().await?;
-        let mut reader = HeadReader::new(Some(MAX_HEAD));
-        loop {
-            if let Some(head) = reader.response(&mut self.input, "GET")? {
-                return Ok((head, self));
-            }
-            if !self.fill().await? {
-                return Err(cut_short());
-            }
-        }
-    }
-
-    /// 继续读取，对端已关闭时返回 false。
-    async fn fill(&mut self) -> Result<bool> {
-        Ok(received(self.stream.read_buf(&mut self.input).await)? > 0)
-    }
-}
-
-fn cut_short() -> Fault {
-    Fault::new(RESET, "连接在响应完成前关闭")
+fn no_response() -> Fault {
+    Fault::timed_out("等待规则响应超时")
 }

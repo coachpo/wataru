@@ -1,0 +1,27 @@
+{
+  "version": "209901010000",
+  "repository": "Loyalsoldier/v2ray-rules-dat",
+  "digests": {
+    "direct-list.txt": "sha256:66a34c3b6a96881341257357f4674209f5fd61eb4679a28d9a355a4cb40180d8",
+    "proxy-list.txt": "sha256:aa6f0e1ce5efdb84337220c37674c9e605502c5fb273f8ffb20e4b0d15b6536d",
+    "geoip.dat": "sha256:54648face93ff9cdb6174b2dc4bf3f3394900333ef63084cb44e7dcbe7a82b9b"
+  },
+  "format": "twinferry.geo/1",
+  "geosite": {
+    "cn": [
+      "H4sIAAAAAAAAA1XIQQqAIBAF0L2n6ATybZe3KflOgjmQI3n8aNnu8VZsGwICACxC7cUYU3ONj89l2rjpjd1cHrVGzj3Z/6XYOQ6f9HKiKpUfX3d4drZWAAAA"
+    ],
+    "foreign": [
+      "H4sIAAAAAAAAAzMysLQ0MDQwNDAwMFBIT80vzixJtUrLL0rNTM/jSs0pTtVLy6woKS1K1StJLS7hSiwoyEnVS87P1UvOAwAn8gNLOwAAAA=="
+    ]
+  },
+  "geoip": {
+    "cn": [
+      "H4sIAAAAAAAAAzMysLQ0MDQwNDAwMFBIT83PLLBKzuNKBnGNDAx0wQxjAwMAI4U4EycAAAA="
+    ],
+    "foreign": [
+      "H4sIAAAAAAAAAzMysLQ0MDQwNDAwMFBIT83PLLBKyy9KzUzP40pOMjAwNzQw0AUzjAwMAJ/ajU8sAAAA"
+    ]
+  },
+  "snapshotDigest": "4f18cfd0aef30e7e8b1042d04ab47ea34d9fab6b0a24eb7687cfc5a55d603b45"
+}

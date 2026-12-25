@@ -4,7 +4,7 @@
 
 use crate::{
     address::{Range, coalesce, parse_range},
-    archive::{FORMAT, Region, Regions, read_ranges, unpack},
+    archive::{FORMAT, Region, Regions, count_lines, read_ranges, unpack},
     domains::{SiteGroup, is_blank},
     source::{Fetch, fetch_release, is_current},
 };
@@ -13,13 +13,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     fmt,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
     sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 use twinferry_base::{Abort, Fault, Result, config::file_fault};
+
+/// 随程序发布的规则库文件，与仓库中的 `rules/database.json` 逐字节相同。
+pub static BUNDLED_FILE: &str = include_str!("../../../rules/database.json");
 
 /// 规则库的不可变快照。克隆只增加引用；文件被替换后，旧句柄仍是完整的旧内容。
 #[derive(Clone)]
@@ -66,8 +69,8 @@ impl Database {
         }
 
         static BUNDLED: LazyLock<Database> = LazyLock::new(|| {
-            let text = include_str!("../../../rules/database.json");
-            let Bundle { version, geosite, geoip } = serde_json::from_str(text).expect("随包规则库是有效的 JSON");
+            let bundle = serde_json::from_str(BUNDLED_FILE).expect("随包规则库是有效的 JSON");
+            let Bundle { version, geosite, geoip } = bundle;
             Database(Arc::new(Index {
                 version: version.to_owned(),
                 sites: lazy(version, "geosite", geosite, read_sites),
@@ -140,6 +143,20 @@ fn index(text: &[u8]) -> Result<Index> {
     Ok(Index { version: version.to_owned(), sites, ranges })
 }
 
+/// 打包格式的规则库文件中的条目总数：规范化之后的域名和地址区间，不是原始网段的数量。
+/// 任一分组解开后超过 `limit` 字节时报错，不再继续解压。
+pub fn count_entries(text: &[u8], limit: u64) -> Result<usize> {
+    #[derive(Deserialize)]
+    struct Packed {
+        geosite: Regions<Vec<String>>,
+        geoip: Regions<Vec<String>>,
+    }
+    let packed: Packed =
+        serde_json::from_slice(text).map_err(|error| Fault::plain(format!("规则库格式错误：{error}")))?;
+    let groups = [packed.geosite.cn, packed.geosite.foreign, packed.geoip.cn, packed.geoip.foreign];
+    groups.iter().map(|chunks| count_lines(chunks, limit)).sum()
+}
+
 /// 最近一次读入或写出的外部文件。
 type Cache = Option<(Stamp, Database)>;
 
@@ -196,10 +213,16 @@ fn read(cache: &mut Cache, file: &Path) -> Result<Database> {
 
 /// 校验全部分组之后，才在同一目录内替换文件。读者只会见到替换前或替换后的完整内容，失败时旧文件不变。
 pub fn install_database(file: &Path, text: &str) -> Result<Database> {
-    install(&mut cache(), file, text)
+    install(&mut cache(), file, text, 0)
 }
 
-fn install(cache: &mut Cache, file: &Path, text: &str) -> Result<Database> {
+/// 同 [`install_database`]，新建的文件和目录只有当前用户可以访问。
+pub fn install_private(file: &Path, text: &str) -> Result<Database> {
+    install(&mut cache(), file, text, 0o077)
+}
+
+/// `mask` 是进程的 umask 之外还要去掉的权限。
+fn install(cache: &mut Cache, file: &Path, text: &str, mask: u32) -> Result<Database> {
     let database = Database::parse(text.as_bytes())?;
     let mut nonce = [0; 16];
     rand::fill(&mut nonce).expect("系统随机数可用");
@@ -207,9 +230,9 @@ fn install(cache: &mut Cache, file: &Path, text: &str) -> Result<Database> {
     temp.push(format!(".{:032x}.tmp", u128::from_ne_bytes(nonce)));
     let write = || {
         if let Some(directory) = file.parent() {
-            fs::create_dir_all(directory)?;
+            DirBuilder::new().recursive(true).mode(0o777 & !mask).create(directory)?;
         }
-        let mut output = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut output = OpenOptions::new().write(true).create_new(true).mode(0o666 & !mask).open(&temp)?;
         output.write_all(text.as_bytes())?;
         output.sync_all()?;
         let stamp = Stamp::of(&output.metadata()?);
@@ -239,7 +262,7 @@ pub async fn update_database(file: &Path, fetch: &impl Fetch, signal: &Abort) ->
     let current = read(&mut cache, file);
     match release {
         Some(release) if !current.as_ref().is_ok_and(|current| is_current(current.version(), &release.version)) => {
-            install(&mut cache, file, &release.to_json())
+            install(&mut cache, file, &release.to_json(), 0)
         }
         _ => current,
     }
@@ -268,7 +291,7 @@ mod tests {
         // 用自己的缓存位：进程共用的那一个会被并行的用例换掉。
         let mut cache = None;
         let same = |a: &Database, b: &Database| Arc::ptr_eq(&a.0, &b.0);
-        let installed = install(&mut cache, &file, &text("a.test")).unwrap();
+        let installed = install(&mut cache, &file, &text("a.test"), 0).unwrap();
         assert!(same(&installed, &read(&mut cache, &file).unwrap()));
 
         // 依次只改变大小、修改时间和 inode 中的一项。

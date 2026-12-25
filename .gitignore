@@ -11,5 +11,3 @@ __pycache__/
 *.pyc
 .build/
 /target/
-networking/local-tun/stack/target/
-networking/rule-import/target/

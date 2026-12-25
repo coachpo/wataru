@@ -1,0 +1,37 @@
+[package]
+name = "twinferry-rule-sources"
+description = "规则订阅的下载与推荐规则的更新"
+workspace = "../../core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+twinferry-base.workspace = true
+twinferry-fetch.workspace = true
+twinferry-http1.workspace = true
+twinferry-policy.workspace = true
+twinferry-tls.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
+
+# 只有两个角色入口的可执行文件，供测试以独立进程运行，不进入成品。由 Cargo 保证它与测试同时构建。
+[[bin]]
+name = "rule-sources-fixture"
+path = "tests/roles/program.rs"
+test = false
+doc = false

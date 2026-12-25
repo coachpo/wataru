@@ -13,7 +13,7 @@ import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'networking/local-tun/stack/tests'))
+sys.path.insert(0, str(ROOT / 'networking/local-tun/tests'))
 import utun
 
 TEST_IP = '192.0.2.9'
@@ -91,6 +91,5 @@ def test(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument('stack', type=Path)
-    parser.add_argument('node', type=Path)
+    parser.add_argument('core', type=Path)
     test(parser.parse_args())

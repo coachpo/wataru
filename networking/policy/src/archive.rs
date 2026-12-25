@@ -90,6 +90,24 @@ pub fn unpack<T>(
     read(body.ok_or_else(|| Fault::plain("规则库版本或分组不一致"))?)
 }
 
+/// 一个分组的条目数。首行不是条目，最后一条之后没有换行，因此换行数就是条目数。解开后不得超过 `limit` 字节。
+pub fn count_lines(chunks: &[String], limit: u64) -> Result<usize> {
+    let bytes = STANDARD.decode(chunks.concat()).map_err(|_| Fault::plain("规则库分组不是有效的 Base64"))?;
+    let mut rows = GzDecoder::new(&*bytes).take(limit + 1);
+    let (mut count, mut size, mut buffer) = (0, 0, [0; 8192]);
+    loop {
+        let read = rows.read(&mut buffer).map_err(|_| Fault::plain("规则库分组无法解压"))?;
+        size += read as u64;
+        if size > limit {
+            return Err(Fault::plain("规则库分组解开后过大"));
+        }
+        if read == 0 {
+            return Ok(count);
+        }
+        count += buffer[..read].iter().filter(|byte| **byte == b'\n').count();
+    }
+}
+
 /// 一个区间在 GeoIP 正文中的写法。
 pub fn range_text(range: &Range) -> String {
     let (first, last) = (bits(range.first), bits(range.last));

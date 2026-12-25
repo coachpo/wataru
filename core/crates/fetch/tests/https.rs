@@ -7,18 +7,20 @@ use rustls::{
 };
 use std::{
     collections::HashMap,
+    future::pending,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
 };
 use tokio_rustls::TlsAcceptor;
-use twinferry_base::Abort;
-use twinferry_fetch::Https;
+use twinferry_base::{Abort, Fault, Result, Target, clock::Tick};
+use twinferry_fetch::{Https, Route};
 use twinferry_policy::{Fetch, Reply};
 use twinferry_tls::Trust;
+use url::Url;
 
 /// 按路径给出固定应答的站点，记录每条连接上的请求。
 struct Site {
@@ -88,11 +90,15 @@ impl Site {
     }
 }
 
-fn client() -> Https {
-    Https::with_trust(&Trust::from_pem(include_bytes!("../../../test/fixtures/tls-ca.pem")))
+fn trust() -> Trust {
+    Trust::from_pem(include_bytes!("../../../test/fixtures/tls-ca.pem"))
 }
 
-async fn get(client: &Https, url: &str) -> twinferry_base::Result<Reply> {
+fn client() -> Https {
+    Https::with_trust(&trust())
+}
+
+async fn get<R: Route>(client: &Https<R>, url: &str) -> Result<Reply> {
     let signal = Abort::new();
     let headers = [("Accept", "application/octet-stream"), ("Range", "bytes=0-3")];
     tokio::time::timeout(Duration::from_secs(10), client.get(url, &headers, &signal)).await.expect("等待超时")
@@ -169,4 +175,92 @@ async fn only_the_given_trust_is_accepted() {
     let fault = get(&Https::default(), &site.url("/")).await.err().unwrap();
     assert_ne!(fault.code(), "ECONNRESET");
     assert!(site.paths().iter().all(Vec::is_empty));
+}
+
+#[tokio::test]
+async fn a_failed_reply_is_reported_without_waiting_for_its_body() {
+    let site = Site::start(&[
+        ("/missing", "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nabc".into()),
+        ("/ok", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1".into()),
+    ])
+    .await;
+    let client = client();
+    let reply = get(&client, &site.url("/missing")).await.unwrap();
+    assert_eq!((reply.status, reply.body), (404, vec![]));
+    // 正文没有读完的连接不能再用。
+    assert_eq!(get(&client, &site.url("/ok")).await.unwrap().body, b"1");
+    assert_eq!(site.paths(), [["/missing"], ["/ok"]]);
+}
+
+/// 只允许访问 `localhost` 上 `/closed` 以外的地址，不论端口都接到 `port`；没有给出时一直接不通。
+struct Detour {
+    port: Option<u16>,
+}
+
+impl Detour {
+    fn new(port: Option<u16>) -> Https<Self> {
+        Https::via(Self { port }, &trust())
+    }
+}
+
+impl Route for Detour {
+    fn check(&self, url: &Url) -> Result<()> {
+        let allowed = url.host_str() == Some("localhost") && url.path() != "/closed";
+        if allowed { Ok(()) } else { Err(Fault::plain("不允许的地址")) }
+    }
+
+    async fn open(&self, _: &Target, _: &Abort) -> Result<TcpStream> {
+        match self.port {
+            Some(port) => Ok(TcpStream::connect(("127.0.0.1", port)).await?),
+            None => pending().await,
+        }
+    }
+
+    fn timed_out(&self) -> Fault {
+        Fault::plain("线路没有接通")
+    }
+}
+
+#[tokio::test]
+async fn a_route_approves_every_hop_and_connects_it() {
+    let to = |location: &str| format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+    let site = Site::start(&[
+        ("/start", to("https://localhost:8443/target")),
+        ("/target", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".into()),
+        ("/inside", to("/closed")),
+        ("/outside", to("https://127.0.0.1/target")),
+    ])
+    .await;
+    let client = Detour::new(Some(site.port));
+    let reply = get(&client, "https://localhost/start").await.unwrap();
+    assert_eq!((reply.body, &*reply.final_url), (b"ok".to_vec(), "https://localhost:8443/target"));
+    for path in ["/closed", "/inside", "/outside"] {
+        let fault = get(&client, &format!("https://localhost{path}")).await.err().unwrap();
+        assert_eq!(fault, Fault::plain("不允许的地址"), "{path}");
+    }
+    assert_eq!(site.paths(), [["/start"], ["/target"], ["/inside"], ["/outside"]]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_names_the_failure_when_it_never_connects() {
+    let client = Detour::new(None);
+    let started = Tick::now();
+    let fault = client.get("https://localhost/", &[], &Abort::new()).await.err().unwrap();
+    assert_eq!((fault, started.elapsed()), (Fault::plain("线路没有接通"), Duration::from_secs(10)));
+}
+
+#[tokio::test]
+async fn the_caller_can_stop_a_download_by_its_size() {
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n";
+    let site = Site::start(&[("/", chunked.into())]).await;
+    let client = client();
+    for (limit, expected) in [(8, Ok(b"abcdefgh".to_vec())), (7, Err(Fault::plain("过大")))] {
+        let mut size = 0;
+        let admit = |part| {
+            size += part;
+            if size > limit { Err(Fault::plain("过大")) } else { Ok(()) }
+        };
+        let reply = client.get_admitted(&site.url("/"), &[], &Abort::new(), admit).await;
+        assert_eq!(reply.map(|reply| reply.body), expected);
+    }
 }

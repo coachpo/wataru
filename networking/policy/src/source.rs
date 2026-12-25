@@ -2,7 +2,7 @@
 
 use crate::{
     address::{Range, append, subtract},
-    archive::{FORMAT, Region, pack, range_text},
+    archive::{Region, pack, range_text},
     domains::is_space,
 };
 use aws_lc_rs::digest::{SHA256, digest};
@@ -28,9 +28,10 @@ use twinferry_base::{
     fault::{RESET, TIMED_OUT},
 };
 
-pub use crate::archive::Regions;
+pub use crate::archive::{FORMAT, Regions};
 
-const REPOSITORY: &str = "Loyalsoldier/v2ray-rules-dat";
+/// 发行数据所在的仓库。
+pub const REPOSITORY: &str = "Loyalsoldier/v2ray-rules-dat";
 const RELEASES: &str = "https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/";
 /// 用到的三个发行件：大陆域名、境外域名、国家和地区网段。
 pub const ASSETS: [&str; 3] = ["direct-list.txt", "proxy-list.txt", "geoip.dat"];
@@ -47,7 +48,8 @@ const ACCEPT: (&str, &str) = ("Accept", "application/octet-stream");
 ///
 /// `headers` 只含本次请求特有的字段，`Host` 和 `User-Agent` 由实现填写，GitHub 拒绝没有后者的请求。
 /// 实现还负责跟随重定向、不受系统和环境代理影响，并限制等待响应头的时间。正文必须收全：
-/// 对端提前结束时报 `ECONNRESET`，不能交回半份内容。状态码、分块、重试和完整性由本模块检查。
+/// 对端提前结束时报 `ECONNRESET`，不能交回半份内容；状态码不是 2xx 时不必读取正文。
+/// 状态码、分块、重试和完整性由本模块检查。
 /// 更新取消、超时或其中一个请求失败时，其余请求的 future 会直接被丢弃，连接须随之关闭。
 pub trait Fetch: Send + Sync {
     fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> impl Future<Output = Result<Reply>> + Send;

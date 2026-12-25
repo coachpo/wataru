@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     future::{Future, pending},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -18,7 +18,7 @@ use twinferry_base::{Abort, Fault, Result, clock::Tick};
 use twinferry_policy::{
     Action, Database, Fetch, Policy, PolicyProfile, Reply, Request,
     address::cidrs,
-    database::{install_database, read_database, update_database},
+    database::{BUNDLED_FILE, count_entries, install_database, install_private, read_database, update_database},
     source::{ASSETS, build_release, decode_geoip, local_release},
 };
 
@@ -636,4 +636,32 @@ fn a_local_release_builds_the_documented_file_format() {
 
     fs::remove_file(state.0.join("geoip.dat")).unwrap();
     assert_eq!(local_release(&state.0).unwrap_err().code(), "ENOENT");
+}
+
+#[test]
+fn entries_are_counted_after_normalization_within_a_size_limit() {
+    let release = Published::new();
+    let built = build_release(&release.metadata(), &release.files).unwrap().to_json();
+    // 两个大陆域名、一个境外域名；大陆网段两族各一个，境外网段相接的合并、与大陆重叠的扣除之后也是两个。
+    assert_eq!(count_entries(built.as_bytes(), 1024), Ok(7));
+    // 最大的分组是境外网段：首行，两族各一行。
+    let largest = format!("{NEW} geoip:foreign\n").len() as u64 + 17 + 1 + 67;
+    assert_eq!(count_entries(built.as_bytes(), largest), Ok(7));
+    let fault = count_entries(built.as_bytes(), largest - 1).unwrap_err();
+    assert_eq!(fault, Fault::plain("规则库分组解开后过大"));
+    let damaged = built.replacen("H4sI", "H4sJ", 1);
+    assert_eq!(count_entries(damaged.as_bytes(), 1024).unwrap_err(), Fault::plain("规则库分组无法解压"));
+    assert!(count_entries(old().to_string().as_bytes(), 1024).is_err(), "没有打包的内容不计数");
+    assert_eq!(count_entries(BUNDLED_FILE.as_bytes(), 64 * 1024 * 1024), Ok(135_058 + 90_777));
+}
+
+#[test]
+fn private_files_are_closed_to_other_users_whatever_the_umask() {
+    let state = State::empty();
+    let file = state.0.join("a/b/rules.json");
+    let installed = install_private(&file, &old().to_string()).unwrap();
+    assert_eq!((installed.version(), version(&file)), (OLD, OLD.to_owned()));
+    for (path, mode) in [("a", 0o700), ("a/b", 0o700), ("a/b/rules.json", 0o600)] {
+        assert_eq!(fs::metadata(state.0.join(path)).unwrap().permissions().mode() & 0o777, mode, "{path}");
+    }
 }

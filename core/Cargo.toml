@@ -7,6 +7,9 @@ members = [
     "../networking/policy",
     "../networking/dns",
     "../networking/routing",
+    "../networking/rule-import",
+    "../networking/rule-sources",
+    "../networking/local-tun",
     "../packaging/linux/manager",
     "../tests/lab",
 ]
@@ -31,6 +34,9 @@ twinferry-control = { path = "crates/control" }
 twinferry-policy = { path = "../networking/policy" }
 twinferry-dns = { path = "../networking/dns" }
 twinferry-routing = { path = "../networking/routing" }
+twinferry-rule-import = { path = "../networking/rule-import" }
+twinferry-rule-sources = { path = "../networking/rule-sources" }
+twinferry-local-tun = { path = "../networking/local-tun" }
 twinferry-manager = { path = "../packaging/linux/manager" }
 twinferry-lab = { path = "../tests/lab" }
 
@@ -38,14 +44,17 @@ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sy
 base64 = "0.22"
 bytes = "1"
 flate2 = "1"
+futures = "0.3"
 httparse = "1.10"
 idna = "1.1"
 libc = "0.2"
+netstack-smoltcp = "0.2.5"
 pin-project-lite = "0.2"
 rcgen = { version = "0.13.2", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustix = { version = "1", features = ["fs", "process", "net"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"] }
+saphyr-parser = "0.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 socket2 = { version = "0.6", features = ["all"] }
@@ -57,6 +66,7 @@ url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1.0.12"
 x509-parser = "0.16"
+zstd = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -4,6 +4,7 @@
 //! 一律拒绝，不能交给策略、缓存或请求者。
 
 use bytes::{Bytes, BytesMut};
+use std::net::{IpAddr, Ipv4Addr};
 use twinferry_base::{
     Fault, Result,
     addr::{ipv6_text, is_ipv4},
@@ -12,6 +13,7 @@ use twinferry_base::{
 const IN: u16 = 1;
 
 const A: u16 = 1;
+const CNAME: u16 = 5;
 const SOA: u16 = 6;
 const PTR: u16 = 12;
 const AAAA: u16 = 28;
@@ -104,6 +106,30 @@ pub fn parse_query(packet: &[u8]) -> Result<Query> {
 /// 校验应答的事务、问题和全部记录，并按请求者的传输决定是否截断。无效时返回 `ERR_DNS_PACKET`。
 pub fn inspect_response(packet: Bytes, query: &Query, transport: Transport) -> Result<Reply> {
     reply(packet, query, transport).ok_or_else(invalid)
+}
+
+/// 已校验的应答里，答案段中所查类型的全部地址。不核对各条记录的名称：别名由服务器展开。
+///
+/// 只有别名而没有地址时为空列表。名称不存在、没有相关记录和其他错误没有结果。
+pub fn addresses(packet: &[u8], query: &Query) -> Option<Vec<IpAddr>> {
+    let head = head(packet, RESPONSE)?;
+    check(head.flags & 15 == 0)?;
+    let (mut found, mut known, mut at) = (Vec::new(), false, head.end);
+    for _ in 0..u16_at(packet, 6)? {
+        let record = record(packet, at)?;
+        at = record.end;
+        if record.class != IN {
+            continue;
+        }
+        known |= record.kind == query.kind || record.kind == CNAME;
+        if record.kind == query.kind {
+            found.push(match packet[record.data..record.end] {
+                [a, b, c, d] => Ipv4Addr::new(a, b, c, d).into(),
+                ref data => <[u8; 16]>::try_from(data).ok()?.into(),
+            });
+        }
+    }
+    known.then_some(found)
 }
 
 fn invalid() -> Fault {

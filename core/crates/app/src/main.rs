@@ -23,7 +23,8 @@ const USAGE: &str = "\
   rules       从发行数据构建离线规则库
   version     显示版本
 
-各角色的选项见 `twinferry-core <角色> --help`。desktop、supervise 与 cloudflared-guard 由应用内部使用。
+各角色的选项见 `twinferry-core <角色> --help`。desktop、supervise、cloudflared-guard、local-tun、
+subscription 与 recommended 由应用内部使用。
 ";
 
 fn main() {
@@ -55,6 +56,9 @@ fn main() {
         "cloudflared-guard" => twinferry_transports::cloudflare::guard(args),
         #[cfg(target_os = "linux")]
         "manager" => twinferry_manager::worker(args.collect()),
+        "local-tun" => twinferry_local_tun::main(args.collect()),
+        "subscription" => subscription(&args.collect::<Vec<_>>()),
+        "recommended" => twinferry_rule_sources::recommended::main(),
         "loopback" => println!("{}", local_host(&args.next().unwrap_or_default())),
         "rules" => build_rules(args.collect()).unwrap_or_else(|fault| fail(fault)),
         "version" => println!("{}", env!("CARGO_PKG_VERSION")),
@@ -92,6 +96,16 @@ fn kernel() -> Kernel {
 
 fn guard() -> Program {
     Program { path: own_path(), args: vec!["cloudflared-guard".into()] }
+}
+
+/// 规则订阅的一次操作。每次都是独立的短命进程，不可信内容不进入长期运行的角色。
+fn subscription(args: &[String]) -> ! {
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["download"] => twinferry_rule_sources::subscription::main(),
+        ["parse"] => twinferry_rule_import::main(),
+        ["validate"] => twinferry_local_tun::validate_subscription(),
+        _ => exit(2),
+    }
 }
 
 /// 生成随包规则库。给出目录时使用其中的发行数据，否则在线获取最新一版。

@@ -22,16 +22,10 @@ pub(crate) fn decode(bytes: &[u8], behavior: &str) -> Result<Vec<String>> {
     if bytes.len() > MAX_SOURCE {
         return Err(LIMIT);
     }
-    let mut decoder = Decoder::with_buffer(bytes)
-        .map_err(|_| COMPRESSION)?
-        .single_frame();
+    let mut decoder = Decoder::with_buffer(bytes).map_err(|_| COMPRESSION)?.single_frame();
     decoder.window_log_max(23).map_err(|_| COMPRESSION)?;
     let mut raw = Vec::new();
-    decoder
-        .by_ref()
-        .take(MAX_SOURCE as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| COMPRESSION)?;
+    decoder.by_ref().take(MAX_SOURCE as u64 + 1).read_to_end(&mut raw).map_err(|_| COMPRESSION)?;
     if raw.len() > MAX_SOURCE {
         return Err(LIMIT);
     }
@@ -54,11 +48,7 @@ pub(crate) fn decode(bytes: &[u8], behavior: &str) -> Result<Vec<String>> {
     if read::<1>(&mut data)? != [1] {
         return Err("不支持的 MRS 数据版本");
     }
-    let rules = if kind == 0 {
-        domains(&mut data)?
-    } else {
-        ranges(&mut data)?
-    };
+    let rules = if kind == 0 { domains(&mut data)? } else { ranges(&mut data)? };
     if !data.is_empty() || rules.is_empty() {
         return Err(INVALID);
     }
@@ -337,10 +327,7 @@ mod tests {
         raw.extend(last);
         raw.extend([0; 16]);
         raw.extend([255; 16]);
-        assert_eq!(
-            decode(&compress(&raw), "ipcidr").unwrap(),
-            ["0.0.0.0/0", "::/0"]
-        );
+        assert_eq!(decode(&compress(&raw), "ipcidr").unwrap(), ["0.0.0.0/0", "::/0"]);
         for (a, b) in [(first, [255; 16]), (last, first), ([255; 16], [0; 16])] {
             let mut invalid = header(1, 1);
             invalid.extend(1u64.to_be_bytes());
