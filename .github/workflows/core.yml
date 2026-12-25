@@ -22,4 +22,5 @@ jobs:
               bin/test-core
               bin/test-policy
               bin/test-dns
+              node --test "tests/local-tun/*.test.js"
             '
