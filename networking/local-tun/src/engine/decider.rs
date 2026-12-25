@@ -195,8 +195,9 @@ impl Decider {
     }
 
     pub async fn tcp(&self, connection: Connection) -> Action {
-        let rules = self.rules(connection.id);
+        // 先记下连接的时间。换用新规则可能要编译一阵，之后再记会把期间才启动的进程也当作可能的来源。
         let owner = self.attribute(connection);
+        let rules = self.rules(connection.id);
         if self.activity {
             // 连接可能很快结束，不等规则用到就开始查询。迟到的结果仍按请求号对应这条连接。
             let _ = poll!(owner.clone());

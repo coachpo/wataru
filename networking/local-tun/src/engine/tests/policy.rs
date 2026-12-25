@@ -663,6 +663,29 @@ async fn hot_overrides_apply_to_new_connections_and_a_rejected_version_keeps_the
     assert_eq!(refusing.last(), refused);
 }
 
+/// 归属工具只承认在连接之前启动的进程。换用新规则所花的时间不能算进连接的时间。
+#[tokio::test(flavor = "local")]
+async fn the_time_of_a_connection_is_taken_before_new_rules_are_compiled() {
+    let folder = Folder::new();
+    let config = plan(json!({ "profilePath": folder.file("profile") }));
+    let config: Config = serde_json::from_value(config).unwrap();
+    let (time, asked) = (Rc::new(Cell::new(1000)), Rc::new(Cell::new(0)));
+    let mut host = Host::system(&config);
+    let (clock, log) = (time.clone(), asked.clone());
+    host.clock.wall = Rc::new(move || clock.get());
+    host.identify = Rc::new(move |_, opened_at| {
+        log.set(opened_at);
+        now(app("Demo"))
+    });
+    // 编译完成才报告更新，时间此时已经过去。
+    let compiled = move |event: Value| time.set(if event["event"] == "profile" { 9000 } else { time.get() });
+    let decider = Decider::new(&config, host, Rc::new(compiled)).unwrap();
+    folder.publish("profile", rules(json!([rule("process", "Demo", "b")])).to_string());
+    let (source, target) = ("192.0.2.1:52000".parse().unwrap(), "192.0.2.2:443".parse().unwrap());
+    assert_eq!(port(&decider.tcp(Connection { id: 1, source, target }).await), Some(12002));
+    assert_eq!(asked.get(), 1000);
+}
+
 const SOURCE: &str = "7d3c1c7e-6c1c-4b3c-9d55-0d3f1f0a6b11";
 const REVISION: &str = "f2a0b1b4-2f35-4cf4-8f0f-0a9f3f1d2c33";
 
