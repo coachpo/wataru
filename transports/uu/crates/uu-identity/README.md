@@ -17,12 +17,8 @@
 
 ## 主机设备卡片
 
-主机在登录授权落盘后以及建房成功后调用 [Direct::sync_host_card](src/api/card.rs)。等待同步锁和以下三步共用 15 秒期限：
+[同步流程](src/api/card.rs)在登录成功或重新建房后尝试补传[固定提示图](assets/port-mapping.png)。文件服务只收到文件令牌，不附带账号签名、Cookie 或 CSRF；上传和返回地址都须使用 HTTPS，并遵守回环限制。文件服务故障不能使账号失效或阻塞 TCP 映射。
 
-1. 向账号服务发送 `GET /api/v1/tool/fp/token?filetype=1`，签名包含查询串，正文为空。
-2. 检查文件服务声明的大小上限，向 `req_url` 直接 POST [内置 PNG](assets/port-mapping.png)。`Authorization` 只含文件令牌，不附带账号签名、Cookie 或 CSRF。文件服务不决定账号是否失效。
-3. 读取文件服务返回的顶层 `url`，以 `wallpaper_url` 字段签名提交到 `/api/v1/device/wallpaper`。上传和返回的 URL 都必须是 HTTPS 地址，并遵守回环限制。
-
-账号服务返回 HTTP 200、`code=0` 且本地仍为同一代授权时，才在账号文件旁的 `.card.sha256` 文件写入安装、设备、用户和图片的联合摘要。该文件兼作同步锁，不持有账号写锁等待网络，不保存文件令牌或图片地址。
+只有账号服务确认且仍是同代授权时才记录已同步。联合摘要关联安装、设备、账号和图片，避免同账号重启或重扫重复上传；不持有账号写锁等待网络，不保存文件令牌或图片地址。
 
 维护图片时在本 crate 目录编辑 [SVG](assets/port-mapping.svg)，使用 Noto Sans CJK SC Bold 和 `rsvg-convert assets/port-mapping.svg -o assets/port-mapping.png` 导出并检查缩略图。编译和运行不需要字体或绘图库。

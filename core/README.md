@@ -1,6 +1,6 @@
 # TwinFerry 代理内核
 
-本目录提供手动代理、固定 TCP 入口、TLS 隧道两端和桌面监管。日常使用建议安装 [TwinFerry.app](../docs/macos.md) 和 [Linux 统一出口包](../docs/linux.md)，不必单独运行以下程序。已有出口可以继续通过 `simple-tunnel/6` 转发 TCP。使用 UDP 或 IP 隧道需要同时支持 [`twinferry/7`](../docs/packet.md) 并开启相应能力。
+本目录提供手动代理、固定 TCP 入口、TLS 隧道两端和桌面监管。日常使用建议安装 [TwinFerry.app](../apps/macos/docs/operations.md) 和 [Linux 统一出口包](../docs/linux.md)，不必单独运行以下程序。已有出口可以继续通过 `simple-tunnel/6` 转发 TCP。使用 UDP 或 IP 隧道需要同时支持 [`twinferry/7`](../docs/packet.md) 并开启相应能力。
 
 ## 从源码运行 TCP 代理
 
@@ -29,6 +29,6 @@ node client.js --server 127.0.0.1:57723 --server-name exit.tunnel.test --ca-file
 - **手动代理**：未指定 `--policy-file` 时，`client.js` 将目标交给出口解析和连接。要对普通代理请求按[分流规则](../docs/policy.md)选择直连或代理，追加 `--policy-file /absolute/path/policy.json`。此命令只配置一条 TCP 线路，不管理 UU 或 Cloudflare 进程；[多线路选择](../docs/routing.md)由桌面端配置。
 - **固定 TCP**：指定 `--target 127.0.0.1:8080` 后，本地端口不再接受代理协商；目标是**出口机**上的服务，任何分流策略都不会将其改为本机直连。客户端选定目标不能代替服务端的 `--allow-target`。见[完整示例](docs/port-mapping.md#固定-tcp-映射)。
 - 两种入口默认只绑定回环，不验证本地使用者。SOCKS5 只接受 TCP CONNECT，不实现 BIND 或 UDP ASSOCIATE。每条 SOCKS5、CONNECT 和固定 TCP 连接、每个普通 HTTP 请求独立建链；不重放已经交接的业务。
-- [系统代理、透明代理和 TUN](../docs/capture.md)不是命令行监听开关。透明流使用系统提供的目标与应用信息；Packet Tunnel 按系统目的路由决定接管范围，已接管的 IP 包送往真实 [Linux IP 出口](../docs/linux-tun.md)。各方式的解析位置详见 [DNS](../docs/dns.md)。
+- [系统代理、透明代理和 TUN](../apps/macos/docs/capture.md)不是命令行监听开关。透明流使用系统提供的目标与应用信息；Packet Tunnel 按系统目的路由决定接管范围，已接管的 IP 包送往真实 [Linux IP 出口](../docs/linux-tun.md)。各方式的解析位置详见 [DNS](../docs/dns.md)。
 
-[内核文档](docs/README.md) · [架构与协议](docs/architecture.md) · [安全边界](docs/security.md) · [开发与验证](../CONTRIBUTING.md)
+[模块与文档入口](ARCHITECTURE.md) · [TCP 协议](docs/tcp.md) · [安全边界](../docs/security.md) · [内核回归](CONTRIBUTING.md) · [全仓贡献](../CONTRIBUTING.md)

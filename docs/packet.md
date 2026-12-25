@@ -1,10 +1,13 @@
 # UDP 与 IP 隧道协议
 
+> **读取时机**：改动 UDP/IP 能力协商、报文边界、取消或设备接口之前
+> **适用路径**：`core/src/packet/**`、`core/src/tunnel/protocol.js`、`networking/packet/linux/**`、`apps/macos/Extensions/Packet*.swift`
+
 TwinFerry 在同一个出口监听端口上以 ALPN 区分两种协议。传输线路只提供双向字节流，不终止内层 TLS；外层使用了 UDP、WebRTC 或 QUIC，不等于应用可以发送 UDP。
 
 | 用途 | ALPN | AUTH 版本 | 出口能力 |
 |---|---|---|---|
-| SOCKS5 CONNECT、HTTP、HTTPS CONNECT、固定 TCP、经代理的 TCP 流 | `simple-tunnel/6` | `0x06` | [原 TCP 契约](../core/docs/architecture.md#线上协议)，旧出口可用 |
+| SOCKS5 CONNECT、HTTP、HTTPS CONNECT、固定 TCP、经代理的 TCP 流 | `simple-tunnel/6` | `0x06` | [原 TCP 契约](../core/docs/tcp.md#线上协议)，旧出口可用 |
 | 探测、单目标 UDP、完整 IP 会话 | `twinferry/7` | `0x07` | 新版出口；UDP 与 IP 各自显式启用 |
 
 [Linux 管理器](linux.md)用 `twinferry setup --udp` 开启单目标 UDP，`--tun` 开启 IP 隧道。直接运行 `twinferry-server` 时分别使用 `--udp 1`、`--tun-helper /绝对路径/twinferry-tun`，可用 `--mtu 1280` 设定上限。默认只提供 TCP 转发和能力探测。TCP 出口设置 `--allow-target` 时不得同时启用这两种数据面；这一限制不约束其他独立的 UU 映射。
@@ -35,7 +38,7 @@ TwinFerry 在同一个出口监听端口上以 ALPN 区分两种协议。传输�
 
 [UU 映射](../transports/uu/docs/transport-contract.md)不保证端到端传递 TCP FIN。已协商 TLS、等待 AUTH 应答时主动撤销，客户端用有界的 TLS `close_notify` 通知出口，不发送 OPEN。v6 等 RESULT 时的撤销也使用提前的 TLS 关闭，不为取消而补发应用 END，出口据此取消尚在进行的解析或拨号。
 
-已认证的 v7 会话尚未发 END 时，主动撤销会在仍可写的 TLS 中尽力发送 CANCEL。帧流的撤销通知最多等待本端存活期限和 2 秒中的较小值。写入完成不证明对端已释放接口；外层彻底断开时需依靠远端连接关闭或存活超时回收。参见[协议兼容与取消验收](acceptance/protocol.md)。
+已认证的 v7 会话尚未发 END 时，主动撤销会在仍可写的 TLS 中尽力发送 CANCEL。帧流的撤销通知最多等待本端存活期限和 2 秒中的较小值。写入完成不证明对端已释放接口；外层彻底断开时需依靠远端连接关闭或存活超时回收。参见[协议兼容与取消验收](protocol-e2e.md)。
 
 ## OPEN 和 RESULT
 
@@ -44,7 +47,7 @@ TwinFerry 在同一个出口监听端口上以 ALPN 区分两种协议。传输�
 | kind | MTU 字段 | 后续字段与效果 |
 |---|---|---|
 | `00` 探测 | 0 | 无目标，仅返回配置能力和上限，结束会话 |
-| `01` UDP | 0 | [v6 OPEN 地址](../core/docs/architecture.md#目标与结果)：`01` + IPv4 4 字节、`04` + IPv6 16 字节，或 `03` + 非零 u8 长度 + UTF-8 主机名；末尾均为非零 u16 端口 |
+| `01` UDP | 0 | [v6 OPEN 地址](../core/docs/tcp.md#目标与结果)：`01` + IPv4 4 字节、`04` + IPv6 16 字节，或 `03` + 非零 u8 长度 + UTF-8 主机名；末尾均为非零 u16 端口 |
 | `02` IP | 1280–9000 | 无目标，设置本次虚拟接口的 MTU 上限 |
 
 服务端 DATA 前缀：`status:u8 | capabilities:u8 | mtu:u16`。能力位 `0x01` 表示 UDP，`0x02` 表示 IP，其余位必须为 0。未启用 IP 时 MTU 为 0；启用时返回出口上限，IP 成功响应返回双方允许的较小值。缺少所请求能力但声称成功、MTU 非法或超过请求值，均不能交付会话。
@@ -69,4 +72,4 @@ IP 隧道直接承载 TCP、UDP、QUIC 等 IP 流量，不依赖单目标 UDP �
 
 - [客户端](../core/src/packet/client.js)的 `openPacket(config, request)` 返回出口能力、MTU 与本次实际拨号 IP `peerAddress`。后者可能是回环地址，不是 UU 或 Cloudflare 公网端点清单。UDP 和 IP 另返回双向长度前缀字节流；流的 `data` 回调边界不是协议边界。正常退出用 `end()` 并等待 `finished()`，撤销使用 `AbortSignal` 或 `destroy()`。
 - [隔离源码副本](../CONTRIBUTING.md)中运行 `node --test core/test/packet-client.test.js core/test/packet.test.js`，核对独立线上字节向量、拒绝路径、回收、背压与双栈 UDP。测试中的管道组件仅验证协议，不证明真实 TUN 可用。
-- 在专属的无外网 Linux 网络空间运行 `bin/test-network packet`、`bin/test-network weak`、`bin/test-network outage`，以及[四进程互通](../transports/uu/docs/testing.md)。实际 Cloudflare 客户端的本地 WSS 检查见[传输线路](transports.md#离线验证)。离线检查不能替代真实账号、Apple 系统扩展与跨网验收。
+- 在专属的无外网 Linux 网络空间运行 `bin/test-network packet`、`bin/test-network weak`、`bin/test-network outage`，以及[四进程互通](uu-e2e.md#一次跑完-uu-与内核互通)。实际 Cloudflare 客户端的本地 WSS 检查见[传输线路](transports.md#离线验证)。离线检查不能替代真实账号、Apple 系统扩展与跨网验收。

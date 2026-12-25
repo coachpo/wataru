@@ -1,5 +1,8 @@
 # 命令、状态和可选配置
 
+> **读取时机**：改动设备身份、授权状态、本机监听和主控机器接口之前
+> **适用路径**：`transports/uu/crates/uu-identity/src/**`、`transports/uu/crates/uu-client/src/**`、`transports/uu/crates/uu-host/src/**`、`transports/uu/crates/uu-runtime/src/**`
+
 正式包不要求 TOML；启动时不搜索工作目录，也不导入其他应用的账号。[uu-host](#uu-host) 运行在 Linux，不设置映射规则；[uu-client](#uu-client) 运行在 Mac，每个进程固定一个设备和一个目标。
 
 ## uu-host
@@ -40,26 +43,9 @@
 
 所有文件路径相对于配置文件。未知字段会报错，特别是旧的 `services`、`mapping` 和 `identity.provider`，以免把受限服务表误认为仍然有效。**本版本允许主控端自由指定目标，不提供白名单模式。**
 
-| TOML 字段 | 说明 |
-| --- | --- |
-| `identity.profile` | 默认 `host`，非默认配置名需要独立的状态文件。 |
-| `identity.direct.state_file` | 指定其他账号文件时，使用独占、持久化的私有路径。 |
-| `identity.direct.device_name` | 可选的首次登记名称，默认 `uu-host-` 加安装标识前八位。 |
-| `identity.direct.api_ca`、`session.signaling_ca`、`session.turn_ca` | HTTPS、WSS 和 TURN/TLS 各自的 PEM 信任根，正常不填。 |
-| `identity.direct.api_base`、`session.loopback_only` | [回环测试配置](../examples/direct-host.toml)限定本机 IP。固定源发行包禁止覆盖 API 地址。 |
-| `identity.direct.sign_key` | 可选的应用签名参数；非空 `UU_SIGN_KEY` 优先于此字段，其次使用打包值。 |
+字段和校验分别以[主机配置](../crates/uu-runtime/src/config.rs)、[身份选项](../crates/uu-identity/src/application.rs)和[映射限制](../crates/uu-mapping/src/lib.rs)为准。非默认 profile 需要独立的状态文件，设备名在首次登记时确定。HTTPS、WSS 和 TURN/TLS 的信任根分开配置。`UU_SIGN_KEY` 非空时优先于配置覆盖及打包值；正式包不能重定向服务源。[回环示例](../examples/direct-host.toml)只用于隔离测试。
 
-下列设置为默认值，无需创建文件：
-
-```toml
-[limits]
-max_streams = 128
-buffer_bytes = 4194304
-connect_timeout_ms = 10000
-stall_timeout_ms = 300000
-```
-
-分别为单会话并发流数、每流待写入目标的缓存上限、目标拨号期限、写入停滞和信令丢失后的排空期限。上限不代表进程总内存。网络缓冲、协议队列和系统套接字还会占用额外空间。
+并发流数、每流待写入目标的缓存、目标拨号期限和停滞期限是不同的限制。后者也影响失去信令后的排空。缓存上限不代表进程总内存，不能替代[协商流控](transport-contract.md#twinferry-可选的上传流控)。
 
 ## uu-client
 
@@ -72,46 +58,17 @@ stall_timeout_ms = 300000
 | `uu-client status` | 有运行实例时返回它的状态，否则返回已保存的授权状态；`identity` 始终取自本机保存的授权。不联网。 |
 | `uu-client version` | 查看版本。加 `--json` 时返回 `name`、`version`、`control`（机器接口版本）、`application`（`service` 或 `loopback`）、`os` 和 `arch`。 |
 
-`run` 的选项：
-
-| 选项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `--device` | 必填 | `devices` 返回的稳定 ID，不是设备名称。 |
-| `--target` | `127.0.0.1:57723` | 从 Linux 主机访问的目标，`主机:端口` 或 `[IPv6]:端口`，域名由主机解析。 |
-| `--listen` | `127.0.0.1:0` | 本机监听地址，只接受回环地址。端口 0 由系统分配，实际地址见状态中的 `listen`。 |
-| `--avoid-port` | 无 | 系统分配端口时避开的端口，供随后要占用它的调用方使用。 |
-| `--half-close-timeout` | `300` | 应用关闭写方向后，允许连接空闲的秒数。原因见[传输契约](transport-contract.md#uu-client-的本地行为)。 |
+`run` 以设备 ID 而非显示名称确定主机。目标从 Linux 侧解析、拨号；监听只接受本机回环，端口为 0 时读取实际绑定结果。`--avoid-port` 给后续监听保留端口，`--half-close-timeout` 控制本地关闭写方向后的空闲期限。语法和默认值见[主控命令](../crates/uu-client/src/cli.rs)，使用示例见[快速开始](../README.md#使用)。
 
 所有命令都可以指定 `--state-dir <绝对路径>`。默认目录与 `uu-host` 相同，授权文件是 `client.account.json`，权限和保管要求也相同。同一状态目录只能有一个 `run`，登录也不能同时进行两次。Ctrl-C 或 SIGTERM 停止，通常在一秒内、最多四秒结束会话。
 
 ### 状态
 
-`status` 和机器接口的 `state` 事件共有以下字段：
+没有运行实例时，`status` 只报告角色、`session=stopped` 与本地授权状态。有实例时，`identity` 仍以本地保存的授权为准，运行实例对登录和退出的观察可能稍后更新。完整输出见[状态结构](../crates/uu-client/src/state.rs)和[命令处理](../crates/uu-client/src/cli.rs)。
 
-| 字段 | 含义 |
-| --- | --- |
-| `role`、`version`、`control` | 固定为 `client`、程序版本和机器接口版本。 |
-| `listen` | 实际监听的本地地址，运行期间不变。能连接它不表示会话可用。 |
-| `identity` | `authorized`、`login_required` 或 `expired`。 |
-| `device`、`device_online` | 选定的设备 ID，以及账号服务最近一次报告的在线状态；尚不知道时为 `null`。 |
-| `session` | `waiting_login`、`connecting`（启动后或离开 `waiting_login` 后尚未建立会话）、`connected` 或 `reconnecting`（会话中断，包括连接中更换登录）。 |
-| `generation` | 启动以来建立的会话数，会话更换时加一。 |
-| `route` | 由实际选中的 ICE 候选得出：`p2p`、`relay` 或 `unknown`。在会话建立时确定，更换会话后可能不同。 |
-| `target`、`target_state` | 目标，以及主机在本次会话中最近一次应答：`unknown`、`accepted`、`refused`、`timeout`、`busy` 或 `failed`。`accepted` 只表示 TCP 已接通；`busy` 表示流数已满，由主机答复或本机排队到期得出。 |
-| `error`、`retry_at` | 没有会话的原因（`code`、`message`），以及等待重试时的下次尝试时间（Unix 毫秒）。 |
-| `streams` | 连接计数、双向字节数和最近一次失败的原因。`credited` 是已协商[上传流控](transport-contract.md#twinferry-可选的上传流控)的连接数，`unconfirmed_bytes` 是主控端在目标正常结束时遇到的交叉在途上行字节数，不是请求失败数。 |
-
-错误码是稳定标识，`message` 只供人阅读：
-
-| 错误码 | 含义 |
-| --- | --- |
-| `login_required` | 没有登录，或授权已经失效。 |
-| `device_offline`、`device_missing` | 设备离线；设备不在这个账号的列表里。 |
-| `device_unavailable` | 设备在线但没有接受会话，常见原因是正在服务另一个主控端、刚刚重启，或上一次会话还没有结束。 |
-| `service_unreachable`、`service_rejected` | 无法连接账号或信令服务；服务拒绝了请求。 |
-| `negotiation_failed`、`session_lost` | 未能建立数据通道；已建立的会话中断。 |
-| `login_busy`、`login_timeout`、`cancelled` | 登录命令的结果：另一次登录正在进行、无人确认、调用方取消。 |
-| `already_running`、`invalid_config`、`application`、`storage`、`io` | 命令无法执行或进程必须退出：实例重复、参数错误、内置应用不可用、状态文件异常、本机 I/O 失败。 |
+- 监听端口在进程期间保持不变；会话可以在其后更换，代次递增。实际 ICE 候选决定 P2P 或中继；设备在线、会话已连、目标接受 TCP、目标业务成功互不等价。未得到在线状态时不能显示离线。
+- 目标忙可能来自主机拒绝或本机排队超时。重试时间是 Unix 毫秒。按[错误码](../crates/uu-client/src/error.rs)区分未登录、设备不可用、协商失败、登录失败和本机配置错误；说明文字只供人阅读。
+- 连接计数中，`credited` 表示协商上传额度的流数，`unconfirmed_bytes` 是目标正常关闭时交叉在途的上行字节，不是请求失败数。
 
 ### 机器接口
 
@@ -129,4 +86,4 @@ stall_timeout_ms = 300000
 
 ### 可选配置
 
-正式包不需要配置文件。`--config PATH` 只接受 `[identity.direct]` 和 `[session]` 中的下列字段，含义与[主机的可选设置](#可选设置)相同：`api_ca`、`state_file`、`device_name`、`sign_key`、`signaling_ca`、`turn_ca`，以及仅供回环测试的 `api_base` 和 `loopback_only`。设备和目标属于每次运行的参数，写进配置会报错。`--loopback` 构建在没有 `--config` 时读取状态目录中的 `client.toml`，因此内置它的测试应用也能连接合成服务。
+正式包不需要配置文件。可选的 [TOML](../crates/uu-client/src/config.rs) 只设置身份、信任和会话环境，不保存设备选择和目标。仅在回环构建、给出 `--state-dir`、未显式给 `--config` 且状态目录中确有 `client.toml` 时，才自动读取该文件。显式状态目录用于该次运行的授权存放。

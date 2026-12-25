@@ -1,10 +1,14 @@
 # TwinFerry · 双渡
 
-TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以用 UU 远程、Cloudflare Tunnel，或已有的 TCP 通道连接同一出口。App 内置 [Node.js 26 LTS](packaging/runtime/README.md)、代理内核、uu-client、cloudflared 和离线规则库。Linux 只需一份对应架构的软件包。
+TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以用 UU 远程、Cloudflare Tunnel，或已有的 TCP 通道连接同一出口。App 内置 [Node.js 26 LTS](docs/runtime.md)、代理内核、uu-client、cloudflared 和离线规则库。Linux 只需一份对应架构的软件包。
 
 **先选接管方式，再选分流策略。** 希望浏览器按域名分流，可以先用手动或系统代理；希望按来源应用处理 TCP / UDP，选透明代理；需要传送原始 IPv4 / IPv6 包，在 Linux 上准备 IP 出口后选 TUN。全机接管与全局代理是两个不同的选项。
 
-当前版本号见 [VERSION](VERSION)。本地候选只有 arm64，Intel 构建和验证由原生 CI 完成，尚未运行。本地临时签名应用不具备系统扩展部署条件。透明代理、DNS Proxy 与 Packet Tunnel 必须使用匹配签名、能力和系统批准的构建。请先查看[当前验收范围](docs/acceptance/README.md)，本地包不是已公证的正式发行版。
+## 现状
+
+[当前版本](VERSION)为本地候选，未正式发布。[验收记录](docs/product-e2e.md)覆盖原生 arm64 与隔离网络；Intel 交给原生 CI，尚未实测。临时签名应用不能部署系统扩展。透明代理、DNS Proxy 与 Packet Tunnel 需要匹配的签名、能力和系统批准。真实账号、公共网络和干净系统安装仍见[现场验收](docs/live-e2e.md)。
+
+**旧主机提示**：原版 UU 主机可以继续转发 TCP，但无法可靠识别慢目标造成的上传截断。需要逐流上传背压时请一起升级主控和主机。
 
 ## 快速开始
 
@@ -19,25 +23,26 @@ TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以�
 
    只用 Cloudflare 或已有转发器时不需要 UU 登录。两条线路也可并用，见[线路配置](docs/transports.md)。只将 `ca.pem` 和 `client.token` 安全交给 Mac，服务器私钥留在出口。不要将出口私有 CA 设为系统根证书。
 
-2. **在 Mac 配置身份和线路。** 使用 macOS 14 或更高版本。打开 [TwinFerry.app](docs/macos.md)，按向导填写 Linux 输出的服务器名称、证书与凭据。在「出口与线路」中添加 UU 远程，选择设备和设备上的出口端点（默认 `127.0.0.1:57723`）。添加 Cloudflare 时填写已发布的 Tunnel 主机名，不是证书名或本机端口。
+2. **在 Mac 配置身份和线路。** 使用 macOS 14 或更高版本。打开 [TwinFerry.app](apps/macos/docs/operations.md)，按向导填写 Linux 输出的服务器名称、证书与凭据。在「出口与线路」中添加 UU 远程，选择设备和设备上的出口端点（默认 `127.0.0.1:57723`）。添加 Cloudflare 时填写已发布的 Tunnel 主机名，不是证书名或本机端口。
 
-3. **启用并核对路径。** 从手动代理开始，启动服务并检查链路。默认地址为 `127.0.0.1:57724`，可使用 SOCKS5h、HTTP 或 CONNECT。到「连接」核对实际目标、命中规则、直连或代理、出口和线路。确认后再选[接管和 DNS](docs/capture.md)。停止服务前先恢复本次接管；仅关闭控制台可保留后台和菜单栏。
+3. **启用并核对路径。** 从手动代理开始，启动服务并检查链路。默认地址为 `127.0.0.1:57724`，可使用 SOCKS5h、HTTP 或 CONNECT。到「连接」核对实际目标、命中规则、直连或代理、出口和线路。确认后再选[接管和 DNS](apps/macos/docs/capture.md)。停止服务前先恢复本次接管；仅关闭控制台可保留后台和菜单栏。
 
-### 选择流量路径
+### 如何选择
 
-| 接管方式 | 作用范围 | 边界 |
-|---|---|---|
-| 手动 | 应用主动使用 SOCKS5 / HTTP / CONNECT | 固定 TCP 入口另选，目标始终在 Linux 侧拨号 |
-| 系统代理 | 所选网络服务上遵守系统代理的应用 | 保留例外，不能接管所有应用或 UDP |
-| 透明代理 | 系统交付的 TCP、UDP 流 | 来源应用、域名按实际可取得的信息匹配；独立 DNS 代理需明确启用 |
-| TUN | 目的路由进入 Packet Tunnel 的双栈 IP 包 | 在接管前排除直连和外层地址；已接管的包全部发往真实 Linux 接口，不在本机折返 |
+[智能分流](docs/policy.md)默认让内网和已识别的大陆目标直连，已识别的境外目标使用代理。未知目标可先直连，仅在尚未交付业务数据且 TCP 建链失败符合条件时转代理。[自动选路](docs/routing.md)只在同一出口身份下切换新连接；不会重放已发送的请求，也不会把强制代理降级为直连。
 
-[智能分流](docs/policy.md)默认让内网和已识别的中国大陆目标直连，已识别的境外目标使用代理。未知目标可以先直连、仅在符合条件的 TCP 建链失败时再尝试代理。用户规则优先于自动学习；故障不会使强制代理的目标改走直连。可切换全局代理、自动代理、自定义规则或全局直连。TUN 按 IP 路由工作，不能把共享 IP 当成一个确定的域名，应用规则应使用透明代理。
-
-[自动选路](docs/routing.md)只在同一身份下选择合适的线路。旧连接可能中断，不重放已发送的应用请求。旧 TCP 出口继续使用 `simple-tunnel/6`；透明 UDP、完整 IP 隧道需要升级到支持 [twinferry/7](docs/packet.md) 的出口并开启相应能力。QUIC 作为 UDP 或 IP 载荷传输，外层 TCP 丢包会影响后续数据报。
+系统代理只影响遵守设置的应用；透明代理可以使用系统实际提供的应用与域名信息。TUN 按目标 IP 路由，不能据共享 IP 推断域名。旧 TCP 出口可继续使用；[UDP 与 IP](docs/packet.md)需要新版出口开启相应能力。
 
 ## 迁移与维护
 
-- [从 Simple Tunnel 导入](docs/migration.md)：先停旧服务，导入只处理已保存的业务配置。原手动 Cloudflare 和外部 UU 映射按通用 TCP 处理，内置 UU 保留设备并重新扫码。不要复制 PID 或控制套接字。
+- [从 Simple Tunnel 导入](apps/macos/docs/migration.md)：先停旧服务，导入只处理已保存的业务配置。原手动 Cloudflare 和外部 UU 映射按通用 TCP 处理，内置 UU 保留设备并重新扫码。不要复制 PID 或控制套接字。
 - [Linux IP 出口](docs/linux-tun.md)：权限、双栈转发、NAT、MTU 和恢复。获授权的 UU 主控端能独立映射 Linux 可达的其他 TCP 目标；`--allow-target` 仅限制经过内层 TCP 出口的请求。
-- [文档导航](docs/README.md) · [源码客户端和服务端](core/README.md) · [独立 UU](transports/uu/README.md) · [开发与验证](CONTRIBUTING.md) · [旧项目退役准备](docs/retirement.md)
+- [架构与专题导航](ARCHITECTURE.md) · [上线、升级与恢复](docs/operations.md) · [开发与验证](CONTRIBUTING.md) · [更新记录](CHANGELOG.md) · [项目规则](AGENTS.md)
+
+## 项目单元
+
+- [macOS 控制台与系统扩展](apps/macos/ARCHITECTURE.md)
+- [代理内核](core/README.md)
+- [UU 传输工作区](transports/uu/README.md)
+- [GNU Linux 出口包](docs/linux.md)
+- [Linux 身份工具](packaging/linux/identity/Cargo.toml)

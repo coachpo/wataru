@@ -1,5 +1,8 @@
 # 出口与传输线路
 
+> **读取时机**：改动 UU 或 Cloudflare 组件监管、Access 或外层端点发现之前
+> **适用路径**：`core/src/control/transports.js`、`core/src/control/uu.js`、`core/src/control/cloudflare.js`、`apps/macos/Sources/TwinFerry/Model/AccessLogin.swift`、`packaging/linux/lib/services.js`
+
 一个出口代表一套 TLS 服务器身份、可信 CA 和独立客户端凭据。线路只决定**如何到达这个出口**。同一台 Linux 的 UU 和 Cloudflare 应添加到同一出口下；另一台使用不同身份的 Linux 应另建出口。打开「出口与线路」，先添加出口，再为它添加线路。无需在 Mac 终端常驻转发器。
 
 | 线路 | Mac 端填写 | Linux 端准备 |
@@ -27,7 +30,7 @@ Mac 内置 `uu-client`，Linux 运行 `uu-host`；两端使用同一 UU 账号�
 
 完成验证、验证失败或点击「取消登录」后，双渡都会重新核对后台归属和监听，再尝试恢复接管。请保持控制台运行并允许必要的系统授权；不要在此期间切换 VPN、DNS 或其他代理。后台或系统设置已改变、恢复失败时，请检查「设置 → 入口」并按提示重试，确认接管状态后重新检查链路。登录成功不代表出口可用。
 
-Mac 端使用固定版本的[官方 cloudflared](../packaging/runtime/README.md) 建立 `access tcp` 监听。端口由系统分配，应用只认自有子进程实际持有的回环监听，不根据日志猜测，也不会为确认监听而提前发起 Access 登录。该 TCP 服务由 WebSocket 承载；[Cloudflare 的路由说明](https://developers.cloudflare.com/tunnel/concepts/routing/)对长连接另有建议。内层心跳不能保证平台一直保留连接。
+Mac 端使用固定版本的[官方 cloudflared](runtime.md) 建立 `access tcp` 监听。端口由系统分配，应用只认自有子进程实际持有的回环监听，不根据日志猜测，也不会为确认监听而提前发起 Access 登录。该 TCP 服务由 WebSocket 承载；[Cloudflare 的路由说明](https://developers.cloudflare.com/tunnel/concepts/routing/)对长连接另有建议。内层心跳不能保证平台一直保留连接。
 
 ## 状态和恢复
 
@@ -35,7 +38,7 @@ Mac 端使用固定版本的[官方 cloudflared](../packaging/runtime/README.md)
 - **传输**：UU 报告登录与会话状态。组件启动代次与 UU 会话代次分开；单纯重连不代表组件重启。Cloudflare 只显示能确认的浏览器提示、拒绝或连接错误；没有提示不等于已通过 Access。若无法打开浏览器，请检查默认浏览器设置。若持续无法连接，核对主机名、Access 策略、Linux 连接器状态和源站端口。
 - **出口**：在本地地址可用后，还要区分 TLS 身份、隧道认证、目标拨号与应用响应。证书错误应核对预期服务器名和 CA，不能绕过验证。旧 TCP 出口未提供 UDP 或 IP 能力时要先升级出口并开启相应能力；详见[Linux IP 出口](linux-tun.md)。
 - **切换**：自动选路只在允许的出口和线路内影响新连接。手动锁定后不会找其他线路代替。会话断开由 UU 组件自身恢复，辅助进程退出由监管者单独退避重启。自动重启不更换本地代理入口，也不会恢复已断开的业务连接或重放数据。手工变更运行配置可能重启服务并中断既有连接。
-- **异常退出**：每次启动的 Cloudflare 守卫与组件处于独立进程组。守卫被强制结束时，监管者只回收该组，确认回收后才安排重启。停止外部共享连接器不在它的职责范围内。
+- **异常退出**：Cloudflare 的守卫被强制结束时，监管者只回收本代专属进程组，确认回收后才安排重启。停止外部共享连接器不在它的职责范围内。
 - **防止回环**：准备 TUN 路由时核对通用 TCP 地址、UU 会话报告以及 Cloudflare 主机名和可观测的活动 WebSocket 对端。Mac 仅按受管进程 PID 查询 TCP 套接字。切网重采期间保留当前排除项，按网络代次统一替换；单个组件采样失败时保留其上次有效结果。地址集只用于内部路由控制；动态端点和共享 IP 不能据此推断为某个网站或应用。
 
 ## 离线验证

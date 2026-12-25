@@ -1,12 +1,87 @@
 # TwinFerry 开发和验证
 
-[仓库指引](AGENTS.md) · [产品文档](docs/README.md) · [六层数据路径](docs/routing.md) · [验收索引](docs/acceptance/README.md)
+[仓库操作规则](AGENTS.md) · [架构与专题](ARCHITECTURE.md) · [验收索引](docs/product-e2e.md)
 
 ## 工作区和环境
 
-从仓库根执行命令。历史兼容检查需要完整 Git 历史，不依赖单独的标签引用；运行不需要旧仓。内核使用 CommonJS、Node.js `^26.15.1` 和内置模块，不需要 npm 安装。UU 使用 Rust 1.100.1 和独立 Cargo.lock；Linux 身份工具有自己的 manifest 和锁文件。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
+从仓库根执行命令。历史兼容检查需要完整 Git 历史，不依赖单独的标签引用；运行不需要旧仓。内核使用 CommonJS、[Node.js `^26.15.1`](core/package.json) 和内置模块，无第三方运行依赖，不需要 npm 安装。UU 使用 Rust 1.100.1 和独立 Cargo.lock；Linux 身份工具有自己的 manifest 和锁文件。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
 
 使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 的公开测试材料和测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
+
+打包、CI 和原生测试锁定 [Node.js 26.15.1 LTS](packaging/runtime/lock.json)。只构建和验证本机架构，Apple 芯片本机只用 arm64，macOS x64 与 GNU amd64 分别由原生 CI 验证。不能用转译、交叉编译或其他 Node 系列代验。产品版本以 [VERSION](VERSION) 为准，不据此推导内核协议或 UU 协商能力。
+
+## 设计与实现
+
+- 工程质量优先于实施速度和工作量。不为节省时间或减少改动而牺牲正确性、可维护性或必要的验证。
+- 已确立的组件职责、数据访问范围、控制方向、状态归属、契约和凭据模型是设计前提。存在不改变这些边界的可行方案时优先采用。确需改变时，明确受影响的约束及现有边界无法满足需求的原因，作为独立决策提出。
+- 仅实现当前需求和已接受约束所必需的功能。保留已确认适用的安全、隐私和运营义务。新增强制要求的适用性由用户确认。
+- 默认基于正常使用场景和乐观假设设计，信任已有契约、内部不变量和框架保证。只有明确且高置信度的证据表明存在具体风险时，才增加额外的校验、检查、错误处理、回退、冗余或防御机制。
+- 不因业务主题自行增加需求、滥用防护、保守限制或对抗性加固。
+- 修复经证实的根本原因，覆盖请求范围内所有受影响位置。避免局部补丁、临时绕行和重复实现。
+- 优先复用适用的代码和依赖。仅为解决具体问题引入新的抽象、层次或特例。
+- 优先沿用项目中适用的工程约定，参考与项目实际版本相符的官方指导。升级和新项目采用当前指导。
+- 按职责组织源文件。项目没有明确大小限制时，不自行设置行数上限，不仅为缩短文件而拆分。
+- 设计和审查公共 API 时，从调用方角度评估可发现性、防误用能力、错误处理、配置和演进能力。
+- 注释解释不显而易见的理由、不变量、安全约束或外部系统的特殊行为，不复述代码或记录变更历史。公共 API 文档描述其契约。
+- 改动不夹带无关清理。任务结束前移除本次创建的临时文件和调试代码。
+
+## 设计前提
+
+- 不预设尚未确定的运营主体、运营地点或首发市场。
+- 不围绕假想的计费档位或配额设计。默认采用官方支持的限制最少的选项，不例行估算用量或检查配额。实际限制决定需求可行性时，在获授权的目标环境中验证。
+- 评估技术可行性时，仅就已明确的外部约束说明具体依据、实际影响和未核实部分。限制使需求无法实现时，说明技术阻塞和恢复条件。
+
+### 跨单元约束
+
+- 接管、目标识别、分流、线路和出口身份分别维护。策略只由 [networking/policy](networking/policy/) 解释，不在 Swift 再实现一套规则。固定 TCP 目标始终由 Linux 出口解析和拨号，线路端点和诊断不走普通业务分流。
+- [TCP 协议](core/docs/tcp.md#线上协议)固定 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、`simple-tunnel/6` 和 AUTH `0x06`。UDP/IP 用独立 `twinferry/7` 协商，不能无提示回退。变更套件时核对记录用量和 KeyUpdate 支持。协议字段变化必须保证端点准确识别协商结果。
+- 校验证书链、预期服务器身份和 ALPN 后才能发送独立客户端凭据。服务器仅在认证成功且完整解析 OPEN 后访问目标。服务端不用 mTLS，不以 TLS 的 `authorized` 判断应用认证。本机桥使用独立 `twinferry/local-2`；核对本代证书后再提交令牌，收到单字节确认前不发目标信息。变更本机桥要验证独立 Swift 进程，不能只依赖 SwiftPM 测试宿主。
+- 内置 UU 只提供本机回环上的 TCP 字节流。组件不得获得隧道凭据或私钥，断线由组件自己恢复，进程退出由监管者恢复，不另建重连循环。UU 会话、路径和本地端口的变化不改变配置版本。
+- TUN 在接管之前配置系统路由，接管后的包只送往真实出口；不能用 Packet Tunnel 做本地代理、内容过滤或 DNS 拦截器。透明代理和 DNS 是独立 Provider。禁止在未授权的主机上启用扩展或改动系统网络。
+- 自动换线限同一身份、新建连接且无业务数据交接，证书、认证、目标和 HTTP 错误不得视为传输故障。锁定和强制规则不能被故障处理或临时学习绕过。
+- 内核的交接、背压与半关闭按[内核贡献指南](core/CONTRIBUTING.md#内核不变量)核对。进程归属、状态版本、未确认操作及计量遵守[控制契约](docs/control.md)；按[安全边界](docs/security.md)隔离配置、授权、签名材料和诊断数据。
+
+## 兼容与迁移
+
+- 默认不保留向后兼容性。仅在用户明确要求或经验证仍需支持的调用方、升级、恢复或其他契约确实依赖时，保留兼容层、别名、回退、双路径或格式转换。
+- 获准替换实现时，同步更新受影响的调用方、配置、派生契约、测试和文档，在授权范围内移除过时实现，只保留一个当前实现。
+
+TwinFerry 明确要求继续支持 v6 客户端与旧 TCP 出口双向互通、v0.1.0 UU 主机及旧配置的单次导入和回退。版本更新不代表对端已支持 v7 或上传额度；能力按实际协商判断。兼容入口仅用于这些已确认的边界，不能回退到不安全的传输或重放请求。
+
+### 数据迁移
+
+- 只有非生产数据受影响且没有保留要求时，可直接切换表结构或数据，不为保留可丢弃的数据引入分阶段迁移、回填、双读双写或数据转换。
+- 用户或项目明确要求保留的数据，按实际保留和兼容要求设计迁移及验证方式。
+- 已确认尚无生产部署，且无升级、恢复或保留义务依赖迁移历史时，可在获准修改迁移的任务中重写、合并或重新生成基线。仅凭未发现生产部署证据不能认定满足这些条件。
+- 出现新的生产部署配置、部署作业、生产环境文件或其他实质性证据时，重新核对迁移基线的适用条件。
+- 已有生产部署时，不改写或合并已发布的迁移。本地数据可丢弃不构成删除迁移历史的依据。部署事实的更新本身不改变现行迁移政策。
+
+用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用只导入[已保存的业务配置](apps/macos/docs/migration.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。
+
+## 验证改动
+
+- 使用能充分覆盖受影响行为的最小范围现有检查。仅在用户或项目要求、较窄检查不足时运行完整套件。
+- 仅因相关变更、失败或未解决的重大问题重复或扩大检查。复用结果前确认代码、配置、环境及其他相关前提仍然适用。
+- 验证必须直接覆盖所声称的属性。
+- 不为通过测试而削弱断言、隐藏真实错误、删除必要行为或针对测试输入特判。预期行为有意改变时，同步更新对应测试。
+- 优先在可观察的行为边界上复用已有覆盖，不写只复述实现或仅提高覆盖率的测试。
+- 修复可在行为边界上复现的缺陷时，补充或完善能够在修复前失败的回归测试。
+- 测试结果应当确定，不依赖执行顺序。除被测对象本身涉及外部集成外，不依赖外部服务。并发测试优先使用确定性的协调机制。
+- 一次性编辑、删除和清理通过审查或临时检查验证，不留下专用测试。持久测试应验证可观察契约，包括禁止发生的行为。
+
+不能用进程存在、DNS 缓存或历史验收推测连接成功。改动监管、传输或策略时，保留授权前零访问、强制规则不降级、失败不伪报、请求不重放，以及取消和排空后可回收的断言。网络扩展的编译、设置对象和替身不能代替真实系统接管。
+
+### 端到端验收
+
+- 根据验收文档中各场景的有效记录选择重跑范围。优先以“已评估至”的提交为比较基点，没有时使用最近通过的提交。
+- 使用 `git diff <比较基点> <受验提交>` 检查相关改动，结合用户流程、契约、部署配置、运行环境和测试夹具判断影响。没有通过记录的场景视为受影响。新增行为缺少覆盖时补充场景。
+- 影响范围无法可靠界定，或环境、工具链变化影响整个验收范围时，运行完整验收。
+- 未受影响且原有证据仍适用的场景可沿用原结论，将“已评估至”更新为受验提交，保留最近通过的提交及执行证据。
+- 场景通过后，记录受验提交的完整 SHA、环境或部署标识、结果及必要证据，移除该场景的“已评估至”。
+- 失败、受阻或未验证的场景保留原通过记录和“已评估至”，注明本轮状态及缺少的条件。
+- 从未提交的工作区构建得到的结果可以记录，但不更新通过提交和“已评估至”。
+- 记录的提交从当前分支不可达时，可改指默认分支上经核实差异不影响该场景的提交，并注明依据。无法确定等价提交时，移除不可达的“已评估至”，不可达的最近通过记录按无有效通过记录处理。
+- 每个场景只保留当前有效的验收结论。不得将沿用的结论表述为本轮实际执行的结果。项目要求追溯的旧版证据、失败反例与配对性能基线单独保留，必须标明当时的工作树或构件，不能计入当前通过。
 
 ## 验证命令
 
@@ -31,31 +106,13 @@ run_core bin/test-policy
 run_core bin/test-dns
 ```
 
-打包、CI 和原生测试锁定 [Node.js 26.15.1 LTS](packaging/runtime/lock.json)，不以其他系列代验。内核跨模块回归为 `npm --prefix core test`，等价于 `bin/test-core`。以下是单项检查，在容器副本中先 `cd core`，避免只检查语法或把模拟服务当作真实网络。
+内核跨模块回归为 `npm --prefix core test`，等价于 `bin/test-core`。窄范围命令见[内核回归表](core/CONTRIBUTING.md#按改动选择检查)。
 
-| 验证范围 | 命令 |
-| --- | --- |
-| TLS 入口、拨号、证书、ALPN 与授权前副作用 | `node --test test/tls-transport.test.js test/tls-security.test.js` |
-| AUTH、控制帧、截断、背压与双向关闭 | `node --test test/tunnel.test.js` |
-| 建链、取消、目标交接与 DNS | `node --test test/client-tunnel.test.js test/server-cancel.test.js test/dns.test.js` |
-| 固定 TCP 入口、出口目标限制、自指、半关闭与映射恢复 | `node --test test/fixed-forward.test.js` |
-| HTTP 逐请求路由、并发顺序、停顿、提前响应和 CONNECT | `node --test test/http-proxy.test.js test/http-failure.test.js` |
-| 真实角色进程、代理协议和大流量 | `node --test test/e2e.test.js` |
-| 两种 TCP 通路的身份、故障、恢复、资源和慢读行为 | `node --test test/recovery.test.js` |
-| 后台启动、状态、退出、退避与重启 | `node --test test/supervision.test.js` |
-| 本地控制桥与实例交接 | `node --test test/desktop-control.test.js test/desktop-supervision.test.js` |
-| 内置 UU 组件的预检、启动顺序、崩溃与断线恢复、失败归因、登录和停止 | `node --test test/desktop-uu.test.js` |
-| 代理及固定建链检查、事件、流量与排空 | `node --test test/desktop-probe.test.js test/desktop-metrics.test.js` |
-| 单文件语法 | `node --check client.js`、`bash -n bin/tunnel`、`bash -n tunnel.env.example` |
-| 多线路入口、学习、切网与按应用真实落点 | `node --test test/routing.test.js test/route-selection.test.js test/bridge.test.js` |
-| 组件退出、会话恢复和诊断归因 | `node --test test/transports*.test.js` |
-| UDP、IP、能力协商与主动取消 | `node --test test/packet*.test.js` |
-
-`bin/test-policy` 验证规则、双栈投影和数据库；`bin/test-dns` 含内核 DNS 队列测试与真实进程解析路径。旧端的 TCP 兼容和解析分别见[协议复现](docs/acceptance/protocol.md#复现)、[DNS 复现](docs/acceptance/dns.md#复现)。Git 工作区另查 `git diff --check`、`git diff --cached --check`。
+`bin/test-policy` 验证规则、双栈投影和数据库；`bin/test-dns` 含内核 DNS 队列测试与真实进程解析路径。旧端的 TCP 兼容和解析分别见[协议复现](docs/protocol-e2e.md#复现)、[DNS 复现](docs/dns-e2e.md#复现)。Git 工作区另查 `git diff --check`、`git diff --cached --check`。
 
 ### UU 和四进程
 
-按[离线环境说明](transports/uu/docs/testing.md)准备锁定的 Rust 依赖、回环主控端、合成房间和旧主机。以下在临时 Linux 副本内执行，Cargo 输出设置为独立临时位置：
+[UU 工作区指南](transports/uu/CONTRIBUTING.md)说明从源码构建两种独立程序。准备[锁定依赖和回环描述](transports/uu/docs/testing.md)，再按[四进程验收](docs/uu-e2e.md#一次跑完-uu-与内核互通)准备原版主机；在临时 Linux 副本内执行，Cargo 输出设置为独立临时位置：
 
 ```bash
 bin/test-uu
@@ -70,18 +127,18 @@ cargo clippy --locked --manifest-path transports/uu/Cargo.toml --workspace --all
 cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-targets
 ```
 
-后者从原版提交独立构建旧主机，不能以当前源码替代。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/acceptance/uu.md)。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。
+后者从原版提交独立构建旧主机，不能以当前源码替代。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/uu-e2e.md)。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。
 
 ### 网络、恢复和资源
 
-- [bin/test-network](bin/test-network) 运行 tc netem、真实 Linux TUN、UDP、QUIC、长时中断与性能测试。按[容器说明](docs/acceptance/network.md#复现)准备复现环境。单独检查 Linux 虚拟接口可运行 `tests/network/linux-lab`，它自动在独立容器中准备工具和执行测试。
+- [bin/test-network](bin/test-network) 运行 tc netem、真实 Linux TUN、UDP、QUIC、长时中断与性能测试。按[容器说明](docs/network-e2e.md#复现)准备复现环境。单独检查 Linux 虚拟接口可运行 `tests/network/linux-lab`，它自动在独立容器中准备工具和执行测试。
 - `bin/test-network performance policy` 对照单线路使用策略后的入口；`performance rules` 检查真实规则表的冷加载、热查询与双栈投影。TCP 两种模型各自使用一或两个中间转发器，不替代真实 UU 和 cloudflared。
 - `bin/test-network soak 1800`、`soak-udp 1800`、`packet 1800` 按固定工作集持续统计。区分实际载荷和重传，比较相同工作集下的 CPU、RSS、FD 和往返耗时。测试桥只负责投递系统侧字节，不能代替实际 Apple 网络接管。
 - [Cloudflare 隔离检查](docs/transports.md#离线验证)使用官方程序和本地 WSS。不得为复测而连接线上账号或修改本机信任。
 
 ## GNU Linux 构建
 
-只在原生 GNU Linux 容器中构建当前架构，禁止交叉编译和转译运行。准备 Rust、cc、readelf、Python 3.11+、Bash、curl、tar、gzip 和 sha256sum。固定运行时文件和 Go 源码校验见[运行时说明](packaging/runtime/README.md)。本地示例为 arm64，amd64 交给[原生 CI](.github/workflows/linux.yml)。使用已隔离的工作目录，准备阶段：
+只在原生 GNU Linux 容器中构建当前架构，禁止交叉编译和转译运行。准备 Rust、cc、readelf、Python 3.11+、Bash、curl、tar、gzip 和 sha256sum。固定运行时文件和 Go 源码校验见[运行时说明](docs/runtime.md)。本地示例为 arm64，amd64 交给[原生 CI](.github/workflows/linux.yml)。使用已隔离的工作目录，准备阶段：
 
 ```bash
 target=aarch64-unknown-linux-gnu
@@ -103,14 +160,49 @@ bin/build-linux arm64
 
 仅在明确获准的 Mac 上运行。Linux 容器不能验证 Apple SDK、SwiftUI、签名或系统服务。使用临时用户目录、源码副本和公开测试材料；测试夹具使用与锁定清单一致的原生 Node，成品包运行不需要它。Apple 芯片上只构建和验证 arm64，x64 由[原生 Intel CI](.github/workflows/macos.yml)负责，不使用 Rosetta。
 
-```bash
-bin/test-macos
-bin/build-macos --loopback --dmg
-bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
-```
+在获准环境从根运行 `bin/test-macos`，可用 `--filter CaptureTests` 窄测。按 [Mac 贡献指南](apps/macos/CONTRIBUTING.md#验证边界)分别构建普通及 Loopback 版本，覆盖独立 Swift 进程的握手。再按[跨包检查](docs/native-pair-e2e.md)验证包内 Mac 后台与真实 Linux TUN 的互通。系统接管、正式签名、公证与远程发布不属于离线包测。
 
-`bin/test-macos --filter CaptureTests` 可窄测。两种应用的包级测试均在临时目录编译独立 Swift 通道客户端。另可按[跨包检查](docs/acceptance/native-pair.md)在原生 arm64 上核对真实 Linux TUN 与包内 Mac 后台的双栈互通。正式签名、扩展安装、系统网络设置、真实账号、提交公证和远程发布均不属于这些检查。详见[原生构建](docs/build-macos.md)和[工作流](docs/ci.md)。
+## 文档
 
-## 维护原则
+- 对已有内容执行删除测试，对新增内容执行必要性测试。删除或不写这一条后，读者或执行者会具体做错什么，或会失去哪项无法从仓库其他权威来源获得的必要信息？无法回答的内容不新增，已有内容列为删除候选。
+- 不复述读者默认就会执行的做法，不记录没有实际诱因的否定声明。存在容易导致错误判断的具体诱因时，在诱因所在位置说明约束及原因。
+- 对话中的纠正和一次性说明默认只作用于当前任务。只有会持续影响后续工作的事实或约束通过必要性测试后，才写入文档或 `AGENTS.md`。
+- 普通文档描述当前状态，直接更新或删除过时内容，不记录变更经过。CHANGELOG、ADR、约束登记和验收记录按各自的历史记录约定处理。
+- 文档保留项目目标、职责与契约边界、决策理由、领域语义、操作及验收方法、故障恢复、已知限制、未决工程事项和必要的演进策略。
+- 不复述代码、配置或 schema 已能表达的实施细节。链接权威来源，保留其中无法查到的约束、理由、限制和恢复方法。
+- 外部链接限于公开权威资料、项目自有的主机和代码仓库（含私有仓库）及本地开发地址。受限材料、会话、临时分享链接或仓库外本机路径承载的必要事实写入正文。
 
-协议变化同步更新调用方、配置、帮助、行为测试和中文说明。控制协议按实际状态更新 UI，不从进程存在、DNS 缓存或历史验收推测连接成功。改动监管、传输或策略时保留“不能发生”的验证：授权前零访问、强制规则不降级、失败不伪报、错误请求不重放，取消和排空都能释放资源。
+项目文档使用中文。更新配置、帮助、行为测试及说明时保留必要的诊断日志，不写入敏感材料。示例的原始命令、协议名称、日志和错误文本按实际输出保留。
+
+### 多单元文档
+
+跨单元的职责、契约和流程写在仓库根目录。只涉及一个单元的内容写在该单元目录。跨层通过链接引用，不重复维护正文。
+
+### ADR 编号
+
+多个 ADR 目录共用全仓唯一编号。新 ADR 使用全仓下一个可用编号。
+
+## 界面文案
+
+- 删除一句话若不会让用户做错事，也不会丢失同屏其他位置找不到的必要信息，就不保留。同一事实只说一次，放在最接近相关操作的位置。
+- 只有会影响用户理解或行动时才显示提示。空区块和未启用功能仅在需要引导、说明状态或提供操作入口时展示。
+- 不向用户解释与其操作无关的数据模型、校验顺序、内部配置、标识或算法。标签足够清楚时不另加控件说明。
+- 精简文案时保留必要的操作确认、同屏唯一展示的值及承担实际功能的文字。
+
+## 提交约定
+
+- 每个提交围绕一个独立的工程目的，包含相关实现、测试和必要文档，保持可独立审查。不同目的的改动分别提交。
+- 使用 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)，格式为 `<type>: <description>`。类型为 `feat`、`fix`、`chore`、`refactor`、`docs`、`test`、`build`、`ci` 或 `perf`。仅在有助于理解时使用 `<type>(<scope>): <description>`。
+- 描述反映实际差异，使用英文小写祈使语气，末尾不加句号。主题尽量不超过 72 个字符。
+- 按提交环境要求提供英文正文；无法仅从主题和差异判断原因时，说明问题及其影响、解决思路和必要的兼容或迁移要求。主题与正文之间空一行，不重复罗列文件和代码差异。
+- 破坏性变更在类型或作用域后的冒号前添加 `!`，或使用 `BREAKING CHANGE:` 页脚，说明不兼容的行为及必要的迁移步骤。
+
+## 拉取请求（PR）
+
+- 标题沿用项目提交主题格式，类型和描述概括整体变更。
+- 正文使用英文，按以下顺序组织，省略没有内容的部分。
+  - `Summary` 用一至三句话说明改动及原因。
+  - `Changes` 列出主要变更。明确指出数据模式、迁移、配置、环境变量和公共 API 的变化。破坏性变更以 `**Breaking:**` 开头。
+  - `Testing` 列出实际运行的命令及结果。未运行检查时写 `Not tested`。与本次改动无关的失败也应说明失败项及现象。
+  - `Notes` 仅写审查者需要了解的限制、合并后的手动步骤或需重点审查的事项。
+- 根据实际分支差异、提交及验证证据撰写正文。只在分支名、提交或请求提及时引用关联议题。不推断工期、工作量或人员安排。

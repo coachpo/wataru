@@ -1,6 +1,6 @@
 # 手动管理外部 Cloudflare 转发器
 
-[文档导航](README.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
+[文档导航](../ARCHITECTURE.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
 
 使用 [TwinFerry 内置 Cloudflare](../../docs/transports.md#cloudflare-与-access) 时，Mac 填写 Tunnel 主机名，Linux 按[出口管理](../../docs/linux.md#cloudflare)配置专属连接器，**不需要**手动启动下列转发器。若已有由其他程序维护的本机转发端口，请在 Mac 选择「通用 TCP」，不要重复启动它。
 
@@ -16,13 +16,13 @@
 出口       cloudflared → 127.0.0.1:57723 server.js → 目标
 ```
 
-## 1. 准备两台电脑
+## 准备两台电脑
 
 - 两端都准备完整的 TwinFerry 源码、Node.js `^26.15.1` 和 [cloudflared](https://developers.cloudflare.com/tunnel/downloads/)。用 `node --version` 和 `cloudflared --version` 检查环境。运行 Node.js 的终端先从仓库根执行 `cd core`。
 - 按[身份与凭据](identity.md)准备 `$HOME/.simple-tunnel/identity`。示例用私有 CA 和证书身份 `exit.tunnel.test`。使用自己的证书时替换该值，使用默认可信 CA 时省略 `--ca-file`。
 - 准备由 Cloudflare 管理的可用域名和远程管理的 Tunnel。将下文的 `tunnel.example.com` 替换为自己的路由主机名。确认两端能访问对应服务，出口能解析并连接目标。
 
-## 2. 启动出口服务
+## 启动出口服务
 
 在出口电脑的第一个终端运行，等待日志出现 `隧道服务器已监听 127.0.0.1:57723`。
 
@@ -33,7 +33,7 @@ node server.js --host 127.0.0.1 --port 57723 \
   --token-file "$D/client.token"
 ```
 
-## 3. 配置路由并启动出口连接器
+## 配置路由并启动出口连接器
 
 1. 在 Cloudflare 控制台选择目标 Tunnel，或按[设置指南](https://developers.cloudflare.com/tunnel/get-started/)创建远程管理的 Tunnel。连接器须能访问出口服务。本例两个程序运行在同一主机、同一网络空间。
 2. 按所需的访问范围配置该主机名的 [Access 策略](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/non-http/cloudflared-authentication/arbitrary-tcp/)。发布路由会提供公网主机名，访问策略与 TwinFerry 的客户端认证各自独立。
@@ -49,7 +49,7 @@ env -u TUNNEL_TOKEN -u TUNNEL_TOKEN_FILE \
 
 在控制台确认连接器已连接且路由指向正确的 TCP 端口。这个状态只说明连接器与平台之间的连接情况。
 
-## 4. 启动入口转发器和代理
+## 启动入口转发器和代理
 
 在入口电脑的第一个终端运行转发器并保持运行。使用 Access 时，按提示在浏览器完成授权。若身份会话到期，按策略重新认证。
 
@@ -69,7 +69,7 @@ node client.js --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
 
 `--server` 是入口转发器的监听地址，`--server-name` 必须匹配出口的服务器证书。应用使用 `57724`，不能把转发器端口 `57725` 配成 SOCKS 或 HTTP 代理。
 
-## 5. 检查和运行
+## 检查和运行
 
 在入口第三个终端依次验证 SOCKS5、普通 HTTP 和 CONNECT。可将示例地址换成出口确实能访问的测试站点。检查退出码和预期正文，同时核对出口日志里的目标。需要查看响应头时追加 `--include`。
 

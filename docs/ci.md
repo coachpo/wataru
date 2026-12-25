@@ -1,6 +1,6 @@
 # 持续集成与发布准备
 
-[TwinFerry CI](../.github/workflows/release.yml) 在拉取请求、推送到 `main` 或手动触发时，调用同一提交中的[可复用工作流](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)。只需 TwinFerry 仓库的完整历史，无需另取标签。各工作流只请求 `contents: read`，不继承签名、账号或发布密钥。构建过程中不产生新 Git 标签或 Release。
+[TwinFerry CI](../.github/workflows/release.yml) 在拉取请求、推送到 `main` 或手动触发时，调用同一提交中的[可复用工作流](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)。历史输入只需 TwinFerry 的完整克隆，无需另取标签。各工作流只请求 `contents: read`，不继承签名、账号或发布密钥。构建过程中不产生新 Git 标签或 Release。
 
 | 工作流 | 可核对的结果 |
 | --- | --- |
@@ -17,7 +17,7 @@
 - 各包只在对应的[原生运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)构建和运行。Linux arm64、amd64 分别使用 `ubuntu-24.04-arm`、`ubuntu-24.04`；Mac arm64、x64 分别使用 `macos-26`、`macos-26-intel`。本地在 Apple 芯片上只验证 arm64，Intel 留给对应 CI，不使用转译或交叉编译。Intel Mac 内置 Node 用 `--jitless`，验包同时检查未授予 JIT 等额外权限。
 - 命令入口及本机测试边界见[贡献指南](../CONTRIBUTING.md)。Linux CI 用[多阶段镜像](../.github/scripts/ci.Dockerfile)准备依赖；正式检查使用[独立状态目录](../.github/scripts/isolated.env)、只读源码挂载或源码副本，以及 `docker run --rm --init --network none`。网络相关作业只在各自容器内开启 `NET_ADMIN`、`/dev/net/tun` 和双栈转发；不要在宿主或共享命名空间复现。
 - 集成作业需要完整历史，两份基线均须是当前提交的祖先。用 `git archive` 从 `a55fe83182269b6cacee4f7c778f04aef53c67a3` 提取旧版内核及其测试夹具至 `legacy/`，供[双向 TCP](../tests/integration/compatibility.js) 和[双栈 DNS](../tests/dns/compatibility.js) 检查使用。
-- [bin/test-integration](../bin/test-integration) 的 `--archive-legacy-host` 核对 UU v0.1.0 原提交 `f0147e55583e8eca0d2e586cca447f2c0a88c9b1` 是 HEAD 的祖先，并输出它的源码归档。工作流将归档展开至 `.legacy/`，两个版本在不同目录独立构建。浅克隆或缺少对象时应补齐本仓历史，不能以当前源码替代。
+- [bin/test-integration](../bin/test-integration) 的 `--archive-legacy-host` 核对 UU v0.1.0 原提交 `f0147e55583e8eca0d2e586cca447f2c0a88c9b1` 是 HEAD 的祖先，并输出它的源码归档。工作流将归档展开至 `.legacy/`，两个版本在不同目录独立构建。浅克隆或缺少对象时应补齐本仓历史，不能以当前源码替代。见[无标签克隆对照](history-e2e.md#无标签克隆和原版主机)。
 - [双线路检查](../transports/uu/tests/dual.py)分别将当前主机的 UU 直连、旧主机的 TURN/TLS 与官方 `cloudflared access tcp` 放在同一监管进程下。两条线路使用相同出口身份，按实际目标连接核对故障切换、手动锁定和不重放；IP 会话经真实 Linux TUN 核对双栈回包。账号、信令、TURN、WSS 边缘和系统 `packetFlow` 为隔离夹具，不代表线上账号或 Apple 接管验收。
 - macOS 作业在独立 Mac 运行器上使用公开测试材料。普通版包含 UU 的服务描述，Loopback 版包含回环描述；[两种验包](../tests/packaging/macos.sh)都使用临时用户目录、合成 Access 助手及回环出口，并另以独立 Swift 可执行文件验证同代本机桥。CI 不启用系统扩展、改动系统网络偏好、进行真实登录或连接线上出口。临时签名不验证 Developer ID 分发能力，也不验证 Mac 系统真实接管路径。
 
@@ -25,4 +25,4 @@
 
 手动运行增加三项长测：`bin/test-network soak 1800` 对两种 TCP 路径模型各施加 30 分钟负载，`soak-udp 1800` 和 `packet 1800` 分别采样双栈 UDP 及真实 IP 会话。各架构的软件包和摘要保留一天。所有作业通过后，`checksums` 再下载当次六个测试构件（两个 GNU Linux 包、两个 `TwinFerry-local` 镜像和两个 `TwinFerry-Loopback` 镜像），逐一比对原始摘要并生成 `SHA256SUMS`。将六个文件与清单放在同一目录，用 `sha256sum --strict --check SHA256SUMS` 或 `shasum -a 256 -c SHA256SUMS` 检查。
 
-`TwinFerry-local` 和 `TwinFerry-Loopback` 都是临时签名测试镜像，不能改名后分发。正式交付需按[构建说明](build-macos.md)为两种架构单独准备签名和公证后的 DMG，验证安装、系统扩展及真实路径。与同版的两个 Linux 包一起重新计算正式摘要，不能沿用测试清单。正式签名、公证、远程写入及发布都需要单独授权。
+`TwinFerry-local` 和 `TwinFerry-Loopback` 都是临时签名测试镜像，不能改名后分发。正式交付需按[构建说明](../apps/macos/CONTRIBUTING.md)为两种架构单独准备签名和公证后的 DMG，验证安装、系统扩展及真实路径。与同版的两个 Linux 包一起重新计算正式摘要，不能沿用测试清单。正式签名、公证、远程写入及发布都需要单独授权。

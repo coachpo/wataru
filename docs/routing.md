@@ -1,26 +1,17 @@
 # 连接路径和故障切换
 
+> **读取时机**：改动建链回退、线路健康、切换或路径学习之前
+> **适用路径**：`networking/routing/**`、`core/src/client/open-tunnel.js`、`core/src/client/packet-routes.js`、`core/src/shared/dial.js`
+
 ## 从接管到出口
 
-```text
-应用 ─┬─ SOCKS5、HTTP、CONNECT / 系统代理 ─┐
-      ├─ 透明 TCP、UDP ─ 本机受管桥 ─────┤
-      │                                ↓
-      │               可得的应用、域名、IP → 策略 → 本机拨号
-      │                                    └→ 出口身份 → 选线
-      ├─ 固定 TCP ──────────────────────────────────────┤
-      └─ 预先包含的 IP 路由 → Packet Tunnel → IP 会话 ─┤
-                                                       ↓
-                              UU / Cloudflare / 通用 TCP
-                                                       ↓
-                     出口 TLS 与认证 → 目标拨号、UDP 或 Linux TUN
-```
+数据流总图见[整体架构](../ARCHITECTURE.md#数据路径)。
 
-[接管](capture.md)决定入口，[策略](policy.md)决定业务路径，[线路](transports.md)决定如何到达特定出口。域名优先使用当前流的可靠信息；不能从另一个应用之前访问过的 IP 推断域名。[DNS](dns.md)按照业务策略选择位置；连接线路本身所需的引导解析另行处理。
+[接管](../apps/macos/docs/capture.md)决定入口，[策略](policy.md)决定业务路径，[线路](transports.md)决定如何到达特定出口。域名优先使用当前流的可靠信息；不能从另一个应用之前访问过的 IP 推断域名。[DNS](dns.md)按照业务策略选择位置；连接线路本身所需的引导解析另行处理。
 
 手动 SOCKS5 以 CONNECT 为单位，HTTP 代理以请求为单位，HTTPS CONNECT 在切换后传递原始字节。透明代理以系统交付的 TCP 流或 UDP 的实际目标为单位。固定 TCP 端口映射从不经过普通分流，即使目标是回环地址，也始终从 Linux 侧连接。主动检查验证明确选择的线路，而非尝试寻找一个能成功返回的替代目标。
 
-TUN 在接管前把策略转换为双栈 IP 路由。已接管的每个包经同一个 IP 会话送往 Linux。不能把 IP 包当作一条可以重新拨号的 HTTP 请求。普通目的路由模式不能保证取得来源应用、域名或 URL；要按这些可取得的流属性操作，使用透明代理。详见[系统扩展](extensions.md)及[线上协议](packet.md)。
+TUN 在接管前把策略转换为双栈 IP 路由。已接管的每个包经同一个 IP 会话送往 Linux。不能把 IP 包当作一条可以重新拨号的 HTTP 请求。普通目的路由模式不能保证取得来源应用、域名或 URL；要按这些可取得的流属性操作，使用透明代理。详见[系统扩展](../apps/macos/docs/extensions.md)及[线上协议](packet.md)。
 
 ## 线路和健康
 

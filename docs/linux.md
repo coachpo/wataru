@@ -70,7 +70,7 @@ twinferry doctor
 
 ## 存储与 systemd
 
-配置在 `${XDG_CONFIG_HOME:-$HOME/.config}/twinferry/config.json`，自动创建的身份在其同级 `identity/`。监管与日志位于 `${XDG_STATE_HOME:-$HOME/.local/state}/twinferry/`，默认 UU 账号在相邻的 `uu-transport/`，账号、私钥和配置目录不随软件包分发。运行时不要手删 PID、锁或套接字。监管者独立重启异常退出的组件；系统重启后再次启动，或使用附带的用户级 systemd 服务。
+配置在 `${XDG_CONFIG_HOME:-$HOME/.config}/twinferry/config.json`，首次生成的身份在其同级 `identity/`。轮换时使用独立的 `identity-<UUID>/`，沿用外部身份时以实际配置路径为准。监管与日志位于 `${XDG_STATE_HOME:-$HOME/.local/state}/twinferry/`，默认 UU 账号在相邻的 `uu-transport/`，账号、私钥和配置目录不随软件包分发。运行时不要手删 PID、锁或套接字。监管者独立重启异常退出的组件；系统重启后再次启动，或使用附带的用户级 systemd 服务。
 
 在已安装命令链接且完成配置后，可从软件包目录执行：
 
