@@ -84,6 +84,22 @@ async fn invalid_streams_never_reach_the_target() {
     }
 }
 
+/// 一次到达的回包多于发送队列。隧道本身畅通时，不能因为发送任务还没轮到就丢弃。
+#[tokio::test]
+async fn a_burst_is_kept_while_the_tunnel_flows() {
+    let (client, target, task) = session("127.0.0.1", SECOND).await;
+    client.write(framed(b"hello")).await.unwrap();
+    let (_, peer) = soon(target.recv_from(&mut [0; 16])).await.unwrap();
+    // 中途不让出线程，全部留在系统的接收缓冲里。
+    let burst: Vec<_> = (0..80).map(|index| pattern(1_200, index)).collect();
+    for datagram in &burst {
+        target.try_send_to(datagram, peer).unwrap();
+    }
+    assert_eq!(next_packets(&client, &mut Framer::udp(), burst.len()).await, burst);
+    client.finish();
+    assert_eq!(soon(task).await.unwrap(), Ok(()));
+}
+
 #[tokio::test]
 async fn downstream_pressure_drops_whole_datagrams() {
     let (client, target, task) = session("127.0.0.1", PATIENCE).await;

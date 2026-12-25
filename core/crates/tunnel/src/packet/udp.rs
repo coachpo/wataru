@@ -12,7 +12,7 @@ use std::{
 use tokio::{io::Interest, net::UdpSocket};
 use twinferry_base::{
     Abort, Fault, Result, Target,
-    clock::{Timer, sleep},
+    clock::{sleep, within},
     fault::TIMED_OUT,
     log::log,
     resolve::{Lookup, literal},
@@ -21,6 +21,8 @@ use twinferry_base::{
 const MAX_IPV4: usize = 65507;
 /// 网卡流控时的重试间隔。
 const CONGESTED: Duration = Duration::from_millis(2);
+/// 发送队列占满超过这么久才算下行阻塞。
+const BRIEF: Duration = Duration::from_millis(20);
 
 thread_local! {
     static DATAGRAM: RefCell<Vec<u8>> = RefCell::new(vec![0; 65535]);
@@ -98,49 +100,49 @@ async fn persist<F: Future<Output = io::Result<usize>>>(mut send: impl FnMut() -
     }
 }
 
-/// UDP 无法反压远端：下行写满时只能整包丢弃，不能无限累积，也不能切开数据报。
 async fn receive(wire: &Tunnel, socket: &UdpSocket, stall: Duration, meter: &Meter) -> Fault {
-    let mut blocked: Option<Timer> = None;
-    let mut dropped = 0;
     loop {
-        let datagram = tokio::select! {
-            datagram = next(socket) => match datagram {
-                Ok(datagram) => datagram,
-                Err(error) => return error.into(),
-            },
-            // 排空后恢复转发；期限内一直写不动则结束会话。
-            result = wire.writable(), if blocked.is_some() => {
-                if let Err(fault) = result {
-                    return fault;
-                }
-                blocked = None;
-                if dropped > 0 {
-                    log(format_args!("UDP 下行阻塞，丢弃 {} 个回包", std::mem::take(&mut dropped)));
-                }
-                continue;
-            }
-            () = expired(&mut blocked) => return Fault::timed_out("UDP 回包排空超时"),
+        let datagram = match next(socket).await {
+            Ok(datagram) => datagram,
+            Err(error) => return error.into(),
         };
-        if blocked.is_some() {
-            dropped += 1;
-            continue;
-        }
         let size = datagram.len() - 2;
         if let Err(fault) = wire.push(datagram) {
             return fault;
         }
         meter.add_down(size);
-        if wire.congested() {
-            blocked = Some(Timer::after(stall));
+        if wire.congested()
+            && let Err(fault) = relieved(wire, socket, stall).await
+        {
+            return fault;
         }
     }
 }
 
-async fn expired(timer: &mut Option<Timer>) {
-    match timer {
-        Some(timer) => timer.expired().await,
-        None => std::future::pending().await,
+/// 等到发送队列恢复余量。
+///
+/// UDP 无法反压远端：下行阻塞时只能整包丢弃，不能无限累积，也不能切开数据报。突发的回包也会占满队列，
+/// 但那只是发送任务还没轮到，此时停读即可，后面的回包留在系统的接收缓冲里。
+async fn relieved(wire: &Tunnel, socket: &UdpSocket, stall: Duration) -> Result<()> {
+    if let Some(ready) = within(BRIEF, wire.writable()).await {
+        return ready;
     }
+    let mut dropped = 0;
+    let waiting = async {
+        loop {
+            tokio::select! {
+                biased;
+                ready = wire.writable() => return ready,
+                datagram = next(socket) => drop(datagram?),
+            }
+            dropped += 1;
+        }
+    };
+    let ready = within(stall, waiting).await;
+    if dropped > 0 {
+        log(format_args!("UDP 下行阻塞，丢弃 {dropped} 个回包"));
+    }
+    ready.unwrap_or_else(|| Err(Fault::timed_out("UDP 回包排空超时")))
 }
 
 /// 下一个回包，附长度前缀。目标不可达等异步错误同样在这里返回。
