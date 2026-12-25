@@ -109,8 +109,9 @@ def inspect_bundle(bundle, identifier, executable, arch, team):
 
 def inspect_helpers(contents, identifier, arch, team, application):
     helpers = contents / "Helpers"
-    for helper in ("node", "cloudflared", "uu-client"):
+    for helper in ("node", "cloudflared", "uu-client", "local-tun-stack", "rule-import", "LocalTunOwner"):
         inspect_binary(helpers / helper, f"{identifier}.{helper}", arch, team)
+    inspect_binary(helpers / "LocalTunService", f"{identifier}.localtun", arch, team)
     claims = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", helpers / "node"])
     expected = {"com.apple.security.cs.allow-jit": True} if arch == "arm64" else {}
     require((plistlib.loads(claims) if claims else {}) == expected, "Node 可执行内存权限与架构不符")
@@ -124,6 +125,10 @@ def inspect_helpers(contents, identifier, arch, team, application):
             ).strip()
 
         core = contents / "Resources/core"
+        local = contents / "Resources/networking/local-tun"
+        for module in ("policy", "subscriptions", "subscription-fetch", "recommended"):
+            require((local / (module + ".js")).is_file(), f"缺少本地 TUN 组件 {module}")
+        require((contents / "Resources/rules/database.json").is_file(), "缺少离线规则库")
         node = run(helpers / "node", "--version")
         require(node == LOCK["node"]["version"], f"Node.js 版本不符: {node}")
         # 复用运行时的组件握手，不通过解析 JS 常量猜测控制接口版本。

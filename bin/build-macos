@@ -64,6 +64,23 @@ cp -R "$products/TwinFerry_TwinFerry.bundle" "$contents/Resources/"
 cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
 python3 -IB packaging/macos/stage.py "$contents/Resources"
 python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
+cp "$products/LocalTunService" "$products/LocalTunOwner" "$contents/Helpers/"
+
+build_local_helper() (
+  local manifest=$1 executable=$2 build
+  build=${CARGO_TARGET_DIR:-"$project/.build/cargo"}/"$executable"
+  export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=none
+  local separator=$'\x1f' registry=${CARGO_HOME:-~/.cargo} sysroot
+  sysroot=$(rustc --print sysroot)
+  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=twinferry${separator}--remap-path-prefix=$registry=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
+  export CFLAGS="-ffile-prefix-map=$registry=cargo"
+  cargo fetch --locked --target "$target" --manifest-path "$manifest"
+  cargo build --locked --offline --release --target "$target" --manifest-path "$manifest" --target-dir "$build"
+  install -m 755 "$build/$target/release/$executable" "$contents/Helpers/$executable"
+  strip -S -x "$contents/Helpers/$executable"
+)
+build_local_helper networking/local-tun/stack/Cargo.toml local-tun-stack
+build_local_helper networking/rule-import/Cargo.toml rule-import
 
 (
   cd "$transport"
@@ -102,9 +119,10 @@ done
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
 
 # 只有 arm64 的 V8 使用 JIT。Intel 构建采用解释执行，不放宽可执行内存限制。
-for helper in uu-client cloudflared; do
+for helper in uu-client cloudflared local-tun-stack rule-import LocalTunOwner; do
   codesign "${sign[@]}" --identifier "$identifier.$helper" "$contents/Helpers/$helper"
 done
+codesign "${sign[@]}" --identifier "$identifier.localtun" "$contents/Helpers/LocalTunService"
 node_sign=("${sign[@]}" --identifier "$identifier.node")
 if [ "$arch" = arm64 ]; then node_sign+=(--entitlements packaging/macos/Node.entitlements); fi
 codesign "${node_sign[@]}" "$contents/Helpers/node"

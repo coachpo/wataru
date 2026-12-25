@@ -29,7 +29,7 @@ if find "$resources" \( -name '*.pem' -o -name '*.token' -o -name tunnel.env -o 
   exit 1
 fi
 
-cp tests/packaging/macos.cjs core/test/fixtures/{tls-ca,tls-server,tls-server-key}.pem "$work/"
+cp tests/packaging/{macos,local-tun}.cjs core/test/fixtures/{tls-ca,tls-server,tls-server-key}.pem "$work/"
 mkdir "$work/user" "$work/state" "$work/tmp"
 cd "$work"
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$SDKROOT"} \
@@ -40,4 +40,21 @@ if [ "$arch" = x86_64 ]; then set -- NODE_OPTIONS=--jitless; else set --; fi
 env -i "$@" PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
   CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
   "$contents/Helpers/node" macos.cjs "$resources/core"
+env -i "$@" PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
+  CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
+  "$contents/Helpers/node" local-tun.cjs "$contents"
+env -i "$@" PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
+  CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
+  python3 -IB "$root/networking/local-tun/stack/tests/utun.py" \
+    "$contents/Helpers/local-tun-stack" "$contents/Helpers/node" --policy "$resources/networking/local-tun/policy.js"
+env -i "$@" PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
+  CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
+  python3 -IB "$root/tests/packaging/local-tun-proof.py" "$app"
+if [ "$application" = service ]; then
+  env -i "$@" PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
+    CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
+    python3 -IB "$root/networking/local-tun/stack/tests/streams.py" \
+      "$contents/Helpers/local-tun-stack" "$contents/Helpers/node" --policy "$resources/networking/local-tun/policy.js"
+fi
+bash "$root/tests/packaging/local-tun-ipc.sh"
 codesign --verify --deep --strict "$app"
