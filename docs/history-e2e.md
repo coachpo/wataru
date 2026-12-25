@@ -19,9 +19,9 @@
 
 ## 独立开发副本
 
-最近通过提交：`1b19bfc001044bfe2fd625fe43972c4b7d7262da`。在断网的 OrbStack Linux arm64 容器里，用 `git bundle create - --all` 的独立克隆运行 `git fsck --full`，当时有 27 个可达提交、459 个文件，两份原始 HEAD 都是主线祖先。该副本含本地历史标签，不要求远程也有标签。
+最近通过提交：`af58a9ad05adc5241d2f2c5fe67d0d81a79b5e5a`。2026-12-25 UTC，在断网的 Colima Linux arm64 容器里，用只含当前分支、不含标签的 git bundle 建立独立克隆，`git fsck --full` 退出 0。当时有 48 个可达提交、647 个文件，工作区干净；两份原始 HEAD 和 uu-host v0.1.0 的基线提交都是祖先，`bin/test-integration --archive-legacy-host` 取出的归档带有该基线的提交标识。
 
-在同一副本，使用 Node.js 26.15.1、公开夹具和临时状态目录。运行 `python3 -IB packaging/macos/stage.py /tmp/resources` 并从单独目录加载桌面、桥和路由模块。合成描述文件 5/5、新旧 TCP 双向 2/2、旧端及当前端 DNS 各 2/2、规则 20/20、DNS 29/29、桥与桌面控制 25/25。命令链退出 0。仅这些复验有此提交标识，不能代替 Swift 实机和完整交付矩阵。
+[验收索引](product-e2e.md)列出的 Linux 检查和软件包都从这份克隆运行和构建，不读取原工作树。不能代替 Swift 实机和完整交付矩阵。
 
 ## 无标签克隆和原版主机
 

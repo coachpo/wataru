@@ -1,48 +1,30 @@
-# 双入口、换机与本地成品验收 · 2026-12-25
+# 双入口与换机验收
 
-对应[最终产品验收矩阵](product-acceptance.md)。版本 1.0.0，基线 `717dc80a7fdb16f4ffc6fa8860d84b704dc95ede` **加本轮未提交工作树**，不是该提交或此前同版本包的结论。结果限于 macOS 原生 arm64 与 OrbStack GNU Linux arm64 隔离环境，不覆盖[真实系统](live-e2e.md)。
+对应[最终产品验收矩阵](product-acceptance.md)的 A 至 E、G。入口集合、配置事务、备份格式、[控制接口](control.md)或内核的归属判断变化时重跑。
 
-## 成品与复核
+**状态：待验，没有通过提交。** 使用 Rust 内核的应用还没有在 Mac 上构建。[旧内核的记录](product-e2e.md#旧内核的记录)通过过这些场景，但控制接口和内核都已更换，不能沿用。Linux 一侧的管理、换机恢复与升级见 [GNU 软件包验收](linux-e2e.md)。
 
-| 本地文件 | SHA-256 | 本次实测 |
+## 场景
+
+在获准的 Mac 上按[原生验证流程](../apps/macos/CONTRIBUTING.md#验证边界)运行，使用隔离源码、临时用户目录和公开测试身份。
+
+| 场景 | 需要观察到的结果 | 通过后仍不能推断 |
 |---|---|---|
-| `dist/entries-macos/TwinFerry-local-v1.0.0-macos-arm64.dmg` | `6d474f1cc580792db0f69052d513a44ada0a1dc1e0947e23efd66c70339418f6` | 正式 UU 服务描述、临时签名，包级 2/2 |
-| `dist/entries-macos/TwinFerry-Loopback-v1.0.0-macos-arm64.dmg` | `10054d4520b84eefee9561a863741aa377eaacce22031137cccc793f696ad981` | 回环 UU 描述、临时签名，包级 2/2 |
-| `dist/entries-linux/twinferry-v1.0.0-linux-arm64.tar.gz` | `11c77bb23cf1e90cb3dc2502fa75205325b7aabc7018222af24d12f029893514` | 原 arm64 包更新随包指南，其他文件逐项 SHA-256 一致，管理与 IP 测试通过 |
-
-每个成品旁有同名 `.sha256`。两个镜像均经 `hdiutil verify`、只读挂载、`codesign --verify --deep --strict`、与构建出的应用目录逐文件比对及最终 SHA-256 核对。包内为 Node.js 26.15.1、cloudflared 2026.12.2 和 uu-client 0.1.0。未使用 Rosetta、Intel 或正式分发身份。此签名不具备系统扩展部署条件。
-
-## 原生用例与证据分层
-
-[原生验证流程](../apps/macos/CONTRIBUTING.md#验证边界)：隔离源码、临时用户与缓存，锁定运行时与 Cargo 依赖预取后离线组装。最终版本的原生套件 `bin/test-macos` **314 项、19 组通过**。产品源码、资源和测试目录与隔离副本一致。分别取 `apps/macos/Sources`、`Tests` 中普通文件，按路径排序，每个仓库相对路径 UTF-8 加换行后接文件 SHA-256 的 32 字节原始值，依次送入 SHA-256；目录摘要分别为 `8d6d1bf9721ec5c15fe4b5284843a726d1b4792723736b3b1c40ba42d5dc79ec`、`a55fc9bae841f7dcc475a609f99868c1332d21fb4421213c0ab06964a9e868af`。
-
-| 场景 | 实际观察 | 不能推断 |
-|---|---|---|
-| B、C、E | [原生集成](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)的 `managedCloudflareAndUUShareOneConsoleButNotTheirTraffic` 用同一入口集合、两个临时监听、45 秒、锁定和全局代理；Access 与 UU 由本地助手模拟。经实际 Node 控制桥、监管进程、客户端、TLS 出口和目标传送 SOCKS5h、HTTP、CONNECT；相同目标的 POST 核对各自解析落点，拒绝 Access 后该入口返回 502，UU 仍成功；停 Cloudflare 后 UU 代次和端口不变，无本机直连标记。 | 不是实际 UU 扫码、P2P/TURN、公网 Tunnel 或当前两条真实业务线路。此前真实组件经合成控制面的结果另见[双线路](uu-e2e.md)。 |
-| B、E、G | 同文件 `independentEntriesKeepTheirRoutesAndOwnership` 覆盖外部映射路径、交叉归属拒停、重开、单路错误凭据、停止与另一入口原有长连接。 [集合测试](../apps/macos/Tests/TwinFerryTests/EntryCollectionTests.swift)涵盖界面切换、复制、选择性自动启动、移除保护、全部停止、过期确认和接管冲突。 | 未抢占用户实际监听端口，未实际注销、切网或重启系统。 |
-| D | `portableBackupNeedsFreshIdentityBeforeBothEntriesCanServeTraffic` 把两路配置导入空目录，拒绝缺身份启动，重新关联公开身份并导入副本，移走原材料后重开并再次传送业务。[备份测试](../apps/macos/Tests/TwinFerryTests/ConfigurationBackupTests.swift)验证损坏文件、版本、材料路径、私有 CA、旧进程记录、并发新增和回退；[身份库](../apps/macos/Tests/TwinFerryTests/IdentityLibraryTests.swift)覆盖轮换与失败清理。 | 未迁移真实材料，不代表两台物理设备和实际账号恢复通过。 |
-| A、C、D、G | 离屏挂载 [SwiftUI 表单](../apps/macos/Tests/TwinFerryTests/MountedConsoleTests.swift)与[恢复预览](../apps/macos/Tests/TwinFerryTests/BackupControlsTests.swift)，验证选项、重新关联入口和上下游参数；包级验证独立 Swift 进程、本机桥、应用移包、鉴权、HTTP、固定 TCP、后台重接和停止回收。 | 不是在无开发环境的全新 Mac 上从 Finder 完整走通，未操作系统设置或真实授权。 |
-
-最终包级命令：
+| B、C、E | [原生集成](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)的 `managedCloudflareAndUUShareOneConsoleButNotTheirTraffic`：同一入口集合、两个监听、锁定和全局代理，Access 与 UU 由本地助手模拟。SOCKS5h、HTTP、CONNECT 经实际内核到达各自的出口和解析器；拒绝 Access 后该入口返回 502，UU 仍成功；停 Cloudflare 后 UU 代次和端口不变，没有本机直连。 | 实际扫码、P2P 或中继、公网 Tunnel 和真实业务线路。真实组件经合成控制面的结果见[双线路](uu-e2e.md)。 |
+| B、E、G | 同文件的 `independentEntriesKeepTheirRoutesAndOwnership`：外部映射、交叉归属拒停、重开、单路错误凭据、停止一路时另一路的长连接不断。[集合测试](../apps/macos/Tests/TwinFerryTests/EntryCollectionTests.swift)涵盖切换、复制、选择性自动启动、移除保护、全部停止、过期确认和接管冲突。 | 用户实际监听端口上的表现，以及注销、切网和重启系统。 |
+| D | `portableBackupNeedsFreshIdentityBeforeBothEntriesCanServeTraffic`：两路配置导入空目录，缺身份时拒绝启动，重新关联并导入副本，移走原材料后重开仍能传送业务。[备份测试](../apps/macos/Tests/TwinFerryTests/ConfigurationBackupTests.swift)核对损坏文件、版本、材料路径、私有 CA、旧进程记录、并发新增和回退；[身份库](../apps/macos/Tests/TwinFerryTests/IdentityLibraryTests.swift)覆盖轮换与失败清理。 | 两台物理设备之间迁移真实材料和账号。 |
+| A、C、D、G | 离屏挂载[表单](../apps/macos/Tests/TwinFerryTests/MountedConsoleTests.swift)与[恢复预览](../apps/macos/Tests/TwinFerryTests/BackupControlsTests.swift)，核对选项、重新关联和上下游参数；[包级检查](../tests/packaging/macos.sh)核对独立 Swift 进程、本机桥、移包、HTTP、固定 TCP、后台重接和停止回收。 | 在没有开发环境的全新 Mac 上从 Finder 完整走通，以及系统设置和真实授权。 |
 
 ```bash
+bin/test-macos
 bin/build-macos --dmg
 bash tests/packaging/macos.sh --service apps/macos/.build/TwinFerry.app
 bin/build-macos --loopback --dmg
 bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
 ```
 
-早期定向验证曾有离屏表单的 `Expectation failed: done()`、初始化时 `'self' used in property access 'workspace' before all stored properties are initialized`、恢复预览按钮未暴露给辅助功能，以及一次 `swiftpm-testing-helper` 的 `unexpected signal code 11`。调整初始化顺序、表单展示和挂载方式、恢复弹窗关闭归属后，复查新旧用例并完整通过；没有把崩溃样本算作成功或推断确定的系统原因。
+普通版含正式 UU 服务描述，构建它需要单独授权；只检查实现时可以只构建 Loopback。
 
-## Linux 交付与未验项
+## 切换真实入口之前
 
-在两个独立的 `docker --context orbstack` 临时 arm64 容器运行以下命令。两者均禁外网；常规成品测试以非 root 用户且不预装 Node，IP 测试只在独立网络空间授予 TUN 和 NET_ADMIN。
-
-```bash
-python3 -IB tests/packaging/linux.py /packages/twinferry-v1.0.0-linux-arm64.tar.gz
-python3 -IB tests/packaging/linux-ip.py /packages/twinferry-v1.0.0-linux-arm64.tar.gz
-```
-
-新用户目录、旧身份路径失效、显式重关联、指纹与 Mac 参数一致、v6 TCP 业务收发通过；另覆盖 v7 UDP、认证、启停归属、同版本双目录升级回退、前台、卸载、真实 Linux TUN 双栈和回收。未重编未变的 Linux 运行时代码。systemd 开机、跨版本升级、真实远端、正式签名、原生 Intel CI、真实全机接管和长期业务需分别验证。
-
-**切换条件**：先核实原 Cloudflare 发布的 TCP 主机名与源站，另核实兼容 uu-host、设备、实际目标与是否被占用。原有本地映射不是内置客户端连接目标。本轮没有操作远端、账号或运行中的代理；请按[迁移与逐路回退](../apps/macos/docs/migration.md)另行验收。
+先核实原 Cloudflare 发布的 TCP 主机名与源站，另核实兼容 uu-host、设备、实际目标与是否被占用。原有本地映射不是内置客户端连接目标。请按[迁移与逐路回退](../apps/macos/docs/migration.md)另行验收。

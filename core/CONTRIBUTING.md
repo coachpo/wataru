@@ -10,6 +10,7 @@
 - **丢弃即取消。** 双向 END 未完成时丢弃 `Tunnel` 就是取消：送出已经排队的数据，再在 TLS 内通知对端，绝不补发 END；对端停读、写不出去时直接断开。取消原因由 [Abort](crates/base/src/abort.rs) 传递，被取消的 future 直接丢弃，需要收尾的资源在各自的 `Drop` 里处理。取消与结果同时就绪时以取消为准；[期限](crates/base/src/clock.rs)与结果同时就绪时以结果为准。
 - **取消安全。** 会被 `select!` 丢弃后重来的分支，只能放中途丢弃也不留半截进度的等待；[Tunnel](crates/tunnel/src/link.rs) 的 `read`、`take`、`writable`、`write` 和 [Tcp](crates/tunnel/src/channel.rs) 的 `read` 都满足。`Tunnel::read_exact` 和 `Tcp::write` 会丢失进度，只能用在随后放弃整条连接的分支。
 - **发送按 TLS 记录对齐。** [frame.rs](crates/tunnel/src/frame.rs) 把发送的 DATA 载荷限制为 16381 字节，连同帧头恰好装满一条 TLS 记录。帧只能整批交给 TLS，因此库内发送缓冲不设上限，积压由 `link.rs` 的水位控制，写入后必须 flush。接收端不能依赖这种对齐。
+- **队列占满不等于对端阻塞。** 被唤醒的任务要等当前任务让出线程才能运行，突发数据会先占满队列。不能反压来源的 [UDP 回包](crates/tunnel/src/packet/udp.rs)先停读，把积压留在系统的接收缓冲里，持续占满才整包丢弃。写给应用的数据按记录大小[分段](crates/tunnel/src/channel.rs)，攒成大段会妨碍 Linux 为慢读的应用放大接收窗口。
 - **心跳不代替业务进展。** 心跳发送与接收计时独立。主动停读期间不判断对端静默，由 TCP 写入、半关闭或 HTTP 进展期限约束，心跳不能刷新这些期限。静默检查排在读取之后，停顿恢复时已经到达的数据优先。期限和心跳只用 [clock.rs](crates/base/src/clock.rs)：标准库与 tokio 的时钟在 macOS 睡眠期间停走。
 - **关闭方式表达完整性。** 数据不完整的 TCP 以 RST 关闭，写侧已经结束的只能普通关闭；两者由 [sock.rs](crates/base/src/sock.rs) 的 `reset` 区分。接收缓冲非空时直接关闭也会触发 RST，对端可能读不到刚写出的内容，因此最后的应答用 `finish` 发送，隧道发出取消通知后先读空已到达的数据再释放。因背压停读时，另用 `broken` 等待对端复位：它不把 FIN 当成取消，也不取走系统记录的错误，剩余的数据和连接的结局由读取如实报告。一端失效后，它送达的数据先[交付](crates/tunnel/src/relay.rs)给另一端，再取消两端。
 - **迟到结果不外泄。** 未交接的连接随 future 丢弃；无人等待的[解析](crates/base/src/resolve.rs)结果不写缓存，也不交给其他请求。会话返回后才归还[名额](crates/base/src/service.rs)，未排空的上游仍占出口名额。
