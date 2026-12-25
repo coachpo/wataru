@@ -13,6 +13,10 @@ extension AppModel {
     /// 浏览器的身份验证会经过系统网络，不能用一条直接放行整个业务域名的规则来解决循环。
     func requestAccessLogin(_ route: Route) {
         guard canEdit, !probe.isRunning, route.transport == .cloudflare, route.errors["hostname"] == nil else { return }
+        guard entries?.localTun.ownsCapture != true else {
+            issue = "请先停止本地 TUN，再通过浏览器登录 Access。"
+            return
+        }
         let host = route.cloudflareHost
         do {
             if store.isAdditional, let primary = entries?.primary, try primary.capture.activeLease() != nil {

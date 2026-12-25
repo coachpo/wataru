@@ -15,6 +15,7 @@ extension EntryCollection {
     }
 
     var restoreBlocker: String? {
+        if localTun.ownsCapture { return "恢复前请停止本地 TUN。" }
         if let backupBlocker { return backupBlocker }
         if entries.contains(where: {
             (!$0.model.loadFailed && $0.model.snapshot.state != .absent) ||

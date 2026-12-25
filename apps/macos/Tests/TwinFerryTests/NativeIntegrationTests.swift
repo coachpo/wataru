@@ -9,7 +9,7 @@ private let environment = ProcessInfo.processInfo.environment
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct NativeIntegrationTests {
-    private struct Ports: Decodable {
+    struct Ports: Decodable {
         let exit: Int
         let plain: Int
         let secure: Int
@@ -32,7 +32,7 @@ struct NativeIntegrationTests {
     }
 
     // 正常的 Swift 单测不启动本机服务；显式提供隔离源码副本及 Node 时才进行回环联调。
-    private func withFixture(resolver: URL? = nil,
+    func withFixture(resolver: URL? = nil,
                              _ check: (ConfigStore, RuntimeConfig, Endpoint, Ports, Pipe) async throws -> Void) async throws {
         let root = try #require(environment["SIMPLE_TUNNEL_FIXTURE_ROOT"])
         let node = try #require(environment["SIMPLE_TUNNEL_TEST_NODE"])
@@ -967,7 +967,7 @@ struct NativeIntegrationTests {
         }
     }
 
-    private func withRunningEntries(_ models: [AppModel], check: () async throws -> Void) async throws {
+    func withRunningEntries(_ models: [AppModel], check: () async throws -> Void) async throws {
         for model in models { model.start() }
         for model in models { await model.operation?.value }
         do {
