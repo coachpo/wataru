@@ -7,6 +7,8 @@ members = [
     "../networking/policy",
     "../networking/dns",
     "../networking/routing",
+    "../packaging/linux/manager",
+    "../tests/lab",
 ]
 
 [workspace.package]
@@ -29,6 +31,8 @@ twinferry-control = { path = "crates/control" }
 twinferry-policy = { path = "../networking/policy" }
 twinferry-dns = { path = "../networking/dns" }
 twinferry-routing = { path = "../networking/routing" }
+twinferry-manager = { path = "../packaging/linux/manager" }
+twinferry-lab = { path = "../tests/lab" }
 
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.22"

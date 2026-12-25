@@ -1,0 +1,94 @@
+//! 命令链接与当前版本的切换。
+//!
+//! 两个命令共用一个版本指针 `twinferry-current`，升级或回退只切换这一个链接，不复制程序，也不改动用户的
+//! 配置、身份和旧软件包。链接的位置和目标在各版本之间保持不变。
+
+use crate::{
+    files::{create_dir, failed},
+    package::Package,
+};
+use serde_json::{Map, Value, json};
+use std::{
+    fs, io,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process,
+};
+use twinferry_base::{Fault, Result};
+
+/// 本产品使用的链接。
+struct Links {
+    bin: PathBuf,
+    active: PathBuf,
+    /// 命令链接及其固定的目标。
+    commands: [(PathBuf, PathBuf); 2],
+    /// 当前版本的软件包目录。
+    current: Option<PathBuf>,
+}
+
+impl Links {
+    /// 任何一处被其他程序占用都不继续。
+    fn read(package: &Package) -> Result<Self> {
+        let bin = package.local.join("bin");
+        let active = package.local.join("opt/twinferry-current");
+        let current = target(&active)?;
+        let commands = ["twinferry", "twinferry-server"].map(|name| (bin.join(name), active.join("bin").join(name)));
+        for (link, to) in &commands {
+            if target(link)?.is_some_and(|found| found != *to) {
+                return Err(Fault::plain(format!("命令位置已被其他程序占用：{}", link.display())));
+            }
+        }
+        Ok(Self { bin, active, commands, current })
+    }
+}
+
+/// 不存在时返回 `None`。
+fn target(link: &Path) -> Result<Option<PathBuf>> {
+    match fs::read_link(link) {
+        Ok(target) => Ok(Some(target)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            Err(Fault::plain(format!("不是 TwinFerry 管理的链接：{}", link.display())))
+        }
+        Err(error) => Err(failed("readlink", link)(error)),
+    }
+}
+
+/// 把本软件包设为当前版本。
+pub fn install(package: &Package) -> Result<Value> {
+    let Links { bin, active, commands, current } = Links::read(package)?;
+    // 每个版本都有管理命令。指针悬空或指向别处时，不能确定会替换掉什么。
+    if current.as_ref().is_some_and(|root| !root.join("bin/twinferry").exists()) {
+        return Err(Fault::plain(format!("无法核对原安装，请检查 {}", active.display())));
+    }
+    create_dir(&bin)?;
+    create_dir(&package.local.join("opt"))?;
+    let candidate = active.with_added_extension(process::id().to_string());
+    symlink(&package.root, &candidate).map_err(failed("symlink", &candidate))?;
+    let switched = commands
+        .iter()
+        .filter(|(link, _)| !link.is_symlink())
+        .try_for_each(|(link, to)| symlink(to, link).map_err(failed("symlink", link)))
+        .and_then(|()| fs::rename(&candidate, &active).map_err(failed("rename", &active)));
+    if switched.is_err() {
+        let _ = fs::remove_file(&candidate);
+    }
+    switched?;
+    let mut report = Map::from_iter([("installed".to_owned(), json!(package.root))]);
+    report.extend(current.map(|root| ("previous".to_owned(), json!(root.to_string_lossy()))));
+    report.insert("bin".to_owned(), json!(bin));
+    Ok(report.into())
+}
+
+/// 撤销命令链接。配置、身份、账号、日志和软件包目录都保留。
+pub fn uninstall(package: &Package) -> Result<Value> {
+    let Links { active, commands, current, .. } = Links::read(package)?;
+    if current.as_ref() != Some(&package.root) {
+        return Err(Fault::plain("请用当前安装的版本卸载"));
+    }
+    for (link, _) in commands.iter().filter(|(link, _)| link.is_symlink()) {
+        fs::remove_file(link).map_err(failed("unlink", link))?;
+    }
+    fs::remove_file(&active).map_err(failed("unlink", &active))?;
+    Ok(json!({ "unlinked": package.root }))
+}

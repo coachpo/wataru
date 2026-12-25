@@ -973,6 +973,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "twinferry-app"
+version = "1.0.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "twinferry-base",
+ "twinferry-client",
+ "twinferry-control",
+ "twinferry-fetch",
+ "twinferry-lab",
+ "twinferry-manager",
+ "twinferry-policy",
+ "twinferry-server",
+ "twinferry-supervisor",
+ "twinferry-tls",
+ "twinferry-transports",
+]
+
+[[package]]
 name = "twinferry-base"
 version = "1.0.0"
 dependencies = [
@@ -1064,6 +1083,44 @@ dependencies = [
  "serde_json",
  "time",
  "twinferry-base",
+]
+
+[[package]]
+name = "twinferry-lab"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "libc",
+ "rustix",
+ "rustls",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "twinferry-base",
+ "twinferry-policy",
+ "twinferry-server",
+ "twinferry-tls",
+ "twinferry-tunnel",
+]
+
+[[package]]
+name = "twinferry-manager"
+version = "1.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "twinferry-base",
+ "twinferry-server",
+ "twinferry-tls",
+ "twinferry-tunnel",
+ "uuid",
 ]
 
 [[package]]

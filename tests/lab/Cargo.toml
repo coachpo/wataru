@@ -1,0 +1,27 @@
+[package]
+name = "twinferry-lab"
+description = "网络实验、长测与性能测量的负载和对端，只用于测试"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+workspace = "../../core"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+libc.workspace = true
+rustix.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+twinferry-base.workspace = true
+twinferry-policy.workspace = true
+twinferry-server.workspace = true
+twinferry-tls.workspace = true
+twinferry-tunnel.workspace = true
