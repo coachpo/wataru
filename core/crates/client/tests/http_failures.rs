@@ -778,6 +778,9 @@ async fn a_blocked_download_is_bounded() {
 }
 
 /// 入口自己的应答也可能写不出去。同样要有期限，否则连接永远不会释放。
+///
+/// macOS 会持续扩大两端的缓冲，没有办法让这么短的应答写不出去。
+#[cfg(not(target_os = "macos"))]
 #[tokio::test]
 async fn replies_of_the_entry_itself_are_bounded() {
     let mut gateway = Gateway::start(LONG).await;
@@ -867,8 +870,7 @@ async fn opening_and_tunnels_are_not_subject_to_http_limits() {
     app.leave().await;
 }
 
-/// 首条请求头有 30 秒空闲期限。macOS 使用计入睡眠的系统时钟，测试不能暂停它。
-#[cfg(not(target_os = "macos"))]
+/// 首条请求头有 30 秒空闲期限。
 #[tokio::test(start_paused = true)]
 async fn the_first_request_must_arrive_in_time() {
     let mut lab = patient(([127, 0, 0, 1], 9).into());

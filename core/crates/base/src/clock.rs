@@ -2,18 +2,44 @@
 //!
 //! macOS 上 `std::time::Instant` 和 tokio 的定时器在睡眠期间停走。登录期限、隧道静默检测和
 //! 缓存到期都要把睡眠算进去：唤醒后应当立刻发现失效的隧道，而不是再等一个完整期限。
-//! Linux 的 `CLOCK_MONOTONIC` 没有这个差别，直接使用 tokio 的时钟，测试可以暂停它。
+//! 时间以 tokio 的时钟为准，测试可以暂停它；macOS 上再加上系统睡过的时长。Linux 没有这个差别。
 
 use pin_project_lite::pin_project;
 use std::{
     future::{Future, poll_fn},
+    ops::Add,
     pin::Pin,
     task::{Context, Poll, ready},
     time::{Duration, SystemTime},
 };
 use time::{OffsetDateTime, macros::format_description};
+use tokio::time::Instant;
 
-pub use imp::Tick;
+/// 计入系统睡眠的单调时刻。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Tick(Instant);
+
+impl Tick {
+    pub fn now() -> Self {
+        Self(Instant::now() + imp::slept())
+    }
+
+    pub fn saturating_since(self, earlier: Self) -> Duration {
+        self.0.saturating_duration_since(earlier.0)
+    }
+
+    pub fn elapsed(self) -> Duration {
+        Self::now().saturating_since(self)
+    }
+}
+
+impl Add<Duration> for Tick {
+    type Output = Self;
+
+    fn add(self, delay: Duration) -> Self {
+        Self(self.0 + delay)
+    }
+}
 
 /// 可重设的定时器。到期后保持到期状态，直到再次 `reset`。
 pub struct Timer {
@@ -29,7 +55,7 @@ impl Timer {
 
     pub fn reset(&mut self, delay: Duration) {
         self.deadline = Tick::now() + delay;
-        self.sleep.as_mut().reset(tokio::time::Instant::now() + delay);
+        self.sleep.as_mut().reset(Instant::now() + delay);
     }
 
     pub fn deadline(&self) -> Tick {
@@ -44,12 +70,12 @@ impl Timer {
             }
             // 唤醒后剩余时间会一次减少很多，按新的剩余时间重排底层定时器。
             if self.wake.poll_changed(cx) {
-                self.sleep.as_mut().reset(tokio::time::Instant::now() + left);
+                self.sleep.as_mut().reset(Instant::now() + left);
             }
             ready!(self.sleep.as_mut().poll(cx));
             let left = self.deadline.saturating_since(Tick::now());
             if !left.is_zero() {
-                self.sleep.as_mut().reset(tokio::time::Instant::now() + left);
+                self.sleep.as_mut().reset(Instant::now() + left);
             }
         }
     }
@@ -101,32 +127,10 @@ pub fn iso_now() -> String {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    use std::{ops::Add, task::Context, time::Duration};
-    use tokio::time::Instant;
+    use std::{task::Context, time::Duration};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub struct Tick(Instant);
-
-    impl Tick {
-        pub fn now() -> Self {
-            Self(Instant::now())
-        }
-
-        pub fn saturating_since(self, earlier: Self) -> Duration {
-            self.0.saturating_duration_since(earlier.0)
-        }
-
-        pub fn elapsed(self) -> Duration {
-            Self::now().saturating_since(self)
-        }
-    }
-
-    impl Add<Duration> for Tick {
-        type Output = Self;
-
-        fn add(self, delay: Duration) -> Self {
-            Self(self.0 + delay)
-        }
+    pub const fn slept() -> Duration {
+        Duration::ZERO
     }
 
     /// 时钟不会跳变，不需要唤醒检测。
@@ -147,47 +151,62 @@ mod imp {
 mod imp {
     use std::{
         future::Future,
-        ops::Add,
         pin::Pin,
-        sync::{Arc, OnceLock},
+        sync::{
+            Arc, LazyLock, OnceLock,
+            atomic::{AtomicU64, Ordering::Relaxed},
+        },
         task::Context,
-        time::{Duration, Instant},
+        time::Duration,
     };
     use tokio::sync::Notify;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-    pub struct Tick(Duration);
-
-    impl Tick {
-        pub fn now() -> Self {
-            // CLOCK_MONOTONIC_RAW 计入睡眠，也不受网络校时影响。
-            let mut value = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-            // SAFETY: 指针指向本地有效的 timespec，时钟编号是系统常量。
-            let status = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut value) };
-            assert_eq!(status, 0, "系统单调时钟不可用");
-            Self(Duration::new(value.tv_sec as u64, value.tv_nsec as u32))
-        }
-
-        pub fn saturating_since(self, earlier: Self) -> Duration {
-            self.0.saturating_sub(earlier.0)
-        }
-
-        pub fn elapsed(self) -> Duration {
-            Self::now().saturating_since(self)
-        }
-    }
-
-    impl Add<Duration> for Tick {
-        type Output = Self;
-
-        fn add(self, delay: Duration) -> Self {
-            Self(self.0 + delay)
-        }
-    }
-
+    /// 检测唤醒的间隔，也是计入的最短睡眠。
     const CHECK: Duration = Duration::from_secs(1);
 
-    /// 进程内共用一个检测线程：两种时钟的差值增大，说明刚从睡眠中恢复。
+    /// 本进程开始计时以来系统睡过的时长。
+    pub fn slept() -> Duration {
+        static ASLEEP: LazyLock<Asleep> = LazyLock::new(|| Asleep::from(total()));
+        ASLEEP.observe(total())
+    }
+
+    /// 开机以来的睡眠总时长：一个时钟计入睡眠，另一个在睡眠期间停走。
+    fn total() -> Duration {
+        let continuous = read(libc::CLOCK_MONOTONIC_RAW);
+        continuous.saturating_sub(read(libc::CLOCK_UPTIME_RAW))
+    }
+
+    fn read(clock: libc::clockid_t) -> Duration {
+        let mut value = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: 指针指向本地有效的 timespec，时钟编号是系统常量。
+        let status = unsafe { libc::clock_gettime(clock, &mut value) };
+        assert_eq!(status, 0, "系统单调时钟不可用");
+        Duration::new(value.tv_sec as u64, value.tv_nsec as u32)
+    }
+
+    /// 从一个起点累计的睡眠，只增不减。
+    pub(super) struct Asleep {
+        base: Duration,
+        nanos: AtomicU64,
+    }
+
+    impl Asleep {
+        pub(super) fn from(base: Duration) -> Self {
+            Self { base, nanos: AtomicU64::new(0) }
+        }
+
+        /// 两个时钟不能同时读取，差值会有抖动。增长没有超过间隔时不采纳，时刻因此不会来回跳动。
+        pub(super) fn observe(&self, total: Duration) -> Duration {
+            let nanos = total.saturating_sub(self.base).as_nanos() as u64;
+            let known = self.nanos.load(Relaxed);
+            if nanos <= known + CHECK.as_nanos() as u64 {
+                return Duration::from_nanos(known);
+            }
+            Duration::from_nanos(self.nanos.fetch_max(nanos, Relaxed).max(nanos))
+        }
+    }
+
+    /// 进程内共用一个检测线程：睡眠时长增加，说明刚从睡眠中恢复。
     fn wakes() -> &'static Arc<Notify> {
         static WAKES: OnceLock<Arc<Notify>> = OnceLock::new();
         WAKES.get_or_init(|| {
@@ -196,15 +215,14 @@ mod imp {
             std::thread::Builder::new()
                 .name("wake-check".into())
                 .spawn(move || {
-                    let (mut awake, mut wall) = (Instant::now(), Tick::now());
+                    let mut known = slept();
                     loop {
                         std::thread::sleep(CHECK);
-                        let (awake_now, wall_now) = (Instant::now(), Tick::now());
-                        let slept = wall_now.saturating_since(wall).saturating_sub(awake_now - awake);
-                        if slept > CHECK {
+                        let now = slept();
+                        if now > known {
                             signal.notify_waiters();
+                            known = now;
                         }
-                        (awake, wall) = (awake_now, wall_now);
                     }
                 })
                 .expect("无法启动唤醒检测线程");
@@ -250,6 +268,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_finished_result_beats_an_expired_limit() {
         assert_eq!(within(Duration::ZERO, async { 7 }).await, Some(7));
+    }
+
+    /// 睡眠会一次计入，读数的抖动不会。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn time_asleep_only_grows_and_ignores_jitter() {
+        let seconds = Duration::from_secs_f64;
+        let asleep = imp::Asleep::from(seconds(100.0));
+        for (total, counted) in [(100.0, 0.0), (99.9, 0.0), (100.9, 0.0), (190.0, 90.0), (189.9, 90.0), (190.5, 90.0)] {
+            assert_eq!(asleep.observe(seconds(total)), seconds(counted), "{total}");
+        }
     }
 
     #[test]

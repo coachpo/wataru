@@ -64,7 +64,9 @@ pub async fn listen(host: &str, port: u16) -> Result<Listening> {
         socket.listen(BACKLOG)?;
         socket.set_nonblocking(true)?;
         let socket = TcpListener::from_std(socket.into())?;
-        let address = socket.local_addr()?;
+        // 只取端口：macOS 把 `::ffff:0.0.0.0` 报告成 `::`，照它连接 `::1` 会被拒绝。
+        let mut address = address;
+        address.set_port(socket.local_addr()?.port());
         Ok(Listening { socket, address })
     };
     bind().map_err(|error| {

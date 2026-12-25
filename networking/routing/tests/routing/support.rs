@@ -2,6 +2,7 @@
 
 use bytes::{Bytes, BytesMut};
 use serde_json::{Value, json};
+use socket2::{Domain, Socket, Type};
 use std::{
     collections::HashMap,
     fs,
@@ -48,23 +49,28 @@ pub async fn soon<T>(work: impl Future<Output = T>) -> T {
 }
 
 /// 占住一个本机端口但不监听，连接它会被拒绝。空着的端口随时可能被同时运行的其他测试用上。
-fn reserve(port: u16) -> TcpSocket {
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.set_reuseaddr(true).unwrap();
-    socket.bind((LOCAL.parse::<std::net::Ipv4Addr>().unwrap(), port).into()).unwrap();
-    socket
+///
+/// 端口由一条已经建立的连接占用。只绑定、不连接的套接字在 macOS 上不会拒绝连接，请求没有任何应答。
+fn reserve(port: u16) -> [Socket; 2] {
+    let listener = std::net::TcpListener::bind((LOCAL, 0)).unwrap();
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    socket.set_linger(Some(Duration::ZERO)).unwrap();
+    socket.bind(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+    socket.connect(&listener.local_addr().unwrap().into()).unwrap();
+    [socket, listener.accept().unwrap().0.into()]
 }
 
 /// 拒绝连接的本机端口。
 pub struct Closed {
     pub port: u16,
-    _socket: TcpSocket,
+    _held: [Socket; 2],
 }
 
 impl Closed {
     pub fn new() -> Self {
-        let socket = reserve(0);
-        Self { port: socket.local_addr().unwrap().port(), _socket: socket }
+        let held = reserve(0);
+        Self { port: held[0].local_addr().unwrap().as_socket().unwrap().port(), _held: held }
     }
 }
 
@@ -133,7 +139,7 @@ pub struct Exit {
     shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
     /// 停止监听之后仍占住端口。
-    stopped: Mutex<Option<TcpSocket>>,
+    stopped: Mutex<Option<[Socket; 2]>>,
 }
 
 impl Exit {

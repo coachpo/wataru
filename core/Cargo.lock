@@ -1144,6 +1144,7 @@ dependencies = [
  "bytes",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "twinferry-base",
  "twinferry-dns",

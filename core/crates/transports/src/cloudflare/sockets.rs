@@ -192,6 +192,8 @@ mod tests {
         // 由子进程写入，避免本进程持有的可写描述符使执行报 ETXTBSY。
         let write = ["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\"", &path, &body];
         assert!(Command::new("/bin/sh").args(write).status().unwrap().success());
+        // macOS 首次执行一个新文件时要先检查它，耗时可能超过查询的期限。
+        assert_eq!(Command::new(&path).status().unwrap().code(), Some(9));
         path
     }
 

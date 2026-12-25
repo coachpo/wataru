@@ -1,5 +1,4 @@
-//! 各种期限。时钟暂停，由用例推动；只在 Linux 上有效，macOS 的时钟计入睡眠，不受 tokio 控制。
-#![cfg(not(target_os = "macos"))]
+//! 各种期限。时钟暂停，由用例推动。
 
 use crate::stage::{Frozen, Run, Stage, cloudflare_route, freeze, guard, is_alive, settle, state, uu_route};
 use serde_json::{Value, json};

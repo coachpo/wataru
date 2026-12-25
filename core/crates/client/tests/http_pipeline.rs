@@ -165,9 +165,11 @@ async fn an_early_response_reaches_an_application_whose_upload_is_blocked() {
 async fn an_application_may_send_everything_before_it_reads_the_last_response() {
     let mut gateway = Gateway::start(LONG).await;
     let upload = pattern(8 << 20);
+    // 不完整的响应送达之后随即复位。macOS 不采用这么小的接收缓冲，响应总能立即送达，构造不出这种等待。
+    let missing: &[usize] = if cfg!(target_os = "macos") { &[0] } else { &[0, 1] };
     // 一种系统缓冲装得下，只是还没有送达；另一种连写都没有写完。
     for size in [30_000, 100_000] {
-        for missing in [0, 1] {
+        for &missing in missing {
             let lab = patient(gateway.address);
             let mut app = App::cramped(&lab).await;
             app.send(request("POST", "/", &format!("Connection: close\r\nContent-Length: {}\r\n", upload.len()))).await;

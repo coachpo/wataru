@@ -216,6 +216,8 @@ impl Helper {
         let path = directory.join("twinferry-tun");
         fs::write(&path, format!("#!/bin/sh\n{guard}{record}{script}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // macOS 首次执行一个新文件时要先检查它，耗时可能超过建链期限。没有参数时它立即退出。
+        assert!(!std::process::Command::new(&path).env_clear().status().unwrap().success());
         Self(directory)
     }
 
@@ -229,12 +231,12 @@ impl Helper {
         text.lines().map(str::to_owned).collect()
     }
 
-    /// 最近一次启动的进程已经退出并被回收。
+    /// 最近一次启动的进程已经退出并被回收。系统很忙时，它可能还没来得及记下自己就被结束了。
     pub async fn gone(&self) {
-        let pid = fs::read_to_string(self.0.join("pid")).unwrap();
-        let process = PathBuf::from(format!("/proc/{}", pid.trim()));
+        let Ok(pid) = fs::read_to_string(self.0.join("pid")) else { return };
+        let process = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
         soon(async {
-            while process.exists() {
+            while rustix::process::test_kill_process(process).is_ok() {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })

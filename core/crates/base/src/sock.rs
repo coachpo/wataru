@@ -167,12 +167,18 @@ mod tests {
         assert!(crate::clock::within(Duration::from_millis(100), failed(&server)).await.is_none());
     }
 
+    /// 写到两端的系统缓冲都装不下。对端的系统会随着数据到达陆续放宽窗口，一次写满不算。
+    async fn fill(stream: &TcpStream) {
+        while tokio::time::timeout(Duration::from_millis(100), stream.writable()).await.is_ok() {
+            let _ = stream.try_write(&[1; 65_536]);
+        }
+    }
+
     #[tokio::test]
     async fn draining_ends_with_delivery_departure_or_silence() {
         let patient = Duration::from_secs(30);
         let (client, server) = connected().await;
-        client.writable().await.unwrap();
-        while client.try_write(&[1; 65_536]).is_ok() {}
+        fill(&client).await;
         // 对端一直不读。
         let started = Tick::now();
         drained(&client, Duration::from_millis(50)).await;
@@ -188,7 +194,7 @@ mod tests {
         };
         tokio::select! { () = drained(&client, patient) => {}, () = reading => {} }
         assert_eq!(undelivered(&client), 0);
-        while client.try_write(&[1; 65_536]).is_ok() {}
+        fill(&client).await;
         let leaving = async { reset(server, false) };
         tokio::join!(drained(&client, patient), leaving);
     }

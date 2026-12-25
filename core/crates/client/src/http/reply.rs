@@ -216,8 +216,6 @@ mod tests {
         assert!(started.elapsed() > limit);
     }
 
-    /// macOS 使用计入睡眠的系统时钟，测试不能暂停它。
-    #[cfg(not(target_os = "macos"))]
     mod limits {
         use super::*;
 

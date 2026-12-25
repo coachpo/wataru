@@ -21,5 +21,6 @@ twinferry-policy.workspace = true
 twinferry-tunnel.workspace = true
 
 [dev-dependencies]
+socket2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 twinferry-tls.workspace = true

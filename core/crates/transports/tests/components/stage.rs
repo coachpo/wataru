@@ -491,7 +491,6 @@ impl Frozen {
     }
 
     /// 时钟恢复正常走动。
-    #[cfg(not(target_os = "macos"))]
     pub fn thaw(self) {
         tokio::time::resume();
     }

@@ -1,7 +1,7 @@
-//! 进程资源与延迟分布，取自 Linux 的 /proc。
+//! 进程资源与延迟分布。资源取自 Linux 的 /proc，其他系统上只提供连接数。
 
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, time::Duration};
+use std::{fs, time::Duration};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resources {
@@ -27,21 +27,10 @@ impl Resources {
             let line = status.lines().find(|line| line.starts_with(name)).expect("status 格式");
             line.split_whitespace().nth(1).expect("status 格式").parse().expect("status 格式")
         };
-        let links: Vec<_> = fs::read_dir(format!("/proc/{pid}/fd"))
-            .expect("进程仍在运行")
-            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-            .collect();
-        let owned: HashSet<&str> =
-            links.iter().filter_map(|link| link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')).collect();
-        let live = |table: &str| {
-            let table = read(table);
-            let rows = table.lines().skip(1).map(|line| line.split_whitespace().collect::<Vec<_>>());
-            rows.filter(|row| row[3] != "0A" && owned.contains(row[9])).count()
-        };
         Self {
             cpu: Duration::from_millis(ticks * 1000 / rate),
-            descriptors: links.len(),
-            connections: live("net/tcp") + live("net/tcp6"),
+            descriptors: fs::read_dir(format!("/proc/{pid}/fd")).expect("进程仍在运行").count(),
+            connections: connections(pid),
             resident_kib: memory("VmRSS:"),
             peak_kib: memory("VmHWM:"),
         }
@@ -58,6 +47,29 @@ impl Resources {
             "rssKiB": self.resident_kib, "peakKiB": self.peak_kib,
         })
     }
+}
+
+/// 进程已建立或正在关闭的 TCP 连接数，不含监听。
+#[cfg(target_os = "linux")]
+pub fn connections(pid: u32) -> usize {
+    let links = fs::read_dir(format!("/proc/{pid}/fd")).expect("进程仍在运行");
+    let sockets: Vec<_> = links.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok()).collect();
+    let owned: std::collections::HashSet<&str> =
+        sockets.iter().filter_map(|link| link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')).collect();
+    let live = |table: &str| {
+        let table = fs::read_to_string(format!("/proc/{pid}/net/{table}")).expect("进程仍在运行");
+        let rows = table.lines().skip(1).map(|line| line.split_whitespace().collect::<Vec<_>>());
+        rows.filter(|row| row[3] != "0A" && owned.contains(row[9])).count()
+    };
+    live("tcp") + live("tcp6")
+}
+
+/// 进程已建立或正在关闭的 TCP 连接数，不含监听。
+#[cfg(not(target_os = "linux"))]
+pub fn connections(pid: u32) -> usize {
+    let query = ["-nP", "-a", "-p", &pid.to_string(), "-iTCP", "-sTCP:^LISTEN", "-Ff"];
+    let output = std::process::Command::new("/usr/sbin/lsof").args(query).output().expect("系统自带 lsof");
+    output.stdout.split(|byte| *byte == b'\n').filter(|line| line.first() == Some(&b'f')).count()
 }
 
 /// 第 50 与第 95 百分位，单位微秒。

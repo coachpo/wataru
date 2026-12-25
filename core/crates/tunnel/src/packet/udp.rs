@@ -19,13 +19,15 @@ use twinferry_base::{
 };
 
 const MAX_IPV4: usize = 65507;
+/// 长度字段能表示的最大数据报。
+const LARGEST: usize = 65535;
 /// 网卡流控时的重试间隔。
 const CONGESTED: Duration = Duration::from_millis(2);
 /// 发送队列占满超过这么久才算下行阻塞。
 const BRIEF: Duration = Duration::from_millis(20);
 
 thread_local! {
-    static DATAGRAM: RefCell<Vec<u8>> = RefCell::new(vec![0; 65535]);
+    static DATAGRAM: RefCell<Vec<u8>> = RefCell::new(vec![0; LARGEST]);
 }
 
 /// 解析目标并绑定对端。成功只说明本地已就绪，不代表目标可达。
@@ -47,6 +49,9 @@ pub async fn connect(target: &Target, lookup: &impl Lookup, signal: &Abort) -> R
     let local: SocketAddr =
         if address.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
     let socket = UdpSocket::bind(local).await?;
+    // macOS 以发送缓冲的大小限制单个数据报，默认只有 9216 字节。
+    #[cfg(target_os = "macos")]
+    socket2::SockRef::from(&socket).set_send_buffer_size(LARGEST)?;
     socket.connect(address).await?;
     Ok(socket)
 }

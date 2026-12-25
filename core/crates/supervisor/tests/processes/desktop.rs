@@ -8,14 +8,7 @@ use rustix::process::{Pid, test_kill_process};
 use serde_json::{Value, json};
 use std::{
     fs,
-    net::Shutdown,
-    os::{
-        fd::OwnedFd,
-        unix::{
-            fs::FileTypeExt,
-            net::{UnixListener, UnixStream as StdStream},
-        },
-    },
+    os::unix::{fs::FileTypeExt, net::UnixListener},
     path::PathBuf,
     process::Stdio,
     time::Duration,
@@ -795,7 +788,12 @@ pub async fn an_instance_outlives_the_console_that_started_it() {
 }
 
 /// 最终应答写不出去时，没有人知道实例的存在，不能让它继续运行。
+#[cfg(target_os = "linux")]
 pub async fn an_undelivered_result_stops_the_instance() {
+    use std::{
+        net::Shutdown,
+        os::{fd::OwnedFd, unix::net::UnixStream as StdStream},
+    };
     let fixture = Fixture::new();
     let (ours, theirs) = StdStream::pair().unwrap();
     let mut child = Command::new(kernel().program)
@@ -815,7 +813,7 @@ pub async fn an_undelivered_result_stops_the_instance() {
     let mut line = String::new();
     parent.read_line(&mut line).await.unwrap();
     let offer: Value = serde_json::from_str(&line).unwrap();
-    // 只停止接收，监管进程看不到断开，但再也写不进来。
+    // 只停止接收，监管进程看不到断开，但再也写不进来。macOS 上仍能写入，构造不出这种情形。
     control.shutdown(Shutdown::Read).unwrap();
     parent.write_all(format!("{}\n", json!({"accept": offer["offer"]})).as_bytes()).await.unwrap();
     child.wait().await.unwrap();

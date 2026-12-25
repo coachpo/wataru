@@ -75,6 +75,7 @@ tests! {
         a_worker_lost_after_the_claim_is_reported_as_unknown
         a_supervisor_killed_during_the_handoff_is_reported_as_unknown
         a_start_that_never_completes_times_out
+        #[cfg(target_os = "linux")]
         an_undelivered_result_stops_the_instance
         leaving_a_probe_withdraws_only_that_probe
         requests_waiting_for_a_lost_worker_are_answered

@@ -62,7 +62,7 @@ async fn silent_links_are_noticed_and_release_both_ends() {
             // 数据和 FIN 都不再到达，只能由存活期限发现。应用必须看到复位，而不是正常结束。
             let ended = soon(app.stream.read_u8()).await.unwrap_err();
             assert_eq!(ended.kind(), std::io::ErrorKind::ConnectionReset, "{lost:?}");
-            let released = || [&route.client, &route.exit].iter().all(|role| role.resources().connections == 0);
+            let released = || [&route.client, &route.exit].iter().all(|role| role.connections() == 0);
             until("两端释放连接", PATIENCE, || echo.open() == 0 && released()).await;
             for hop in &route.hops {
                 hop.swallow(&[]);
@@ -152,7 +152,7 @@ async fn a_hidden_close_still_releases_the_exit_after_the_last_bytes() {
         let left = Instant::now();
         sock::reset(app.stream, false);
         assert_eq!(soon(received.recv()).await.unwrap(), pattern(2000, 22));
-        until("出口释放连接", PATIENCE, || route.exit.resources().connections == 0).await;
+        until("出口释放连接", PATIENCE, || route.exit.connections() == 0).await;
         assert!(left.elapsed() < Duration::from_secs(3), "{:?}", left.elapsed());
     }
 }
@@ -177,7 +177,7 @@ async fn resets_in_the_middle_of_the_protocol_end_only_that_connection() {
     usable(&route, target, PATIENCE).await;
 
     // 出口完成认证、只收到半个请求时对端复位。它只有一个名额，要等前一条连接收尾。
-    until("出口归还名额", PATIENCE, || route.exit.resources().connections == 0).await;
+    until("出口归还名额", PATIENCE, || route.exit.connections() == 0).await;
     let pem = std::fs::read(fixture::path("tls-ca.pem")).unwrap();
     let (tls, signal, resolver) = (ClientTls::new(&Trust::from_pem(&pem)), Abort::new(), Resolver::new(Duration::ZERO));
     let exit = Target::new(HOST, route.exit.port);

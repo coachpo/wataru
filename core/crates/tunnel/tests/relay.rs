@@ -125,11 +125,13 @@ async fn a_reset_right_after_the_data_loses_nothing() {
         let mut received = Vec::new();
         let ended = soon(receiver.read_to_end(&mut received)).await;
         assert!(received == body, "{case}：只收到 {} 字节", received.len());
-        assert_eq!(ended.is_ok(), finished, "{case}：{ended:?}");
+        // 先结束再复位时，macOS 不再报告结束，只报告复位。内容完整，但只能按中断处理；没有结束的绝不能算完整。
+        let judged = |complete: bool| complete == finished || !complete && cfg!(target_os = "macos");
+        assert!(judged(ended.is_ok()), "{case}：{ended:?}");
         drop(receiver);
         while let Some(result) = soon(relays.join_next()).await {
             let result = result.unwrap();
-            assert_eq!(result.is_ok(), finished, "{case}：{result:?}");
+            assert!(judged(result.is_ok()), "{case}：{result:?}");
         }
     }
 }
@@ -140,8 +142,8 @@ async fn leaving_after_a_clean_end_fails_only_when_something_is_left_to_deliver(
     let (mut app, far, task) = bridge(Protocol::Tcp, PATIENT).await;
     app.write_all(b"request").await.unwrap();
     app.shutdown().await.unwrap();
-    sock::reset(app, false);
     assert_eq!(soon(collect(&far)).await.unwrap(), b"request");
+    sock::reset(app, false);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!task.is_finished() && far.failure().is_none());
     far.write(&b"answer"[..]).await.unwrap();
@@ -153,7 +155,8 @@ async fn leaving_after_a_clean_end_fails_only_when_something_is_left_to_deliver(
 #[tokio::test]
 async fn the_tail_outlives_tls_but_not_the_stall_limit() {
     let limit = Duration::from_millis(1500);
-    let body = pattern(200_000, 17);
+    // macOS 不采用这么小的接收缓冲，本机连接总能多收下约 330 KB。
+    let body = pattern(if cfg!(target_os = "macos") { 530_000 } else { 200_000 }, 17);
     for resumes in [true, false] {
         let (near, far) = tunnels(Protocol::Tcp, SECOND, SECOND).await;
         // 系统缓冲远小于正文，尾部只能停在进程里。接收缓冲必须在建立连接之前缩小，

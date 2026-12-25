@@ -3,14 +3,22 @@
 mod support;
 
 use serde_json::json;
-use std::{collections::BTreeMap, fs, path::Path, process::Output, time::Duration};
+use std::{collections::BTreeMap, fs, process::Output, time::Duration};
 use support::*;
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, TcpStream},
     process::Command,
 };
-use twinferry_lab::{HOST, console::Scratch, fixture, role::Role, soon, target::Tcp, until};
+use twinferry_lab::{
+    HOST,
+    console::Scratch,
+    fixture,
+    role::{Role, program},
+    soon,
+    target::Tcp,
+    until,
+};
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bin/tunnel");
 
@@ -288,12 +296,8 @@ async fn the_foreground_role_reads_the_private_settings_file() {
     round_trip(port, b"foreground").await;
     // 脚本把自己换成内核，信号直接到达角色。
     let pid = child.id().unwrap();
-    assert_eq!(fs::canonicalize(CORE).unwrap(), program(pid));
+    assert_eq!(program(pid), Some(fs::canonicalize(CORE).unwrap()));
     assert!(Command::new("kill").arg(pid.to_string()).status().await.unwrap().success());
     assert!(soon(child.wait()).await.unwrap().success());
     assert_eq!(json!(wrapper.files()), json!([]));
-}
-
-fn program(pid: u32) -> std::path::PathBuf {
-    fs::read_link(Path::new("/proc").join(pid.to_string()).join("exe")).unwrap()
 }

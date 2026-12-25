@@ -20,6 +20,9 @@ fn framed(payload: &[u8]) -> Vec<u8> {
 /// 返回（客户端隧道，目标套接字，会话结果）。
 async fn session(address: &str, stall: Duration) -> (Tunnel, UdpSocket, tokio::task::JoinHandle<Result<()>>) {
     let target = UdpSocket::bind((address, 0)).await.unwrap();
+    // macOS 默认不允许发送这里用到的大数据报。
+    #[cfg(target_os = "macos")]
+    socket2::SockRef::from(&target).set_send_buffer_size(65_535).unwrap();
     let endpoint = Target::new(address, target.local_addr().unwrap().port());
     let socket = udp::connect(&endpoint, &Resolver::new(Duration::ZERO), &Abort::new()).await.unwrap();
     let (client, server) = tunnels(Protocol::Packet, SECOND, SECOND).await;

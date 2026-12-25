@@ -1,8 +1,12 @@
 //! 产品进程。以命令行方式启动，与用户的用法相同。
 
-use crate::{HOST, fixture, soon, stats::Resources};
+use crate::{
+    HOST, fixture, soon,
+    stats::{Resources, connections},
+};
 use std::{
     env,
+    path::PathBuf,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
 };
@@ -109,6 +113,10 @@ impl Role {
         Resources::of(self.pid())
     }
 
+    pub fn connections(&self) -> usize {
+        connections(self.pid())
+    }
+
     /// 最近的日志。
     pub fn log(&self) -> String {
         self.log.lock().expect("日志锁").clone()
@@ -126,6 +134,21 @@ impl Role {
     /// 不给机会清理。
     pub async fn kill(&mut self) {
         self.child.kill().await.expect("结束子进程");
+    }
+}
+
+/// 进程正在运行的程序。进程已经离开时没有结果。
+pub fn program(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    return std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut path = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: 缓冲区有效，长度与它一致。
+        let length = unsafe { libc::proc_pidpath(pid.cast_signed(), path.as_mut_ptr().cast(), path.len() as u32) };
+        path.truncate(usize::try_from(length).ok().filter(|length| *length > 0)?);
+        Some(std::ffi::OsString::from_vec(path).into())
     }
 }
 
