@@ -5,7 +5,23 @@ cd "$(dirname "$0")/.."
 unset UU_SIGN_KEY UU_TRANSPORT_APPLICATION
 export CARGO_NET_OFFLINE=true
 
-usage="usage: bin/test-integration [--binaries DIR] [--tun-helper PATH] [--quic]"
+usage="usage: bin/test-integration [--binaries DIR] [--tun-helper PATH] [--quic] | --archive-legacy-host"
+
+# 仅推送 main 的完整克隆包含原版提交，但未必有迁移标签。CI 和本地从同一基线取源码。
+archive_legacy_host() {
+  local commit=f0147e55583e8eca0d2e586cca447f2c0a88c9b1
+  if ! git merge-base --is-ancestor "$commit" HEAD; then
+    echo "Missing uu-host v0.1.0 in HEAD history ($commit); use a full TwinFerry checkout." >&2
+    return 1
+  fi
+  git archive --format=tar "$commit"
+}
+
+if [[ $# -eq 1 && $1 == --archive-legacy-host ]]; then
+  archive_legacy_host
+  exit
+fi
+
 lab=
 packet_options=()
 while [[ $# -gt 0 ]]; do
@@ -19,16 +35,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -z "$lab" ]]; then
-  # 旧标签的仓库根是 Cargo 工作区；不能用当前主机替代它验证兼容性。
-  commit=$(git rev-parse --verify 'refs/tags/legacy/uu-transport/v0.1.0^{commit}')
-  if [[ "$commit" != f0147e55583e8eca0d2e586cca447f2c0a88c9b1 ]]; then
-    echo "Unexpected legacy uu-host revision: $commit" >&2
-    exit 1
-  fi
   target=$(realpath -m "${CARGO_TARGET_DIR:-transports/uu/target}")
   work=$(mktemp -d)
   trap 'rm -r -- "$work"' EXIT
-  git archive "$commit" | tar -xf - -C "$work"
+  archive_legacy_host | tar -xf - -C "$work"
   cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
     --target-dir "$target" -p uu-client -p uu-host
   cargo build --locked --release --manifest-path transports/uu/Cargo.toml \

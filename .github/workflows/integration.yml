@@ -16,11 +16,8 @@ jobs:
       - name: Materialize the original host from TwinFerry history
         shell: bash
         run: |
-          commit=$(git rev-parse --verify 'refs/tags/legacy/uu-transport/v0.1.0^{commit}')
-          test "$commit" = f0147e55583e8eca0d2e586cca447f2c0a88c9b1
-          git merge-base --is-ancestor "$commit" HEAD
           mkdir .legacy
-          git archive "$commit" | tar -xf - -C .legacy
+          bin/test-integration --archive-legacy-host | tar -xf - -C .legacy
           docker build --target integration -t twinferry-integration -f .github/scripts/ci.Dockerfile .
           docker build --target network -t twinferry-network -f .github/scripts/ci.Dockerfile .
       - name: Check both directions against the original v6 exit and client

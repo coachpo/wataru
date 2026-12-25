@@ -49,7 +49,7 @@ bash transports/uu/scripts/package-macos.sh transports/uu/dist/uu-client
 
 [Mac 构建脚本](scripts/package-macos.sh) 需要 Command Line Tools 和 Python 3。脚本检查最低版本为 macOS 14、只链接系统库、应用描述正确、没有构建者主目录，并使用本机临时签名。`--loopback` 生成只能连接本机合成服务的测试版本，`uu-client version --json` 的 `application` 字段区分两者。Apple 芯片本机只构建和验证原生 arm64，Intel 构件由相应的原生 CI 运行器负责，不使用翻译层。
 
-[组件检查](../../bin/test-uu) 使用独立 Rust 工作区。[离线互通检查](../../bin/test-integration) 将当前 `uu-client` 分别与当前源码和 `legacy/uu-transport/v0.1.0` 标签独立构建的 `uu-host` 联调。源码默认回环应用与正式包不可混用。
+[组件检查](../../bin/test-uu) 使用独立 Rust 工作区。[离线互通检查](../../bin/test-integration) 将当前 `uu-client` 分别与当前源码和 v0.1.0 原提交独立构建的 `uu-host` 联调。源码默认回环应用与正式包不可混用。
 
 ## 文档
 

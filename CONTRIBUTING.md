@@ -4,7 +4,7 @@
 
 ## 工作区和环境
 
-从仓库根执行命令。开发与兼容检查需要完整 Git 历史和 `legacy/uu-transport/v0.1.0` 标签；运行不需要旧仓。内核使用 CommonJS、Node.js `^26.15.1` 和内置模块，不需要 npm 安装。UU 使用 Rust 1.100.1 和独立 Cargo.lock；Linux 身份工具有自己的 manifest 和锁文件。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
+从仓库根执行命令。历史兼容检查需要完整 Git 历史，不依赖单独的标签引用；运行不需要旧仓。内核使用 CommonJS、Node.js `^26.15.1` 和内置模块，不需要 npm 安装。UU 使用 Rust 1.100.1 和独立 Cargo.lock；Linux 身份工具有自己的 manifest 和锁文件。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
 
 使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 的公开测试材料和测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
 
@@ -70,7 +70,7 @@ cargo clippy --locked --manifest-path transports/uu/Cargo.toml --workspace --all
 cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-targets
 ```
 
-后者从标签独立构建旧主机，不能以当前源码替代。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/acceptance/uu.md)。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。
+后者从原版提交独立构建旧主机，不能以当前源码替代。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/acceptance/uu.md)。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。
 
 ### 网络、恢复和资源
 

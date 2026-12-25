@@ -17,17 +17,17 @@ bin/test-uu
 
 ### 一次跑完 UU 与内核互通
 
-使用本仓库完整提交及 `legacy/uu-transport/v0.1.0` 标签的只读副本，不需要原仓库。容器内另需 Git、Bash、`ps`、`kill` 和 Node.js 26.15.1 LTS。将运行时的 `bin` 放在 PATH 首位；四进程与双线路检查按解析后的绝对路径启动，并报告路径和版本。无外网实验容器另加 `--sysctl net.ipv4.tcp_wmem="4096 16384 65536"` 以运行冻结测试。准备时还要为旧标签预取锁文件依赖：
+使用包含本仓库完整 Git 历史的副本，不需要单独的历史标签或原仓库。容器内另需 Git、Bash、`ps`、`kill` 和 Node.js 26.15.1 LTS。将运行时的 `bin` 放在 PATH 首位；四进程与双线路检查按解析后的绝对路径启动，并报告路径和版本。无外网实验容器另加 `--sysctl net.ipv4.tcp_wmem="4096 16384 65536"` 以运行冻结测试。准备时还要为旧提交预取锁文件依赖：
 
 ```sh
 mkdir /tmp/legacy-uu
-git archive refs/tags/legacy/uu-transport/v0.1.0 | tar xf - -C /tmp/legacy-uu
+bin/test-integration --archive-legacy-host | tar xf - -C /tmp/legacy-uu
 cargo fetch --locked --manifest-path /tmp/legacy-uu/Cargo.toml --target "$target"
 # 以下在离线容器内执行
 bin/test-integration
 ```
 
-[bin/test-integration](../../../bin/test-integration) 核对旧标签指向 `f0147e55583e8eca0d2e586cca447f2c0a88c9b1`，在不同目录构建当前和旧版主机；从当前源码构建主控端与 TURN fixture。若构建和测试分成两个容器，用 `--binaries DIR` 提供已独立构建的回环应用：`DIR/uu-client`、`DIR/relay-fixture`、`DIR/current/uu-host`、`DIR/released/uu-host`。此时不读取 Git，不运行 Cargo，由准备阶段核对基线。输出中的 SHA-256 区分同为 0.1.0 的两版主机。
+[bin/test-integration](../../../bin/test-integration) 核对 v0.1.0 原提交 `f0147e55583e8eca0d2e586cca447f2c0a88c9b1` 可从 HEAD 到达，在不同目录构建当前和旧版主机；从当前源码构建主控端与 TURN fixture。若构建和测试分成两个容器，用 `--binaries DIR` 提供已独立构建的回环应用：`DIR/uu-client`、`DIR/relay-fixture`、`DIR/current/uu-host`、`DIR/released/uu-host`。此时不读取 Git，不运行 Cargo，由准备阶段核对基线。输出中的 SHA-256 区分同为 0.1.0 的两版主机。
 
 每组独立运行。任一检查失败都会保留原始输出，其他检查继续；最后列出失败项并返回非零状态。旧主机在目标停读时存在[上传窗口限制](transport-contract.md#twinferry-可选的上传流控)，不可用重跑的成功结果覆盖观察到的失败。
 
@@ -82,7 +82,7 @@ python3 -IB tests/acceptance.py /tmp/fixed/debug --chromium "$CHROME" --issuer /
 
 ## uu-client 与主机互通
 
-[client.py](../tests/client.py) 启动一对真实的 `uu-host` 和 `uu-client` 进程、[合成账号服务](../tests/direct.py)和用 Python 独立实现的 [WSS 房间](../tests/room.py)，只需要 Python 3.10+ 和 OpenSSL。被测主机由 `--host` 指定，**发布前必须使用从 legacy/uu-transport/v0.1.0 标签单独构建、不含本次改动的主机**，同一份源码构建的两端互通不能证明兼容已安装的主机。在 `--network none` 的一次性容器中将 `HOST` 设为该测试二进制绝对路径，运行：
+[client.py](../tests/client.py) 启动一对真实的 `uu-host` 和 `uu-client` 进程、[合成账号服务](../tests/direct.py)和用 Python 独立实现的 [WSS 房间](../tests/room.py)，只需要 Python 3.10+ 和 OpenSSL。被测主机由 `--host` 指定，**发布前必须使用从上述 v0.1.0 原提交单独构建、不含本次改动的主机**，同一份源码构建的两端互通不能证明兼容已安装的主机。在 `--network none` 的一次性容器中将 `HOST` 设为该测试二进制绝对路径，运行：
 
 ```sh
 cargo build --locked --release -p uu-client -p uu-host
