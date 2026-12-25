@@ -5,7 +5,6 @@
 use std::{
     fs,
     net::SocketAddr,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
@@ -214,8 +213,11 @@ impl Helper {
         let guard = "set -e\n[ -z \"$TUNNEL_TOKEN$HOME\" ]\n[ \"$1\" = --mtu ]\n";
         let record = "echo \"$2\" >> \"$(dirname \"$0\")/opened\"\necho $$ > \"$(dirname \"$0\")/pid\"\n";
         let path = directory.join("twinferry-tun");
-        fs::write(&path, format!("#!/bin/sh\n{guard}{record}{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // 由子进程写入：并行的用例正在创建进程时，本进程持有的可写描述符会让紧接着的执行报 `ETXTBSY`。
+        let write = ["-c", "printf %s \"$1\" > \"$0\" && chmod 700 \"$0\""];
+        let text = format!("#!/bin/sh\n{guard}{record}{script}\n");
+        let written = std::process::Command::new("/bin/sh").args(write).arg(&path).arg(text).status();
+        assert!(written.unwrap().success());
         // macOS 首次执行一个新文件时要先检查它，耗时可能超过建链期限。没有参数时它立即退出。
         assert!(!std::process::Command::new(&path).env_clear().status().unwrap().success());
         Self(directory)

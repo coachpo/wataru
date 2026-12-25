@@ -147,7 +147,8 @@ async fn the_whole_trust_file_is_checked() {
 async fn a_replaced_kernel_is_refused_while_the_old_instance_stays_manageable() {
     let scratch = Scratch::new();
     let program = scratch.path().join("twinferry-core");
-    fs::copy(CORE, &program).unwrap();
+    // 由子进程复制：并行的用例正在创建进程时，本进程持有的可写描述符会让紧接着的执行报 `ETXTBSY`。
+    assert!(std::process::Command::new("/bin/cp").arg(CORE).arg(&program).status().unwrap().success());
     let mut console = Console::open(&program, &scratch.state());
     let config = scratch.config(1, &json!({}));
     let live = console.start(&config).await;
@@ -377,7 +378,11 @@ async fn a_console_that_stops_reading_can_still_cancel_and_stop() {
     fill_journal(&scratch.state());
     let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut owner = Console::open(CORE, &scratch.state());
-    let live = owner.start(&scratch.config(silent.local_addr().unwrap().port(), &json!({}))).await;
+    // 建链期限远长于下面的等待，连接断开只能是因为取消。
+    let config = scratch.config(silent.local_addr().unwrap().port(), &json!({"connectTimeoutMs": 60_000}));
+    let live = owner.start(&config).await;
+    // 入口就绪后先探测一次线路。让它立即失败，之后的连接才来自检查。
+    drop(soon(silent.accept()).await.unwrap());
 
     let mut console = Console::open(CORE, &scratch.state());
     let cases = [("s", "SOCKS5", "https"), ("h", "HTTP", "http"), ("c", "CONNECT", "https")]
@@ -406,6 +411,7 @@ async fn a_console_that_stops_reading_can_still_cancel_and_stop() {
         }
     })
     .await;
+    assert!(tokio::time::timeout(Duration::from_millis(50), silent.accept()).await.is_err(), "取消之后不再拨号");
     console.write("deferred", "snapshot", &json!({})).await;
     console.write("discarded", "snapshot", &json!({})).await;
     console.write("discarded", "cancel", &json!({})).await;

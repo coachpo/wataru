@@ -24,8 +24,10 @@ impl Helper {
         // 组件只得到 PATH 和 LANG，角色由包装脚本传入。
         let exe = kernel().program;
         let body = format!("#!/bin/sh\n{}=1 exec '{}' uu-helper \"$@\"\n", crate::ROLES, exe.display());
-        fs::write(&program, body).unwrap();
-        fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // 由子进程写入：并行的用例正在创建进程时，本进程持有的可写描述符会让紧接着的执行报 `ETXTBSY`。
+        let write = ["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""];
+        let written = std::process::Command::new("/bin/sh").args(write).arg(&program).arg(body).status();
+        assert!(written.unwrap().success());
         let helper = Self { program, state };
         helper.set(script);
         helper

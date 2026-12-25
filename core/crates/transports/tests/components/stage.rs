@@ -72,10 +72,12 @@ impl Stage {
     /// 写出一个可执行脚本。
     ///
     /// 由子进程写入：并行的用例正在创建进程时，本进程持有的可写描述符会让紧接着的执行报 `ETXTBSY`。
+    /// macOS 首次执行一个新文件时要先检查它，全系统逐个进行，排队可能超过被测的期限，因此先空跑一次。
     pub fn script(&self, name: &str, body: &str) -> String {
         let path = self.path(name);
-        let write = "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\" && chmod 755 \"$0\"";
-        let status = Command::new("/bin/sh").args(["-c", write, &path, body]).status().unwrap();
+        let text = format!("#!/bin/sh\n[ \"$1\" = --warm-up ] && exit\n{body}\n");
+        let write = "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\" && \"$0\" --warm-up";
+        let status = Command::new("/bin/sh").args(["-c", write, &path, &text]).status().unwrap();
         assert!(status.success());
         path
     }

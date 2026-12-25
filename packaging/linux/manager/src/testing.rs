@@ -6,7 +6,6 @@ use crate::{
 };
 use std::{
     env, fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process,
     sync::{
@@ -48,10 +47,13 @@ impl Sandbox {
     }
 
     /// 以 sh 脚本充当 `bin` 中的组件。
+    ///
+    /// 由子进程写入：并行的用例正在创建进程时，本进程持有的可写描述符会让紧接着的执行报 `ETXTBSY`。
     pub fn component(&self, name: &str, script: &str) {
-        let file = self.package.bin(name);
-        fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        let write = ["-c", "printf %s \"$1\" > \"$0\" && chmod 700 \"$0\""];
+        let text = format!("#!/bin/sh\n{script}\n");
+        let written = std::process::Command::new("/bin/sh").args(write).arg(self.package.bin(name)).arg(text).status();
+        assert!(written.unwrap().success());
     }
 
     /// 使用公开夹具身份的配置，证书名称为 `localhost`。

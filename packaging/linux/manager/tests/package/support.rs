@@ -293,9 +293,14 @@ pub fn assemble(root: &Path) {
     fs::write(root.join("VERSION"), "1.2.3\n").unwrap();
 }
 
+/// 写出一个可执行脚本。
+///
+/// 由子进程写入：并行的用例正在创建进程时，本进程持有的可写描述符会让紧接着的执行报 `ETXTBSY`。
 pub fn script(file: &Path, body: &str) {
-    fs::write(file, format!("#!/bin/sh\n{body}")).unwrap();
-    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+    let write = ["-c", "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\""];
+    let written =
+        std::process::Command::new("/bin/sh").args(write).arg(file).arg(format!("#!/bin/sh\n{body}")).status();
+    assert!(written.unwrap().success());
 }
 
 /// 过久没有结果就是失败，不让整个测试一直挂着。
