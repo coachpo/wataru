@@ -93,6 +93,10 @@ def main(helper):
                 exchange(console, config, running)
 
 
+# 应用连接的两端与真实目标。
+ENDS = {"peerHost", "peerPort", "localHost", "localPort", "realIP"}
+
+
 def exchange(console, config, running):
     session = Channel(running["bridge"], "ip")
     routes = Channel(running["bridge"], "routes")
@@ -109,6 +113,8 @@ def exchange(console, config, running):
     snapshot = console.call("snapshot")
     row, = snapshot["metrics"]["tunnels"]
     assert snapshot["metrics"]["networkID"] == "wired/b" and (row["protocol"], row["routeID"]) == ("IP", "plain")
+    # 桥上只有扩展自己的回环连接，不能当成应用的地址报告出去。
+    assert not ENDS & row.keys(), row
     for secret in ("token", "certificate"):
         assert running["bridge"][secret] not in json.dumps(snapshot["events"])
 
@@ -120,8 +126,12 @@ def exchange(console, config, running):
     deliver(b"\0\0")
     session.relay(sys.stdin.fileno(), deliver)
     routes.ended()
-    metrics = console.call("snapshot")["metrics"]
+    snapshot = console.call("snapshot")
+    metrics = snapshot["metrics"]
     assert metrics["proxyUpBytes"] > 0 and metrics["proxyDownBytes"] > 0 and metrics["directUpBytes"] == 0, metrics
+    receipt, = metrics["recentClosed"]
+    assert receipt["protocol"] == "IP" and not ENDS & receipt.keys(), receipt
+    assert not any(ENDS & event.keys() for event in snapshot["events"])
 
 
 if __name__ == "__main__":

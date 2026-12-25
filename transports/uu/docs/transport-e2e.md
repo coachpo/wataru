@@ -185,7 +185,7 @@ for route in direct udp tcp tls; do run traffic --route "$route"; done
 | 更换两端 / 4 MiB | 38.1 / 18.2 / 22.7 / 25.4 | 0.4 / 0.4 / 0.4 / 1.4 |
 | 更换两端 / 64 KiB | 未输出 / 13.5 / 41.2 / 24.0 | 失败 / 9.9 / 15.2 / 10.7 |
 
-64 KiB 上限下合并前主线的首轮直接失败，没有打印尾部统计；未用重跑数据补齐。该对照不属于[跨单元集成矩阵的 40 项](../../../docs/uu-e2e.md#原生-arm64-集成复验)。
+64 KiB 上限下合并前主线的首轮直接失败，没有打印尾部统计；未用重跑数据补齐。该对照不属于[跨单元集成矩阵的 40 项](../../../docs/uu-e2e.md#原生-arm64-集成结果)。
 
 ```text
 AssertionError: upload: reply=b'', target=None, viewer={'active': 0, 'bytes_received': 65011717, 'bytes_sent': 53187357, 'connecting': 0, 'draining': 1, 'failed': 0, 'last_failure': None, 'opened': 12}, host={'active': 0, 'bytes_received': 52729947, 'bytes_sent': 65011717, 'connecting': 0, 'draining': 0, 'failed': 1, 'last_failure': 'overflow', 'opened': 12}
