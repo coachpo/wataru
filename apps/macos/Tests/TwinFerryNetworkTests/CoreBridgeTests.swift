@@ -5,8 +5,8 @@ import Testing
 /// 使用内核真实的扩展桥、策略、TCP 和 UDP 入口。这里只验证 SDK 之前的
 /// 双向契约，不创建虚拟接口、设置 DNS 或启动扩展。
 @Test(.enabled(if: nativeBridgeTesting), .timeLimit(.minutes(1)))
-func extensionClientTalksToNodeCore() async throws {
-    try await NodeFixture.run(scripted: false) { fixture in
+func extensionClientTalksToTheCore() async throws {
+    try await CoreFixture.run(scripted: false) { fixture in
         let config = fixture.config
         func request(_ hello: BridgeRequest, using session: BridgeConfiguration? = nil) async throws -> BridgeReply {
             let channel = Channel(session ?? config)
@@ -23,12 +23,10 @@ func extensionClientTalksToNodeCore() async throws {
             try await request(BridgeRequest(.probe), using: wrong)
         }
         for key in ["wrongCertificate", "missingALPN", "badAck", "eofAck", "joinedAck"] {
-            let other = try BridgeConfiguration(["bridgePort": Int(try #require(fixture.ports[key])),
-                                                 "token": config.token.base64EncodedString(),
-                                                 "certificate": config.certificate.base64EncodedString()])
+            let impostor = try #require(fixture.impostors[key])
             await #expect(throws: BridgeFailure.identity) {
                 try await request(BridgeRequest(.tcp, destination: .init(host: "127.0.0.1", port: 1),
-                                                domain: "not-sent.test", app: "org.example.private"), using: other)
+                                                domain: "not-sent.test", app: "org.example.private"), using: impostor)
             }
         }
         await #expect(throws: BridgeFailure.rejected("ERR_CAPTURE_MODE")) {
@@ -39,7 +37,8 @@ func extensionClientTalksToNodeCore() async throws {
         let query = Data([37, 13, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 97, 0, 0, 1, 0, 1])
         let local = try await request(BridgeRequest(.dns, destination: resolver, transport: "udp", query: query))
         #expect(local.direct == true && local.answer == nil)
-        await #expect(throws: BridgeFailure.rejected("ERR_ROUTE_UNAVAILABLE")) {
+        // 出口线路指向没有监听的端口。需要代理的查询得到这个原因，不会改走直连。
+        await #expect(throws: BridgeFailure.rejected("ECONNREFUSED")) {
             try await request(BridgeRequest(.dns, destination: resolver, app: "org.example.proxy",
                                             transport: "udp", query: query))
         }
@@ -52,11 +51,11 @@ func extensionClientTalksToNodeCore() async throws {
             let hello = BridgeRequest(.dns, destination: resolver, app: source, transport: "udp", query: bootstrap)
             #expect(try await request(hello, using: tun).direct == true)
         }
-        await #expect(throws: BridgeFailure.rejected("ERR_ROUTE_UNAVAILABLE")) {
+        await #expect(throws: BridgeFailure.rejected("ECONNREFUSED")) {
             try await request(BridgeRequest(.dns, destination: resolver, app: "org.example.client",
                                             transport: "udp", query: bootstrap), using: tun)
         }
-        await #expect(throws: BridgeFailure.rejected("ERR_ROUTE_UNAVAILABLE")) {
+        await #expect(throws: BridgeFailure.rejected("ECONNREFUSED")) {
             try await request(BridgeRequest(.dns, destination: resolver, transport: "udp", query: query), using: tun)
         }
 

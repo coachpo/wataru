@@ -62,8 +62,9 @@ cp "$products/TwinFerry" "$contents/MacOS/"
 cp "$products/TwinFerryNetwork" "$extension/Contents/MacOS/"
 cp -R "$products/TwinFerry_TwinFerry.bundle" "$contents/Resources/"
 cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
-python3 -IB packaging/macos/stage.py "$contents/Resources"
 python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
+cargo fetch --locked --target "$target" --manifest-path core/Cargo.toml
+bash packaging/macos/build-core.sh "$contents/Helpers/twinferry-core"
 
 (
   cd "$transport"
@@ -101,13 +102,10 @@ for pt in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
 
-# 只有 arm64 的 V8 使用 JIT。Intel 构建采用解释执行，不放宽可执行内存限制。
-for helper in uu-client cloudflared; do
+# 系统扩展按这些签名标识排除双渡自己的流量，改名须同步修改扩展。
+for helper in twinferry-core uu-client cloudflared; do
   codesign "${sign[@]}" --identifier "$identifier.$helper" "$contents/Helpers/$helper"
 done
-node_sign=("${sign[@]}" --identifier "$identifier.node")
-if [ "$arch" = arm64 ]; then node_sign+=(--entitlements packaging/macos/Node.entitlements); fi
-codesign "${node_sign[@]}" "$contents/Helpers/node"
 if (( distribution )); then
   render App.entitlements "$work/App.entitlements"
   render Network.entitlements "$work/Network.entitlements"

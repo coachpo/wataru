@@ -148,7 +148,7 @@ struct SetupView: View {
         .background(Palette.group, in: .rect(cornerRadius: 12))
         .checkFiles(runtime: model.wizard.runtime, revision: revision, state: $check)
         let errors = fileErrors(model.wizard.runtime.errors)
-        if errors["nodePath"] != nil || errors["projectPath"] != nil {
+        if errors["corePath"] != nil {
             ComponentCheck(check: check, errors: errors, retry: reselect)
         }
         if !model.store.isAdditional { BackupControls() }
@@ -165,7 +165,7 @@ struct SetupView: View {
                        onReselect: reselect)
             .checkFiles(runtime: model.wizard.runtime, endpoint: model.wizard.endpoint,
                         revision: revision, state: $check)
-        if let message = check.errors["nodePath"] ?? check.errors["projectPath"] {
+        if let message = check.errors["corePath"] {
             FieldNote(message, warning: true)
             Button("返回检查组件") { move(.welcome) }
         }

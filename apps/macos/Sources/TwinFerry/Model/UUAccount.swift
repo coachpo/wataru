@@ -51,7 +51,7 @@ final class UUAccount {
         } catch let error as DesktopError where error.code == "ERR_CONTROL" {
             // 安装不完整的控制组件可能不认识这项操作。
             throw DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套，请重新安装 TwinFerry。",
-                               field: "projectPath")
+                               field: "corePath")
         }
     }
 

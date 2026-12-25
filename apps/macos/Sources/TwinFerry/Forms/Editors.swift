@@ -172,8 +172,7 @@ struct EndpointEditor: View {
                         EndpointFields(endpoint: $draft, errors: errors, showTitles: true) {
                             revision += 1
                         }
-                        if let issue = errors["nodePath"] ?? errors["projectPath"] ??
-                            model.config.runtime.errors.values.first {
+                        if let issue = errors["corePath"] ?? model.config.runtime.errors.values.first {
                             FieldNote(issue + " 请在「设置 → 高级」中检查内置组件。", warning: true)
                         } else if count > 0 {
                             FieldNote("更改身份会影响使用此出口的所有线路。", warning: true)

@@ -25,10 +25,11 @@ jobs:
       - name: Prepare the locked toolchain and verified runtime archives
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rust-src
-          cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path transports/uu/Cargo.toml
+          for manifest in core transports/uu; do
+            cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path "$manifest/Cargo.toml"
+          done
           export TWINFERRY_RUNTIME_CACHE="$RUNNER_TEMP/runtime"
           python3 -IB packaging/runtime/fetch.py darwin ${{ matrix.arch }} "$RUNNER_TEMP/helpers"
-          echo "$RUNNER_TEMP/helpers" >> "$GITHUB_PATH"
           {
             echo "TWINFERRY_RUNTIME_CACHE=$TWINFERRY_RUNTIME_CACHE"
             echo "TWINFERRY_RUNTIME_OFFLINE=1"
@@ -57,14 +58,6 @@ jobs:
             hdiutil verify "$file"
             shasum -a 256 "$file" > "$file.sha256"
           done
-      - name: Run policy tests with the packaged Intel interpreter
-        if: matrix.arch == 'x64'
-        run: |
-          helpers="$PWD/apps/macos/.build/TwinFerry Loopback.app/Contents/Helpers"
-          work=$(mktemp -d "$RUNNER_TEMP/policy.XXXXXXXX")
-          env -i PATH="$helpers:/usr/bin:/bin" HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work" \
-            XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
-            NODE_OPTIONS=--jitless bin/test-policy
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'workflow_dispatch'
         with:

@@ -27,6 +27,10 @@ import os
     #expect(ComponentIdentity.contains("local.twinferry.app.uu-client"))
     #expect(ComponentIdentity.contains("local.twinferry.loopback.cloudflared"))
     #expect(!ComponentIdentity.contains("local.twinferry.app.uu-client.other"))
+    // 升级应用后，以前的后台可能仍在运行，它的内核使用旧标识。
+    for core in ["app.twinferry-core", "loopback.twinferry-core", "app.node", "loopback.node"] {
+        #expect(ComponentIdentity.contains("local.twinferry." + core))
+    }
     #expect(!ComponentIdentity.contains(""))
     for host in ["2001:db8::11", "203.0.113.1", "example.test"] {
         let destination = try Destination(Network.NWEndpoint.hostPort(host: .init(host), port: 443))
@@ -42,7 +46,7 @@ func stopCancelsInFlightStartupBeforeReturning() async throws {
     let (gate, release) = AsyncStream<Void>.makeStream()
     defer { release.finish() }
     let replies = OSAllocatedUnfairLock(initialState: [Bool]())
-    let parameters = try NodeFixture.sampleParameters()
+    let parameters = try CoreFixture.sampleParameters()
     _ = try BridgeConfiguration(parameters)
     coordinator.run(parameters, reply: { error in
         replies.withLock { $0.append(error is CancellationError) }

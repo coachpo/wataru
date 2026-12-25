@@ -187,8 +187,8 @@ struct ConfigurationTests {
         config.endpoints[0].tokenFile = ""
         config.endpoints[0].serverName = "https://exit.test"
         config.proxy.listenPort = "65536"
-        config.runtime.nodePath = "node"
-        #expect(Set(config.errors.keys) == ["dialPort", "dialHost", "tokenFile", "serverName", "listenPort", "nodePath"])
+        config.runtime.corePath = "twinferry-core"
+        #expect(Set(config.errors.keys) == ["dialPort", "dialHost", "tokenFile", "serverName", "listenPort", "corePath"])
         #expect(config.launchConfig == nil)
     }
 
@@ -479,13 +479,14 @@ extension ConfigurationTests {
     @Test func runtimeIsAlwaysTakenFromTheInstalledBundleNotTheSavedRecord() throws {
         try withStore { store in
             var config = configured()
-            config.runtime = .init(nodePath: "/obsolete/node", projectPath: "/obsolete/project")
+            config.runtime = .init(corePath: "/obsolete/core")
             let draft = WizardDraft(runtime: config.runtime)
             _ = try store.save(ConfigRecord(current: config, previous: config, pending: PendingChange(config: config),
                                             wizard: draft, configRevision: "active"))
             let file = store.directory.appending(path: "config.json")
             let raw = try String(contentsOf: file, encoding: .utf8)
-            #expect(!raw.contains("nodePath") && !raw.contains("projectPath") && !raw.contains("/obsolete"))
+            #expect(!raw.contains("corePath") && !raw.contains("/obsolete"))
+            // 旧文件里残留的运行位置既不采用，也不再写出。
             let injected = raw.replacing(#""current" : {"#, with:
                 #""current" : {"runtime":{"nodePath":"/other/node","projectPath":"/other/project"},"#)
             #expect(injected != raw)
@@ -495,8 +496,10 @@ extension ConfigurationTests {
                 #expect(item?.runtime == RuntimeConfig())
             }
             #expect(restored.wizard?.runtime == RuntimeConfig())
-            #expect(restored.current.runtime.nodePath.hasSuffix("/Contents/Helpers/node"))
-            #expect(restored.current.runtime.projectPath.hasSuffix("/Contents/Resources/core"))
+            #expect(restored.current.runtime.corePath.hasSuffix("/Contents/Helpers/twinferry-core"))
+            _ = try store.save(restored)
+            let rewritten = try String(contentsOf: file, encoding: .utf8)
+            for text in ["corePath", "nodePath", "projectPath", "/other/"] { #expect(!rewritten.contains(text)) }
         }
     }
 

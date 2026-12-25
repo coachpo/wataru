@@ -10,7 +10,7 @@ struct UURouteTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ConfigStore(directory: directory)
         let endpoint = Endpoint(name: "出口", serverName: "exit.test", tokenFile: "/fixture/one")
-        var config = Configuration(runtime: .init(nodePath: "/fixture/node", projectPath: "/fixture/root"))
+        var config = Configuration(runtime: .init(corePath: "/fixture/twinferry-core"))
         config.upsert(endpoint)
         config.upsert(Route(name: "书房", endpointID: endpoint.id, transport: .uu,
                             uu: UUDestination(deviceID: "device-0001", deviceName: "Linux")))
@@ -77,19 +77,19 @@ struct UURouteTests {
         }
     }
 
-    @Test func projectsWithoutManagedUUCannotReplaceTheRunningRoute() async throws {
+    @Test func coresWithoutManagedUUCannotReplaceTheRunningRoute() async throws {
         try await withFixture { model, control in
             model.selectRoute(model.config.routes[1])
             model.start()
             await model.operation?.value
             let running = try #require(model.snapshot.instance)
-            // 旧版项目或忽略不认识的字段，或因为缺少拨号地址而报错。
+            // 旧版内核或忽略不认识的字段，或因为缺少拨号地址而报错。
             for error in [nil, DesktopError(code: "ERR_CONTROL", message: "服务器地址不合法")] {
                 control.acceptsUU = false
                 control.preflightError = error
                 model.selectRoute(model.config.routes[0])
                 await model.operation?.value
-                #expect(model.formErrors["projectPath"]?.contains("控制组件不配套") == true)
+                #expect(model.formErrors["corePath"]?.contains("控制组件不配套") == true)
                 #expect(model.confirmation == nil && !control.actions.contains(.stop))
                 #expect(model.snapshot.instance == running)
                 #expect(model.config.selectedRouteID == model.config.routes[1].id)
@@ -117,7 +117,7 @@ struct UURouteTests {
             model.draftChanged(to: revised)
             model.acceptFileCheck(failure, runtime: revised.runtime, endpoint: nil)
             model.acceptPreflight(revised)
-            #expect(model.formErrors["projectPath"] != nil)
+            #expect(model.formErrors["corePath"] != nil)
             model.reselectRuntime()
             #expect(model.formErrors.isEmpty)
             control.acceptsUU = true
@@ -349,7 +349,7 @@ struct UURouteTests {
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct UUAccountTests {
-    private let runtime = RuntimeConfig(nodePath: "/fixture/node", projectPath: "/fixture/root")
+    private let runtime = RuntimeConfig(corePath: "/fixture/twinferry-core")
     private let code = UULoginCode(width: 1, modules: [true])
 
     private func attempt(_ number: Int, on control: AccountControl) async -> AccountControl.Attempt {

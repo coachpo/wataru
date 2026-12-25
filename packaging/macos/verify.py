@@ -5,14 +5,17 @@ import json
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = (ROOT / "VERSION").read_text().strip()
 LOCK = json.loads((ROOT / "packaging/runtime/lock.json").read_text())
+HELPERS = {"twinferry-core", "cloudflared", "uu-client"}
 PROVIDER_CAPABILITIES = {
     "packet-tunnel-provider-systemextension", "app-proxy-provider-systemextension", "dns-proxy-systemextension"
 }
@@ -46,6 +49,9 @@ def inspect_binary(binary, identifier, arch, team):
         require(f"TeamIdentifier={team}" in details
                 and any(line.startswith("Authority=Developer ID Application:") for line in details),
                 f"{binary}: 非指定团队的 Developer ID Application 签名")
+    claims = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", binary])
+    exceptions = [name for name in (plistlib.loads(claims) if claims else {}) if name.startswith("com.apple.security.cs.")]
+    require(not exceptions, f"{binary}: 不应放宽强化运行时，实际 {exceptions}")
     links = subprocess.check_output(["otool", "-L", binary], text=True).splitlines()[1:]
     for link in links:
         require(link.strip().startswith(("/System/Library/", "/usr/lib/")),
@@ -107,39 +113,59 @@ def inspect_bundle(bundle, identifier, executable, arch, team):
     return info
 
 
+def preflight(core, helpers, work):
+    """经控制接口预检一条 UU 线路，由内核自己确认随包组件配套，不拨号、不登录。"""
+    token = Path(work) / "client.token"
+    token.write_text(secrets.token_urlsafe(32))
+    identity = {"endpointID": "exit", "serverName": "exit.twinferry.test", "tokenFile": str(token)}
+    uu = {"helper": str(helpers / "uu-client"), "stateDir": f"{work}/uu",
+          "deviceID": "verify", "exitHost": "127.0.0.1", "exitPort": 57723}
+    config = {
+        **identity, "listenHost": "127.0.0.1", "listenPort": 57724, "selectedRouteID": "uu",
+        "routes": [{"id": "uu", "kind": "uu", **identity, "uu": uu}], "routePolicy": "locked",
+        "policy": {"mode": "smart", "rules": []}, "capture": {"mode": "manual"},
+        "connectTimeoutMs": 15000, "heartbeatTimeoutMs": 90000, "stallTimeoutMs": 300000, "maxConnections": 16,
+    }
+    request = {"requestID": "verify", "action": "preflight", "config": config}
+    with subprocess.Popen([core, "desktop", "--state-dir", f"{work}/state"], text=True, cwd=work,
+                          env={"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work},
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as adapter:
+        limit = threading.Timer(20, adapter.kill)
+        limit.start()
+        # 标准输入关闭表示控制台离开，会撤销未完成的请求，收到应答后才能关闭。
+        print(json.dumps(request), file=adapter.stdin, flush=True)
+        reply = adapter.stdout.readline()
+        adapter.stdin.close()
+        adapter.wait()
+        limit.cancel()
+    require(reply and json.loads(reply)["outcome"] == "succeeded", f"内核未通过随包组件预检: {reply.strip()}")
+
+
 def inspect_helpers(contents, identifier, arch, team, application):
     helpers = contents / "Helpers"
-    for helper in ("node", "cloudflared", "uu-client"):
+    require({helper.name for helper in helpers.iterdir()} == HELPERS, "内置组件与清单不符")
+    for helper in sorted(HELPERS):
         inspect_binary(helpers / helper, f"{identifier}.{helper}", arch, team)
-    claims = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", helpers / "node"])
-    expected = {"com.apple.security.cs.allow-jit": True} if arch == "arm64" else {}
-    require((plistlib.loads(claims) if claims else {}) == expected, "Node 可执行内存权限与架构不符")
     with tempfile.TemporaryDirectory() as work:
         def run(*args):
-            options = {"NODE_OPTIONS": "--jitless"} if arch == "x86_64" and args[0] == helpers / "node" else {}
             return subprocess.check_output(
                 args, text=True, cwd=work, timeout=20,
-                env={**options, "PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work,
-                     "XDG_STATE_HOME": work, "TUNNEL_STATE_DIR": work, "TUNNEL_ENV": f"{work}/unused"}
+                env={"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work, "XDG_STATE_HOME": work}
             ).strip()
 
-        core = contents / "Resources/core"
-        node = run(helpers / "node", "--version")
-        require(node == LOCK["node"]["version"], f"Node.js 版本不符: {node}")
-        # 复用运行时的组件握手，不通过解析 JS 常量猜测控制接口版本。
-        run(helpers / "node", "--require", core / "desktop.js", "--require", core / "client.js",
-            "--require", core / "src/control/preflight.js", "-e",
-            "const [, modulePath, helper, stateDir] = process.argv; "
-            "require(modulePath).checkHelper({ helper, stateDir })",
-            core / "src/control/uu.js", helpers / "uu-client", work)
+        # 集成测试用的构建信任公开的测试 CA，不能进入应用包。
+        fixture = (ROOT / "core/test/fixtures/tls-ca.pem").read_text().splitlines()[1].encode()
+        require(fixture not in (helpers / "twinferry-core").read_bytes(), "内核是测试构建")
+        core = run(helpers / "twinferry-core", "version")
+        require(core == VERSION, f"内核版本不符: {core}")
         cf = run(helpers / "cloudflared", "--version")
         require(cf.split()[:3] == ["cloudflared", "version", LOCK["cloudflared"]["version"]],
                 f"cloudflared 版本不符: {cf}")
         run(helpers / "cloudflared", "access", "tcp", "--help")
         uu = json.loads(run(helpers / "uu-client", "--state-dir", work, "version", "--json"))["data"]
         require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
-        mode = "--jitless" if arch == "x86_64" else "JIT"
-        print(f"Node.js {node} ({mode}) · {cf} · uu-client {uu['version']} ({application})")
+        preflight(helpers / "twinferry-core", helpers, work)
+        print(f"twinferry-core {core} · {cf} · uu-client {uu['version']} ({application})")
 
 
 def main(path, application, team):

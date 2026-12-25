@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仅用于明确允许在 Mac 上运行的原生测试。所有运行文件来自本次创建的源码副本。
+# 仅用于明确允许在 Mac 上运行的原生测试。依赖须已按锁文件取得，测试在本次创建的源码副本和临时目录中运行。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 arch=$(python3 -IB packaging/macos/verify.py --native-arch)
@@ -9,18 +9,20 @@ for option in "$@"; do
       echo "原生测试不能指定其他目标架构或平台" >&2; exit 2 ;;
   esac
 done
-node_bin=$(command -v node)
-lipo "$node_bin" -verify_arch "$arch" || { echo "需要本机原生架构的 Node.js" >&2; exit 1; }
+case "$arch" in
+  arm64) target=aarch64-apple-darwin ;;
+  x86_64) target=x86_64-apple-darwin ;;
+esac
+# 链路检查只信任公开证书的内核不能与发行构建共用产物目录。
+build="${CARGO_TARGET_DIR:-$PWD/core/target}/macos-test"
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \
+  --manifest-path core/Cargo.toml -p twinferry-app --features twinferry-app/fixture-site -p twinferry-lab
 developer=$(xcode-select -p)
 work=$(mktemp -d /private/tmp/tf.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
-mkdir "$work/project" "$work/user" "$work/tmp"
-expected=$(plutil -extract node.version raw packaging/runtime/lock.json)
-actual=$(env -i HOME="$work/user" PATH=/usr/bin:/bin TMPDIR="$work/tmp" "$node_bin" --version)
-[ "$actual" = "$expected" ] || { echo "需要 Node.js $expected，当前为 $actual" >&2; exit 1; }
-python3 -IB packaging/macos/stage.py "$work/project"
-COPYFILE_DISABLE=1 tar -cf - apps/macos/{Package.swift,Sources,Tests,Extensions} \
-  core/test/fixtures/*.js core/test/fixtures/tls-*.pem |
+mkdir "$work/project" "$work/user" "$work/tmp" "$work/bin"
+install -m 755 "$build/$target/debug/"twinferry-{core,lab} "$work/bin/"
+COPYFILE_DISABLE=1 tar -cf - apps/macos/{Package.swift,Sources,Tests,Extensions} core/test/fixtures/tls-*.pem |
   tar -xf - -C "$work/project"
 
 # 挂载表单的用例共用 NSApp、主线程与窗口焦点。跨用例并行会消耗彼此的等待期限，
@@ -38,5 +40,6 @@ fi
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$SDKROOT"} \
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" XDG_STATE_HOME="$work/xdg" \
   CLANG_MODULE_CACHE_PATH="$work/cache/modules" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
-  SIMPLE_TUNNEL_FIXTURE_ROOT="$work/project/core" SIMPLE_TUNNEL_TEST_NODE="$node_bin" \
+  TWINFERRY_TEST_CORE="$work/bin/twinferry-core" TWINFERRY_TEST_LAB="$work/bin/twinferry-lab" \
+  TWINFERRY_TEST_FIXTURES="$work/project/core/test/fixtures" \
   swift test "${args[@]}" "$@"

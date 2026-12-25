@@ -125,7 +125,7 @@ extension AppModel {
     private func preflight(_ args: LaunchConfig, using runtime: RuntimeConfig) async throws {
         try capture.preflight(args.capture)
         let unsupported = DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套，请重新安装 TwinFerry。",
-                                       field: "projectPath", capability: "uu")
+                                       field: "corePath", capability: "uu")
         let accepted: Validated
         do {
             accepted = try await control.send(ControlRequest(action: .preflight, config: args), using: runtime)
@@ -136,12 +136,12 @@ extension AppModel {
         guard accepted.uu == args.uu else { throw unsupported }
         guard accepted.cloudflare == args.cloudflare, accepted.selectedRouteID == args.selectedRouteID else {
             throw DesktopError(code: "ERR_PROJECT", message: "内置控制组件未确认线路，请重新安装 TwinFerry。",
-                               field: "projectPath")
+                               field: "corePath")
         }
-        // 旧版 desktop.js 会忽略未知字段并启动代理，固定映射绝不能静默退回代理模式。
+        // 不认识固定映射的控制组件会忽略该字段并启动代理，绝不能静默退回代理模式。
         guard accepted.fixedTarget == args.fixedTarget else {
             throw DesktopError(code: "ERR_FIXED_UNSUPPORTED", message: "控制组件未确认固定 TCP 目标，请重新安装 TwinFerry。",
-                               field: "projectPath")
+                               field: "corePath")
         }
     }
 
@@ -232,7 +232,7 @@ extension AppModel {
             formErrors = [field: failure.message]
             if showWizard {
                 switch field {
-                case "nodePath", "projectPath": wizard.step = 1
+                case "corePath": wizard.step = 1
                 case "caFile", "tokenFile", "serverName": wizard.step = 2
                 default: wizard.step = 3
                 }

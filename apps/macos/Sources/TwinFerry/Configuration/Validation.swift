@@ -15,7 +15,7 @@ private func validHost(_ value: String) -> Bool {
     return !value.contains(":") || IPv6Address(value) != nil
 }
 
-// 固定目标和 UU 设备上的隧道端点都由控制桥按 parseFixedTarget 解析。
+// 固定目标和 UU 设备上的隧道端点都由内核的 parse_fixed_target 解析。
 private func validTargetHost(_ host: String) -> Bool {
     guard validHost(host), host.utf8.count <= 255, !host.contains("\u{FEFF}") else { return false }
     return !host.contains(":") || (!host.contains(".") && !host.contains("%"))
@@ -23,10 +23,7 @@ private func validTargetHost(_ host: String) -> Bool {
 
 extension RuntimeConfig {
     var errors: [String: String] {
-        var result: [String: String] = [:]
-        if !nodePath.hasPrefix("/") { result["nodePath"] = "内置运行时路径无效，请重新安装 TwinFerry。" }
-        if !projectPath.hasPrefix("/") { result["projectPath"] = "内置控制组件路径无效，请重新安装 TwinFerry。" }
-        return result
+        corePath.hasPrefix("/") ? [:] : ["corePath": "内置内核路径无效，请重新安装 TwinFerry。"]
     }
 }
 

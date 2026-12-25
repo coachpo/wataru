@@ -159,7 +159,7 @@ final class AppModel {
     init(store: ConfigStore, control: (any DesktopControlling)? = nil, capture: CaptureController? = nil) {
         self.store = store
         self.capture = capture ?? CaptureController(directory: store.directory)
-        let control = control ?? NodeControl(store: store)
+        let control = control ?? CoreControl(store: store)
         self.control = control
         uu = UUAccount(control: control)
         load()
@@ -327,7 +327,7 @@ final class AppModel {
         }
     }
 
-    // 后台重拉只经过客户端入口，不能代替内置启动器、desktop.js 及身份预检。
+    // 后台重拉只经过客户端入口，不能代替控制适配器及身份预检。
     // 重新接回同一代或重试写盘都不产生新的监听证明。
     func acceptLaunchValidation() {
         guard snapshot.state == .listening, let runID = snapshot.runID, runID != observedListenerID else { return }

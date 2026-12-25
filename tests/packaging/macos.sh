@@ -14,7 +14,6 @@ if [ "$#" -ne 1 ]; then
 fi
 bundle=$1
 root=$(cd "$(dirname "$0")/../.." && pwd)
-arch=$(python3 -IB "$root/packaging/macos/verify.py" --native-arch)
 work=$(mktemp -d /private/tmp/tf-package.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 app="$work/$name.app"
@@ -22,22 +21,20 @@ ditto "$bundle" "$app"
 cd "$root"
 python3 -IB packaging/macos/verify.py "$app" "$application" LOCALBUILD
 contents="$app/Contents"
-resources="$contents/Resources"
-if find "$resources" \( -name '*.pem' -o -name '*.token' -o -name tunnel.env -o -name test -o -name fixtures \) |
-    grep .; then
-  echo "应用中不应包含凭据、证书或测试目录" >&2
+if find "$contents/Resources" \( -name '*.pem' -o -name '*.token' -o -name tunnel.env -o -name test -o -name fixtures \
+    -o -name '*.js' \) | grep .; then
+  echo "应用中不应包含凭据、证书、测试目录或脚本" >&2
   exit 1
 fi
 
-cp tests/packaging/macos.cjs core/test/fixtures/{tls-ca,tls-server,tls-server-key}.pem "$work/"
+cp core/test/fixtures/{tls-ca,tls-server,tls-server-key}.pem "$work/"
 mkdir "$work/user" "$work/state" "$work/tmp"
 cd "$work"
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$SDKROOT"} \
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" \
   CLANG_MODULE_CACHE_PATH="$work/modules" XDG_STATE_HOME="$work/xdg" \
   TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" bash "$root/tests/packaging/build-peer.sh"
-if [ "$arch" = x86_64 ]; then set -- NODE_OPTIONS=--jitless; else set --; fi
-env -i "$@" PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
+env -i PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
   CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
-  "$contents/Helpers/node" macos.cjs "$resources/core"
+  python3 -B "$root/tests/packaging/macos.py" "$contents/Helpers/twinferry-core"
 codesign --verify --deep --strict "$app"

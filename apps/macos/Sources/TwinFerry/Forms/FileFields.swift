@@ -108,7 +108,7 @@ struct ComponentCheck: View {
         }
     }
 
-    private var message: String? { errors["nodePath"] ?? errors["projectPath"] }
+    private var message: String? { errors["corePath"] }
 }
 
 struct EndpointFields: View {

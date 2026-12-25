@@ -19,13 +19,30 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+from console import Console
+
 VERSION = (ROOT / "VERSION").read_text().strip()
-NODE = json.loads((ROOT / "packaging/runtime/lock.json").read_text())["node"]["version"]
 APP = ROOT / "apps/macos/.build/TwinFerry Loopback.app"
 PACKAGE = f"twinferry-v{VERSION}-linux-arm64.tar.gz"
 DOCKER = ["docker"]
 if Path("/Applications/OrbStack.app").is_dir() or shutil.which("orb"):
     DOCKER.extend(["--context", "orbstack"])
+
+
+# 在容器内把标准输入输出接到出口端口，两个方向各自结束。
+CONNECT = """
+import os, socket, sys, threading
+link = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+def upload():
+    while data := os.read(0, 65536):
+        link.sendall(data)
+    link.shutdown(socket.SHUT_WR)
+threading.Thread(target=upload, daemon=True).start()
+while data := link.recv(65536):
+    while data:
+        data = data[os.write(1, data):]
+"""
 
 
 def read_line(process):
@@ -70,7 +87,7 @@ class Exit:
 
     def prepare(self):
         files = [f"dist/{PACKAGE}", f"dist/{PACKAGE}.sha256", "tests/network/quic.py",
-                 "tests/dns/messages.js", "tests/packaging/paired-targets.cjs"]
+                 "tests/support/dns.py", "tests/packaging/paired-targets.py"]
         files.extend("core/test/fixtures/tls-" + name + ".pem" for name in ["ca", "server", "server-key"])
         with subprocess.Popen(["tar", "--no-xattrs", "--format=ustar", "-cf", "-", *files], cwd=ROOT, stdout=subprocess.PIPE,
                               env={"PATH": "/usr/bin:/bin", "COPYFILE_DISABLE": "1"}) as archive:
@@ -79,7 +96,7 @@ class Exit:
         self.run("bash", "-ec", 'cd dist; sha256sum --strict -c "$1.sha256"; tar -xzf "$1" -C ..',
                  "--", PACKAGE)
         versions = self.cli("version")
-        assert (versions["twinferry"], versions["node"], versions["arch"]) == (VERSION, NODE, "arm64")
+        assert (versions["twinferry"], versions["arch"]) == (VERSION, "arm64")
         return self.cli("setup", "--udp", "--tun", "--mtu", "1280")
 
     def exercise(self, peer, kind, version, dns):
@@ -113,13 +130,8 @@ def forward(linux, port):
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
-            subprocess.run([*linux.command, "twinferry/lib/native-node", "-e", """
-                const socket = require('node:net').connect({
-                  port: Number(process.argv[1]), host: '127.0.0.1', allowHalfOpen: true,
-                });
-                process.stdin.pipe(socket);
-                socket.pipe(process.stdout);
-            """, str(port)], stdin=self.request, stdout=self.request, check=True, timeout=120)
+            subprocess.run([*linux.command, "python3", "-IBc", CONNECT, str(port)],
+                           stdin=self.request, stdout=self.request, check=True, timeout=120)
 
     with Server(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
@@ -144,7 +156,7 @@ def client(call, config):
 
 
 def check_flows(linux, config, call, isolated):
-    with process([*linux.command, "twinferry/lib/native-node", "tests/packaging/paired-targets.cjs"]) as origin:
+    with process([*linux.command, "python3", "-IB", "tests/packaging/paired-targets.py"]) as origin:
         targets = read_line(origin)
         challenges = json.loads(targets)
         fixed = dict(config, capture={"mode": "manual"}, fixedTarget="127.0.0.1:8080", policy={"mode": "direct"})
@@ -192,17 +204,11 @@ def test(work, linux):
     subprocess.run(["ditto", APP, app], check=True, **isolated)
     subprocess.run([sys.executable, "-IB", verify, app, "loopback", "LOCALBUILD"], check=True, **isolated)
     subprocess.run(["bash", ROOT / "tests/packaging/build-peer.sh"], check=True, **isolated)
-    control = [app / "Contents/Helpers/node", app / "Contents/Resources/core/desktop.js",
-               "--state-dir", env["TUNNEL_STATE_DIR"]]
 
     def call(action, **fields):
-        request = dict(action=action, requestID=str(uuid.uuid4()), **fields)
-        with process(control, **isolated) as child:
-            child.stdin.write(json.dumps(request).encode() + b"\n")
-            child.stdin.flush()
-            reply = json.loads(read_line(child))
-            assert reply["requestID"] == request["requestID"] and reply["outcome"] == "succeeded", reply.get("error")
-            return reply["data"]
+        # 每次使用全新的适配器，模拟界面退出后重新认领后台。
+        with Console(app / "Contents/Helpers/twinferry-core", env["TUNNEL_STATE_DIR"], timeout=60, **isolated) as console:
+            return console.call(action, **fields)
 
     info = linux.prepare()
     route = dict(id="pipe", kind="tcp", endpointID="linux", serverName=info["serverName"], dialHost="127.0.0.1")

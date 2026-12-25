@@ -239,24 +239,25 @@ struct FormsSetupTests {
         var original = Configuration(runtime: draft.runtime)
         original.upsert(draft.endpoint)
         original.upsert(draft.route)
-        draft.runtime.nodePath = "/fixture/draft-node"
+        draft.runtime.corePath = "/fixture/draft-core"
         draft.endpoint.tokenFile = "/fixture/draft-token"
         draft.route.dialPort = "40009"
         draft.probes.connect.url = "https://draft.test/"
         var updated = original
-        updated.runtime.projectPath = "/fixture/new-project"
         updated.endpoints[0].name = "新出口名称"
         updated.routes[0].name = "新线路名称"
         updated.probes.http.url = "http://check.test/"
         let resumed = try #require(draft.mergingChanges(from: original, to: updated))
-        #expect(resumed.runtime.projectPath == updated.runtime.projectPath)
-        #expect(resumed.runtime.nodePath == draft.runtime.nodePath)
+        #expect(resumed.runtime == draft.runtime)
         #expect(resumed.endpoint.name == updated.endpoints[0].name)
         #expect(resumed.endpoint.tokenFile == draft.endpoint.tokenFile)
         #expect(resumed.route.name == updated.routes[0].name)
         #expect(resumed.route.dialPort == draft.route.dialPort)
         #expect(resumed.probes.connect == draft.probes.connect)
         #expect(resumed.probes.http == updated.probes.http)
+        updated.runtime.corePath = "/fixture/new-core"
+        let moved = try #require(draft.mergingChanges(from: original, to: updated))
+        #expect(moved.runtime == updated.runtime && moved.endpoint == resumed.endpoint && moved.route == resumed.route)
     }
 
     @MainActor

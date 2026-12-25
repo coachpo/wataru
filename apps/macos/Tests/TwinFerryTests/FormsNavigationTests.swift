@@ -262,7 +262,7 @@ struct FormsNavigationTests {
     @Test func repairActionDisappearsWhenItsDestinationIsVisible() throws {
         try withRoutes { model, _, _ in
             for (field, tab) in [("listenPort", SettingsTab.proxy), ("listenHost", .proxy),
-                                 ("fixedTarget", .proxy), ("nodePath", .advanced), ("projectPath", .advanced)] {
+                                 ("fixedTarget", .proxy), ("corePath", .advanced)] {
                 model.navigate(.overview)
                 model.showError(DesktopError(code: "ERR_CONFIG", message: "输入错误", field: field))
                 #expect(model.offersConfigurationRepair)

@@ -7,17 +7,14 @@ struct IdentityLibraryTests {
     private let fs = FileManager.default
 
     private func fixture(_ body: (ConfigStore, Endpoint) async throws -> Void) async throws {
-        let env = ProcessInfo.processInfo.environment
-        let node = try #require(env["SIMPLE_TUNNEL_TEST_NODE"])
-        let project = try #require(env["SIMPLE_TUNNEL_FIXTURE_ROOT"])
         let root = fs.temporaryDirectory.appending(path: "Identity Test \(UUID())", directoryHint: .isDirectory)
         try fs.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? fs.removeItem(at: root) }
         let store = ConfigStore(directory: root.appending(path: "app", directoryHint: .isDirectory),
-                                runtime: RuntimeConfig(nodePath: node, projectPath: project))
+                                runtime: RuntimeConfig(corePath: try TestCore.path()))
         let ca = root.appending(path: "trust.pem")
         let token = root.appending(path: "private.token")
-        try fs.copyItem(at: URL(filePath: project + "/test/fixtures/tls-ca.pem"), to: ca)
+        try fs.copyItem(at: URL(filePath: TestCore.certificate("tls-ca.pem")), to: ca)
         try Data((String(repeating: "A", count: 43) + "\n").utf8).write(to: token)
         try await body(store, Endpoint(name: "测试", serverName: "localhost", caFile: ca.path, tokenFile: token.path))
     }

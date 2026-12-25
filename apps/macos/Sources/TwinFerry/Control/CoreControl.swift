@@ -28,7 +28,7 @@ extension ControlRequest {
 
 /// 轮询、停机和检查复用已接通的适配器。预检和启动始终重新校验当前应用包。
 @MainActor
-final class NodeControl: DesktopControlling {
+final class CoreControl: DesktopControlling {
     private let store: ConfigStore
     private let helper: URL
     private let cloudflared: URL
@@ -52,11 +52,11 @@ final class NodeControl: DesktopControlling {
            [.snapshot, .probe, .stop, .clearLearning, .networkChanged, .policyPreview].contains(request.action) {
             return try await previous.send(request, progress: progress)
         }
-        try await awaitAccess(toProject: runtime.projectPath)
+        try await awaitAccess(to: runtime.corePath)
         try Task.checkCancellation()
         // 更新应用期间，已有通道仍可查询和停止原实例，但不能证明包内文件仍可执行。
-        guard FileManager.default.isExecutableFile(atPath: runtime.nodePath) else {
-            throw DesktopError(code: "ERR_NODE", message: "找不到内置运行时，请重新安装 TwinFerry。", field: "nodePath")
+        guard FileManager.default.isExecutableFile(atPath: runtime.corePath) else {
+            throw DesktopError(code: "ERR_CORE", message: "找不到内置内核，请重新安装 TwinFerry。", field: "corePath")
         }
         let fresh = try ControlChannel(runtime: runtime, stateDirectory: store.stateDirectory)
         let result: T = try await fresh.send(request, progress: progress)
@@ -67,10 +67,10 @@ final class NodeControl: DesktopControlling {
     }
 
     /// 应用包所在卷可能需要系统授权；首次读取等待不算作适配器无应答。适配器沿用应用得到的权限。
-    private func awaitAccess(toProject path: String) async throws {
+    private func awaitAccess(to path: String) async throws {
         let refused = await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let file = open(path + "/desktop.js", O_RDONLY | O_CLOEXEC)
+                let file = open(path, O_RDONLY | O_CLOEXEC)
                 let refused = file < 0 && errno == EPERM
                 if file >= 0 { close(file) }
                 continuation.resume(returning: refused)
@@ -78,9 +78,9 @@ final class NodeControl: DesktopControlling {
         }
         guard refused else { return }
         throw DesktopError(
-            code: "ERR_PROJECT",
+            code: "ERR_CORE",
             message: "系统拒绝读取应用包，请将 TwinFerry 安装到“应用程序”后再试。",
-            field: "projectPath"
+            field: "corePath"
         )
     }
 }
@@ -123,32 +123,23 @@ private final class ControlChannel {
 
     init(runtime: RuntimeConfig, stateDirectory: URL) throws {
         self.runtime = runtime
-        let project = URL(fileURLWithPath: runtime.projectPath, isDirectory: true)
-        let script = project.appendingPathComponent("desktop.js")
-        let fs = FileManager.default
-        guard fs.isReadableFile(atPath: script.path) else {
-            throw DesktopError(code: "ERR_PROJECT", message: "内置控制组件缺失，请重新安装 TwinFerry。", field: "projectPath")
-        }
-        try fs.createDirectory(at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try FileManager.default.createDirectory(
+            at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let inbound = Pipe()
         let outbound = Pipe()
         input = outbound.fileHandleForWriting
-        process.executableURL = URL(fileURLWithPath: runtime.nodePath)
+        process.executableURL = URL(fileURLWithPath: runtime.corePath)
         process.currentDirectoryURL = stateDirectory
-        process.arguments = [script.path, "--state-dir", stateDirectory.path]
-        // 不继承终端中的代理、Node 注入选项、信任覆盖或 TUNNEL_* 配置。
+        process.arguments = ["desktop", "--state-dir", stateDirectory.path]
+        // 不继承终端中的代理、动态库注入、信任覆盖或 TUNNEL_* 配置。
         process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
-        #if arch(x86_64)
-        // Intel 的内置 V8 需要解释执行。固定环境选项也覆盖后续不继承 execArgv 的 Node 监管进程。
-        process.environment?["NODE_OPTIONS"] = "--jitless"
-        #endif
         process.standardInput = outbound
         process.standardOutput = inbound
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
         } catch {
-            throw DesktopError(code: "ERR_NODE", message: "无法启动内置运行时，请重新安装 TwinFerry。", field: "nodePath")
+            throw DesktopError(code: "ERR_CORE", message: "无法启动内置内核，请重新安装 TwinFerry。", field: "corePath")
         }
 
         // 阻塞读放在专用队列，按字节拆帧，保留跨块的 UTF-8 字符。EOF 之前的回执必须先投递。

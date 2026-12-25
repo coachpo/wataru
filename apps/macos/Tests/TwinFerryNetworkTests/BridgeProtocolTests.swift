@@ -34,7 +34,7 @@ import Testing
     var wire = WireBuffer()
     wire.append(Data("{\"ok\":false,\"code\":\"ERR_UNSUPPORTED\"}\n".utf8))
     #expect(throws: BridgeFailure.rejected("ERR_UNSUPPORTED")) { try wire.takeReply() }
-    let parameters = try NodeFixture.sampleParameters()
+    let parameters = try CoreFixture.sampleParameters()
     let valid = try BridgeConfiguration(parameters)
     #expect(valid.token == Data(repeating: 251, count: 32))
     for port in [-1, 0, 65536] {

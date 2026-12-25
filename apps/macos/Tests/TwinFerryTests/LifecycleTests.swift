@@ -31,7 +31,7 @@ final class SimulatedControl: DesktopControlling {
         case .identity, .runtime:
             guard let fileCheck else { throw DesktopError.offline }
             try await fileCheck(request)
-            if request.action == .runtime { return try #require(RuntimeInfo(version: "26.15.1") as? T) }
+            if request.action == .runtime { return try #require(RuntimeInfo(version: "1.0.0") as? T) }
             return try #require(Validated(fixedTarget: nil) as? T)
         case .cloudflareLogin:
             guard let onAccess else { throw DesktopError.offline }
@@ -85,7 +85,7 @@ struct LifecycleTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ConfigStore(directory: directory)
         let endpoint = Endpoint(name: "出口", serverName: "exit.test", tokenFile: "/fixture/one")
-        var config = Configuration(runtime: .init(nodePath: "/fixture/node", projectPath: "/fixture/root"))
+        var config = Configuration(runtime: .init(corePath: "/fixture/twinferry-core"))
         config.upsert(endpoint)
         config.upsert(Route(name: "同名线路", endpointID: endpoint.id, dialPort: "57725"))
         config.upsert(Route(name: "同名线路", endpointID: endpoint.id, dialPort: "40512"))
@@ -549,7 +549,7 @@ struct LifecycleTests {
             model.dirty = true
             var candidate = model.config
             candidate.proxy.listenPort = "0"
-            for field in ["nodePath", "tokenFile"] {
+            for field in ["corePath", "tokenFile"] {
                 control.preflightError = nil
                 model.apply(candidate)
                 await model.operation?.value
@@ -1211,7 +1211,7 @@ struct LifecycleTests {
         }
     }
 
-    @Test(arguments: ["tokenFile", "caFile", "nodePath", "projectPath", "dialHost", "dialPort"], [true, false])
+    @Test(arguments: ["tokenFile", "caFile", "corePath", "dialHost", "dialPort"], [true, false])
     func restartRetiresOnlyErrorsInTheVerifiedScope(field: String, shared: Bool) async throws {
         try await withFixture { model, control in
             if !shared {
@@ -1243,8 +1243,7 @@ struct LifecycleTests {
             model.start()
             await model.operation?.value
             try #require(model.snapshot.state == .listening && model.snapshot.runID != first)
-            let covered = field == "nodePath" || field == "projectPath" ||
-                (shared && (field == "tokenFile" || field == "caFile"))
+            let covered = field == "corePath" || (shared && (field == "tokenFile" || field == "caFile"))
             #expect(model.formErrors[field] == (covered ? nil : "预检失败"))
             #expect(model.failedRouteID == (covered ? nil : candidate.id))
             #expect(model.editor == editor && !model.dirty && model.config == saved)
@@ -1258,8 +1257,8 @@ struct LifecycleTests {
             await model.operation?.value
             let owner = try #require(model.snapshot.instance)
             var replacement = model.config
-            replacement.runtime.nodePath = "/fixture/replacement"
-            control.onStop = { throw DesktopError(code: "ERR_NODE", message: "旧环境不可用", field: "nodePath") }
+            replacement.runtime.corePath = "/fixture/replacement"
+            control.onStop = { throw DesktopError(code: "ERR_CORE", message: "旧环境不可用", field: "corePath") }
             if source == "advanced" {
                 model.page = .settings
                 model.settingsTab = .advanced
@@ -1333,7 +1332,7 @@ struct LifecycleTests {
             model.page = .settings
             model.settingsTab = .advanced
             model.dirty = true
-            control.onStop = { throw DesktopError(code: "ERR_NODE", message: "原路径不可用", field: "nodePath") }
+            control.onStop = { throw DesktopError(code: "ERR_CORE", message: "原路径不可用", field: "corePath") }
             model.requestStop()
             try await confirm(model)
             #expect(model.snapshot.state == .listening && model.dirty)
@@ -1353,7 +1352,7 @@ struct LifecycleTests {
         try await withFixture { model, control in
             let runtime = model.config.runtime
             let endpoint = identity ? model.config.selectedEndpoint : nil
-            let field = identity ? "tokenFile" : "nodePath"
+            let field = identity ? "tokenFile" : "corePath"
             var unavailable = true
             var held: CheckedContinuation<Void, Never>?
             var delivered = false
@@ -1396,7 +1395,7 @@ struct LifecycleTests {
             try await waitUntil { delivered }
             #expect(check.ready(runtime: runtime, endpoint: endpoint, revision: 0))
             #expect(check.errors.isEmpty)
-            #expect(check.version == (identity ? nil : "v26.15.1"))
+            #expect(check.version == (identity ? nil : "v1.0.0"))
             await model.syncStatus()
             view.layoutSubtreeIfNeeded()
             #expect(control.actions.filter { $0 == .identity || $0 == .runtime }.count == 2)
@@ -1716,7 +1715,7 @@ struct LifecycleTests {
         }
     }
 
-    /// 首次读取项目要等用户回答系统询问。在此之前仍能退出，等待确认时也不自动启动。
+    /// 首次读取应用包要等用户回答系统询问。在此之前仍能退出，等待确认时也不自动启动。
     @Test func quitBeforeTheFirstStatusStartsNothing() async throws {
         try await withFixture { model, control in
             var record = model.record
@@ -1768,7 +1767,7 @@ struct LifecycleTests {
             control.acceptsFixed = false
             model.apply(candidate)
             await model.operation?.value
-            #expect(model.formErrors["projectPath"] != nil)
+            #expect(model.formErrors["corePath"] != nil)
             #expect(model.confirmation == nil && !control.actions.contains(.stop))
             #expect(model.snapshot.instance == original)
             control.acceptsFixed = true
@@ -2077,7 +2076,7 @@ struct LifecycleTests {
     @Test func missingRuntimeAllowsInitialConfigurationButCannotTakeOverExistingState() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let missing = RuntimeConfig(nodePath: directory.appending(path: "absent").path, projectPath: directory.path)
+        let missing = RuntimeConfig(corePath: directory.appending(path: "absent").path)
         let store = ConfigStore(directory: directory, runtime: missing)
         _ = try store.save(ConfigRecord(current: Configuration(runtime: missing), wizard: .init(runtime: missing)))
         let model = AppModel(store: store)
@@ -2177,7 +2176,7 @@ extension LifecycleTests {
                 control.acceptsRoute = omitHostname
                 model.apply(replacement)
                 await model.operation?.value
-                #expect(model.formErrors["projectPath"] != nil)
+                #expect(model.formErrors["corePath"] != nil)
                 #expect(model.confirmation == nil && !control.actions.contains(.stop))
                 #expect(model.snapshot.instance == owner)
                 #expect(try model.store.load().current != replacement)

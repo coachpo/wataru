@@ -117,7 +117,7 @@ extension AppModel {
             } ?? false
             guard value.instance != nil && (current || candidate) else { throw DesktopError.conflict }
             return value
-        } catch let failure as DesktopError where ["ERR_NODE", "ERR_PROJECT", "ERR_OFFLINE"].contains(failure.code) {
+        } catch let failure as DesktopError where ["ERR_CORE", "ERR_PROJECT", "ERR_OFFLINE"].contains(failure.code) {
             // 内置组件异常时，只有明确不存在控制记录才允许新建配置。
             do {
                 _ = try FileManager.default.attributesOfItem(atPath: stateDir.appendingPathComponent("client.pid").path)
