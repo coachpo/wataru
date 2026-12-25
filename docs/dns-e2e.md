@@ -17,8 +17,4 @@
 
 ## 复现
 
-`bin/test-dns` 和 `bin/test-core -p twinferry-routing` 按[验证命令](../CONTRIBUTING.md#验证命令)运行。对照独立运行的出口时，出口使用公开夹具证书和全 9 的 32 字节凭据，并能连接 `127.0.0.53:53` 上的 TCP 解析器，步骤见[用例说明](../networking/routing/tests/routing/compatibility.rs)：
-
-```bash
-EXIT_PORT=端口 cargo test --locked --manifest-path core/Cargo.toml -p twinferry-routing --test routing -- --ignored
-```
+`bin/test-dns` 和 `bin/test-core -p twinferry-routing` 按[验证命令](../CONTRIBUTING.md#验证命令)运行。经原版出口查询的双栈检查属于 `twinferry-lab interop`，按[协议复现](protocol-e2e.md#复现)运行。

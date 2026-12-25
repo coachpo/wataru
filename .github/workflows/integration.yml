@@ -34,6 +34,21 @@ jobs:
               install -D /build/release/uu-host /out/current/uu-host
               install -D /released/release/uu-host /out/released/uu-host
             '
+      - name: Check both directions against the original 5.0.0 entry and exit
+        run: |
+          original=a55fe83182269b6cacee4f7c778f04aef53c67a3
+          git merge-base --is-ancestor "$original" HEAD
+          mkdir "$RUNNER_TEMP/original"
+          git archive "$original" -- client.js server.js src | tar -xf - -C "$RUNNER_TEMP/original"
+          # Only the historical program needs Node.js, in a container of its own.
+          docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+            --add-host only-at-exit.test:127.0.0.1 \
+            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/original:/original:ro" -v "$RUNNER_TEMP/lab:/bin-test:ro" \
+            node:26.15.1-bookworm bash -ec '
+              export TWINFERRY_CORE=/bin-test/twinferry-core
+              TWINFERRY_LAB_SERVER="$(command -v node) /original/server.js" /bin-test/twinferry-lab interop
+              TWINFERRY_LAB_CLIENT="$(command -v node) /original/client.js" /bin-test/twinferry-lab interop
+            '
       - name: Test login, transport faults and both tunnel protocols with both hosts
         run: |
           # The frozen TURN/TCP case needs a small send buffer; IP forwarding is

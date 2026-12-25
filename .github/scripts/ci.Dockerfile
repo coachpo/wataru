@@ -15,6 +15,8 @@ COPY packaging/linux/manager/ packaging/linux/manager/
 COPY tests/lab/ tests/lab/
 RUN cargo fetch --locked --manifest-path core/Cargo.toml \
     --target "$(rustc -vV | sed -n 's/^host: //p')"
+# 规则库在编译时读入内核。
+COPY rules/ rules/
 
 FROM core AS integration
 COPY .legacy/ /legacy/
