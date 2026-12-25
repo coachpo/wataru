@@ -21,5 +21,7 @@ jobs:
               bin/test-core
               bin/test-policy
               bin/test-dns
-              node --test "tests/local-tun/*.test.js"
+              for check in utun streams; do
+                python3 -IB "networking/local-tun/tests/$check.py" /build/debug/twinferry-core
+              done
             '

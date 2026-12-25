@@ -28,14 +28,14 @@ work=$(mktemp -d /private/tmp/tf.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 mkdir "$work/project" "$work/user" "$work/tmp" "$work/bin"
 install -m 755 "$build/$target/debug/"twinferry-{core,lab} "$work/bin/"
-local_tun=
+# 本地 TUN 用例默认使用刚构建的内核，--with-local-tun 时改用应用包里的。
 if [ -n "$integration" ]; then
-  local_tun="$work/project/Helpers"
-  mkdir "$local_tun"
   test ! -L "$integration/twinferry-core" && test -x "$integration/twinferry-core" || exit 1
   lipo "$integration/twinferry-core" -verify_arch "$arch"
-  cp "$integration/twinferry-core" networking/local-tun/stack/tests/utun.py tests/packaging/local-tun-session.py "$local_tun/"
 fi
+local_tun="$work/project/Helpers"
+mkdir "$local_tun"
+cp "${integration:-$work/bin}/twinferry-core" networking/local-tun/tests/utun.py tests/packaging/local-tun-session.py "$local_tun/"
 COPYFILE_DISABLE=1 tar -cf - apps/macos/{Package.swift,Sources,Tests,Extensions} core/test/fixtures/tls-*.pem |
   tar -xf - -C "$work/project"
 

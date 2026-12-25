@@ -1,6 +1,7 @@
 """核对同一架构的完整 App；不启动 UI、不注册扩展、不登录。"""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import plistlib
@@ -149,9 +150,9 @@ def inspect_helpers(contents, identifier, arch, team, application):
     for helper, suffix in sorted(HELPERS.items()):
         inspect_binary(helpers / helper, f"{identifier}.{suffix}", arch, team)
     with tempfile.TemporaryDirectory() as work:
-        def run(*args):
+        def run(*args, request=None):
             return subprocess.check_output(
-                args, text=True, cwd=work, timeout=20,
+                args, text=True, cwd=work, timeout=20, input=request and json.dumps(request),
                 env={"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work, "XDG_STATE_HOME": work}
             ).strip()
 
@@ -160,6 +161,10 @@ def inspect_helpers(contents, identifier, arch, team, application):
         require(fixture not in (helpers / "twinferry-core").read_bytes(), "内核是测试构建")
         core = run(helpers / "twinferry-core", "version")
         require(core == VERSION, f"内核版本不符: {core}")
+        rules = json.loads(run(helpers / "twinferry-core", "recommended",
+                               request={"action": "status", "path": f"{work}/recommended.json"}))
+        database = hashlib.sha256((ROOT / "rules/database.json").read_bytes()).hexdigest()
+        require(rules["ok"] and rules["bundled"] and rules["digest"] == database, "随包规则库与源码不符")
         cf = run(helpers / "cloudflared", "--version")
         require(cf.split()[:3] == ["cloudflared", "version", LOCK["cloudflared"]["version"]],
                 f"cloudflared 版本不符: {cf}")

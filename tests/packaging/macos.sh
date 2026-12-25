@@ -14,6 +14,16 @@ if [ "$#" -ne 1 ]; then
 fi
 bundle=$1
 root=$(cd "$(dirname "$0")/../.." && pwd)
+arch=$(python3 -IB "$root/packaging/macos/verify.py" --native-arch)
+case "$arch" in
+  arm64) target=aarch64-apple-darwin ;;
+  x86_64) target=x86_64-apple-darwin ;;
+esac
+# 应用包检查只需要从源码构建充当出口的测试工具，内核一律取自应用包。
+build="${CARGO_TARGET_DIR:-$root/core/target}/macos-test"
+MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \
+  --manifest-path "$root/core/Cargo.toml" -p twinferry-lab
+lab="$build/$target/debug/twinferry-lab"
 work=$(mktemp -d /private/tmp/tf-package.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 app="$work/$name.app"
@@ -34,7 +44,17 @@ env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" \
   CLANG_MODULE_CACHE_PATH="$work/modules" XDG_STATE_HOME="$work/xdg" \
   TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" bash "$root/tests/packaging/build-peer.sh"
-env -i PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
-  CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
-  python3 -B "$root/tests/packaging/macos.py" "$contents/Helpers/twinferry-core"
+# 每项检查都在本次的临时用户环境里运行，只启动移出的应用里的程序。
+check() {
+  env -i PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
+    CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
+    python3 -B "$root/$1" "${@:2}"
+}
+core="$contents/Helpers/twinferry-core"
+check tests/packaging/macos.py "$core"
+check tests/packaging/local-tun.py "$contents/Helpers"
+check networking/local-tun/tests/utun.py "$core"
+check tests/packaging/local-tun-proof.py "$app" "$lab"
+if [ "$application" = service ]; then check networking/local-tun/tests/streams.py "$core"; fi
+bash "$root/tests/packaging/local-tun-ipc.sh"
 codesign --verify --deep --strict "$app"

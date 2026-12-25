@@ -12,7 +12,7 @@ mod tcp;
 mod tun;
 mod weak;
 
-use desktop::{cloudflared, extension, native, updated, uu_client};
+use desktop::{cloudflared, echo, extension, native, updated, uu_client};
 use std::{env, path::Path};
 use twinferry_lab::route::Model;
 
@@ -34,6 +34,7 @@ macOS 测试的对端：
 
   extension [--scripted]   系统扩展的对端：真实的本机桥与有缺陷的对端，或只终止 TLS
   native [named]           控制台的对端：出口、网站与业务连接；named 时出口认识一个本机没有的名称
+  echo 凭据文件            应用包检查的对端：出口，以及只有它认识的名称所指的回传服务
   post 入口 端口 状态码    经入口向那个名称提交一次普通请求并核对结果
   updated 内核 参数…       运行内核，期间把它在磁盘上的文件换成另一个版本
 
@@ -74,6 +75,7 @@ async fn main() {
         ["extension", "--scripted"] => extension::scripted().await,
         ["native"] => native::run(false).await,
         ["native", "named"] => native::run(true).await,
+        ["echo", token] => echo::run(token).await,
         ["post", entry, port, status] => native::submit(entry, port, status).await,
         ["updated", kernel, ref args @ ..] => updated::run(kernel, args).await,
         _ => usage(),
