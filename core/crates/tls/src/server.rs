@@ -34,7 +34,7 @@ const HANDSHAKE_RECORD: u8 = 0x16;
 pub struct ServerTls(TlsAcceptor);
 
 impl ServerTls {
-    /// 出口。优先使用数据报协议，同时服务只支持 v6 的客户端。
+    /// 出口。同时接受两种隧道协议，由客户端按用途选择。
     ///
     /// 错误说明材料的问题，不含文件内容。
     pub fn new(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self> {

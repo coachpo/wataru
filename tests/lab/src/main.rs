@@ -1,7 +1,6 @@
 //! 网络实验与测量，以及供其他语言的测试使用的对端。每个子命令自行核对结果，不符合预期时以非零状态退出。
 
 mod desktop;
-mod interop;
 mod outage;
 mod performance;
 mod quic;
@@ -10,6 +9,7 @@ mod soak;
 mod soak_udp;
 mod stream;
 mod tcp;
+mod transport;
 mod tun;
 mod weak;
 
@@ -20,6 +20,7 @@ use wataru_lab::route::Model;
 const USAGE: &str = "\
 用法: wataru-lab <实验> [参数]，内核由 WATARU_CORE 指定
 
+  transport                四种入口方式同时收发、出口的目标限制，以及经出口的双栈 DNS 查询
   tcp A|B                  延迟、丢包、限速与中断下的 TCP
   weak TUN组件             弱网下的 UDP、IP 与 QUIC
   outage TUN组件           持续断网后的释放与恢复
@@ -27,7 +28,6 @@ const USAGE: &str = "\
   rules                    规则库装载、判定与路由投影的开销
   soak A|B 秒数            长时间传输、连接轮换与故障循环
   soak-udp 秒数            长时间双栈 UDP 会话
-  interop                  与 WATARU_LAB_CLIENT 或 WATARU_LAB_SERVER 指定的另一版本互通
   quic 端口 凭据文件 [ip]  经指定端口的出口运行 QUIC 对端
   stream 端口 CA 凭据 请求 标准输入输出与一个数据报会话对接，请求为 JSON
   tun TUN组件 [结束方式]   标准输入输出与一个 IP 会话对接，自带出口
@@ -60,6 +60,7 @@ async fn main() {
     };
     let seconds = |text: &str| text.parse().ok().filter(|seconds| *seconds > 0).unwrap_or_else(|| usage());
     match *args {
+        ["transport"] => transport::run().await,
         ["tcp", name] => tcp::run(model(name)).await,
         ["weak", helper] => weak::run(helper).await,
         ["outage", helper] => outage::run(helper).await,
@@ -68,7 +69,6 @@ async fn main() {
         ["rules"] => rules::run(),
         ["soak", name, limit] => soak::run(model(name), seconds(limit)).await,
         ["soak-udp", limit] => soak_udp::run(seconds(limit)).await,
-        ["interop"] => interop::run().await,
         ["quic", port, token] => quic::through(port, token, false).await,
         ["quic", port, token, "ip"] => quic::through(port, token, true).await,
         ["tun", helper] => tun::run(helper, "cancel").await,

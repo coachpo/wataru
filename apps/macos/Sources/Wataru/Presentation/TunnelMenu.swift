@@ -5,8 +5,9 @@ struct MenuLabel: View {
 
     private var badge: String? {
         if model.entries?.entries.contains(where: {
-            $0.model !== model && ($0.model.snapshot.restarting || $0.model.issue != nil ||
-                                   $0.model.capture.issue != nil || $0.model.selectedHealth?.healthy == false)
+            $0.model !== model && ($0.model.confirmation != nil || $0.model.snapshot.restarting || $0.model.issue != nil ||
+                                   $0.model.capture.issue != nil || $0.model.selectedHealth?.healthy == false ||
+                                   $0.model.latestProbe.passed == false)
         }) == true { return "exclamationmark.circle.fill" }
         return switch model.visibleState {
         case .absent: nil
@@ -14,7 +15,7 @@ struct MenuLabel: View {
             model.uuSummary.status == .checking ? "circle.dotted" :
                 model.uuNeedsAttention || model.capture.issue != nil || model.selectedHealth?.healthy == false ? "exclamationmark.circle.fill" :
                 model.probe.isRetrying ? "arrow.triangle.2.circlepath" :
-                model.probe.passed == false ? "exclamationmark.circle.fill" : nil
+                model.latestProbe.passed == false ? "exclamationmark.circle.fill" : nil
         case .unknown: "questionmark.circle"
         default: "circle.dotted"
         }
@@ -25,14 +26,14 @@ struct MenuLabel: View {
         Image(nsImage: image)
             .renderingMode(.template)
             .accessibilityLabel(["Wataru", model.serviceTitle, model.uuStatus.map { _ in "UU \(model.uuSummary.text)" },
-                                 model.probe.summary].compactMap { $0 }.joined(separator: "，"))
+                                 model.latestProbeSummary].compactMap { $0 }.joined(separator: "，"))
     }
 
     // MenuBarExtra 需要可独立着色的模板位图；状态章占据独立的右侧槽。
     static func template(dim: Bool, badge: String?) -> NSImage {
         let size = NSSize(width: badge == nil ? 18 : 26, height: 18)
         let icon = NSImage(size: size, flipped: false) { _ in
-            let mark = Bundle.tunnelAssets.image(forResource: "WataruTemplate")!
+            let mark = Bundle.wataruAssets.image(forResource: "WataruTemplate")!
             mark.draw(in: CGRect(x: 0, y: 0, width: 18, height: 18), from: .zero,
                       operation: .sourceOver, fraction: dim ? 0.55 : 1)
             if let badge, let symbol = NSImage(systemSymbolName: badge, accessibilityDescription: nil) {
@@ -86,7 +87,8 @@ struct TunnelMenu: View {
                     }
                 )) {
                     ForEach(collection.entries) { entry in
-                        Text("\(entry.name) · \(entry.model.serviceTitle)").tag(entry.id)
+                        let status = entry.model.confirmation == nil ? entry.model.serviceTitle : "待确认"
+                        Text("\(entry.name) · \(status)").tag(entry.id)
                     }
                 }
                 .disabled(!collection.canSwitch)
@@ -176,9 +178,8 @@ struct TunnelMenu: View {
             for endpoint in model.serviceConfig.endpoints {
                 menu.addItem(.sectionHeader(title: endpoint.name))
                 for route in model.serviceConfig.routes where route.endpointID == endpoint.id {
-                    let glyph = route.provider == .cloudflare ? "cloud" : route.provider == .uu ? "link" : "network"
                     let active = route.id == model.serviceConfig.selectedRouteID
-                    menu.addAction(route.name, glyph, subtitle: "\(route.transportTitle) · \(route.address)",
+                    menu.addAction(route.name, route.transport.symbol, subtitle: "\(route.transport.title) · \(route.address)",
                                    enabled: model.canEdit && !active && !model.showWizard, checked: active) {
                         dismiss()
                         model.selectRoute(route)

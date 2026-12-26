@@ -23,10 +23,10 @@ struct ConfigRecord: Codable, Equatable, Sendable {
     var pending: PendingChange?
     var wizard: WizardDraft?
     var configRevision: String?
-    /// 与磁盘版本、实际运行实例无关；完成导入后即使删光线路也不能重复导入。
-    var importedLegacy: Bool?
     var entryName: String?
     var restoreReview: RestoreReview?
+    // 周期访问只属于本机这个入口，不随线路复制或完整配置备份转移。
+    var periodicProbeSeconds: Int?
 }
 
 enum ConfigStoreError: LocalizedError {

@@ -19,7 +19,7 @@
 ## 准备两台电脑
 
 - 两端都按[源码入口](../README.md#从源码运行-tcp-代理)构建内核，并安装 [cloudflared](https://developers.cloudflare.com/tunnel/downloads/)。运行内核的终端先从仓库根执行 `cd core`。用 `target/release/wataru-core version` 和 `cloudflared --version` 检查环境。
-- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例用私有 CA 和证书身份 `exit.tunnel.test`。使用自己的证书时替换该值，使用公共 CA 签发的证书时省略 `--ca-file`。
+- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例用私有 CA 和证书身份 `exit.wataru.test`。使用自己的证书时替换该值，使用公共 CA 签发的证书时省略 `--ca-file`。
 - 准备由 Cloudflare 管理的可用域名和远程管理的 Tunnel。将下文的 `tunnel.example.com` 替换为自己的路由主机名。确认两端能访问对应服务，出口能解析并连接目标。
 
 ## 启动出口服务
@@ -63,7 +63,7 @@ env -u TUNNEL_TOKEN -u TUNNEL_TOKEN_FILE \
 ```bash
 D="$HOME/.wataru/identity"
 target/release/wataru-core client --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
-  --server-name exit.tunnel.test --ca-file "$D/ca.pem" \
+  --server-name exit.wataru.test --ca-file "$D/ca.pem" \
   --token-file "$D/client.token" --connect-timeout 45000
 ```
 

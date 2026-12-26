@@ -25,7 +25,7 @@ enum RecommendedStrategy: String, Codable, CaseIterable, Sendable {
 }
 
 struct RecommendedPreferences: Codable, Equatable, Sendable {
-    var version: Int? = 1
+    var version = 1
     var enabled = false
     var strategy = RecommendedStrategy.auto
     var fixedEntry: String?
@@ -46,7 +46,7 @@ struct RecommendedPreferences: Codable, Equatable, Sendable {
 
     func validate() throws {
         let order = fallbackOrder ?? []
-        guard version == nil || version == 1, (1...168).contains(intervalHours),
+        guard version == 1, (1...168).contains(intervalHours),
               Set(order).count == order.count, order.allSatisfy(LocalTunSettings.isEntry),
               [fixedEntry, stableEntry].compactMap({ $0 }).allSatisfy(LocalTunSettings.isEntry),
               strategy != .fixed || fixedEntry != nil,
@@ -113,10 +113,10 @@ struct RecommendedEntries {
     private struct Member {
         let id: String
         let port: Int
-        let provider: Transport
+        let transport: Transport
 
         var priority: Int {
-            switch provider {
+            switch transport {
             case .uu: 0
             case .cloudflare: 1
             case .tcp: 2
@@ -130,10 +130,10 @@ struct RecommendedEntries {
     init(_ collection: EntryCollection) {
         members = collection.entries.compactMap { entry -> Member? in
             let model = entry.model
-            guard !model.busy, let provider = model.record.current.selectedRoute?.provider else { return nil }
+            guard !model.busy, let transport = model.record.current.selectedRoute?.transport else { return nil }
             // 与实际接管共用监听归属及锁线检查，不按线路名、外层拨号点或缓存的端口认定身份。
             guard let actual = try? LocalTunSettings.eligibleEntry(entry) else { return nil }
-            return Member(id: actual.id, port: actual.port, provider: provider)
+            return Member(id: actual.id, port: actual.port, transport: transport)
         }.sorted { $0.priority < $1.priority }
     }
 
@@ -147,8 +147,8 @@ struct RecommendedEntries {
                 let preferred = preferences.fallbackOrder ?? []
                 order = preferred.filter(ids.contains) + ids.filter { !preferred.contains($0) }
             case .stable:
-                order = members.filter { $0.provider == .cloudflare }.map(\.id) +
-                    members.filter { $0.provider != .cloudflare }.map(\.id)
+                order = members.filter { $0.transport == .cloudflare }.map(\.id) +
+                    members.filter { $0.transport != .cloudflare }.map(\.id)
             case .auto, .balance: order = ids
             }
             return LocalTunGroup(id: RecommendedGroups.id(mode), name: "推荐 · " + mode.title,

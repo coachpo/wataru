@@ -85,7 +85,7 @@ struct OwnerLookupTests {
     }
 
     @Test func intermediateProgramsDoNotBecomeSourceApps() {
-        // 升级应用后仍在运行的 1.0.0 后台，内核是包内的 node。
+        // 升级应用后仍在运行的旧后台，内核是包内的 node。
         for path in ["/test/wataru-core", "/test/Wataru.app/Contents/Helpers/node", "/test/uu-client",
                      "/test/cloudflared", "/test/UURemote"] {
             let owner = Owner.identify(pid: 1, url: URL(fileURLWithPath: path), signed: nil, parent: nil)

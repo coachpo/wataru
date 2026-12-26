@@ -1,6 +1,6 @@
 # Linux IP 出口
 
-普通 TCP 代理与端口映射不需要 TUN。单独的 `setup --udp` 提供按目标建立的数据报会话，也不需要虚拟网卡。只有 Mac 需要将完整 IPv4 / IPv6 包交给出口时，才在新版 Linux 出口启用 `--tun`。IP 包中的 UDP、QUIC 不依赖另行开启 `--udp`。旧版 TCP 出口不能接收这些新会话。
+普通 TCP 代理与端口映射不需要 TUN。单独的 `setup --udp` 提供按目标建立的数据报会话，也不需要虚拟网卡。只有 Mac 需要将完整 IPv4 / IPv6 包交给出口时，才在Linux 出口启用 `--tun`。IP 包中的 UDP、QUIC 不依赖另行开启 `--udp`。
 
 ## 开启前
 
@@ -100,4 +100,4 @@ bin/wataru ip status
 1. 断开 Mac 的 IP 会话，停用出口服务。helper 退出自动释放虚拟接口和对应的连接路由，包括异常退出。管理员准备的转发、回程规则独立于每次建链，重连不反复修改全局设置。
 2. 手动安装的 NAT 表用 `sudo bin/wataru-tun-network down` 停用。若由可选系统单元管理，改用 `sudo systemctl disable --now wataru-nat.service`，卸载时一并移除对应单元和脚本副本并执行 `sudo systemctl daemon-reload`。工具按当前网络空间在 `/run` 下保存规则快照，忽略计数器变化；接口仍在使用、没有快照或规则已被外部修改时拒绝删除。出现冲突请对照 `sudo nft -asn list table inet wataru` 和原配置人工确认，不要清空规则集。
 3. 不再提供 IP 出口时执行 `bin/wataru setup --no-tun`、`sudo setcap -r bin/wataru-tun`，按上文恢复专用网络空间，再按需启动 TCP 服务。
-4. 升级、回退或从 1.0.0 旧版切换时，软件包目录随之改变，而属主、权限和文件能力只属于原目录中的文件。先断开 IP 会话并停止服务，按出口手册切换安装，再对新目录的 `bin/wataru-tun` 重新执行上文的 `chown`、`chmod`、`setcap` 和 `--check`。转发、NAT 规则和接口地址不随软件包改变，无需重做。确认不再使用旧目录后，用 `sudo setcap -r` 撤销其中 helper 的能力；仍保留它作为回退点时，退回后同样先用 `--check` 核对。
+4. 升级、回退或从携带 Node.js 的候选包切换时，软件包目录随之改变，而属主、权限和文件能力只属于原目录中的文件。先断开 IP 会话并停止服务，按出口手册切换安装，再对新目录的 `bin/wataru-tun` 重新执行上文的 `chown`、`chmod`、`setcap` 和 `--check`。转发、NAT 规则和接口地址不随软件包改变，无需重做。确认不再使用旧目录后，用 `sudo setcap -r` 撤销其中 helper 的能力；仍保留它作为回退点时，退回后同样先用 `--check` 核对。

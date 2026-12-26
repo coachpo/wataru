@@ -60,7 +60,7 @@ fn describes_the_server_certificate_of_a_chain() {
     let leaf = describe(&[CERT, CA].concat()).unwrap();
     assert_eq!(
         leaf.fingerprint,
-        "BE:7F:BD:46:8C:BC:E4:1C:78:05:8B:00:DC:C6:08:70:0B:FA:5F:24:50:17:D0:E9:E4:90:6D:88:72:64:90:0C"
+        "29:9A:8C:C3:4F:7C:6B:D9:E5:DC:03:71:E9:8A:F2:8E:7F:E7:B1:DF:29:29:07:AB:2E:13:A5:A1:FD:84:3E:17"
     );
     assert_eq!(iso(leaf.expires), "2126-10-11T08:42:57.000Z");
     assert_eq!(describe(b"").unwrap_err().to_string(), "服务器证书文件中没有 PEM 证书");

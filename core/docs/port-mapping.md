@@ -19,7 +19,7 @@
 ## 准备两台电脑
 
 - 两端均按[源码入口](../README.md#从源码运行-tcp-代理)构建内核。运行内核的终端先从仓库根执行 `cd core`，用 `target/release/wataru-core version` 检查。
-- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例使用私有 CA 和 `exit.tunnel.test`。使用自己的证书时替换预期身份，使用公共 CA 签发的证书时省略 `--ca-file`。
+- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例使用私有 CA 和 `exit.wataru.test`。使用自己的证书时替换预期身份，使用公共 CA 签发的证书时省略 `--ca-file`。
 - 选好三个端口。示例值可以独立替换，入口两个端口必须彼此不同且可用。出口电脑需要能访问应用的目标。
 
 | 位置 | 示例 | 必须匹配的设置 |
@@ -60,7 +60,7 @@ target/release/wataru-core server --host 127.0.0.1 --port 39821 \
 ```bash
 D="$HOME/.wataru/identity"
 target/release/wataru-core client --host 127.0.0.1 --port 40513 --server 127.0.0.1:40512 \
-  --server-name exit.tunnel.test --ca-file "$D/ca.pem" \
+  --server-name exit.wataru.test --ca-file "$D/ca.pem" \
   --token-file "$D/client.token" --connect-timeout 45000
 ```
 
@@ -112,7 +112,7 @@ uu-client run --device DEVICE_ID --target 127.0.0.1:39821 --listen 127.0.0.1:405
 ```bash
 D="$HOME/.wataru/identity"
 target/release/wataru-core client --host 127.0.0.1 --port 18080 --target 127.0.0.1:8080 \
-  --server 127.0.0.1:40512 --server-name exit.tunnel.test \
+  --server 127.0.0.1:40512 --server-name exit.wataru.test \
   --ca-file "$D/ca.pem" --token-file "$D/client.token" --connect-timeout 45000
 ```
 

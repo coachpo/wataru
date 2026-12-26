@@ -1,4 +1,4 @@
-"""隧道协议 v6 与 v7 的独立实现，按 core/docs/tcp.md 和 docs/packet.md 编写，不与内核共用代码。
+"""TCP 与数据报隧道协议的独立实现，按 core/docs/tcp.md 和 docs/packet.md 编写，不与内核共用代码。
 
 TLS 由 OpenSSL 提供，与内核使用的 TLS 库相互独立。
 """
@@ -12,7 +12,8 @@ import ssl
 import struct
 import threading
 
-ALPN = {6: "wataru/tcp-1", 7: "wataru/packet-1"}
+TCP_ALPN, PACKET_ALPN = "wataru/tcp-1", "wataru/packet-1"
+AUTH_VERSION = b"\x01"
 CIPHER = "TLS_CHACHA20_POLY1305_SHA256"
 DATA, END, HEARTBEAT, CANCEL = range(4)
 
@@ -63,26 +64,27 @@ def receive(tunnel, length):
     return bytes(payload)
 
 
-def dial(host, port, ca, name, version):
+def dial(host, port, ca, name, alpn):
     """核对证书、TLS 版本、套件与 ALPN 之后的连接，尚未发送凭据。"""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_verify_locations(cafile=ca)
-    context.set_alpn_protocols([ALPN[version]])
+    context.set_alpn_protocols([alpn])
     raw = socket.create_connection((host, port), timeout=8)
     tunnel = context.wrap_socket(raw, server_hostname=name)
-    assert tunnel.selected_alpn_protocol() == ALPN[version]
+    assert tunnel.selected_alpn_protocol() == alpn
     assert tunnel.cipher()[0] == CIPHER
     return tunnel
 
 
 @contextmanager
-def authenticated(profile, version):
+def authenticated(profile, *, packet):
     """以客户端身份连接出口。离开时双方都必须已经结束应用数据。"""
     with open(profile["tokenFile"], encoding="ascii") as file:
         token = secret(file.read())
-    with dial(profile["address"], profile["port"], profile["caFile"], profile["serverName"], version) as tunnel:
-        tunnel.sendall(bytes([version]) + token + struct.pack("!I", 90000))
+    alpn = PACKET_ALPN if packet else TCP_ALPN
+    with dial(profile["address"], profile["port"], profile["caFile"], profile["serverName"], alpn) as tunnel:
+        tunnel.sendall(AUTH_VERSION + token + struct.pack("!I", 90000))
         assert exact(tunnel, 5)[0] == 0
         yield tunnel
         assert exact(tunnel, 3) == frame(END)
@@ -94,8 +96,7 @@ class Session:
 
     def __init__(self, reader, writer):
         self.reader, self.writer = reader, writer
-        self.version = {name: version for version, name in ALPN.items()}.get(
-            writer.get_extra_info("ssl_object").selected_alpn_protocol())
+        self.alpn = writer.get_extra_info("ssl_object").selected_alpn_protocol()
         self.buffer = b""
         self.beats = 0
         self.ended = False
@@ -107,7 +108,7 @@ class Session:
     async def greet(self, token, lifetime=30000):
         """核对客户端的 AUTH，返回它声明的存活期限。"""
         hello = await self.reader.readexactly(37)
-        assert hello[0] == self.version and hello[1:33] == token, hello
+        assert hello[:33] == AUTH_VERSION + token, hello
         await self.write(b"\0" + struct.pack("!I", lifetime))
         return struct.unpack("!I", hello[33:])[0]
 
@@ -148,7 +149,7 @@ class Session:
 class Exit:
     """用脚本应答的出口，在自己的线程中运行。`script` 收到每条已完成 TLS 握手的连接。"""
 
-    def __init__(self, certificate, key, script, protocols=(ALPN[7], ALPN[6])):
+    def __init__(self, certificate, key, script, protocols=(PACKET_ALPN, TCP_ALPN)):
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.minimum_version = ssl.TLSVersion.TLSv1_3
         self.context.load_cert_chain(certificate, key)

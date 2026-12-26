@@ -74,7 +74,7 @@ def check_lock(console, config, route):
 
 def main(helper):
     assert os.getuid() != 0
-    with tempfile.TemporaryDirectory(prefix="tf-bridge-") as work:
+    with tempfile.TemporaryDirectory(prefix="wataru-bridge-") as work:
         state, token = Path(work) / "state", Path(work) / "client.token"
         state.mkdir()
         token.write_text(secrets.token_urlsafe(32))

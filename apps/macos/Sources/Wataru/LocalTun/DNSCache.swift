@@ -16,7 +16,7 @@ final class LocalTunDNSCache {
             if let address = IPv4Address(ip)?.rawValue {
                 return address[0] == 198 && (18...19).contains(address[1])
             }
-            return IPv6Address(ip)?.rawValue.starts(with: [0xfd, 0x7a, 0x74, 0x77, 0x69, 0x6e, 0, 0]) == true
+            return IPv6Address(ip)?.rawValue.starts(with: [0xfd, 0x7a, 0x77, 0x61, 0x74, 0x61, 0x72, 0x75]) == true
         }
     }
 

@@ -3,7 +3,7 @@
 > **读取时机**：改动桌面控制、实例归属、采样或本机桥之前
 > **适用路径**：`core/crates/control/**`、`core/crates/supervisor/**`、`core/crates/transports/**`、`core/crates/base/src/instance.rs`、`core/crates/base/src/ipc.rs`、`core/crates/base/src/profile.rs`、`core/crates/client/src/bridge.rs`、`core/crates/client/src/checks.rs`、`core/crates/client/src/desktop.rs`、`core/crates/client/src/events.rs`、`core/crates/client/src/ip_routes.rs`、`core/crates/client/src/metrics.rs`、`core/crates/client/src/probe.rs`、`core/crates/tls/src/bridge.rs`、`apps/macos/Sources/Wataru/Control/**`、`apps/macos/Extensions/Bridge*.swift`、`apps/macos/Extensions/Channel.swift`
 
-控制台和菜单栏共用一个[入口集合](../apps/macos/Sources/Wataru/Model/EntryCollection.swift)，每个入口独占一个 [AppModel](../apps/macos/Sources/Wataru/Model/AppModel.swift)、控制通道、配置事务、监管状态和事件游标。选中项只决定展示和操作对象；其他入口继续采样并接收网络变化。只有主入口能管理[原有系统接管](../apps/macos/docs/capture.md)；[本地 TUN](local-tun.md)由工作区单独持有，不能与之同时接管。SwiftUI 不搬运业务字节，也不为内置组件另开重连循环。
+控制台和菜单栏共用一个[入口集合](../apps/macos/Sources/Wataru/Model/EntryCollection.swift)，每个入口独占一个 [AppModel](../apps/macos/Sources/Wataru/Model/AppModel.swift)、控制通道、配置事务、监管状态和事件游标。选中项只决定展示和操作对象；其他入口继续采样并接收网络变化。只有主入口能管理[系统接管](../apps/macos/docs/capture.md)；[本地 TUN](local-tun.md)由工作区单独持有，不能与之同时接管。SwiftUI 不搬运业务字节，也不为内置组件另开重连循环。
 
 [CoreControl.swift](../apps/macos/Sources/Wataru/Control/CoreControl.swift) 以 `wataru-core desktop --state-dir <绝对路径>` 启动包内[适配器](../core/crates/control/src/adapter.rs)，不拼 shell 字符串，不继承终端的代理、动态库注入、信任覆盖或 `TUNNEL_*`。监管者、入口和 cloudflared 守卫是同一可执行文件的其他角色，父子进程之间经私有通道通信。查询、停止和检查可以复用已接通的适配器。环境校验、预检和启动从当前应用包执行，预检失败不替换旧通道。输出背压只延后普通任务，不阻塞撤销、停机或标准输入关闭。标准输入关闭会撤销未交接的启动和未完成的检查，不终止已经独立运行的客户端。
 
@@ -11,15 +11,15 @@
 
 ## 配置
 
-初始工作区的主入口沿用应用数据目录。新增入口位于工作区的 `entries/<UUID>/`，名称仅用于展示；重命名不会移动目录或更换运行版本。每个入口各自保存配置、状态和内置客户端授权。不以同名线路或相同端口推断实例归属，也不从独立 CLI 接管进程。移除已停止的附加入口会将其目录移至工作区的 `Removed Entries/`，不改动共享身份库或外部文件。
+初始工作区的主入口沿用应用数据目录。新增入口位于工作区的 `entries/<UUID>/`，名称仅用于展示；重命名不会移动目录或更换运行版本。每个入口各自保存配置、状态和内置组件授权。不以同名线路或相同端口推断实例归属，也不从独立 CLI 接管进程。移除已停止的附加入口会将其目录移至工作区的 `Removed Entries/`，不改动共享身份库或外部文件。
 
 [配置恢复](../apps/macos/docs/backup.md)在应用数据目录的 `Workspaces/<UUID>/` 中创建新的工作区。所有入口都写入并核对后才原子发布 `workspace.json`，记录当前和上一个工作区。读取时只有新包能决定运行位置；恢复不加载旧绝对路径、设备绑定和进程状态。所有工作区的托管材料位于应用数据目录的 `Identities/`，由用户逐次选择导入，版本目录相互独立，不自动轮换其他出口。
 
 [Swift 配置与启动参数](../apps/macos/Sources/Wataru/Configuration/Configuration.swift)和[内核预检](../core/crates/control/src/preflight.rs)必须来自同一版本。配置读写以磁盘版本解决并发冲突，进程归属使用运行配置版本。两端须共同遵守以下约束：
 
 - 入口方式、业务分流、出口身份和线路策略独立。`config.routes` 提供已选线路及必要的候选；每条线路使用自己的 `uu`、`cloudflare` 或一组 `dialHost`、`dialPort`。[CoreControl](../apps/macos/Sources/Wataru/Control/CoreControl.swift) 只在发送时补入本次安装的 `helper` 和 `stateDir`，它们不属于导入配置。所选线路与备用线路的拨号端点可以不同；预检失败时，按具体 `routeID` 定位。
-- [外部 UU 和 Cloudflare](transports.md)与通用 TCP 使用相同的 `tcp` 拨号契约。`externalProvider` 只保存用户明确选择的提供方，不会使内核创建内置组件；无提供方的通用 TCP 不按端口推断来源。
-- 省略 `fixedTarget` 表示 SOCKS5 / HTTP 代理；非空目标映射为客户端 `--target`，空字符串无效。更改模式或目标会改变运行参数版本。预检未确认相同目标、设备或线路时不启动，避免固定入口变成普通代理。出口的 `--allow-target` 由服务端单独配置，控制台不改变它。
+- 应用配置的 `transport` 决定启动参数 `kind`：`uuRemote` 对应 `uu`，`cloudflare` 和 `tcp` 保持同名。[通用 TCP](transports.md#通用-tcp)只拨指定地址，包括复用已有映射；控制桥不为它补入组件或账号参数。
+- 省略 `fixedTarget` 表示 SOCKS5 / HTTP 代理；非空目标映射为客户端 `--target`，空字符串无效。更改模式或目标会改变运行参数版本。预检未确认相同目标、设备或线路时不启动，避免固定 TCP 映射变成普通代理。出口的 `--allow-target` 由服务端单独配置，控制台不改变它。
 - 主锁定优先于按网络设置的线路偏好。外层地址排除、DNS、业务策略和线路身份独立；换网即使回到同一类别也不能沿用旧代学习。规则预览、导出与实时结果见[规则管理](policy.md)。
 
 ## 状态和请求
@@ -32,7 +32,7 @@ Swift 与[适配器](../core/crates/control/src/adapter.rs)通过匿名管道逐
 
 ## 请求和归属
 
-**运行监管。** 每个监管者拥有 supervisorID；每次拉起都有新的 runID，退避时保留刚退出的一代。expected 同时匹配 supervisorID、runID、state、routeID、configRevision。控制请求另按入口标识和 PID 文件核对实例：标识写作 `<内核目录>/client.js`，应用包内的内核目录是 `Contents/Resources/core`。它只是字符串，对应的文件不存在，但须与 1.0.0 的监管者逐字一致，否则升级后无法查询和停止仍在运行的旧实例。实际监听值以监听成功的回执为准，动态端口不得复制为 0。状态为 absent、starting、listening、backoff、stopping；无法确认时 UI 为 unknown，读取中为 loading。首次认领使用提议、接受、同代采样和最终回执，取消或通道中断不能把迟到实例当作可用。取消启动与认领交错时，若停止请求被明确拒绝，先重新核对同一监管者、启动请求、线路和配置版本，再以实际代次和状态停止；结果未知则不重发。退避次数、retryAt 及退出记录来自监管者，而非倒计时推测。选中的 UU 线路产生会话状态后，快照附带 `transport`，见 [内置 UU 连接](#内置-uu-连接)。见[监管循环](../core/crates/supervisor/src/supervisor.rs)、[启动交接](../core/crates/supervisor/src/launch.rs)和[会话](../core/crates/supervisor/src/session.rs)。
+**运行监管。** 每个监管者拥有 supervisorID；每次拉起都有新的 runID，退避时保留刚退出的一代。expected 同时匹配 supervisorID、runID、state、routeID、configRevision。控制请求另按入口标识和 PID 文件核对实例：标识写作 `<内核目录>/client.js`，应用包内的内核目录是 `Contents/Resources/core`。它只是字符串，对应的文件不存在，但须与携带 Node.js 的旧监管者逐字一致，否则升级后无法查询和停止仍在运行的旧实例。实际监听值以监听成功的回执为准，动态端口不得复制为 0。状态为 absent、starting、listening、backoff、stopping；无法确认时 UI 为 unknown，读取中为 loading。首次认领使用提议、接受、同代采样和最终回执，取消或通道中断不能把迟到实例当作可用。取消启动与认领交错时，若停止请求被明确拒绝，先重新核对同一监管者、启动请求、线路和配置版本，再以实际代次和状态停止；结果未知则不重发。退避次数、retryAt 及退出记录来自监管者，而非倒计时推测。选中的 UU 线路产生会话状态后，快照附带 `transport`，见 [内置 UU 连接](#内置-uu-连接)。见[监管循环](../core/crates/supervisor/src/supervisor.rs)、[启动交接](../core/crates/supervisor/src/launch.rs)和[会话](../core/crates/supervisor/src/session.rs)。
 
 **配置事务。** 记录的 version 保护并发编辑；configRevision 是运行参数版本，不因重命名或偏好变更而变。确认存在版本冲突后，后续写入故障和还原输入都不能替代重新载入或锁内合并。切换或应用有效配置时，先校验、让用户确认中断、再次预检、原子记录候选与旧配置，再停止旧实例。新实例确认监听前不替换当前运行版本。已提交启动且仍待核对的编辑不再作为未提交草稿询问放弃；关闭窗口或导航不撤销它。不属于该请求的未保存输入仍须确认。重开时通过应用包内的适配器核对私有监管通道；未确认的变更不自动执行。取消时在配置锁内核对待完成的 requestID 和 configRevision，只更新该请求的阶段，保留并发保存的其他字段。取消标记写入失败时保留内存中的取消意图，显式刷新、重载或退出时重新核对并补写；同一请求仍不能写入时不丢弃内存状态，也不自动重发结果未知的停机请求。合并后的引导草稿也要同步；两边都改了草稿时保留本机输入并提示版本冲突。处于 `cancelling` 的请求只用于核对和清理，不会在重开或自动重启后提交。上次可用只证明曾监听过，恢复不回滚无关线路和偏好。
 
@@ -44,29 +44,31 @@ Swift 与[适配器](../core/crates/control/src/adapter.rs)通过匿名管道逐
 
 ## 主动链路检查
 
-每次检查及分项都有独立标识。始终通过本地实际入口检查所选出口线路，不走业务分流或自动换线。[探测登记](../core/crates/client/src/checks.rs)必须在固定入口接入时就能区分检查和业务，不能等待首字节或按同名目标、时序猜测。检查请求与入口模式不符时拒绝执行。
+每次检查及分项都有独立标识。始终通过本地实际入口检查所选出口线路，不走业务分流或自动换线。固定 TCP 映射一接受连接，[探测登记](../core/crates/client/src/checks.rs)就必须能区分检查和业务，不能等待首字节或按同名目标、时序猜测。检查请求与入口模式不符时拒绝执行。
 
 | 入口 | 检查请求 | 成功条件 |
 |---|---|---|
 | 代理 | `quick` 只有 CONNECT；`full` 按 SOCKS5、HTTP、CONNECT 顺序。每项提供 url、expectedStatus 与可选 expectedText | 依次通过 LOCAL、TCP/TLS、AUTH、OPEN/RESULT、RESPONSE。验证完整响应，匹配状态和预期片段；不跟随重定向，目标站 TLS 只信任内置的公共根证书，与出口身份使用的 CA 无关 |
 | 固定 TCP | `fixed` 只有一项 `{"caseID":"fixed","protocol":"TCP"}`，不带 URL 和响应预期 | 前四阶段通过，OPEN/RESULT 成功交接即返回；不发送代理或业务字节，不等目标响应，不进入 RESPONSE |
 
-UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudflare 线路可在外层连接失败时报告 Access 登录或拒绝信息。外层状态只能解释对应线路上的连接类错误，不能把证书、内层认证、目标拒绝或 HTTP 状态码误归因于传输组件。分项进度与最终结果使用同一次归因，后续状态变化不改写已结束分项。
+UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudflare 线路可在外层连接失败时报告 Access 登录或拒绝信息。通用 TCP 只报告可观察到的拨号结果，不能据此推断设备或登录状态。外层状态只能解释对应线路上的连接类错误，不能把证书、内层认证、目标拒绝或 HTTP 状态码误归因于传输组件。分项进度与最终结果使用同一次归因，后续状态变化不改写已结束分项。
 
 固定检查会真实拨通目标。成功后关闭检查写侧，后台排空可能的欢迎语，超过该项剩余期限时回收专属连接。成功结果不是排空完成或应用可用的证明。检查不计入业务连接数和流量。
 
 检查配置由客户端在整轮拨号前校验。代理检查按 URL 的主机部分校验，百分号解码和国际化域名转换后受 OPEN 的 255 字节域名上限约束；任一项超限时整轮不发起。`ERR_PROBE_CONFIG` 是明确的参数拒绝，诊断指向检查选项或入口设置；不把分项标成执行过，也不当作回执丢失。每项默认 75 秒；已开始的任务可取消，未开始的项不发送。普通 HTTP 检查的请求头受本地入口限制，响应头累计不超过 16 KiB。代理检查已交接隧道时，即使目标 TLS 或响应检查失败，也会在该项剩余期限内等待专属连接正常关闭，最多 2 秒，再进入下一项。排空超时不改变已取得的检查结论。快速检查的临时传输故障可由用户主动选择自动复检，每次用新 probeID，不重放业务。
 
+控制台按入口显式开启[定时检查](../apps/macos/docs/operations.md#定时检查链路)。每轮使用新的 quick 或 fixed 请求；同一入口不积压轮次，手动检查优先。只有可重试的 UU 或传输阶段故障会缩短下次间隔，依次等待 2、5、10 秒，持续失败则按配置间隔继续。证书、认证、目标和响应错误不加速重试。定时结果独立于手动检查、出口能力采样及本地 TUN 组员检测。
+
 切线、重启、取消和检查目标变化使历史检查失效。检查与日志使用 probeID + caseID 关联，整轮汇总仅带 probeID；关联标识不进入线上字节。应用层收到 502 不能单独证明哪一阶段失败；出口字节 0x04 不能区分域名解析与主机不可达。见[探测](../core/crates/client/src/probe.rs)、[连接登记](../core/crates/client/src/checks.rs)、[结果归因](../apps/macos/Sources/Wataru/Diagnostics/ProbeFinding.swift)。
 
 ## 连接与事件
 
-**业务指标。** 每条已交接业务连接一行。固定入口、SOCKS5 和 CONNECT 等待本地连接和上游均关闭；普通 HTTP 按请求计量，等待本次请求与对应上游关闭，不等共享连接关闭。半关闭和排空时保留，排空超时按中断记录。透明 UDP 按目标会话记录；远端 IP 隧道按 IP 会话汇总，不能将整条会话归给某个应用或网站。
+**业务指标。** 每条已交接业务连接一行。固定 TCP 映射、SOCKS5 和 CONNECT 等待本地连接和上游均关闭；普通 HTTP 按请求计量，等待本次请求与对应上游关闭，不等共享连接关闭。半关闭和排空时保留，排空超时按中断记录。透明 UDP 按目标会话记录；远端 IP 隧道按 IP 会话汇总，不能将整条会话归给某个应用或网站。
 
 **工作区连接中心。** 私有控制快照提供本代实际监听、外层排除提示及[普通 TCP 的活动与短连接回执](../core/crates/client/src/metrics.rs)。它们不是应用身份凭据。用入口、监管者、运行代次、回环套接字和握手证据核对 [TUN 连接](local-tun.md)，不能凭目标名称或连接编号合并。只对已证实的来源开放相应快捷规则；明细、速率和聚合口径见[连接中心](../apps/macos/docs/connections.md#统计边界)。
 
 - TCP 隧道上传统计已交给本端 TLS 的 DATA 载荷字节，下载统计已从分帧层取走的 DATA 字节。TCP 直连统计上游 socket 实际读写的字节。两者计入应用层头和应用自带加密开销，不计外层 TLS、隧道帧头、握手、OPEN/RESULT、END、心跳和诊断。
-- UDP 按载荷、IP 按完整包计，不含报文长度前缀。直连与代理分别累计；未进入Wataru的系统流量无法采样。计数不证明远端持久化或成功完成。短连接在两次采样之间结束也保留总量。见[计量](../core/crates/client/src/metrics.rs)、[TCP 分帧](../core/crates/tunnel/src/link.rs)和[数据报](packet.md#业务报文)。
+- UDP 按载荷、IP 按完整包计，不含报文长度前缀。直连与代理分别累计；未经 Wataru 处理的系统流量无法采样。计数不证明远端持久化或成功完成。短连接在两次采样之间结束也保留总量。见[计量](../core/crates/client/src/metrics.rs)、[TCP 分帧](../core/crates/tunnel/src/link.rs)和[数据报](packet.md#业务报文)。
 - 业务行按实际信息附加 `capture`、`app`、`action`、`reason`、`ruleID`、`endpointID`、`routeID`。快照顶层 `routeID` 用于所选线路与运行归属，不代表自动选路后的每条业务路径；`metrics.routes` 分别描述本地组件、健康检测和已确认的 UDP/IP 能力。
 
 同一 runID 内对累计量按单调时间差分，约一秒采样，保留最近 60 秒曲线。KB/MB 为十进制。恢复暂停、唤醒、网络路径变更、失去快照或跨实例时不跨断档计算。客户端重启才重置进程累计值，关掉窗口不清零。选中项由 runID 与 tunnelID 共同标识。

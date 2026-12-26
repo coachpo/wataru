@@ -184,7 +184,7 @@ impl Api {
         let user_agent = match &c.user_agent {
             Some(agent) => agent.clone(),
             None => format!(
-                "uu-transport/{} ({}; {})",
+                "wataru-uu/{} ({}; {})",
                 c.version,
                 std::env::consts::OS,
                 std::env::consts::ARCH

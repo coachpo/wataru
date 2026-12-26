@@ -645,8 +645,8 @@ impl Driver {
         if self.eof || self.closing.is_some() {
             return;
         }
-        // 外层端口映射不一定传播 TCP 的关闭，需要在 TLS 内告诉对端。v6 用提前的 close_notify，
-        // v7 有专用的取消帧。两者都不代表对端已经清理，也都不会补发 END。
+        // 外层端口映射不一定传播 TCP 的关闭，需要在 TLS 内告诉对端。TCP 隧道用提前的 close_notify，
+        // 数据报隧道有专用的取消帧。两者都不代表对端已经清理，也都不会补发 END。
         let mut notice = match self.protocol {
             Protocol::Packet if self.decoder.is_some() && !ended && !fault.is(CANCELLED) => Notice::Frame,
             _ if !requested || blocked => return,
@@ -692,7 +692,7 @@ impl Driver {
 enum Notice {
     /// 提前结束 TLS。
     Close,
-    /// v7 的取消帧。
+    /// 数据报隧道的取消帧。
     Frame,
     /// 直接断开。
     Nothing,

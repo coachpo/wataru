@@ -53,11 +53,24 @@ final class AppModel {
     let control: any DesktopControlling
     let uu: UUAccount
     let capture: CaptureController
+    // 确认仅适用于本次打开的入口和具体拨号点，不随备份、复制入口或工作区恢复而转移。
+    var confirmedDirectTCP: Set<TCPDialPoint> = []
     let probe = ProbeController()
+    let periodicProbe: PeriodicProbe
     let activity = ActivityStore()
 
     var record = ConfigRecord() {
         didSet {
+            if (oldValue.periodicProbeSeconds == nil) != (record.periodicProbeSeconds == nil) ||
+                oldValue.current.proxy.fixedTarget != record.current.proxy.fixedTarget ||
+                oldValue.current.probes.connect != record.current.probes.connect {
+                periodicProbe.reset()
+            }
+            if !confirmedDirectTCP.isEmpty,
+               oldValue.current.routes != record.current.routes || oldValue.current.endpoints != record.current.endpoints {
+                let current = record.current
+                confirmedDirectTCP.formIntersection(current.routes.compactMap { TCPDialPoint($0, in: current) })
+            }
             if oldValue.current.preferences.appearance != record.current.preferences.appearance {
                 syncAppearance()
             }
@@ -150,18 +163,34 @@ final class AppModel {
     @ObservationIgnored var draftSave: Task<Void, Never>?
     @ObservationIgnored var toastTimer: Task<Void, Never>?
     @ObservationIgnored var initialRefresh = true
+    // 等待其余入口时只绑定已保存的配置；采样换代不是用户撤销启动的意图。
+    @ObservationIgnored var pendingAutoStartVersion: String?
     var cursor: EventCursor? { activity.cursor }
     @ObservationIgnored var notifiedSupervisor: String?
     @ObservationIgnored var openConsole: () -> Void = {}
     @ObservationIgnored var quitApplication: () -> Void = {}
     @ObservationIgnored var unexpectedExit: (String) -> Void = { _ in }
 
-    init(store: ConfigStore, control: (any DesktopControlling)? = nil, capture: CaptureController? = nil) {
+    init(store: ConfigStore, control: (any DesktopControlling)? = nil, capture: CaptureController? = nil,
+         periodicProbe: PeriodicProbe = PeriodicProbe()) {
         self.store = store
+        self.periodicProbe = periodicProbe
         self.capture = capture ?? CaptureController(directory: store.directory)
         let control = control ?? CoreControl(store: store)
         self.control = control
         uu = UUAccount(control: control)
+        self.capture.validateUpstreams = { [weak self] lease, bridge in
+            guard let self else { throw CaptureFailure.conflict }
+            // 接管期间常规采样暂停，界面快照不能证明监管者仍在使用同一代监听和桥。
+            let actual = try await self.readSnapshot()
+            try Task.checkCancellation()
+            guard self.hasKnownUpstreams, let owner = self.snapshot.instance,
+                  owner.state == .listening, lease.belongs(to: owner), lease.runID == owner.runID,
+                  actual.instance == owner, actual.bridge == bridge, self.snapshot.bridge == bridge,
+                  actual.boundAddress == self.snapshot.boundAddress, actual.boundPort == self.snapshot.boundPort,
+                  lease.profile == self.config.capture else { throw CaptureFailure.conflict }
+            try self.captureReview(for: self.config).validate()
+        }
         load()
     }
 
@@ -215,6 +244,7 @@ final class AppModel {
     func reload() {
         guard !busy, saveCancellationIfNeeded() else { return }
         guardChanges(includingWizard: true) {
+            self.pendingAutoStartVersion = nil
             self.generation += 1
             // 即使运行实例相同，磁盘上的检查目标也可能已变；重读期间不能沿用旧回执。
             self.ingest(ServiceSnapshot(state: .loading))
@@ -231,6 +261,10 @@ final class AppModel {
     func persist(_ next: ConfigRecord, from source: SaveSource = .record) -> Bool {
         do {
             var updated = next
+            if record.current.proxy.isFixed != next.current.proxy.isFixed ||
+                !record.current.probeAddress.utf8.elementsEqual(next.current.probeAddress.utf8) {
+                updated.periodicProbeSeconds = nil
+            }
             if !showWizard, record.current != next.current, let draft = next.wizard {
                 updated.wizard = draft.mergingChanges(from: record.current, to: next.current)
             }
@@ -250,7 +284,10 @@ final class AppModel {
     func reportSaveFailure(_ error: Error, from source: SaveSource = .record) {
         failedSave = source
         // 后续 I/O 失败不能证明本机已取得新版本。只有载入或锁内合并后才解除冲突。
-        if (error as? ConfigStoreError) == .conflict { needsReload = true }
+        if (error as? ConfigStoreError) == .conflict {
+            needsReload = true
+            periodicProbe.reset()
+        }
         issue = needsReload ? ConfigStoreError.conflict.localizedDescription : error.localizedDescription
         showingSaveError = true
     }

@@ -195,9 +195,9 @@ async fn an_untrusted_server_gets_no_application_data() {
 async fn a_server_without_the_protocol_is_refused_after_one_attempt() {
     for (versions, protocols, code) in [
         (&[&TLS13][..], &[][..], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["not-wataru"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["wataru/4"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["wataru/5"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/tcp-2"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/packet-2"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/local-1"], "ERR_TUNNEL_ALPN"),
         (&[&TLS12], &["wataru/tcp-1"], "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION"),
     ] {
         let (listener, port) = listen().await;
@@ -219,23 +219,18 @@ async fn a_server_without_the_protocol_is_refused_after_one_attempt() {
     }
 }
 
+/// 对端只提供另一种用途时握手失败，不会改用它。
 #[tokio::test]
-async fn an_exit_without_packets_is_named_and_released_inside_tls() {
-    let (listener, port) = listen().await;
-    let serve = async {
-        let mut stream =
-            acceptor(&[&TLS13], &["wataru/tcp-1"]).accept(listener.accept().await.unwrap().0).await.unwrap();
-        // 收到 close_notify 才会正常读到结尾；只有 FIN 时返回错误。
-        let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).await.map(|_| bytes)
-    };
-    let attempt = Attempt { packet: true, ..Attempt::to(port) };
-    let both = async { tokio::join!(attempt.dial(), serve) };
-    let (client, server) = timeout(LIMIT, both).await.expect("出口一直没有等到结束");
-    let fault = client.unwrap_err();
-    assert_eq!(fault.code(), "ERR_TUNNEL_CAPABILITY");
-    assert_eq!(fault.to_string(), "该出口只支持 TCP，请升级出口以使用 UDP 或 IP 隧道");
-    assert_eq!(server.unwrap(), b"");
+async fn the_other_tunnel_protocol_is_never_used_instead() {
+    for (packet, offered) in [(true, "wataru/tcp-1"), (false, "wataru/packet-1")] {
+        let (listener, port) = listen().await;
+        let acceptor = acceptor(&[&TLS13], &[offered]);
+        let serve = async { acceptor.accept(listener.accept().await.unwrap().0).await.is_err() };
+        let attempt = Attempt { packet, ..Attempt::to(port) };
+        let (outcome, refused) = tokio::join!(attempt.outcome(), serve);
+        assert_eq!((outcome.as_str(), refused), ("ERR_TUNNEL_ALPN", true), "{offered}");
+        no_more_connections(&listener).await;
+    }
 }
 
 #[tokio::test]
@@ -408,8 +403,8 @@ async fn an_entrance_refuses_clients_without_the_protocol() {
     let tls = exit();
     for (versions, protocols, code) in [
         (&[&TLS13][..], &[][..], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["wataru/4"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["wataru/5"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/tcp-2"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/packet-2"], "ERR_TUNNEL_ALPN"),
         (&[&TLS13], &["wataru/local-1"], "ERR_TUNNEL_ALPN"),
         (&[&TLS12], &["wataru/tcp-1"], "ERR_SSL_UNSUPPORTED_PROTOCOL"),
     ] {

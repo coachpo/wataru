@@ -191,7 +191,7 @@ struct SubscriptionInputFields: View {
                 FieldNote("不带 no-resolve 的 IP 规则可能把域名发给当前网络的 DNS。未获授权时，需解析的规则将无法启用。")
             }
             if input.automatic {
-                FieldNote("仅在Wataru运行期间定期检查。新地址或未绑定的策略需重新确认。")
+                FieldNote("仅在应用运行期间定期检查。新地址或未绑定的策略需重新确认。")
             }
         }
         .textFieldStyle(.roundedBorder)

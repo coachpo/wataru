@@ -23,9 +23,9 @@ const DATA: u64 = 2;
 const SYN_ACK: u64 = 3;
 // Only after the viewer offered and the host accepted wataru_credit=1.
 // The official DATA_ACK (4) is unrelated to target socket progress.
-const WATARU_WRITTEN: u64 = 0x5446_0001;
-const WATARU_END: u64 = 0x5446_0002;
-const WATARU_RESET: u64 = 0x5446_0003;
+const WATARU_WRITTEN: u64 = 0x5741_0001;
+const WATARU_END: u64 = 0x5741_0002;
+const WATARU_RESET: u64 = 0x5741_0003;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

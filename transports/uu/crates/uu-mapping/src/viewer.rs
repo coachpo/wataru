@@ -3,7 +3,7 @@
 //! 主控侧映射：一个常驻的本地监听，每条连接在主机侧打开同一个 TCP 目标。
 //!
 //! 会话可以中断和更换，监听、等待中的连接和已由主机结束的连接都不受影响；已经打开
-//! 的流从不跨会话。旧协议没有半关闭、授信或按流暂停：FIN 同时结束两个方向，主机
+//! 的流从不跨会话。基础协议没有半关闭、授信或按流暂停：FIN 同时结束两个方向，主机
 //! 收到后丢弃尚未发出的下行，因此本地 EOF 不能立即转成 FIN；目标读得快、本地读得慢
 //! 时，只能由本端缓存，直至停止接收整条通道。
 
@@ -178,6 +178,8 @@ struct Limited {
     /// 从此刻起可以再多请求 `probes` 条。
     retry: Instant,
     probes: usize,
+    /// 上次被拒的 SYN 发出时，主机可能还没处理完 FIN。先等下一次试探再回收。
+    retry_before_reclaim: bool,
 }
 
 struct Work {
@@ -381,6 +383,13 @@ impl Table<'_> {
     /// 应用关闭写方向后，可能已经离开，也可能还在等响应。静止最久的一条让出名额。
     /// 返回下一条可以让出的时刻。
     fn reclaim(&mut self, now: Instant) -> Option<Instant> {
+        if self
+            .limited
+            .as_ref()
+            .is_some_and(|limit| limit.retry_before_reclaim)
+        {
+            return None;
+        }
         let (at, key) = self
             .flows
             .iter()
@@ -418,13 +427,18 @@ impl Table<'_> {
     /// 主机答复繁忙。返回 false 表示它不是满员，而是不再接受新流：信令断开后主机停止
     /// 接入，直到已有的流全部结束，最长 300 秒。更换会话会中断已有的流，所以只在新
     /// 连接持续无法建立、且主机持有的流明显不到上限时才这样做。
-    fn busy(&mut self) -> bool {
+    fn busy(&mut self, asked: Option<Instant>) -> bool {
         let now = Instant::now();
         let hosted = self.accepted();
         self.limited = Some(Limited {
             streams: hosted,
             retry: now + RETRY,
             probes: 1,
+            retry_before_reclaim: self
+                .parted
+                .back()
+                .zip(asked)
+                .is_some_and(|(fin, syn)| syn < *fin + RETRY),
         });
         let since = match self.refused {
             Some((since, last)) if now < last + RETRY * 2 => since,
@@ -601,6 +615,7 @@ impl Table<'_> {
                         streams: hosted,
                         retry: Instant::now(),
                         probes,
+                        retry_before_reclaim: false,
                     })
                 });
                 self.totals.opened += 1;
@@ -608,7 +623,8 @@ impl Table<'_> {
             }
             (Flow::Opening { asked, .. }, Reply::SynAck(Err(reason))) => {
                 // 主机没有留下这条流，不欠它 FIN。
-                let cause = if asked.take().is_none() {
+                let asked = asked.take();
+                let cause = if asked.is_none() {
                     MappingFailure::UnexpectedReply
                 } else if reason == Reason::Timeout {
                     MappingFailure::RemoteTimeout
@@ -617,7 +633,7 @@ impl Table<'_> {
                 };
                 self.answer(Err((reason, cause)));
                 if reason == Reason::Busy {
-                    return self.busy();
+                    return self.busy(asked);
                 }
                 self.close_failed(&key, reason);
             }

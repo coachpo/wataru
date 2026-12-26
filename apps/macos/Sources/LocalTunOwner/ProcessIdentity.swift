@@ -100,10 +100,10 @@ struct Owner: Codable, Equatable {
                 id == $0 || id.hasPrefix($0 + ".")
             }
         }
-        // 升级应用不会停止仍在运行的 1.0.0 后台。它的内核是包内的 node，文件被替换后读不到签名；
+        // 升级应用不会停止仍在运行的旧后台。它的内核是包内的 node，文件被替换后读不到签名；
         // 普通 Node 应用不能仅凭名称排除。
-        let legacyCore = name == "node" && url.path.hasSuffix("/Contents/Helpers/node")
-        if internalID || legacyCore || forwarders.contains(name.lowercased()) {
+        let bundledNode = name == "node" && url.path.hasSuffix("/Contents/Helpers/node")
+        if internalID || bundledNode || forwarders.contains(name.lowercased()) {
             return Owner(originStatus: "forwarder")
         }
         return Owner(process: name, bundle: signed?.bundle, pid: pid, processPath: url.path,

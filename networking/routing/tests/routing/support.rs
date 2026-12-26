@@ -102,8 +102,6 @@ pub struct Behaviour {
     /// 只对探测停住。
     pub hold_probes: bool,
     pub capabilities: Capabilities,
-    /// 不支持能力探测的旧出口。
-    pub legacy: bool,
     /// 拒绝连接的目标主机及其 RESULT。
     pub refused: HashMap<String, u8>,
     pub resolver: Upstream,
@@ -159,7 +157,6 @@ impl Exit {
                 hold: None,
                 hold_probes: false,
                 capabilities: Capabilities { udp: true, ip: true },
-                legacy: false,
                 refused: HashMap::new(),
                 resolver: Upstream::Answers,
             }),
@@ -280,7 +277,7 @@ impl Shared {
         let (tls, protocol) = self.tls.accept(stream).await?;
         // 停住时不读取凭据，对端离开后名额随 `admit` 的失败释放。
         self.pass(|behaviour| behaviour.hold == Some(Step::Auth)).await;
-        let tunnel = admit(tls, protocol, &self.token, Duration::from_secs(20), HANDSHAKE).await?;
+        let tunnel = admit(tls, &self.token, Duration::from_secs(20), HANDSHAKE).await?;
         if protocol == Protocol::Packet {
             let request = Request::read(&tunnel).await?;
             let held = |behaviour: &Behaviour| {
@@ -348,11 +345,11 @@ impl Shared {
     }
 
     async fn datagrams(&self, tunnel: Tunnel, request: &Request) -> Result<()> {
-        let Behaviour { capabilities, legacy, .. } = self.behaviour.borrow().clone();
+        let capabilities = self.behaviour.borrow().capabilities;
         let mtu = if let Request::Ip { mtu } = request { *mtu } else { 1280 };
         let grant = Grant { capabilities, mtu };
         let supported = match request {
-            Request::Probe => !legacy,
+            Request::Probe => true,
             Request::Udp(_) => capabilities.udp,
             Request::Ip { .. } => capabilities.ip,
         };

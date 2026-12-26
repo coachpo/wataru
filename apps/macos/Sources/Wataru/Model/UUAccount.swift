@@ -45,14 +45,8 @@ final class UUAccount {
     private func send<T: Decodable & Sendable>(
         _ command: UUCommand.Name, using runtime: RuntimeConfig, progress: ProgressHandler? = nil
     ) async throws -> T {
-        do {
-            return try await control.call(ControlRequest(action: .uu, uu: UUCommand(command: command)),
-                                          using: runtime, progress: progress)
-        } catch let error as DesktopError where error.code == "ERR_CONTROL" {
-            // 安装不完整的控制组件可能不认识这项操作。
-            throw DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套，请重新安装 Wataru。",
-                               field: "corePath")
-        }
+        try await control.call(ControlRequest(action: .uu, uu: UUCommand(command: command)),
+                               using: runtime, progress: progress)
     }
 
     private func forgetDevices() {

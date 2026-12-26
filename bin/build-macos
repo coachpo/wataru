@@ -103,7 +103,7 @@ for pt in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
 
-# 系统扩展与来源核验按这些签名标识识别Wataru自己的程序，改名须同步修改两处。
+# 系统扩展与来源核验按这些签名标识识别 Wataru 自己的程序，改名须同步修改两处。
 for helper in wataru-core uu-client cloudflared LocalTunOwner; do
   codesign "${sign[@]}" --identifier "$identifier.$helper" "$contents/Helpers/$helper"
 done

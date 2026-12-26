@@ -24,11 +24,11 @@ bash transports/uu/scripts/package-macos.sh transports/uu/dist/uu-client
 
 [Mac 构建脚本](scripts/package-macos.sh) 需要 Command Line Tools 和 Python 3。脚本检查最低版本为 macOS 14、只链接系统库、应用描述正确、没有构建者主目录，并使用本机临时签名。`--loopback` 生成只能连接本机合成服务的测试版本，`uu-client version --json` 的 `application` 字段区分两者。Apple 芯片本机只构建和验证原生 arm64，Intel 构件由相应的原生 CI 运行器负责，不使用翻译层。
 
-[组件检查](../../bin/test-uu) 使用独立 Rust 工作区。[离线互通检查](../../bin/test-integration) 将当前 `uu-client` 分别与当前源码和 v0.1.0 原提交独立构建的 `uu-host` 联调。源码默认回环应用与正式包不可混用。
+[组件检查](../../bin/test-uu) 使用独立 Rust 工作区。[离线互通检查](../../bin/test-integration) 使用同一份源码构建的 `uu-client`、`uu-host` 和 `relay-fixture`。源码默认回环应用与正式包不可混用。
 
 ## 传输与素材约束
 
 - 保持数据通道工作区的职责，不能以完整媒体引擎取代网络组件。[依赖检查](tests/network-only.sh)同时覆盖实际 ELF 和 Cargo 依赖树。
 - [主机设备卡片](crates/uu-identity/README.md#主机设备卡片)的源文件是 SVG。按该页导出并核对 PNG；图片随构件嵌入，不能只改一个文件。[回环对端](tests/direct.py)校验实际提交的图片。
-- 变更 [SYN / SYN_ACK 和流回收](docs/transport-contract.md)时，必须区分旧主机、当前双端和独立官方主控。不能用同一工作树构建两份主机验证历史兼容，也不能以增大测试缓冲代替目标停读时的逐流背压。
+- 变更 [SYN / SYN_ACK 和流回收](docs/transport-contract.md)时，分别验证自建双端的授信流与独立对端的基础映射。不能以增大测试缓冲代替目标停读时的逐流背压。
 - [真实 UU 联调](docs/transport-e2e.md#真实-uu)和回环凭据分开。只向明确授权的测试端点提交操作；不要在诊断输出中保存二维码、票据、完整信令、SDP 或 ICE 凭据。

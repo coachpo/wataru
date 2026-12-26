@@ -25,6 +25,7 @@ struct SetupVerification: View {
     private var current: Bool { showingDraft && !model.busy && model.wizardCheckIsCurrent }
     private var ready: Bool { current && model.probe.passed == true }
     private var failed: Bool { current && model.probe.passed == false }
+    private var finding: ProbeFinding? { model.probe.finding(for: draft.route) }
 
     private var title: String {
         switch service.context {
@@ -61,7 +62,7 @@ struct SetupVerification: View {
             }
             .onChange(of: title) {
                 guard current, failed || ready || model.probe.cancelled else { return }
-                let message = model.probe.finding?.title
+                let message = finding?.title
                 AccessibilityNotification.Announcement(message.map { "\(title)：\($0)" } ?? title).post()
             }
         GroupCard {
@@ -89,7 +90,7 @@ struct SetupVerification: View {
         }
         if ready, let address = model.address {
             proxy(address)
-        } else if failed, let finding = model.probe.finding {
+        } else if failed, let finding {
             suggestion(finding)
         } else if current, let detail = model.probe.detail {
             FieldNote(detail, warning: failed)
@@ -137,7 +138,7 @@ struct SetupVerification: View {
         case .checking: return "检查中"
         case .cancelled: return "已取消"
         case .unknown: return "未知"
-        case .failed: return model.probe.failure?.finding?.title ?? "检查失败"
+        case .failed: return finding?.title ?? "检查失败"
         }
     }
 

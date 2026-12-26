@@ -119,7 +119,7 @@ fn preflight_requires_certificates_and_nothing_undecodable() {
         let lines: Vec<_> = body.as_bytes().chunks(width).map(|line| std::str::from_utf8(line).unwrap()).collect();
         format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"))
     };
-    assert!(pem.contains("YrY="));
+    assert!(pem.contains("kvo="));
     for (case, data, valid) in [
         ("空文件", String::new(), false),
         ("不是 PEM", "hello\n".into(), false),
@@ -133,7 +133,7 @@ fn preflight_requires_certificates_and_nothing_undecodable() {
         ("首行后的空行", pem.replacen('\n', "\n\n", 1), true),
         ("空行后的正文不是 64 列", wrapped(76).replacen('\n', "\n\n", 1), false),
         ("正文中的空行", format!("{}\n\n{}\n", lines[..4].join("\n"), lines[4..].join("\n")), false),
-        ("末尾有多余的比特", pem.replace("YrY=", "YrZ="), true),
+        ("末尾有多余的比特", pem.replace("kvo=", "kvp="), true),
         ("起止标签不同", pem.replacen("CERTIFICATE", "X509 CERTIFICATE", 1), false),
         ("标记的大小写", pem.replace("CERTIFICATE", "certificate"), false),
         ("行内回车后的标记", format!("{pem}# 说明\r-----BEGIN CERTIFICATE-----\n"), false),

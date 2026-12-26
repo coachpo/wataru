@@ -18,7 +18,7 @@
 - 使用 Rust 1.100.1，按 `core/Cargo.lock` 离线编译。[Mac 打包脚本](../bin/build-macos)会先按锁文件取得依赖，[Linux 打包脚本](../bin/build-linux)要求事先预取，见[构建说明](../CONTRIBUTING.md#gnu-linux-构建)。
 - 公共根证书来自锁文件中的 `webpki-roots`，[内置规则快照](../rules/database.json)也在编译时嵌入。更新其中任何一项都要重新构建，不会随系统信任库变化。
 - Linux 成品在 Debian Bookworm 的[构建镜像](../.github/scripts/ci.Dockerfile)中产出，动态依赖只有 glibc 和 `libgcc_s`，要求 glibc 2.34 及以上。改用更新的镜像可能抬高这个下限，须用 `readelf -V` 核对包内全部程序，并同步[安装手册](linux.md)。
-- macOS 版内核由 [build-core.sh](../packaging/macos/build-core.sh) 构建，最低系统版本为 14.0。签名标识为 `<应用标识>.wataru-core`，[系统扩展](../apps/macos/Extensions/FlowTransfer.swift)按它排除Wataru自己的流量，改名须两边同步。[验包脚本](../packaging/macos/verify.py)拒绝任何放宽强化运行时的内置程序。
+- macOS 版内核由 [build-core.sh](../packaging/macos/build-core.sh) 构建，最低系统版本为 14.0。签名标识为 `<应用标识>.wataru-core`，[系统扩展](../apps/macos/Extensions/FlowTransfer.swift)按它排除 Wataru 自己的流量，改名须两边同步。[验包脚本](../packaging/macos/verify.py)拒绝任何放宽强化运行时的内置程序。
 - 本地 TUN 协议栈与选路、规则订阅和推荐方案都是内核的角色，以普通用户运行，不要给它们授予网络管理权限。
 - 带 `fixture-site` 特性的内核在链路检查中信任公开的测试 CA，只供测试使用，验包脚本会拒绝它进入应用。
 

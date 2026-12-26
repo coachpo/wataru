@@ -110,7 +110,7 @@ struct ConsoleRoot: View {
                     Text("Wataru")
                         .font(.system(size: 16, weight: .semibold))
                         .lineLimit(1).minimumScaleFactor(0.85)
-                    Text("Wataru").font(.callout).foregroundStyle(Palette.secondary)
+                    Text("渡").font(.callout).foregroundStyle(Palette.secondary)
                 }
                 .accessibilityElement(children: .combine)
             }

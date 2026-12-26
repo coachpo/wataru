@@ -1,14 +1,11 @@
 //! 持续断网超过默认存活期限后，三种会话都要释放；恢复后只使用全新的会话。
 
 use crate::{
-    quic::{INTERFACE, exercise},
+    quic::exercise,
     weak::{laboratory, released, site},
 };
 use serde_json::json;
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use wataru_base::{Abort, Target};
 use wataru_lab::{
     HOST,
@@ -26,8 +23,8 @@ pub async fn run(helper: &str) {
     let netem = Netem::install(Band::Transit);
     let connection = async || {
         let tunnel = tcp(&exit, Target::new(HOST, echo.port)).await.expect("建立隧道");
-        tunnel.write(&b"v6 TCP"[..]).await.expect("可写");
-        assert_eq!(tunnel.read_exact(6).await.expect("可读"), "v6 TCP");
+        tunnel.write(&b"TCP"[..]).await.expect("可写");
+        assert_eq!(tunnel.read_exact(3).await.expect("可读"), "TCP");
         tunnel
     };
     let stream = connection().await;
@@ -49,7 +46,6 @@ pub async fn run(helper: &str) {
     let (a, b, c) = closed.await.expect("断网后会话一直没有结束");
     until("出口释放目标连接", Duration::from_secs(15), || echo.open() == 0).await;
     released(&role, &baseline).await;
-    assert!(!Path::new(INTERFACE).exists());
     let brief = Exit { connect: Duration::from_secs(2), ..datagram::exit(&exit.server.host, exit.server.port) };
     assert_eq!(probe(&brief).await.expect_err("断网时不能探测成功").code(), "ETIMEDOUT");
     assert!(netem.queue(Band::Transit).drops > 0);

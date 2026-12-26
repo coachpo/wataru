@@ -6,7 +6,7 @@ Mac 应用 → 本地 TCP 监听（官方 UU 远程，或 uu-client）
 被控设备（Linux uu-host 或官方 macOS UU Remote）→ 该设备可达的 TCP 目标
 ```
 
-两个程序共用协议和传输代码，各自使用独立的登录。基础映射不依赖两端版本相同；逐流[上传流控](docs/transport-contract.md#wataru-可选的上传流控)按 SYN / SYN_ACK 显式协商，不从客户端名称或版本号推断。未提出该能力的主控端继续使用原消息。
+两个程序共用协议和传输代码，各自使用独立的登录。逐流[上传流控](docs/transport-contract.md#wataru-可选的上传流控)按 SYN / SYN_ACK 显式协商，未协商时只使用基础映射消息。
 
 - [uu-host](crates/uu-host/)：Linux 被控端的命令行和前台运行。无参数首次使用在控制终端登录；独立的 `run` 只读取已有授权。
 - [uu-client](crates/uu-client/)：Mac 主控端的命令行、常驻会话和机器接口。唯一负责重连的地方是[会话循环](crates/uu-client/src/daemon.rs)。
@@ -42,4 +42,4 @@ Mac 应用 → 本地 TCP 监听（官方 UU 远程，或 uu-client）
 
 - [主机安装](docs/install.md) · [配置与机器接口](docs/configuration.md) · [身份与设备](crates/uu-identity/README.md) · [房间信令](crates/uu-signaling/README.md)
 - [传输契约](docs/transport-contract.md) · [逐流额度决策](docs/adr/0004-upload-credit.md)
-- [构建](CONTRIBUTING.md) · [隔离环境](docs/testing.md) · [独立互通](docs/transport-e2e.md) · [官方 macOS 被控端](docs/official-macos.md) · [上传压力与时延](docs/legacy-upload-e2e.md) · [历史归档](docs/legacy-e2e.md)
+- [构建](CONTRIBUTING.md) · [隔离环境](docs/testing.md) · [独立互通](docs/transport-e2e.md) · [官方 macOS 被控端](docs/official-macos.md)

@@ -13,7 +13,6 @@ use wataru_base::{
 use wataru_tunnel::{
     open::{open_packet, stage},
     packet::{Capabilities, Request},
-    proto::CAPABILITY,
 };
 
 const MIN_PERIOD: Duration = Duration::from_secs(1);
@@ -56,7 +55,7 @@ impl Selection {
         let allowed = state.opening[self.lines[line].endpoint] == 0 && self.allows(&state, line);
         let current = &mut state.lines[line];
         let due = mem::take(&mut current.due);
-        let wanted = due && allowed && current.is_online() && !current.legacy;
+        let wanted = due && allowed && current.is_online();
         wanted.then(|| current.probe.insert(Abort::new()).clone())
     }
 
@@ -76,7 +75,6 @@ impl Selection {
                     current.verified(elapsed, capabilities);
                     verified = Some(port);
                 }
-                Err(fault) if fault.is(CAPABILITY) => current.found_legacy(),
                 // 到期说明整次探测没有完成。即使停在等待能力应答，也是线路不通，不能当成目标的失败而忽略。
                 Err(fault) if fault.is(TIMED_OUT) => current.failed(elapsed, &fault.with_stage(stage::CONNECT)),
                 Err(fault) => current.failed(elapsed, &fault),
@@ -127,11 +125,9 @@ mod tests {
     fn unsuitable_lines_wait_for_the_next_round() {
         let selection = lines(json!({}));
         selection.update(vec![status("a", "uu", json!({"session": "connecting"}))]);
-        selection.lock().lines[1].found_legacy();
-        assert_eq!(started(&selection), [2, 3]);
-        // 重新连接后不再沿用旧出口的结论。
-        selection.update(vec![status("a", "uu", json!({})), status("b", "tcp", json!({"componentGeneration": 2}))]);
-        assert_eq!(started(&selection), [0, 1]);
+        assert_eq!(started(&selection), [1, 2, 3]);
+        selection.update(vec![status("a", "uu", json!({}))]);
+        assert_eq!(started(&selection), [0]);
 
         assert_eq!(started(&lines(json!({"routePolicy": "locked"}))), [0]);
     }

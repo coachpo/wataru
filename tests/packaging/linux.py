@@ -54,7 +54,7 @@ def traffic(profile, udp):
         if not udp:
             echo.listen()
         target = address(*echo.getsockname())
-        with authenticated(profile, 7 if udp else 6) as tunnel:
+        with authenticated(profile, packet=udp) as tunnel:
             tunnel.sendall(data((b"\x01\0\0" if udp else b"") + target))
             payload = os.urandom(1200)
             if udp:
@@ -140,7 +140,7 @@ def restore_exit(cli, destination, profile, config, identity):
         traffic(server, udp=False)
     finally:
         run("stop")
-    print("新用户目录恢复原身份、重新定位文件、Mac 参数核对及 v6 TCP 收发通过", flush=True)
+    print("新用户目录恢复原身份、重新定位文件、Mac 参数核对及 TCP 收发通过", flush=True)
 
 
 def exercise(bundle, work):
@@ -157,7 +157,7 @@ def exercise(bundle, work):
     env = {
         "HOME": str(user), "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(state),
         "XDG_CONFIG_HOME": str(user / "config"), "TUNNEL_ENV": str(user / "unused"),
-        "TUNNEL_STATE_DIR": str(user / "legacy"), "TUNNEL_TOKEN": marker,
+        "TUNNEL_STATE_DIR": str(user / "unused-state"), "TUNNEL_TOKEN": marker,
         "TUNNEL_TOKEN_FILE": "/not/a/token", "TUNNEL_ALLOW_TARGET": "localhost:1",
         "LANG": "C.UTF-8", "LD_LIBRARY_PATH": str(user / "foreign-libraries"),
     }
@@ -180,7 +180,7 @@ def exercise(bundle, work):
         assert not (state / "wataru/manager.pid").exists()
 
     versions = run("version", program=cli)
-    assert versions["uu"].startswith("uu-host ")
+    assert versions["uu"] == "uu-host " + versions["wataru"]
     assert versions["cloudflared"].split()[:3] == ["cloudflared", "version", LOCK["cloudflared"]["version"]]
     assert set(versions) == {"wataru", "arch", "uu", "cloudflared"}
     arch, reported, _ = native()
@@ -261,7 +261,7 @@ def exercise(bundle, work):
         assert run("doctor")["checks"]["server"]["authenticated"]["capabilities"] == {"ip": False, "udp": True}
         traffic(cert, udp=False)
         traffic(cert, udp=True)
-        print("身份、v6 TCP 及 v7 UDP 收发、UU 无头等待和监听归属通过", flush=True)
+        print("身份、TCP 及 UDP 收发、UU 无头等待和监听归属通过", flush=True)
 
         # 只中断本次隔离监管者的子进程。验证 UU 不受影响且恢复后仍能转发真实数据。
         assert int((state / "wataru/manager.pid").read_text()) == pid
@@ -352,7 +352,7 @@ def exercise(bundle, work):
         run("uninstall")
         assert not command.is_symlink() and not command.with_name("wataru-server").is_symlink()
         assert {f.name: f.read_bytes() for f in identity.iterdir()} == files
-        assert not (user / "legacy").exists()
+        assert not (user / "unused-state").exists()
         print("安装、升级、回退、前台监管、卸载与身份保留通过", flush=True)
         restore_exit(newer, work / "new home", cert, backup, identity)
     finally:
@@ -363,5 +363,5 @@ def exercise(bundle, work):
 if __name__ == "__main__":
     if not __debug__ or set(os.listdir("/sys/class/net")) != {"lo"}:
         raise SystemExit("必须在 --network none 一次性容器中启用断言")
-    with tempfile.TemporaryDirectory(prefix="tf-") as directory:
+    with tempfile.TemporaryDirectory(prefix="wataru-") as directory:
         exercise(Path(sys.argv[1]).resolve(), Path(directory))

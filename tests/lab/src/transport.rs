@@ -1,12 +1,12 @@
-//! 与另一版本的内核双向互通。
+//! 入口与出口各为独立进程，四种入口方式同时收发大块内容，并经出口做双栈 DNS 查询。
 //!
-//! `WATARU_LAB_CLIENT` 或 `WATARU_LAB_SERVER` 把一端换成另一版本，另一端仍是当前内核。换成的出口须是只支持 TCP
-//! 的旧版。需要监听本机 53 端口，只在一次性断网容器里运行。
+//! `WATARU_LAB_CLIENT` 或 `WATARU_LAB_SERVER` 可以把一端换成同一协议的另一实现。需要监听本机 53 端口，
+//! 只在一次性断网容器里运行。
 
 use serde_json::json;
 use std::{
     collections::HashSet,
-    env, io,
+    io,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -15,34 +15,26 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
-use wataru_base::{Abort, Target, config::Common};
+use wataru_base::{Abort, config::Common};
 use wataru_dns::{Context, Transport};
 use wataru_lab::{
     HOST,
     app::{App, Proxy, connect, post},
-    datagram, fixture, pattern,
+    fixture, pattern,
     role::Core,
     soon,
     target::Tcp,
 };
 use wataru_routing::{Network, Options};
-use wataru_tunnel::packet::Request;
 
 /// 每条业务的内容，大于途中的全部缓冲。
 const BODY: usize = 2 * 1024 * 1024;
 const QUESTIONS: u16 = 128;
 
 pub async fn run() {
-    let is_old_exit = env::var_os("WATARU_LAB_SERVER").is_some();
-    // 现行出口同时开放数据报能力，旧入口仍要能按原来的协议使用它。
-    let capability = if is_old_exit { vec![] } else { vec!["--udp".to_owned(), "1".to_owned()] };
     let core = Core::from_env();
     let (echo, origin) = (Tcp::echo().await, Tcp::http_echo().await);
-    let mut exit = core.exit(HOST, 0, &capability).await;
-    if is_old_exit {
-        refuse_datagrams(exit.port, echo.port).await;
-        assert_eq!(echo.accepted(), 0, "被拒绝的会话接触了目标");
-    }
+    let mut exit = core.exit(HOST, 0, &[]).await;
     for host in [HOST, "::1"] {
         resolve_through(exit.port, host).await;
     }
@@ -79,7 +71,7 @@ pub async fn run() {
     for role in [&mut barred, &mut strict, &mut fixed, &mut entry, &mut exit] {
         assert!(role.stop().await.success(), "没有正常退出：{}", role.log());
     }
-    println!("互通通过：四种入口同时收发各 {BODY} 字节，出口的拒绝有效，双栈各 {QUESTIONS} 条 DNS 查询");
+    println!("传输通过：四种入口同时收发各 {BODY} 字节，出口的拒绝有效，双栈各 {QUESTIONS} 条 DNS 查询");
 }
 
 /// 发完即结束写方向，收到完整的回声和正常结束。
@@ -93,15 +85,6 @@ async fn send_all(mut stream: TcpStream, body: &[u8]) -> io::Result<()> {
     soon(async { tokio::try_join!(sending, read.read_to_end(&mut back)) }).await?;
     assert!(back == body, "回传数据错误");
     Ok(())
-}
-
-/// 旧出口明确拒绝全部数据报会话，不能退回 TCP。
-async fn refuse_datagrams(exit: u16, target: u16) {
-    let exit = datagram::exit(HOST, exit);
-    for request in [Request::Udp(Target::new(HOST, target)), Request::Ip { mtu: 1280 }, Request::Probe] {
-        let refused = soon(datagram::open(&exit, &request, &Abort::new())).await.err().expect("旧出口不支持数据报");
-        assert_eq!(refused.code(), "ERR_TUNNEL_CAPABILITY", "{request:?}");
-    }
 }
 
 /// 经出口向它一侧的解析器查询。问题原样到达且各只提交一次，应答原样返回。

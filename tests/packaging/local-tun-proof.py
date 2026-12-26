@@ -178,7 +178,7 @@ def verify(bundle, lab, work):
         events = []
         with frames.worker(args, proof(first.port, first.process.pid, first.opened), events, 4) as dev:
             transfer(dev, echo, 1, True)
-            # 会话进行中，同一端口换成了另一个同样由Wataru签名的入口。
+            # 会话进行中，同一端口换成了另一个同样由 Wataru 签名的入口。
             first.stop()
             second = stack.enter_context(entry(core, echo.exit, token, first.port))
             assert second.port == first.port
@@ -206,5 +206,5 @@ if __name__ == "__main__":
     app, tool = options.bundle.resolve(strict=True), options.lab.resolve(strict=True)
     if sys.platform != "darwin" or os.geteuid() == 0 or app.suffix != ".app" or "Applications" in app.parts:
         parser.error("只检查移到独立目录的 macOS 应用，并以普通用户运行")
-    with tempfile.TemporaryDirectory(prefix="tf-proof.", dir="/private/tmp") as directory:
+    with tempfile.TemporaryDirectory(prefix="wataru-proof.", dir="/private/tmp") as directory:
         verify(app, tool, Path(directory))

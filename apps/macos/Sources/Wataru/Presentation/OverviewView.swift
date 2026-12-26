@@ -57,7 +57,7 @@ struct OverviewView: View {
     }
 
     private func path(narrow: Bool) -> some View {
-        let warning = model.probe.passed == false || model.visibleState == .backoff ||
+        let warning = model.latestProbe.passed == false || model.visibleState == .backoff ||
             model.uuNeedsAttention || model.selectedHealth?.healthy == false
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -78,7 +78,7 @@ struct OverviewView: View {
                     ForEach(model.serviceConfig.endpoints) { endpoint in
                         Section(endpoint.name) {
                             ForEach(model.serviceConfig.routes.filter { $0.endpointID == endpoint.id }) { route in
-                                Button("\(route.name) · \(route.transportTitle)") { model.selectRoute(route) }
+                                Button("\(route.name) · \(route.transport.title)") { model.selectRoute(route) }
                                     .disabled(model.serviceConfig.selectedRouteID == route.id)
                             }
                         }
@@ -240,8 +240,8 @@ private struct TunnelPath: View {
         if model.usesUU && model.uuStatus?.session != .connected { return 0 }
         if model.selectedHealth?.healthy == false { return model.usesUU ? 1 : 0 }
         if model.uuTargetProblem != nil { return 1 }
-        if model.probe.passed == true { return 3 }
-        switch model.probe.currentStage ?? model.probe.failureStage {
+        if model.latestProbe.passed == true { return 3 }
+        switch model.latestProbe.currentStage ?? model.latestProbe.failureStage {
         case "RESPONSE": return 3
         case "OPEN/RESULT", "AUTH": return 2
         default: return model.usesUU ? 1 : 0
@@ -256,7 +256,7 @@ private struct TunnelPath: View {
         layout {
             node(.laptop, "本机\(config.proxy.entryName)", 112, 0)
             connector(1)
-            node(route?.provider.artwork ?? .ethernet, route?.transportTitle ?? "TCP", 100, 1)
+            node(route?.transport.artwork ?? .ethernet, route?.transport.title ?? "未选择线路", 100, 1)
             connector(2)
             node(.mini, config.selectedEndpoint?.name ?? "出口", 106, 2)
             connector(3)
@@ -283,9 +283,9 @@ private struct TunnelPath: View {
         let failed = switch number {
         case 1 where model.usesUU: model.uuSummary.status == .failed
         case 1: model.selectedHealth?.healthy == false ||
-            (model.probe.failureStage == "TCP/TLS" && model.probe.failure?.code == "ECONNREFUSED")
+            (model.latestProbe.failureStage == "TCP/TLS" && model.latestProbe.failure?.code == "ECONNREFUSED")
         case 2: model.uuTargetProblem != nil || (model.usesUU && model.selectedHealth?.healthy == false)
-        default: model.probe.failureStage == "OPEN/RESULT"
+        default: model.latestProbe.failureStage == "OPEN/RESULT"
         }
         let passed = number <= stageIndex
         return ZStack {

@@ -2,7 +2,7 @@
 
 [文档导航](../ARCHITECTURE.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
 
-同一出口的各条线路共用一套端到端身份。下文用于手动管理内核，使用 `exit.tunnel.test` 作为证书的 DNS 身份。这个名称只需与证书的 SAN 匹配，使用本地转发端口时无需解析它。转发工具的公网主机名和本地拨号地址各自独立。
+同一出口的各条线路共用一套端到端身份。下文用于手动管理内核，使用 `exit.wataru.test` 作为证书的 DNS 身份。这个名称只需与证书的 SAN 匹配，使用本地转发端口时无需解析它。转发工具的公网主机名和本地拨号地址各自独立。
 
 使用 [Linux 统一出口包](../../docs/linux.md#初始化与连接)时，`wataru setup` 可以生成新身份或引用已有身份。直接按该命令输出的文件路径和 `serverName` 配置 Mac，不必执行下文的创建命令。CA 文件只用于验证出口，既不安装到系统信任库，也不用于解密目标网站。
 
@@ -54,14 +54,14 @@
     -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
     -addext 'keyUsage=critical,keyCertSign,cRLSign' \
     -keyout "$I/ca-key.pem" -out "$I/ca.pem"
-  openssl req -new -newkey rsa:3072 -noenc -subj '/CN=exit.tunnel.test' \
+  openssl req -new -newkey rsa:3072 -noenc -subj '/CN=exit.wataru.test' \
     -keyout "$D/server-key.pem" -out "$I/server.csr"
   printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
-    'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:exit.tunnel.test' > "$I/server.ext"
+    'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:exit.wataru.test' > "$I/server.ext"
   openssl x509 -req -sha256 -days 365 -in "$I/server.csr" -extfile "$I/server.ext" \
     -CA "$I/ca.pem" -CAkey "$I/ca-key.pem" -CAcreateserial -out "$D/server-chain.pem"
   cp "$I/ca.pem" "$D/ca.pem"
-  openssl verify -purpose sslserver -verify_hostname exit.tunnel.test \
+  openssl verify -purpose sslserver -verify_hostname exit.wataru.test \
     -CAfile "$D/ca.pem" "$D/server-chain.pem"
 )
 ```

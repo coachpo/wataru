@@ -142,7 +142,7 @@ async fn existing_material_is_referenced_as_it_is() {
     assert_eq!(output["tokenFile"], json!(identity.join("client.token")));
     // 与 openssl 对同一张公开证书的输出一致。
     assert_eq!(output["expires"], "2126-10-11T08:42:57.000Z");
-    let fingerprint = "BE:7F:BD:46:8C:BC:E4:1C:78:05:8B:00:DC:C6:08:70:0B:FA:5F:24:50:17:D0:E9:E4:90:6D:88:72:64:90:0C";
+    let fingerprint = "29:9A:8C:C3:4F:7C:6B:D9:E5:DC:03:71:E9:8A:F2:8E:7F:E7:B1:DF:29:29:07:AB:2E:13:A5:A1:FD:84:3E:17";
     assert_eq!(output["fingerprint"], fingerprint);
     let saved: Value = serde_json::from_slice(&fs::read(user.config_file()).unwrap()).unwrap();
     assert_eq!(saved["identity"], json!(identity));

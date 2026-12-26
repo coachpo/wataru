@@ -44,7 +44,7 @@ impl Server {
             Ok(accepted) => accepted,
             Err(fault) => return self.failures.record("TLS", &fault, peer),
         };
-        let tunnel = match admit(tls, protocol, token, common.heartbeat, HANDSHAKE).await {
+        let tunnel = match admit(tls, token, common.heartbeat, HANDSHAKE).await {
             Ok(tunnel) => tunnel,
             Err(fault) => return self.failures.record("AUTH", &fault, peer),
         };

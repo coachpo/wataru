@@ -45,4 +45,4 @@
 | 两种 TCP 通路在延迟、丢包和中断下的恢复 | `bin/test-network tcp`，先满足[隔离要求](../CONTRIBUTING.md#网络恢复和资源) |
 | 脚本语法 | `bash -n core/bin/tunnel`、`bash -n core/tunnel.env.example` |
 
-本机桥变更另按[独立进程验证](../apps/macos/CONTRIBUTING.md#验证边界)核对 Swift 对端；旧客户端与出口的互通不能只靠同一版本的两端自测。
+本机桥变更另按[独立进程验证](../apps/macos/CONTRIBUTING.md#验证边界)核对 Swift 对端。变更出口协议时，用[独立 Python 对端](../tests/packaging/linux.py)核对协商、认证与报文边界。

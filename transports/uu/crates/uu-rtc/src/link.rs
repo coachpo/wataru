@@ -5,7 +5,7 @@
 use crate::{
     Error, Network, Progress, Route, Stage,
     ice::Ice,
-    sctp::{LegacyUpload, Tuned},
+    sctp::{BurstLimit, Tuned},
     session::Remote,
 };
 use async_trait::async_trait;
@@ -64,7 +64,7 @@ impl Conn for Lossy {
 pub(crate) struct Link {
     pub ice: Arc<Ice>,
     pub progress: Progress,
-    pub legacy: Option<LegacyUpload>,
+    pub burst: Option<BurstLimit>,
     certificate: Certificate,
     controlling: bool,
     dtls: Option<Arc<DTLSConn>>,
@@ -80,7 +80,7 @@ impl Link {
         turn_ca: Option<&[u8]>,
     ) -> Result<Self, Error> {
         let certificate = Certificate::generate_self_signed_with_alg(
-            vec!["peer.uu-transport.invalid".to_owned()],
+            vec!["peer.wataru-uu.invalid".to_owned()],
             &rcgen::PKCS_ECDSA_P256_SHA256,
         )
         .map_err(|_| Error::Dtls)?;
@@ -88,7 +88,7 @@ impl Link {
         Ok(Self {
             ice: Arc::new(ice),
             progress: Progress::default(),
-            legacy: None,
+            burst: None,
             certificate,
             controlling,
             dtls: None,
@@ -165,8 +165,8 @@ impl Link {
         self.progress.stage(Stage::Sctp);
         let config = SctpConfig {
             net_conn: if self.controlling {
-                let (tuned, legacy) = Tuned::with_upload_queue(dtls);
-                self.legacy = Some(legacy);
+                let (tuned, burst) = Tuned::with_upload_queue(dtls);
+                self.burst = Some(burst);
                 Arc::new(tuned)
             } else {
                 dtls
@@ -176,7 +176,7 @@ impl Link {
             mtu: 0,
             local_port: 5000,
             remote_port: remote.port,
-            name: "uu-transport".into(),
+            name: "wataru-uu".into(),
         };
         // Both WebRTC endpoints initiate SCTP independently of DTLS roles.
         let association = Arc::new(Association::client(config).await.map_err(|_| Error::Sctp)?);

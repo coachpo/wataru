@@ -41,7 +41,7 @@ struct LocalTunDNSSettings: Codable, Equatable, Sendable {
         }
         guard let ip = IPv6Address(input), !ip.isIPv4Mapped, !ip.isLinkLocal,
               !ip.isMulticast, !ip.isLoopback, !ip.isAny,
-              !ip.rawValue.starts(with: [0xfd, 0x7a, 0x74, 0x77, 0x69, 0x6e, 0, 0]) else { return nil }
+              !ip.rawValue.starts(with: [0xfd, 0x7a, 0x77, 0x61, 0x74, 0x61, 0x72, 0x75]) else { return nil }
         return ip.rawValue
     }
 

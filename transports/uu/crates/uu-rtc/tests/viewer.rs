@@ -127,7 +127,7 @@ async fn carries_mapping_frames_between_both_roles_over_one_data_section() {
 }
 
 #[tokio::test]
-async fn legacy_upload_wakes_after_split_messages_and_cancels_both_drivers() {
+async fn uncredited_upload_wakes_after_split_messages_and_cancels_both_drivers() {
     let (mut viewer, mut host) = endpoints().await;
     let offer = viewer.offer().await.unwrap();
     let answer = host.answer(&offer.sdp).await.unwrap();

@@ -10,7 +10,7 @@ struct BackupControlsTests {
         let store = ConfigStore(directory: directory)
         let endpoint = Endpoint(name: "测试出口", serverName: "exit.test",
                                 caFile: "/old/test.pem", tokenFile: "/old/client.token")
-        let route = Route(name: "映射", endpointID: endpoint.id, dialPort: "60311", externalProvider: .uu)
+        let route = Route(name: "映射", endpointID: endpoint.id, dialPort: "60311")
         var config = Configuration(proxy: ProxyConfig(listenPort: "60310"), endpoints: [endpoint],
                                    routes: [route], selectedRouteID: route.id)
         config.routePolicy = .locked
@@ -34,6 +34,8 @@ struct BackupControlsTests {
         try await preview.waitUntil { preview.enabled("恢复全部入口") }
         #expect(preview.button("选择测试出口的客户端凭据") != nil)
         #expect(preview.button("选择测试出口的信任证书") != nil)
+        #expect(preview.labels.contains { $0.contains("通用 TCP") && $0.contains("127.0.0.1:60311") })
+        #expect(!preview.labels.contains { $0.contains("外部客户端") || $0.contains("重选设备") })
 
         original.start()
         await original.operation?.value
@@ -56,6 +58,7 @@ struct BackupControlsTests {
         let restored = try #require(collection.primary.config.selectedEndpoint)
         #expect(restored.caFile.isEmpty && restored.requiresPrivateCA == true)
         #expect(restored.tokenFile.isEmpty)
+        #expect(collection.primary.config.selectedRoute == route)
         #expect(collection.primary.config.launchConfig == nil)
         #expect(!collection.hasBackground)
         #expect(try store.load().current.selectedEndpoint == endpoint)

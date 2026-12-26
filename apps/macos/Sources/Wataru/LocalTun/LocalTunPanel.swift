@@ -43,6 +43,7 @@ struct LocalTunPanel: View {
         case install = "安装本地 TUN 系统服务？"
         case repair = "核对并恢复系统服务注册？"
         case uninstall = "卸载本地 TUN 系统服务？"
+        case direct = "这些 TCP 线路都直连出口吗？"
         case start = "按所选范围接管本机流量？"
         var id: String { rawValue }
     }
@@ -202,6 +203,9 @@ struct LocalTunPanel: View {
             if runtime.isRunning {
                 Button("停止本地 TUN") { runtime.stop() }
                     .disabled(runtime.busy)
+            } else if !draft.networks.isEmpty && collection.exactIPReview.needsConfirmation {
+                Button("确认直连出口…") { confirming = .direct }
+                    .disabled(editingDisabled || validation != nil)
             } else if !runtime.installed {
                 Button("安装系统服务…") { confirming = .install }.disabled(runtime.busy)
             } else {
@@ -235,6 +239,13 @@ struct LocalTunPanel: View {
                          primaryButton: .default(Text("继续")) { runtime.repair() }, secondaryButton: cancel)
         case .uninstall:
             return Alert(title: title, primaryButton: .destructive(Text("卸载")) { runtime.uninstall() }, secondaryButton: cancel)
+        case .direct:
+            let review = collection.exactIPReview
+            return Alert(title: title, message: Text(review.detail), primaryButton: .default(Text("确认直连")) {
+                if !collection.exactIPReview.confirmDirect(matching: review) {
+                    message = DesktopError.conflict.message
+                }
+            }, secondaryButton: cancel)
         case .start:
             let action = collection.recommended.isEnabled ? "推荐方案指定策略" : draft.targetName(draft.defaultEntry, in: collection)
             let mode = draft.mode ?? .rules
@@ -322,7 +333,7 @@ private struct LocalTunScope: View {
                 .textFieldStyle(.roundedBorder)
                 .padding(12)
             }
-            FieldNote("多项用逗号或空格分隔。域名后缀包含其子域。UU、Cloudflare 和外部映射的上游可能变化，请使用分域 DNS，不填目标 IP。")
+            FieldNote("多项用逗号或空格分隔，域名后缀包含子域。只有全部运行线路都以 IP 直连出口时，才能接管目标 IP。")
         }
         .onAppear {
             domains = settings.domains.joined(separator: ", ")

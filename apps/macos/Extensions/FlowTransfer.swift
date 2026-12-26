@@ -5,7 +5,7 @@ import os
 enum ComponentIdentity {
     static func contains(_ identifier: String) -> Bool {
         for base in ["local.wataru.app", "local.wataru.loopback"] {
-            // 升级应用不会停止仍在运行的 1.0.0 后台，它的内核签名为 .node。
+            // 升级应用不会停止仍在运行的旧后台，它的内核签名为 .node。
             for suffix in ["", ".network", ".wataru-core", ".node", ".uu-client", ".cloudflared"] {
                 if identifier == base + suffix { return true }
             }

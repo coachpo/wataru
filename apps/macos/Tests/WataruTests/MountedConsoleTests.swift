@@ -63,6 +63,16 @@ struct MountedConsole {
 
     func enabled(_ name: String) -> Bool { button(name)?.isAccessibilityEnabled?() == true }
 
+    // 离屏滚动区不暴露 SwiftUI 生成的开关标签，直接操作挂载的原生控件。
+    var switches: [NSSwitch] {
+        @MainActor func collect(_ node: NSView) -> [NSSwitch] {
+            if let control = node as? NSSwitch { return [control] }
+            return node.subviews.flatMap { collect($0) }
+        }
+        view.layoutSubtreeIfNeeded()
+        return collect(view)
+    }
+
     func selectedSegment(containing title: String) -> String? {
         @MainActor func search(_ root: NSView) -> String? {
             if let picker = root as? NSSegmentedControl, picker.selectedSegment >= 0,
@@ -114,35 +124,43 @@ struct MountedConsole {
 }
 
 extension LifecycleTests {
-    @Test(arguments: [Transport.uu, .cloudflare])
-    func externalClientFormsShowTheMappingWithoutManagedLogin(provider: Transport) async throws {
+    @Test(arguments: [RouteJSON.uuMapping, RouteJSON.cloudflareMapping, RouteJSON.tcp])
+    func tcpFormsShowOnlyTheDialPointAndNeverStartManagedLogin(json: String) async throws {
         try await withFixture { model, control in
             var config = model.config
-            config.routes[0].provider = provider
-            config.routes[0].isExternal = true
+            var input = try JSONDecoder().decode(Route.self, from: Data(json.utf8))
+            input.endpointID = config.endpoints[0].id
+            config.upsert(input)
+            config.selectedRouteID = input.id
             config.routePolicy = .locked
             model.apply(config)
             let route = try #require(model.store.load().current.selectedRoute)
-            let client = provider == .uu ? "官方 UU Remote" : "独立 cloudflared"
+            #expect(route == input && route.transport == .tcp)
             let draft = WizardDraft(step: 3, endpoint: config.endpoints[0], route: route)
             let setup = MountedConsole(model, content: VStack {
                 SetupRouteFields(draft: .constant(draft), editProxy: .constant(false),
                                  editExpectation: .constant(false), errors: [:])
             })
             let editor = MountedConsole(model, content: RouteEditor(route))
-            // 离屏 AppKit 滚动区只暴露原生分段控件，另挂同一个编辑字段组核对说明及隐藏项。
+            var newRoute = route
+            newRoute.id = UUID().uuidString
+            let add = MountedConsole(model, content: RouteEditor(newRoute))
+            // 离屏 AppKit 滚动区只暴露部分控件，另挂同一个字段组核对说明及隐藏项。
             let fields = MountedConsole(model, content: ForwardFields(
                 route: .constant(route), runtime: model.config.runtime, errors: [:]
             ))
-            defer { setup.unmount(); editor.unmount(); fields.unmount() }
-            let external = "外部客户端（已有端口映射）"
-            for form in [setup, editor, fields] {
+            defer { setup.unmount(); add.unmount(); editor.unmount(); fields.unmount() }
+            for form in [setup, add, editor, fields] {
                 try await form.waitUntil { form.input(route.dialPort) != nil }
-                #expect(form.selectedSegment(containing: "内置客户端（推荐）") == external)
+                #expect(form.selectedSegment(containing: "内置客户端（推荐）") == nil)
+                #expect(form.selectedSegment(containing: "外部客户端（已有端口映射）") == nil)
                 #expect(form.input(route.dialHost) != nil)
             }
+            #expect(Transport.allCases.map(\.title) == ["UU 远程", "Cloudflare", "通用 TCP"])
+            for title in Transport.allCases.map(\.title) { #expect(setup.button(title) != nil) }
             for form in [setup, fields] {
-                #expect(form.labels.contains { $0.contains(client) })
+                #expect(form.labels.contains { $0.contains("出口服务或已有端口映射") })
+                #expect(form.labels.contains { $0.contains("保持原转发程序运行") })
                 #expect(!form.labels.contains("UU 账号"))
                 #expect(!form.labels.contains("Tunnel 主机名"))
                 #expect(form.button("在浏览器中登录 Access…") == nil)
@@ -158,7 +176,38 @@ extension LifecycleTests {
             #expect(launch.uu == nil && launch.cloudflare == nil)
             let diagnostics = MountedConsole(model, content: DiagnosticsView())
             defer { diagnostics.unmount() }
-            #expect(diagnostics.labels.contains(route.transportTitle))
+            #expect(diagnostics.labels.contains("通用 TCP"))
+            #expect(diagnostics.labels.contains("拨号地址：\(route.address)"))
+        }
+    }
+
+    @Test(arguments: [Transport.uu, .cloudflare])
+    func managedFieldsShowTheSelectedTransportWithoutAClientSelector(transport: Transport) async throws {
+        try await withFixture { model, control in
+            var route = try #require(model.config.selectedRoute)
+            route.transport = transport
+            route.hostname = "edge.example.test"
+            route.uu = UUDestination(deviceID: "device", deviceName: "测试设备")
+            let fields = MountedConsole(model, content: ForwardFields(
+                route: .constant(route), runtime: model.config.runtime, errors: [:]
+            ))
+            defer { fields.unmount() }
+            #expect(fields.selectedSegment(containing: "内置客户端（推荐）") == nil)
+            #expect(fields.selectedSegment(containing: "外部客户端（已有端口映射）") == nil)
+            #expect(fields.input(route.dialPort) == nil)
+            if transport == .uu {
+                try await fields.waitUntil { fields.labels.contains("UU 账号") }
+                #expect(fields.labels.contains("选择 UU 被控设备") && fields.labels.contains("出口端点"))
+                #expect(fields.input(route.cloudflareHost) == nil)
+                #expect(fields.button("在浏览器中登录 Access…") == nil)
+            } else {
+                try await fields.waitUntil { fields.enabled("在浏览器中登录 Access…") }
+                #expect(fields.input(route.cloudflareHost) != nil)
+                #expect(!fields.labels.contains("UU 账号"))
+                #expect(!control.actions.contains(.uu))
+            }
+            #expect(!control.actions.contains(.cloudflareLogin))
+            #expect(!control.calls.contains { $0.uu?.command == .login })
         }
     }
 
@@ -193,7 +242,7 @@ extension LifecycleTests {
             let oldTarget = saved.proxy.fixedTarget ?? saved.probes.connect.url
             let target = next.proxy.fixedTarget ?? next.probes.connect.url
             try #require(ui.labels.contains(oldTarget))
-            try #require(detail.labels.contains("转发地址：\(saved.routes[0].address)"))
+            try #require(detail.labels.contains("拨号地址：\(saved.routes[0].address)"))
             let (started, gate) = AsyncStream<Void>.makeStream()
             var release: CheckedContinuation<Void, Never>?
             control.onStart = {
@@ -221,9 +270,9 @@ extension LifecycleTests {
                 #expect(model.uuSummary.text == "组件正在启动")
                 #expect(uu.labels.contains("UU 设备：测试设备"))
                 #expect(uu.labels.contains("出口端点：[::1]:57723（在该设备上访问）"))
-                #expect(!detail.labels.contains { $0.hasPrefix("转发地址：") })
+                #expect(!detail.labels.contains { $0.hasPrefix("拨号地址：") })
             } else {
-                #expect(detail.labels.contains("转发地址：\(next.routes[1].address)"))
+                #expect(detail.labels.contains("拨号地址：\(next.routes[1].address)"))
             }
             #expect((ui.button("检查选项") != nil) == !next.proxy.isFixed)
             #expect(!ui.enabled("检查选项") && !ui.enabled("检查链路"))

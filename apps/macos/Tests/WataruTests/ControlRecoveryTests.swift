@@ -26,7 +26,8 @@ struct ControlRecoveryTests {
         let endpoint = Endpoint(id: "endpoint", name: "出口", serverName: "exit.test", tokenFile: "/fixture/test")
         let route = Route(id: "selected", name: "Cloudflare", endpointID: endpoint.id, transport: .cloudflare,
                           hostname: "edge.example.test")
-        let alternative = Route(id: "other", name: "通用 TCP", endpointID: endpoint.id, dialPort: "57003")
+        let alternative = Route(id: "other", name: "通用 TCP", endpointID: endpoint.id,
+                                dialHost: "192.0.2.1", dialPort: "57003")
         var config = Configuration(proxy: .init(listenPort: "0"), endpoints: [endpoint],
                                    routes: [route, alternative], selectedRouteID: route.id)
         config.capture = .init(mode: mode, serviceIDs: mode == .system ? ["wifi"] : [], dnsProxy: mode.usesNetworkExtension)
@@ -45,6 +46,10 @@ struct ControlRecoveryTests {
         }
         await model.bootstrap()
         model.start()
+        if mode.usesNetworkExtension {
+            #expect(model.confirmation?.detail.contains(alternative.address) == true)
+            try await LifecycleTests().confirm(model)
+        }
         await model.operation?.value
         await model.capture.finishReconciliation()
         try #require(model.snapshot.state == .listening && model.capture.issue == nil)
@@ -158,6 +163,60 @@ struct ControlRecoveryTests {
             #expect(lease == nil && model.issue?.contains("尚未恢复接管") == true)
             #expect(system.all["wifi"]?["HTTPPort"] as? Int == (newOwner ? 8080 : 56900))
             #expect(control.actions.filter { $0 == .cloudflareLogin }.count == 1)
+        }
+    }
+
+    @Test func reopeningRequiresDirectConfirmationBeforePausingCaptureForAccess() async throws {
+        try await isolated(.transparent) { model, control, system, ext in
+            let lease = try #require(try model.capture.activeLease())
+            let capture = CaptureController(directory: model.store.directory,
+                                            system: SystemProxyDriver(preferences: system, verify: { _ in }),
+                                            extensions: ext)
+            let reopened = AppModel(store: model.store, control: control, capture: capture)
+            await reopened.bootstrap()
+            #expect(capture.issue == nil && ext.stopped.isEmpty && ext.activations == 1)
+            let route = try #require(reopened.config.selectedRoute)
+            reopened.requestAccessLogin(route)
+            #expect(reopened.confirmation?.detail.contains("192.0.2.1:57003") == true)
+            reopened.confirmation = nil
+            #expect(ext.stopped.isEmpty && !control.actions.contains(.cloudflareLogin))
+            #expect(try capture.activeLease()?.owner == lease.owner)
+
+            control.onAccess = {}
+            reopened.requestAccessLogin(route)
+            try await LifecycleTests().confirm(reopened)
+            #expect(reopened.confirmation?.action == "暂停接管并登录")
+            #expect(ext.stopped.isEmpty && !control.actions.contains(.cloudflareLogin))
+            try await LifecycleTests().confirm(reopened)
+            await capture.finishReconciliation()
+            #expect(control.actions.filter { $0 == .cloudflareLogin }.count == 1)
+            #expect(ext.stopped == [lease.owner] && ext.activations == 2)
+            #expect(try capture.activeLease()?.profile == lease.profile)
+        }
+    }
+
+    @Test func changedBridgeCannotReinstallAnExtensionWithoutRecheckingDirectTCP() async throws {
+        try await isolated(.tun) { model, control, system, ext in
+            let lease = try #require(try model.capture.activeLease())
+            let capture = CaptureController(directory: model.store.directory,
+                                            system: SystemProxyDriver(preferences: system, verify: { _ in }),
+                                            extensions: ext)
+            let reopened = AppModel(store: model.store, control: control, capture: capture)
+            control.current.runID = UUID().uuidString
+            control.current.bridge = try CaptureBridge.fixture(port: 57004, tokenByte: 0xfe)
+            await reopened.bootstrap()
+            #expect(capture.issue?.contains("直连出口") == true)
+            #expect(ext.stopped.isEmpty && ext.sessions.count == 1)
+            #expect(try capture.activeLease()?.runID == lease.runID)
+            reopened.retryCapture()
+            #expect(reopened.confirmation?.detail.contains("192.0.2.1:57003") == true)
+            #expect(ext.stopped.isEmpty && ext.sessions.count == 1)
+            try await LifecycleTests().confirm(reopened)
+            let ui = MountedConsole(reopened, content: CaptureStatus())
+            defer { ui.unmount() }
+            try await ui.waitUntil { !capture.busy && ext.sessions.count == 2 }
+            #expect(capture.issue == nil && ext.stopped == [lease.owner])
+            #expect(try capture.activeLease()?.runID == control.current.runID)
         }
     }
 

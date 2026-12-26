@@ -4,8 +4,9 @@ set -euo pipefail
 [ "$#" -eq 0 ] && [ "$(id -u)" != 0 ] || exit 2
 cd "$(dirname "$0")/../.."
 arch=$(python3 -IB packaging/macos/verify.py --native-arch)
-work=$(mktemp -d /private/tmp/tf-tun-ipc.XXXXXXXX)
-trap 'rm -r -- "$work"' EXIT
+work=$(mktemp -d /private/tmp/wataru-tun-ipc.XXXXXXXX)
+detach="$PWD/tests/packaging/detach-metal.py"
+trap 'python3 -IB "$detach" "$work/user"; rm -rx -- "$work"' EXIT
 mkdir "$work/user" "$work/state" "$work/tmp"
 cp -R apps/macos/Sources/{LocalTunService,LocalTunIPC} "$work/"
 cp apps/macos/Sources/Wataru/LocalTun/{ServiceClient,ServiceInstallation}.swift tests/packaging/TunPeer.swift "$work/"

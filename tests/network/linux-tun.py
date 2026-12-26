@@ -243,7 +243,7 @@ def recovery(helper):
             proc.stdin.write(frame(echo.request(4, body)))
             proc.stdin.flush()
             echo.verify(receive(proc), 4, body)
-    print("TLS v7: server SIGKILL, reconnect and orderly close OK")
+    print("Wataru packet: server SIGKILL, reconnect and orderly close OK")
 
 
 def tunnel(helper, dev, entry, client_port):
@@ -260,7 +260,7 @@ def tunnel(helper, dev, entry, client_port):
             echo.verify(receive(proc), version, payload)
             fragments(proc, version)
             nat(proc, dev, version, client_port)
-            print(f"{entry} / TLS v7 / IPv{version}: ICMP MTU=1280, fragment reassembly, UDP NAT round trip OK")
+            print(f"{entry} / Wataru packet / IPv{version}: ICMP MTU=1280, fragment reassembly, UDP NAT round trip OK")
         assert "MTU 1280" in command(NETWORK, "status")
 
 

@@ -101,7 +101,7 @@ class Exit:
 
     def exercise(self, peer, kind, version, dns):
         # 入口目标发生器和 TUN 都在 Linux 命名空间。通过标准流把真实数据报交给 Swift；
-        # 业务回程必须反过来经过同一 Mac、成品客户端和真实的 v7 隧道。
+        # 业务回程必须反过来经过同一 Mac、成品客户端和真实的 IP 隧道。
         mtu = self.cli("ip", "status")["activeMTU"]
         assert mtu == (1280 if kind == "ip" else None)
         subprocess.run([*self.command, "bash", "-ec",
@@ -255,5 +255,8 @@ def test(work, linux):
 if __name__ == "__main__":
     if not __debug__ or sys.platform != "darwin" or len(sys.argv) != 2:
         raise SystemExit("用法：python3 -IB tests/packaging/native-pair.py 专用容器完整ID")
-    with tempfile.TemporaryDirectory(prefix="tf-pair.", dir="/private/tmp") as tmp:
-        test(Path(tmp), Exit(sys.argv[1]))
+    with tempfile.TemporaryDirectory(prefix="wataru-pair.", dir="/private/tmp") as tmp:
+        try:
+            test(Path(tmp), Exit(sys.argv[1]))
+        finally:
+            subprocess.run([sys.executable, "-IB", ROOT / "tests/packaging/detach-metal.py", tmp], check=True)

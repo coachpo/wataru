@@ -79,8 +79,7 @@ pub async fn channel_over(client: TcpStream, server: TcpStream, protocol: Protoc
 pub async fn tunnels(protocol: Protocol, client: Duration, server: Duration) -> (Tunnel, Tunnel) {
     let (dialed, accepted) = channel(protocol).await;
     let key = token(7);
-    let (client, server) =
-        tokio::join!(login(dialed, protocol, &key, client), admit(accepted, protocol, &key, server, SECOND));
+    let (client, server) = tokio::join!(login(dialed, &key, client), admit(accepted, &key, server, SECOND));
     (client.unwrap(), server.unwrap())
 }
 

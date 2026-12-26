@@ -21,7 +21,7 @@ target/release/wataru-core server --host 127.0.0.1 --port 57723 --token-file "$D
 # 入口电脑
 D="$HOME/.wataru/identity"
 target/release/wataru-core client --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
-  --server-name exit.tunnel.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
+  --server-name exit.wataru.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
 ```
 
 前台用 Ctrl+C 或向对应角色发送 SIGTERM 停止，再执行启动命令即可重启。停止会关闭监听和在途连接。用启动日志确认监听地址，用[应用请求](#应用与连通性检查)验证整条链路。前台直接运行的进程不受 `bin/tunnel status` 管理。
@@ -54,13 +54,13 @@ target/release/wataru-core client --host 127.0.0.1 --port 57724 --server 127.0.0
 
 `--target` 和 `--allow-target` 均要求显式端口：`主机:端口` 或 `[IPv6]:端口`。IPv6 只接受十六进制分组及 `::`，不带区域标识或点分十进制尾段。空字符串会报错；要取消设置，删除选项并取消相应环境变量。客户端固定目标不是出口权限控制，详见[身份与授权](../../docs/security.md#身份与授权)。
 
-`--udp 1` 并不会为本地 SOCKS5 监听增加 UDP ASSOCIATE。`--tun-helper` 启用的是出口 IP 数据面，须先按 [Linux IP 出口](../../docs/linux-tun.md)准备接口权限、双栈转发和回程。IP 隧道可以承载 UDP 和 QUIC，不要求同时开启单目标 UDP。不要把内核参数 `--udp 1`、`--tun-helper` 与管理命令 `wataru setup --udp --tun` 的参数形式混用。见[新旧协议及能力协商](../../docs/packet.md)。
+`--udp 1` 不为本地 SOCKS5 监听增加 UDP ASSOCIATE。`--tun-helper` 启用出口 IP 数据面，须先按 [Linux IP 出口](../../docs/linux-tun.md)准备接口权限、双栈转发和回程。IP 隧道可以承载 UDP 和 QUIC，不要求同时开启单目标 UDP。不要把内核参数与管理命令 `wataru setup --udp --tun` 混用。见[协议及能力协商](../../docs/packet.md)。
 
 ## 期限与恢复
 
 | 场景 | 如何计时和恢复 |
 | --- | --- |
-| 本地解析与服务端握手 | 代理模式下本地首字节与首个代理请求的协商空闲期限 30 秒；固定入口不等首字节，接入即建链。出口 TLS 握手限时 30 秒，通过后 AUTH 和 OPEN 每次等待对端数据不超过 30 秒。解析完成后交给建链或拨号期限 |
+| 本地解析与服务端握手 | 代理模式下本地首字节与首个代理请求的协商空闲期限 30 秒；固定 TCP 映射不等首字节，接入即建链。出口 TLS 握手限时 30 秒，通过后 AUTH 和 OPEN 每次等待对端数据不超过 30 秒。解析完成后交给建链或拨号期限 |
 | 客户端建链 | 每条 TCP 连接从开始建链到目标交接共用 `--connect-timeout`。启用分流时，直连尝试也计入总期限；代理包含 TLS、AUTH 和出口拨号。排队等待先前 HTTP 请求时尚未开始。需要容纳跨网握手和出口解析时，可单独调长客户端的值 |
 | 出口拨号 | 完整解析目标后开始，系统 DNS、排队和 TCP 连接共用出口的 `--connect-timeout`。隧道取消时释放调用方，迟到的地址或连接不能交给其他请求 |
 | 已建隧道 | 双方独立按较小存活期限的三分之一发送心跳，正常接收时按各自的存活期限检测断流。停读期间用消费进度判断。双向 END 后等待 TLS 关闭也受本地存活期限约束 |
@@ -156,7 +156,7 @@ curl --noproxy "" -fsS --max-time 75 -x "http://$P" http://example.com/
 curl --noproxy "" -fsS --max-time 75 -x "http://$P" https://example.com/
 ```
 
-在应用内选择 SOCKS5 并启用代理端域名解析，或设 HTTP 和 HTTPS 代理为同一个本地地址。支持环境变量的命令行程序可在单条命令前使用 `https_proxy="socks5h://$P"` 或 `http_proxy="http://$P"`。SOCKS5h 将名称交给Wataru，不强制目标走出口。开启分流时，检查出口路径应使用明确的代理规则，同时核对出口目标日志与应用的预期响应。确认直连时可用可控的目标查看其收到的实际连接来源。仅凭入口监听或响应状态码不能区分两条路径。
+在应用内选择 SOCKS5 并启用代理端域名解析，或设 HTTP 和 HTTPS 代理为同一个本地地址。支持环境变量的命令行程序可在单条命令前使用 `https_proxy="socks5h://$P"` 或 `http_proxy="http://$P"`。SOCKS5h 将名称交给本地代理，不强制目标走出口。开启分流时，检查出口路径应使用明确的代理规则，同时核对出口目标日志与应用的预期响应。确认直连时可用可控的目标查看其收到的实际连接来源。仅凭入口监听或响应状态码不能区分两条路径。
 
 ## 切换转发方式
 
@@ -174,14 +174,14 @@ curl --noproxy "" -fsS --max-time 75 -x "http://$P" https://example.com/
 | 观察 | 含义和操作 |
 | --- | --- |
 | 启动错误或无监听 | 查内核可执行文件、配置加载顺序、文件路径、端口占用。角色启动失败会非零退出 |
-| 转发地址指向本地监听端口、`ERR_SELF` | 检查 `--server` 是否指回入口，尤其注意同端口、DNS 别名和通配监听。固定入口会在接入时立即拨号，不能把自己的入口当作转发端口 |
-| `拒绝 [OPEN]`、结果码 `0x02` | 对照服务端 `--allow-target` 与实际请求的主机、端口。固定入口检查 `--target`，而不是 `--server` |
+| 转发地址指向本地监听端口、`ERR_SELF` | 检查 `--server` 是否指回入口，尤其注意同端口、DNS 别名和通配监听。固定 TCP 映射会在接入时立即拨号，不能把自己的入口当作转发端口 |
+| `拒绝 [OPEN]`、结果码 `0x02` | 对照服务端 `--allow-target` 与实际请求的主机、端口。固定 TCP 映射检查 `--target`，而不是 `--server` |
 | `[daemon]`、`pid=`、`child=` | 监管者与子进程标识。子进程退出记录含 code、signal、存活时间，重启记录含等待毫秒数、累计次数 |
 | `失败 [SOCKS5/TCP/TLS]` 等 | 方括号包含协议和失败阶段。先检查转发器入口和 TCP 类型路由，再核对证书链、身份、时间及 ALPN。AUTH 检查两端凭据，OPEN/RESULT 检查出口拨号 |
 | `握手失败 [TLS]`、`[AUTH]`、`[OPEN]` | 服务端按阶段在 10 秒窗口聚合总数、超时数、最近一次错误。仅连接端口的健康探测也可能触发。聚合行不能定位中间哪个网络节点失败 |
 | `session connected`、`next attempt in` | 来自受管 UU 组件的会话或重连状态，不是目标请求结果。核对[线路状态](../../docs/transports.md#状态和恢复)和 [macOS 诊断](../../apps/macos/docs/operations.md#观察与排障) |
 | `隧道`、`隧道 [HTTP]` 等 | 表示目标 TCP 接通或代理开始转发。入口的此类文本不证明请求已走出口或业务已结束，须核对实际路径与目标记录 |
-| `ERR_TUNNEL_CAPABILITY`、`ERR_TUN_DEVICE` | 区分仅支持 TCP 的旧出口、新出口未开启相应能力与 Linux 接口分配失败。检查版本、UDP/IP 开关、接口占用及权限 |
+| `ERR_TUNNEL_CAPABILITY`、`ERR_TUN_DEVICE` | 前者检查出口 UDP/IP 开关；后者检查 Linux 虚拟接口占用、权限及双栈转发 |
 | SOCKS5 非零 REP、HTTP 400 / 502 / 504 | 查[结果码](tcp.md#目标与结果)。400 表示本地 HTTP 输入问题。建链超时或普通请求无进展可返回 504。其他网关故障包括已建隧道失联可返回 502。响应已开始时可能直接重置连接 |
 | `中断`、`请求无进展` | 区分隧道收不到对端数据、TCP 写入积压、半关闭后无数据、普通 HTTP 无进展或等待 TLS 关闭。检查两端日志、应用读写和目标状态，确认新请求能否成功 |
 | `连接数已达上限` | 10 秒内拒绝的连接数。检查未完成握手和停滞连接、系统文件描述符和转发器状态 |

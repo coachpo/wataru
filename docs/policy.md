@@ -51,18 +51,18 @@
 | `geosite` | 域名集合：`cn` 或 `foreign`。 |
 | `geoip` | 双栈 IP 集合：`cn` 或 `foreign`。未收录的地址不因缺少大陆记录就推断为境外。 |
 
-命令行客户端可在现有参数后添加 `--policy-file /path/to/policy.json`。这是单条通用 TCP 线路；未指定策略文件时保留原入口的代理语义。**固定 TCP 的业务目标始终相对于 Linux 出口**，例如 `--target 127.0.0.1:8080` 不会指向 Mac。线路拨号、出口身份检查和主动链路诊断也不是普通业务请求。
+命令行客户端使用单条通用 TCP 线路。默认将代理请求交给出口；要按规则分流，添加 `--policy-file /path/to/policy.json`。**固定 TCP 的业务目标始终相对于 Linux 出口**，例如 `--target 127.0.0.1:8080` 不会指向 Mac。线路拨号、出口身份检查和主动链路诊断也不是普通业务请求。
 
 ## 接管边界
 
 - 选择透明代理时，按系统实际提供的应用标识、目标名称和地址处理。独立 DNS 代理需另行选择。手动/系统代理连接一般不提供可靠的来源应用标识。不解析 HTTPS 路径，不做中间人解密。
 - 透明 UDP 不具备 TCP 建链语义，`auto` 使用直接路径，不复制或重放数据报。远端 IP 隧道只能事先投影地址规则；`auto` 对投影的 IP 目标按进入隧道处理，不在虚拟接口中重新选择路径。应用、域名、GeoSite 或按目标指定出口/线路的规则无法表示为普通系统 IP 路由，按需求选择透明代理或本地 TUN 的已接管范围。
 - 远端 IP 隧道投影需要排除防循环地址，并纳入指定的隧道 DNS 地址。DNS 不能与排除项、回环或保留地址重叠。系统路由按 IP 而非端口生效，指定解析器的同地址其他流量也走隧道。大规模地址规则需由系统接受，不能把生成路由表当作系统已完成接管。详见[系统扩展](../apps/macos/docs/extensions.md)。
-- 若有效的 IP、CIDR 或 GeoIP 规则强制代理防循环排除项（`ERR_POLICY_BYPASS_ROUTE`），或强制直连隧道 DNS 地址（`ERR_POLICY_DNS_ROUTE`），Wataru拒绝该投影，不会暗中改道。可换用其他解析器，或将必要的端点直连、DNS 代理例外放在相应网段规则之前。默认智能分类不属于用户强制规则。
+- 若有效的 IP、CIDR 或 GeoIP 规则强制代理防循环排除项（`ERR_POLICY_BYPASS_ROUTE`），或强制直连隧道 DNS 地址（`ERR_POLICY_DNS_ROUTE`），Wataru 拒绝该投影，不会暗中改道。可换用其他解析器，或将必要的端点直连、DNS 代理例外放在相应网段规则之前。默认智能分类不属于用户强制规则。
 
 ## 数据来源和更新
 
-应用内置[离线快照](../rules/database.json)，无需联网初始化。在「DNS 与数据库」查看版本或点「在线更新」。公开更新源是 [Loyalsoldier/v2ray-rules-dat 的 GitHub Releases](https://github.com/Loyalsoldier/v2ray-rules-dat/releases)。控制组件需要能直接访问 GitHub API 和发行件下载地址，更新不使用系统、环境变量或Wataru自身的代理设置。版本、各组和来源摘要一起保存；不能将这些分类当作网站所在地、CDN 实际机房或当前可达性的证明。
+应用内置[离线快照](../rules/database.json)，无需联网初始化。在「DNS 与数据库」查看版本或点「在线更新」。公开更新源是 [Loyalsoldier/v2ray-rules-dat 的 GitHub Releases](https://github.com/Loyalsoldier/v2ray-rules-dat/releases)。控制组件需要能直接访问 GitHub API 和发行件下载地址，更新不使用系统、环境变量或 Wataru 自身的代理设置。版本、各组和来源摘要一起保存；不能将这些分类当作网站所在地、CDN 实际机房或当前可达性的证明。
 
 - 域名取同一版本的 `direct-list.txt` 和 `proxy-list.txt`，分别对应 `cn`、`foreign`。普通条目按标签后缀匹配，`full:` 精确匹配；不执行上游正则表达式。两组可能有重叠，智能默认规则优先采用大陆分类。
 - `geoip.dat` 按 [GeoIPList、GeoIP、CIDR 的公开定义](https://github.com/v2fly/v2ray-core/blob/master/app/router/routercommon/common.proto)读取。仅使用两字母国家或地区组，非 CN 组归并后扣除 CN 覆盖的范围；不把 ASN、服务商或 PRIVATE 条目当成境外地址。

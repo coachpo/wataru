@@ -70,31 +70,6 @@ async fn failed_probes_name_the_step_that_failed() {
     assert_eq!((&route["code"], &route["stage"]), (&json!("ECONNREFUSED"), &json!("TCP/TLS")));
 }
 
-/// 旧出口没有能力探测。认出它之后不再探测，业务照常使用。
-#[tokio::test]
-async fn an_old_exit_is_recognised_and_still_used() {
-    let (exit, names) = (Exit::start("exit").await, Names::default());
-    exit.set(|behaviour| behaviour.legacy = true);
-    let lines = [line("plain", "tcp", exit.port)];
-    let (connected, notify) = notices();
-    let network = network_with(&lines, &names, json!({}), Some(notify));
-    bind(&network);
-    let route = settled(&network, "plain", |route| route.get("udp").is_some()).await;
-    assert_eq!((&route["udp"], &route["ip"], &route["stage"]), (&json!(false), &json!(false), &json!("TCP/TLS")));
-    assert!(route.get("healthy").is_none() && route.get("code").is_none());
-    // 只有 TLS 成功不算接通，真实业务才算。
-    assert!(connected.lock().unwrap().is_empty());
-    assert_eq!(post(&network, &target("a.test", 80), "tcp").await.0.as_deref(), Ok("exit"));
-    assert!(healthy(&sample(&network, "plain")));
-    assert_eq!(*connected.lock().unwrap(), [("plain".to_owned(), exit.port)]);
-    // 组件重启后可能连到升级过的出口，重新探测。
-    exit.set(|behaviour| behaviour.legacy = false);
-    network.update(vec![lines[0].status(json!({"componentGeneration": 2}))]);
-    exit.probed(2).await;
-    let route = settled(&network, "plain", |route| route["udp"] == true).await;
-    assert_eq!((&route["generation"], &route["stage"]), (&json!(2), &json!("AUTH")));
-}
-
 /// 同一出口可能只接受一条连接，它的线路依次探测；其他出口不受影响。
 #[tokio::test]
 async fn lines_of_one_exit_are_probed_in_turn() {

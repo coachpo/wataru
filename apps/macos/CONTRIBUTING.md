@@ -1,6 +1,6 @@
 # 构建和验证 macOS 应用
 
-从仓库根执行构建和验收命令。构建机需要 macOS 14 或更高版本、Swift 6 / SwiftPM 和 macOS SDK、Rust 1.100.1（含 Cargo）、Python 3.9+、curl 和系统命令行工具。应用内置内核、UU 组件和 cloudflared，运行时不需要开发工具、外部 UU 客户端、cloudflared 或项目目录。只有内置模式不依赖另行运行的映射工具；外部模式须单独验证映射归属及停用后仍由原工具管理。
+从仓库根执行构建和验收命令。构建机需要 macOS 14 或更高版本、Swift 6 / SwiftPM 和 macOS SDK、Rust 1.100.1（含 Cargo）、Python 3.9+、curl 和系统命令行工具。应用内置内核、UU 组件和 cloudflared，运行时不需要开发工具、语言运行时或项目目录。
 
 只构建和验证本机原生目标。Apple Silicon 本机只生成 arm64，Intel x64 交给[原生 Intel CI](../../.github/workflows/macos.yml)。脚本按 [Apple 的进程转译检测](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment) 拒绝 Rosetta，不提供跨架构选项。可用 `python3 -IB packaging/macos/verify.py --native-arch` 确认当前环境。
 
@@ -22,7 +22,13 @@ bin/build-macos --loopback --dmg
 
 程序、扩展和五个辅助程序采用独立签名标识，都启用[强化运行时](https://developer.apple.com/documentation/security/hardened-runtime)且不申请例外权限。`wataru-core`、`uu-client`、`cloudflared`、`LocalTunOwner` 的标识是应用标识加文件名，例如 `local.wataru.app.wataru-core`；特权服务 `LocalTunService` 的后缀是 `localtun`。[组装脚本](../../bin/build-macos)决定包内容，内核由[单独的脚本](../../packaging/macos/build-core.sh)构建。编译和嵌入不激活扩展。可写配置留在应用包外，升级前先停止后台。
 
+## 图标
+
+控制台和应用图标共用 [AppIcon.png](Sources/Wataru/Resources/AppIcon.png)（1024 × 1024 RGBA），打包时生成多尺寸 ICNS。菜单栏使用[单色轮廓](Artwork/Wataru.svg)，更新时将透明背景的 18 和 36 像素版本分别导出为 `WataruTemplate.png` 和 `WataruTemplate@2x.png`，由系统按外观着色。
+
 ## 验证边界
+
+按[线路验收场景](../../docs/product-acceptance.md#c--三种线路类型)分别验证 UU 远程、Cloudflare、通用 TCP 直连及复用已有映射。锁定通用 TCP 后不应触发 UU、Access 或受管转发组件；停用入口后独立转发器仍应可用。映射成功不代表内置组件可用。
 
 仅在获准运行原生测试的机器上执行：
 
@@ -49,4 +55,4 @@ bash tests/packaging/macos.sh --service apps/macos/.build/Wataru.app
 
 ## 交付
 
-[分发与公证](docs/operations.md#developer-id-分发)与本地临时签名分开授权。整机验收和版本切换见[整体运维](../../docs/operations.md)。[跨包记录](../../docs/native-pair-e2e.md)单独检查不具备系统扩展权限的独立通道进程。
+[分发与公证](docs/operations.md#developer-id-分发)与本地临时签名分开授权。整机验收和版本切换见[整体运维](../../docs/operations.md)。[跨包检查](../../docs/native-pair-e2e.md)单独检查不具备系统扩展权限的独立通道进程。

@@ -19,7 +19,9 @@ extension AppModel {
         }
         let host = route.cloudflareHost
         do {
-            if store.isAdditional, let primary = entries?.primary, try primary.capture.activeLease() != nil {
+            if store.isAdditional, let primary = entries?.primary,
+               try primary.capture.activeLease() != nil || primary.capture.busy ||
+                   primary.reservedConfiguration.map({ $0.capture.mode != .manual }) == true {
                 issue = "浏览器登录可能经过主入口。请先在主入口恢复手动代理，再登录 Access。"
                 return
             }
@@ -30,6 +32,8 @@ extension AppModel {
             guard let active = snapshot.instance, active.state == .listening, !lease.restoring,
                   lease.belongs(to: active), lease.profile == config.capture else { throw CaptureFailure.conflict }
             try capture.preflight(lease.profile)
+            if lease.profile.mode.usesNetworkExtension,
+               pauseForCaptureReview(config, then: { self.requestAccessLogin(route) }) { return }
             let other = lease.profile.mode == .tun || lease.profile.dnsProxy
                 ? "\n重新启用时系统可能停用其他 VPN 或 DNS 代理，期间请勿切换这些设置。" : ""
             confirm(Confirmation(
@@ -37,7 +41,7 @@ extension AppModel {
                 detail: """
                 浏览器登录 \(host) 可能依赖这条线路。暂停期间，其他应用也会使用原系统网络，可能直接连接目标，已有连接可能中断。请先暂停敏感操作。
 
-                不修改分流规则或停止本地服务。登录完成、失败或取消后，Wataru都会尝试恢复接管。请按系统提示授权，并核对接管状态。\(other)
+                不修改分流规则或停止本地服务。登录完成、失败或取消后，应用都会尝试恢复接管。请按系统提示授权，并核对接管状态。\(other)
                 """, action: "暂停接管并登录"
             ) {
                 guard self.snapshot.instance == active else { self.issue = DesktopError.conflict.message; return }
@@ -54,11 +58,16 @@ extension AppModel {
 
     private func beginAccessLogin(_ host: String, pausing lease: CaptureLease?) {
         guard canEdit, !probe.isRunning else { return }
+        periodicProbe.reset()
+        pendingAutoStartVersion = nil
+        // 暂停到恢复之间租约已移除，但仍须为主入口保留恢复意向，不能让另一入口在此时开始登录。
+        if lease != nil { reservedConfiguration = config }
         generation += 1
         accessPhase = lease == nil ? .browser : .pausing
         issue = nil
         operation = Task {
             defer {
+                if lease != nil { reservedConfiguration = nil }
                 operation = nil
                 accessPhase = nil
                 showingQuitWait = false
@@ -71,6 +80,7 @@ extension AppModel {
                     guard let owner = current.instance, owner == snapshot.instance, lease.belongs(to: owner) else {
                         throw CaptureFailure.conflict
                     }
+                    if lease.profile.mode.usesNetworkExtension { try captureReview(for: config).validate() }
                     try await capture.stop(expected: owner, owner: lease.owner)
                 } catch {
                     issue = "未能安全暂停接管，未发起登录：\(error.localizedDescription)"

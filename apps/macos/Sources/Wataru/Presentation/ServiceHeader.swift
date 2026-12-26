@@ -115,6 +115,7 @@ extension AppModel {
     /// 出口 TLS 与隧道认证只有链路检查能确认，注明它发生的时间。连不上隧道服务时不再沿用旧结果。
     func checkedSummary(_ stage: ProbeStage) -> (status: ProbeStepStatus, text: String) {
         if stage == .transport, let problem = uuTargetProblem { return (.failed, problem.title) }
+        let probe = latestProbe
         if let summary = probe.fullSummary(at: stage) { return summary }
         let status = probe.status(at: stage)
         let text = switch status {
@@ -247,7 +248,7 @@ private struct UUStatusLines: View {
             if let result = model.uuStatus?.mappingHeadline {
                 line("TCP 映射", model.uuTargetProblem == nil ? nil : .failed, result)
             }
-            if model.visibleState == .listening && (model.selectedHealth == nil || model.probe.request != nil) {
+            if model.visibleState == .listening && (model.selectedHealth == nil || model.latestProbe.request != nil) {
                 let tls = model.checkedSummary(.transport)
                 line("检查 · 出口 TLS", tls.status, tls.text)
                 let auth = model.checkedSummary(.authentication)
@@ -313,7 +314,7 @@ struct CheckSummary: View {
     var placement: Placement = .regular
     private var compact: Bool { placement != .regular }
 
-    private var probe: ProbeController { model.probe }
+    private var probe: ProbeController { model.latestProbe }
 
     var body: some View {
         if let message = model.entryWaitMessage, model.visibleState == .absent || model.visibleState == .listening {
@@ -351,8 +352,8 @@ struct CheckSummary: View {
                                          probe.passed == false ? Palette.warning : Palette.accent)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 10) {
-                            Text(model.selectedHealth != nil && probe.idle
-                                 ? "尚未主动检查" : probe.summary)
+                            Text(model.selectedHealth != nil && probe.idle && model.record.periodicProbeSeconds == nil
+                                 ? "尚未主动检查" : model.latestProbeSummary)
                                 .fontWeight(.semibold)
                             if compact { Spacer(minLength: 0) }
                             Text([probe.timeText, probe.durationText].compactMap { $0 }.joined(separator: " · "))
@@ -397,9 +398,9 @@ struct CheckSummary: View {
 
     private var detail: String? {
         if let route = model.serviceConfig.selectedRoute, route.transport == .tcp,
-           let failure = probe.failure, failure.stage == .transport,
-           failure.code == "ECONNREFUSED" || route.isExternal {
-            return failure.finding(for: route)?.suggestion
+           let failure = probe.failure, failure.stage == .transport || failure.stage == .uu,
+           let finding = probe.finding(for: route) {
+            return "\(finding.title)。\(finding.suggestion)"
         }
         return probe.detail
     }

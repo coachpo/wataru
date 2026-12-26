@@ -93,17 +93,19 @@ private struct EntryTab: View {
     private var model: AppModel { entry.model }
 
     private var problem: String? {
+        if let prompt = model.confirmation { return prompt.title }
         if model.issue != nil || model.notice != nil || model.loadFailed || model.needsReload || model.recovery != nil {
             return model.feedbackMessage
         }
         if let message = model.capture.issue { return message }
         if model.uuNeedsAttention { return model.uuTargetProblem?.title ?? model.uuSummary.text }
-        if model.probe.passed == false { return model.probe.summary }
+        if model.latestProbe.passed == false { return model.latestProbeSummary }
         if let route = model.selectedHealth, route.healthy == false { return route.summary }
         return nil
     }
 
     private var status: String {
+        if model.confirmation != nil { return "待确认" }
         switch model.visibleState {
         case .listening:
             guard let metrics = model.snapshot.metrics else { return "已监听" }

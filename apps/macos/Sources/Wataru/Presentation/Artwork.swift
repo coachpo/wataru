@@ -2,7 +2,7 @@ import SwiftUI
 
 extension Bundle {
     // SwiftPM 可执行文件旁的资源包与独立 .app 的 Contents/Resources 布局不同。
-    static let tunnelAssets = Bundle.main.url(forResource: "Wataru_Wataru", withExtension: "bundle")
+    static let wataruAssets = Bundle.main.url(forResource: "Wataru_Wataru", withExtension: "bundle")
         .flatMap(Bundle.init(url:)) ?? .module
 }
 
@@ -42,7 +42,7 @@ struct TunnelArt: View {
         let bounds = source.bounds
         let canvas = source.canvas
         let scale = min(width / bounds.width, height / bounds.height)
-        Image(nsImage: Bundle.tunnelAssets.image(forResource: source.rawValue)!)
+        Image(nsImage: Bundle.wataruAssets.image(forResource: source.rawValue)!)
             .resizable()
             .interpolation(.high)
             .frame(width: canvas.width * scale, height: canvas.height * scale)
@@ -57,7 +57,7 @@ struct BrandIcon: View {
     let size: CGFloat
 
     var body: some View {
-        Image(nsImage: Bundle.tunnelAssets.image(forResource: "AppIcon")!)
+        Image(nsImage: Bundle.wataruAssets.image(forResource: "AppIcon")!)
             .resizable()
             .interpolation(.high)
             .frame(width: size, height: size)
@@ -67,6 +67,14 @@ struct BrandIcon: View {
 }
 
 extension Transport {
+    var symbol: String {
+        switch self {
+        case .cloudflare: "cloud"
+        case .uu: "link"
+        case .tcp: "network"
+        }
+    }
+
     var artwork: Artwork {
         switch self {
         case .cloudflare: .cloud

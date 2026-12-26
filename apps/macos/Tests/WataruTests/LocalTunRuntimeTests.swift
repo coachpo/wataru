@@ -98,6 +98,35 @@ struct LocalTunRuntimeTests {
         #expect(!usable(RouteHealth(id: "route", endpointID: "endpoint", kind: "uu", state: "backoff")))
     }
 
+    @Test func directConfirmationIsAvailableOnlyForEligibleExactIPCapture() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ConfigStore(directory: directory)
+        let runtime = LocalTunRuntime(servicePresent: { false })
+        let endpoint = Endpoint(name: "测试", serverName: "exit.test", tokenFile: "/unused/credential")
+        let route = Route(name: "地址", endpointID: endpoint.id, dialHost: "192.0.2.9", dialPort: "57723")
+        let config = Configuration(proxy: .init(listenPort: "0"), endpoints: [endpoint], routes: [route],
+                                   selectedRouteID: route.id, policy: .init(mode: .proxy), routePolicy: .locked)
+        _ = try store.save(ConfigRecord(current: config, configRevision: "rev"))
+        let exact = LocalTunSettings(defaultEntry: "primary", networks: ["1.1.1.1/32"])
+        try exact.save(to: store)
+        let collection = EntryCollection(store: store, localTun: runtime) {
+            AppModel(store: $0, control: SimulatedControl())
+        }
+        defer { collection.endMonitoring() }
+        let model = collection.primary
+        model.snapshot = ServiceSnapshot(state: .listening, supervisorID: "sup", runID: "run", routeID: route.id,
+                                         configRevision: "rev", boundAddress: "127.0.0.1", boundPort: 37001)
+        let view = MountedConsole(model, content: LocalTunPanel(collection: collection))
+        defer { view.unmount() }
+        try await view.waitUntil { view.enabled("确认直连出口…") }
+        #expect(!runtime.ownsCapture && !runtime.installed)
+        model.record.current.routes[0].dialHost = "127.0.0.1"
+        try await view.waitUntil { view.button("确认直连出口…") == nil }
+        #expect(!runtime.ownsCapture && !runtime.installed)
+        #expect(try store.load().current == config)
+    }
+
     private func wait(_ message: String, _ predicate: () -> Bool) async throws {
         let until = ContinuousClock.now + .seconds(16)
         while !predicate() {
@@ -145,8 +174,7 @@ struct LocalTunRuntimeTests {
         let base = ConfigStore(directory: dir, runtime: launch)
         for (i, store) in [base, base.child(id: UUID())].enumerated() {
             let identity = Endpoint(name: "测试", serverName: "tls.test", tokenFile: "/unused/credential")
-            let route = Route(name: "测试", endpointID: identity.id, dialPort: "0",
-                              externalProvider: i == 0 ? .cloudflare : .uu)
+            let route = Route(name: "已有映射", endpointID: identity.id, dialPort: String(31000 + i))
             var config = Configuration(runtime: launch, proxy: .init(listenPort: "0"), endpoints: [identity],
                                        routes: [route], selectedRouteID: route.id)
             config.policy.mode = .proxy
@@ -232,6 +260,35 @@ struct LocalTunRuntimeTests {
             #expect(lease.closed && !tun.isRunning)
             #expect(collection.entries.map { $0.model.snapshot.instance } == before)
             #expect(collection.subscriptions.activeTargetsConstraint == nil)
+        }
+    }
+
+    @Test(.enabled(if: !helpers.isEmpty))
+    func exactIPNeedsConfirmedUpstreamsAtStartAndWhileRunning() async throws {
+        let lease = try FixtureLease()
+        try await withRuntime(lease) { collection, original, _ in
+            let runtime = collection.localTun
+            var exact = original
+            exact.networks = ["1.1.1.1/32"]
+            try exact.save(to: collection.primary.store, replacing: original)
+            for (index, entry) in collection.entries.enumerated() {
+                entry.model.record.current.routes[0].dialHost = "192.0.2.\(10 + index)"
+            }
+            runtime.start(exact, in: collection)
+            #expect(!runtime.ownsCapture && !lease.active && !lease.closed)
+            #expect(runtime.status.contains("直连出口"))
+            let review = collection.exactIPReview
+            try #require(collection.exactIPReview.confirmDirect(matching: review))
+            let plan = try LocalTunConfig(exact, in: collection, preview: false)
+            #expect(Set(["192.0.2.10", "192.0.2.11"]).isSubset(of: plan.exclude))
+            runtime.start(exact, in: collection)
+            try await wait("核实精确 IP 接管范围") { !runtime.busy }
+            try #require(runtime.isRunning && lease.active, "\(runtime.status)")
+            collection.entries[1].model.record.current.routes[0].dialPort = "39000"
+            runtime.checkBindings()
+            try await wait("拨号点改变后释放租约") { !runtime.ownsCapture }
+            #expect(lease.closed && !runtime.isRunning)
+            #expect(try LocalTunSettings.load(from: collection.primary.store) == exact)
         }
     }
 

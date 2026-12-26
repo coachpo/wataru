@@ -95,7 +95,7 @@ async fn authenticate(exit: &Exit, protocol: Protocol, signal: &Abort, steps: &S
     let Identity { name, tls, token } = &exit.identity;
     let tls = TlsDial { dial, name, tls, packet }.connect().await?;
     steps.enter(stage::AUTH);
-    let tunnel = login(tls, protocol, token, exit.heartbeat).await?;
+    let tunnel = login(tls, token, exit.heartbeat).await?;
     steps.enter(stage::OPEN);
     // 观察者可能刚刚取消，此时不能再提交目标。
     signal.check()?;

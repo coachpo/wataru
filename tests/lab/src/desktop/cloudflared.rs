@@ -27,7 +27,7 @@ use tokio::{
 use wataru_lab::HOST;
 
 /// 真正的 cloudflared 也认前几类变量，其余是内核自己的运行参数，都不能出现在它的环境里。
-const FORBIDDEN: [&str; 7] = ["TUNNEL_", "CF_", "CLOUDFLARE_", "HTTP_PROXY", "HTTPS_PROXY", "WATARU_", "WATARU_"];
+const FORBIDDEN: [&str; 6] = ["TUNNEL_", "CF_", "CLOUDFLARE_", "HTTP_PROXY", "HTTPS_PROXY", "WATARU_"];
 
 type Script = Map<String, Value>;
 

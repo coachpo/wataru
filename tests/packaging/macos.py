@@ -136,7 +136,7 @@ def access_login():
     call("cloudflareLogin",
          cloudflare={"hostname": "offline.example.test", "helper": str(helper), "stateDir": str(state)})
     names = set((state / "names").read_text().split())
-    assert not any(name.startswith(("TUNNEL_", "WATARU_", "WATARU_")) for name in names), names
+    assert not any(name.startswith(("TUNNEL_", "WATARU_")) for name in names), names
 
 
 def main():

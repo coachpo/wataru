@@ -1,6 +1,6 @@
 //! 主动建立的 TLS 连接。
 
-use crate::{Protocol, TlsStream, Trust, alpn, fault, finish, names::server_name, tunnel_provider};
+use crate::{Protocol, TlsStream, Trust, alpn, fault, names::server_name, tunnel_provider};
 use rustls::{
     ClientConfig, SupportedProtocolVersion,
     client::Resumption,
@@ -24,7 +24,7 @@ fn connector(
     trust: &Trust,
     provider: Arc<CryptoProvider>,
     versions: &[&'static SupportedProtocolVersion],
-    protocols: &[Protocol],
+    protocol: Option<Protocol>,
 ) -> TlsConnector {
     let builder = ClientConfig::builder_with_provider(provider).with_protocol_versions(versions);
     let mut config = builder
@@ -32,7 +32,7 @@ fn connector(
         .dangerous()
         .with_custom_certificate_verifier(trust.0.clone())
         .with_no_client_auth();
-    config.alpn_protocols = alpn(protocols);
+    config.alpn_protocols = alpn(protocol.as_slice());
     // 恢复的会话不再核对证书，证书过期或被替换后仍能连上。
     config.resumption = Resumption::disabled();
     Arc::new(config).into()
@@ -47,12 +47,8 @@ pub struct ClientTls {
 
 impl ClientTls {
     pub fn new(trust: &Trust) -> Self {
-        let tunnel = |protocols: &[Protocol]| connector(trust, tunnel_provider(), &[&TLS13], protocols);
-        Self {
-            tcp: tunnel(&[Protocol::Tcp]),
-            // 同时提出 v6 只为认出旧出口并给出明确提示，绝不降级使用。
-            packet: tunnel(&[Protocol::Packet, Protocol::Tcp]),
-        }
+        let tunnel = |protocol| connector(trust, tunnel_provider(), &[&TLS13], Some(protocol));
+        Self { tcp: tunnel(Protocol::Tcp), packet: tunnel(Protocol::Packet) }
     }
 }
 
@@ -83,10 +79,6 @@ impl<L: Lookup> TlsDial<'_, L> {
         let stream = TlsStream::from(connecting.await.map_err(fault::handshake)?);
         match stream.get_ref().1.alpn_protocol().and_then(Protocol::from_alpn) {
             Some(protocol) if protocol == wanted => Ok(stream),
-            Some(Protocol::Tcp) => {
-                finish(stream, &[]).await;
-                Err(Fault::new("ERR_TUNNEL_CAPABILITY", "该出口只支持 TCP，请升级出口以使用 UDP 或 IP 隧道"))
-            }
             _ => Err(fault::no_server_protocol()),
         }
     }
@@ -103,7 +95,7 @@ impl WebTls {
             kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
             ..aws_lc_rs::default_provider()
         };
-        Self(connector(trust, Arc::new(provider), &[&TLS13, &TLS12], &[]))
+        Self(connector(trust, Arc::new(provider), &[&TLS13, &TLS12], None))
     }
 
     /// 在已接通的连接内握手并核对网站身份。不设期限，由调用方限制总时间。

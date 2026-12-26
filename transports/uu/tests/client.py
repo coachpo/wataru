@@ -1,4 +1,4 @@
-"""Offline acceptance of uu-client against a separately built uu-host."""
+"""Exercise uu-client and uu-host together against isolated services."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
@@ -149,8 +149,8 @@ def sign_in(lab, stack):
         require(not any(secret in log.read_text() for secret in secrets), "account material in a log")
 
 
-def negotiation(lab, stack, credit):
-    """A plain ACK from an old host is not a grant. New hosts must enforce per-flow pressure."""
+def negotiation(lab, stack):
+    """A stalled upload must not block other streams on the same connection."""
     lab.start_host()
     lab.sign_in()
     target = Target().start(stack)
@@ -161,11 +161,8 @@ def negotiation(lab, stack, credit):
         require(everything(stream) == b"first", "SYN with a capability offer failed")
     client.idle()
     streams = client.current()["streams"]
-    require(streams["opened"] == 1 and streams["credited"] == int(credit), streams)
-    if not credit:
-        require(target.requests == ["echo negotiation 5"], "retried instead of accepting legacy ACK")
-        client.finish()
-        return
+    require(streams["opened"] == streams["credited"] == 1, streams)
+    require(target.requests == ["echo negotiation 5"], "repeated negotiation request")
 
     data = pattern(24 << 20, 17)
     with client.dial(f"gated backlog {len(data)}") as held, ThreadPoolExecutor(1) as pool:
@@ -535,8 +532,7 @@ def soak(lab, stack, seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     groups = {"login": sign_in, "expiry": expiry, "traffic": traffic, "faults": faults, "far": far, "frozen": frozen,
-              "credit": lambda lab, stack: negotiation(lab, stack, True),
-              "legacy": lambda lab, stack: negotiation(lab, stack, False)}
+              "credit": negotiation}
     parser.add_argument("group", choices=[*groups, "soak"])
     parser.add_argument("--host", type=Path, required=True, help="uu-host to interoperate with")
     parser.add_argument("--client", type=Path, required=True)

@@ -67,7 +67,7 @@ struct TransportPicker: View {
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: selection)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("转发方式")
+        .accessibilityLabel("线路类型")
     }
 }
 
@@ -77,53 +77,36 @@ struct ForwardFields: View {
     let errors: [String: String]
     var includeName = false
 
-    private var hint: String {
-        if let client = route.externalClientName {
-            return "请先用\(client)建立端口映射，填写映射的拨号地址和端口。运行期间请保持外部客户端开启。"
-        }
-        if route.transport == .cloudflare {
-            return "填写发布到 Linux 出口的 Tunnel 主机名。使用 Access 时，请先在浏览器中登录，授权过期后可在此重新登录。"
-        }
-        return "填写 TCP 转发地址和端口；直连时填写出口服务的地址和端口。"
-    }
-
     var body: some View {
-        let managed = route.transport == .uu
         VStack(alignment: .leading, spacing: 8) {
-            if route.provider != .tcp {
-                Picker("\(route.provider.title) 客户端", selection: $route.isExternal) {
-                    Text("内置客户端（推荐）").tag(false)
-                    Text("外部客户端（已有端口映射）").tag(true)
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.large)
-            }
-            if includeName || !managed {
+            if includeName || route.transport != .uu {
                 GroupCard {
                     // 切换方式时保持同一个视图。空的名称框一旦重建就会抢走方式卡片的键盘焦点。
                     if includeName {
                         TextSetting("线路名称", field: "name", value: $route.name,
                                     placeholder: "输入线路名称", errors: errors)
                     }
-                    if includeName && !managed { Divider().padding(.horizontal, 12) }
+                    if includeName && route.transport != .uu { Divider().padding(.horizontal, 12) }
                     if route.transport == .cloudflare {
                         TextSetting("Tunnel 主机名", field: "hostname", value: $route.cloudflareHost,
                                     placeholder: "edge.example.com", errors: errors)
-                    } else if !managed {
-                        TextSetting("转发地址", field: "dialHost", value: $route.dialHost,
+                    } else if route.transport == .tcp {
+                        TextSetting("地址", field: "dialHost", value: $route.dialHost,
                                     placeholder: "输入主机名或 IP 地址", errors: errors)
                         Divider().padding(.horizontal, 12)
-                        TextSetting("转发端口", field: "dialPort", value: $route.dialPort,
+                        TextSetting("端口", field: "dialPort", value: $route.dialPort,
                                     placeholder: "输入端口", errors: errors)
                     }
                 }
             }
-            if managed {
+            switch route.transport {
+            case .uu:
                 UURouteFields(destination: $route.uu, runtime: runtime, errors: errors)
-            } else {
-                FieldNote(hint)
-                if route.transport == .cloudflare { CloudflareAccessButton(route: route) }
+            case .cloudflare:
+                FieldNote("填写已发布的 Tunnel 主机名。使用 Access 时，请先登录，授权过期后可在此重新登录。")
+                CloudflareAccessButton(route: route)
+            case .tcp:
+                FieldNote("填写出口服务或已有端口映射的地址和端口。复用映射时，请保持原转发程序运行。")
             }
         }
     }

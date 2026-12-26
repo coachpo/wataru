@@ -33,7 +33,7 @@ private struct FileSetting: View {
                         .truncationMode(.middle)
                     if !path.isEmpty {
                         let managed = IdentityLibrary(store: model.store).isManaged(path)
-                        Text(managed ? "由Wataru管理" : "引用外部文件")
+                        Text(managed ? "由“渡”管理" : "引用外部文件")
                             .font(.caption)
                             .foregroundStyle(Palette.secondary)
                     }
@@ -158,7 +158,7 @@ struct EndpointFields: View {
                 if !paths.isEmpty {
                     HStack {
                         if external {
-                            Button("导入到Wataru", systemImage: "square.and.arrow.down", action: importFiles)
+                            Button("导入到“渡”", systemImage: "square.and.arrow.down", action: importFiles)
                                 .disabled(!model.canEditDraft || endpoint.errors.keys.contains { $0 != "name" })
                         }
                         Button("在访达中显示") {
@@ -171,7 +171,7 @@ struct EndpointFields: View {
                     } else if external {
                         FieldNote("外部文件须保留原位置。导入将复制所选材料，不会修改原件。")
                     } else {
-                        FieldNote("保存后此出口使用Wataru副本。移动原件前请确认其他入口不再引用；换机需另备身份材料。")
+                        FieldNote("保存后，此出口使用应用保管的副本。移动原件前请确认其他入口不再引用；换机需另备身份材料。")
                     }
                 }
             }

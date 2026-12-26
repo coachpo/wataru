@@ -59,7 +59,7 @@ pub struct Stage(PathBuf);
 impl Stage {
     pub fn new() -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
-        let name = format!("tf {}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let name = format!("wataru {}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let root = env::temp_dir().join(name);
         fs::create_dir(&root).unwrap();
         Self(root)

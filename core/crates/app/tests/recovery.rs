@@ -184,7 +184,7 @@ async fn resets_in_the_middle_of_the_protocol_end_only_that_connection() {
     let dial = Dial { target: &exit, timeout: PATIENCE, resolver: &resolver, avoid: None, signal: &signal };
     let mut peer = TlsDial { dial, name: fixture::NAME, tls: &tls, packet: false }.connect().await.unwrap();
     let token = Token::parse(fixture::TOKEN).unwrap();
-    let hello = [&[6][..], token.expose(), &5000u32.to_be_bytes(), &[0, 0, 2, 1, 127]].concat();
+    let hello = [&[1][..], token.expose(), &5000u32.to_be_bytes(), &[0, 0, 2, 1, 127]].concat();
     peer.write_all(&hello).await.unwrap();
     peer.flush().await.unwrap();
     soon(peer.read_exact(&mut [0; 5])).await.unwrap();

@@ -21,7 +21,7 @@
 
 ### 身份和状态
 
-使用绝对路径 `$XDG_STATE_HOME/uu-transport/`，否则使用 `$HOME/.local/state/uu-transport/`。两者都不可用时拒绝操作。默认目录为用户独占，程序创建时设为 0700。授权文件 `host.account.json` 和登录、写入锁文件为 0600。授权中有明文账号令牌、设备标识及 CSRF，不能上传、复制到另一设备或随程序打包。
+使用绝对路径 `$XDG_STATE_HOME/wataru-uu/`，否则使用 `$HOME/.local/state/wataru-uu/`。两者都不可用时拒绝操作。默认目录为用户独占，程序创建时设为 0700。授权文件 `host.account.json` 和登录、写入锁文件为 0600。授权中有明文账号令牌、设备标识及 CSRF，不能上传、复制到另一设备或随程序打包。
 
 状态接口位于账号文件旁，文件名附加 `.status.sock`。同一状态文件只能运行一个实例。不要在运行时手动删除锁或套接字。重新登录和重启均须使用相同系统用户、环境和状态目录。
 
@@ -41,9 +41,9 @@
 
 ### 可选设置
 
-所有文件路径相对于配置文件。未知字段会报错，特别是旧的 `services`、`mapping` 和 `identity.provider`，以免把受限服务表误认为仍然有效。**本版本允许主控端自由指定目标，不提供白名单模式。**
+所有文件路径相对于配置文件。未知字段会报错。**已获授权的主控端可以自由指定目标，主机不提供白名单模式。**
 
-字段和校验分别以[主机配置](../crates/uu-runtime/src/config.rs)、[身份选项](../crates/uu-identity/src/application.rs)和[映射限制](../crates/uu-mapping/src/lib.rs)为准。非默认 profile 需要独立的状态文件，设备名在首次登记时确定。HTTPS、WSS 和 TURN/TLS 的信任根分开配置。`UU_SIGN_KEY` 非空时优先于配置覆盖及打包值；正式包不能重定向服务源。[回环示例](../examples/direct-host.toml)只用于隔离测试。
+字段和校验分别以[主机配置](../crates/uu-runtime/src/config.rs)、[身份选项](../crates/uu-identity/src/application.rs)和[映射限制](../crates/uu-mapping/src/lib.rs)为准。非默认 profile 需要独立的状态文件，设备名在首次登记时确定。HTTPS、WSS 和 TURN/TLS 的信任根分开配置。`WATARU_UU_SIGN_KEY` 非空时优先于配置覆盖及打包值；正式包不能重定向服务源。[回环示例](../examples/direct-host.toml)只用于隔离测试。
 
 并发流数、每流待写入目标的缓存、目标拨号期限和停滞期限是不同的限制。后者也影响失去信令后的排空。缓存上限不代表进程总内存，不能替代[协商流控](transport-contract.md#wataru-可选的上传流控)。
 

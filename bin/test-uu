@@ -2,7 +2,7 @@
 # 在已预取锁文件依赖的一次性 Linux 容器内运行。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-unset UU_SIGN_KEY UU_TRANSPORT_APPLICATION
+unset WATARU_UU_SIGN_KEY WATARU_UU_APPLICATION
 export CARGO_NET_OFFLINE=true
 CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-transports/uu/target}")
 export CARGO_TARGET_DIR

@@ -46,7 +46,7 @@ public struct TunSignature: Sendable {
         }
     }
 
-    private static let invalid = TunServiceError("无法核验Wataru或本地 TUN 服务的签名，请重新安装匹配的应用。")
+    private static let invalid = TunServiceError("无法核验 Wataru 或本地 TUN 服务的签名，请重新安装匹配的应用。")
 
     public init(file: URL, identifier: String, nested: Bool = false) throws {
         var code: SecStaticCode?

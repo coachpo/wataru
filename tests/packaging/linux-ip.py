@@ -4,6 +4,7 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import sys
@@ -34,12 +35,14 @@ def check(bundle, work):
             capture_output=True, timeout=45,
             env={"HOME": str(guest), "XDG_STATE_HOME": str(guest / "state"), "PATH": "/usr/bin:/bin",
                  "XDG_CONFIG_HOME": str(guest / "config"), "TUNNEL_ENV": str(guest / "unused"),
-                 "TUNNEL_STATE_DIR": str(guest / "legacy")},
+                 "TUNNEL_STATE_DIR": str(guest / "unused-state")},
         )
         assert result.returncode == expected, (args, result.stdout, result.stderr)
         return json.loads(result.stdout)
 
-    profile = run("setup", "--tun", "--mtu", "1350")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        profile = run("setup", "--port", str(reservation.getsockname()[1]), "--tun", "--mtu", "1350")
     not_ready = run("doctor", expected=1)["checks"]["ip"]
     assert not not_ready["helperReady"] and "CAP_NET_ADMIN" in not_ready["helperError"]
     subprocess.run(["setcap", "cap_net_admin=ep", helper], check=True)
@@ -50,7 +53,7 @@ def check(bundle, work):
         checks = run("doctor")["checks"]
         assert checks["server"]["authenticated"]["capabilities"] == {"ip": True, "udp": False}
         assert checks["ip"]["helperReady"] and checks["ip"]["activeMTU"] is None
-        with tunnel_protocol.authenticated(profile, 7) as tunnel:
+        with tunnel_protocol.authenticated(profile, packet=True) as tunnel:
             tunnel.sendall(tunnel_protocol.data(struct.pack("!BH", 2, 1400)))
             assert tunnel_protocol.receive(tunnel, 4) == struct.pack("!BBH", 0, 2, 1350)
             assert run("ip", "status")["activeMTU"] == 1350
@@ -72,5 +75,5 @@ def check(bundle, work):
 if __name__ == "__main__":
     if not __debug__ or not Path("/.dockerenv").exists() or set(os.listdir("/sys/class/net")) != {"lo"}:
         raise SystemExit("必须在 --network none 一次性 Docker 容器中启用断言")
-    with tempfile.TemporaryDirectory(prefix="tf-ip-") as directory:
+    with tempfile.TemporaryDirectory(prefix="wataru-ip-") as directory:
         check(Path(sys.argv[1]).resolve(), Path(directory))

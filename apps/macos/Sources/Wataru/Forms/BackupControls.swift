@@ -59,7 +59,7 @@ struct BackupControls: View {
         guard let window = NSApp.keyWindow else { return }
         failure = nil
         let panel = NSOpenPanel()
-        panel.title = "选择Wataru配置备份"
+        panel.title = "选择 Wataru 配置备份"
         panel.prompt = "预览"
         panel.allowedContentTypes = [.json]
         panel.beginSheetModal(for: window) { response in
@@ -123,11 +123,13 @@ struct BackupPreview: View {
 
     private var contents: some View {
         VStack(alignment: .leading, spacing: 16) {
-            FieldNote("可以稍后在「出口与线路」补齐身份。此处仅引用文件；要移动原件，请先编辑出口并选择「导入到Wataru」。不要选择服务器私钥。")
+            FieldNote("可以稍后在「出口与线路」补齐身份。此处仅引用文件；要移动原件，请先编辑出口并选择「导入到“渡”」。不要选择服务器私钥。")
             ForEach(backup.items.indices, id: \.self) { index in
                 entry(at: index)
             }
-            FieldNote("请重新确认账号登录、设备选择与系统接管权限。外部映射仍由原客户端提供。")
+            if backup.items.contains(where: { $0.config.routes.contains { $0.transport == .tcp } }) {
+                FieldNote("通用 TCP 如使用端口映射，请先在原程序中恢复映射。")
+            }
         }
         .padding(.trailing, 10)
     }
@@ -166,7 +168,7 @@ struct BackupPreview: View {
                         let label = route.id == config.selectedRouteID ? "已选线路" : "线路"
                         let address = route.transport == .uu
                             ? "请重新选择设备 · 远端 \(route.uu?.address ?? "待设置")" : route.address
-                        Text("\(label)：\(route.name) · \(route.transportTitle) · \(address)")
+                        Text("\(label)：\(route.name) · \(route.transport.title) · \(address)")
                             .font(.callout)
                     }
                     RestoreFiles(endpoint: $backup.items[index].config.endpoints[endpointIndex])

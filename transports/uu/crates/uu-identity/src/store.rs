@@ -84,7 +84,7 @@ fn state_root(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf, Er
                 .map(|p| p.join(".local/state"))
         })
         .ok_or(Error::Storage)?;
-    Ok(base.join("uu-transport"))
+    Ok(base.join("wataru-uu"))
 }
 
 /// Serialize user-initiated logins, but let a running daemon invalidate its
@@ -306,9 +306,11 @@ impl Enrollment<'_> {
     /// Keep a default installation identifiable without disclosing the SSH
     /// operator's login name, machine ID, network interfaces or hostname.
     pub fn default_name(&self) -> String {
-        let role = self.store.default_role.unwrap_or("transport");
         let id = self.session.client_id.chars().take(8).collect::<String>();
-        format!("uu-{role}-{id}")
+        match self.store.default_role {
+            Some(role) => format!("wataru-uu-{role}-{id}"),
+            None => format!("wataru-uu-{id}"),
+        }
     }
 
     pub fn registered(&mut self, device: String) -> Result<(), Error> {
@@ -350,11 +352,11 @@ mod tests {
         let home = Some(PathBuf::from("/example"));
         assert_eq!(
             state_root(Some(".".into()), home.clone()).unwrap(),
-            Path::new("/example/.local/state/uu-transport")
+            Path::new("/example/.local/state/wataru-uu")
         );
         assert_eq!(
             state_root(Some("/state".into()), home).unwrap(),
-            Path::new("/state/uu-transport")
+            Path::new("/state/wataru-uu")
         );
         assert_eq!(
             state_root(None, Some("relative".into())),
@@ -369,11 +371,11 @@ mod tests {
         assert_eq!(host.status().unwrap().state, State::LoginRequired);
         assert!(!root.exists());
         let first = host.begin().unwrap().default_name();
-        assert!(first.starts_with("uu-host-"));
+        let host_id = first.strip_prefix("wataru-uu-host-").unwrap();
         assert_eq!(host.begin().unwrap().default_name(), first);
         assert!(!client.path.exists());
         let other = client.begin().unwrap().default_name();
-        assert!(other.starts_with("uu-client-") && other[10..] != first[8..]);
+        assert_ne!(other.strip_prefix("wataru-uu-client-").unwrap(), host_id);
         assert_eq!(root.metadata().unwrap().mode() & 0o077, 0);
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();

@@ -164,6 +164,7 @@ struct LocalTunConfig: Encodable, Sendable {
     @MainActor
     static func exclusions(_ collection: EntryCollection, domains: [String],
                            networks: [String], preview: Bool = false, running: Bool = false) throws -> [String] {
+        if !networks.isEmpty && !preview { try collection.checkExactIPUpstreams(running: running) }
         var outside: Set<String> = ["127.0.0.1", "::1"]
         for entry in collection.entries {
             let model = entry.model
@@ -180,13 +181,6 @@ struct LocalTunConfig: Encodable, Sendable {
                 throw CaptureFailure("本地 TUN 不能与其他网络接管方式同时使用。")
             }
             for route in config.activeRoutes {
-                if !networks.isEmpty && !preview {
-                    guard route.transport == .tcp, !route.isExternal,
-                          IPv4Address(route.dialHost) != nil || IPv6Address(route.dialHost) != nil,
-                          !ProxyConfig(listenHost: route.dialHost).isLoopback else {
-                        throw CaptureFailure("存在动态或外部转发线路。请只使用分域 Fake-IP，不添加目标 IP。")
-                    }
-                }
                 if route.transport == .tcp { outside.insert(route.dialHost) }
                 if route.transport == .cloudflare { outside.insert(route.cloudflareHost) }
             }
@@ -202,7 +196,7 @@ struct LocalTunConfig: Encodable, Sendable {
                     throw CaptureFailure("线路地址与 Fake-IP 保留范围冲突。")
                 }
             } else if let address = IPv6Address(host),
-                      address.rawValue.starts(with: [0xfd, 0x7a, 0x74, 0x77, 0x69, 0x6e, 0, 0]) {
+                      address.rawValue.starts(with: [0xfd, 0x7a, 0x77, 0x61, 0x74, 0x61, 0x72, 0x75]) {
                 throw CaptureFailure("线路地址与 Fake-IP 保留范围冲突。")
             }
             return host

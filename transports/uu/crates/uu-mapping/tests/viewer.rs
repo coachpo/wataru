@@ -512,9 +512,9 @@ async fn exhausted_credit_pauses_one_upload_but_not_its_peer_or_other_streams() 
     let mut text = [0; 5];
     first.read_exact(&mut text).await.unwrap();
     assert_eq!(&text, b"hello");
-    let (mut second, legacy) = script.open(&viewer).await;
-    second.write_all(b"legacy").await.unwrap();
-    expect(&mut script, &legacy, b"legacy").await;
+    let (mut second, plain) = script.open(&viewer).await;
+    second.write_all(b"plain").await.unwrap();
+    expect(&mut script, &plain, b"plain").await;
     script.reply(&key, Reply::Written(2)).await;
     expect(&mut script, &key, b"de").await;
     script.reply(&key, Reply::Written(2)).await;
@@ -523,7 +523,7 @@ async fn exhausted_credit_pauses_one_upload_but_not_its_peer_or_other_streams() 
     expect(&mut script, &key, b"fgh").await;
     script.reply(&key, Reply::End(Ok(8))).await;
     assert!(read_all(&mut first).await.unwrap().is_empty());
-    script.reply(&legacy, Reply::Fin).await;
+    script.reply(&plain, Reply::Fin).await;
     assert!(read_all(&mut second).await.unwrap().is_empty());
     assert_eq!(viewer.stats.snapshot().credited, 1);
     viewer.finish().await;
@@ -637,7 +637,7 @@ async fn malformed_replies_cancel_the_host_flow_but_real_rejections_do_not() {
     assert_eq!(m.malformed, 1);
     assert_eq!(m.ack_rejected, 0);
     assert_eq!(m.last_target_failure, Some(MappingFailure::Malformed));
-    for kind in [0x5446_0001, 0x5446_0002, 0x5446_0003] {
+    for kind in [0x5741_0001, 0x5741_0002, 0x5741_0003] {
         let mut active = viewer.connect().await;
         let key = script.syn().await;
         script.reply(&key, Reply::Window(32)).await;
@@ -905,16 +905,24 @@ async fn a_host_slow_to_free_a_slot_costs_only_one_waiting_stream() {
     // Both wait for an answer, quietly for so long that they may give way.
     one.shutdown().await.unwrap();
     two.shutdown().await.unwrap();
-    sleep(Duration::from_millis(5100)).await;
+    viewer
+        .until("both local writes must have ended", |s| s.draining == 2)
+        .await;
     let _next = viewer.connect().await;
     let refused = script.syn().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
     script.reply(&refused, busy()).await;
     let released = script.fin().await;
     assert!(released == first || released == second);
     let refused = script.syn().await;
+    // Separate the FIN grace deadline from the retry deadline. The host
+    // needs time to process even the first request after the FIN.
+    tokio::time::advance(Duration::from_millis(250)).await;
     script.reply(&refused, busy()).await;
     // Not the other one as well, before the host was asked again.
     let retried = script.syn().await;
+    tokio::time::resume();
     script.reply(&retried, Reply::SynAck(Ok(()))).await;
     assert!(script.silent().await);
     let (kept, mut local) = if released == first {

@@ -23,7 +23,7 @@
 
 ## 透明代理与独立 DNS
 
-[透明代理](https://developer.apple.com/documentation/networkextension/netransparentproxyprovider)接收系统投递的出站 TCP 和 UDP 流。通配出站规则不包含回环。识别到Wataru应用、扩展及内核、UU、Cloudflare 组件的[签名标识](../Extensions/FlowTransfer.swift)时明确放行，避免其出站流再次进入代理。其余流交给后台的同一套策略引擎。不能把“桥接失败”处理为返回 `false`：在透明代理中这会让系统直接连接原目标。
+[透明代理](https://developer.apple.com/documentation/networkextension/netransparentproxyprovider)接收系统投递的出站 TCP 和 UDP 流。通配出站规则不包含回环。识别到 Wataru 应用、扩展及内核、UU、Cloudflare 组件的[签名标识](../Extensions/FlowTransfer.swift)时明确放行，避免其出站流再次进入代理。其余流交给后台的同一套策略引擎。不能把“桥接失败”处理为返回 `false`：在透明代理中这会让系统直接连接原目标。
 
 - 放行名单须与[组装脚本](../../../bin/build-macos)使用的签名标识一致。升级应用不会停止仍在运行的旧后台，名单因此保留旧版内核的 `.node` 标识。
 - 只传递同一条流中可取得的应用签名标识、目的端点及 `remoteHostname`。系统进程的标识可能为空，固定 IP 或自行解析的应用可能没有域名。没有这些信息就不能依靠缓存中的共享 IP 还原来源。
@@ -41,7 +41,7 @@
 - `routes` 为独立的回环控制连接。成功回执之后逐行传送完整的 MTU、路由和 DNS 快照；相同快照不重复安装，变更通过一次系统设置调用替换。单行最多 4 MiB，超限或无效的快照整份拒绝。该限制是本地桥的消息边界，不代表系统可安装的路由条数。系统拒绝设置时不能把该配置视为成功。
 - IP 或路由订阅中断、更新失败或设备唤醒时，关闭原连接并按退避重新建立会话。重建期间保留已有系统路由，状态为恢复中；没有迁移或重放已发送的应用请求。停止时关闭订阅和数据连接，等待在途设置调用完成，清除虚拟接口配置。
 
-普通目的地址模式不提供逐包应用身份。应用、域名及为不同目标指定出口或线路的用户规则不能直接等价转换成系统 CIDR，不能忽略此类规则后仍报告成功。需要这些语义时选透明代理。自动模式下 IP 包也没有可安全“重拨”的连接阶段。Wataru使用 [enforceRoutes](https://developer.apple.com/documentation/networkextension/routing-your-vpn-network-traffic) 使这些路由优先于本地路由及应用指定接口，而不是使用互斥的 `includeAllNetworks`。外层信令、P2P、TURN 及连接器地址可能变化，尤其在切网时需核对真实目的地址。
+普通目的地址模式不提供逐包应用身份。应用、域名及为不同目标指定出口或线路的用户规则不能直接等价转换成系统 CIDR，不能忽略此类规则后仍报告成功。需要这些语义时选透明代理。自动模式下 IP 包也没有可安全“重拨”的连接阶段。Wataru 使用 [enforceRoutes](https://developer.apple.com/documentation/networkextension/routing-your-vpn-network-traffic) 使这些路由优先于本地路由及应用指定接口，而不是使用互斥的 `includeAllNetworks`。外层信令、P2P、TURN 及连接器地址可能变化，尤其在切网时需核对真实目的地址。
 
 ## 验证边界
 

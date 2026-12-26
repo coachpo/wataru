@@ -59,7 +59,7 @@ enum UUProblem: String, CaseIterable, Sendable {
         case .deviceOffline: "请确认所选设备已联网，且 UU 被控端正在运行。上线后会自动连接。"
         case .deviceMissing: "它可能已从账号中移除或不再共享，请重新选择设备。"
         case .deviceUnavailable: "请检查官方 UU Remote、其他入口或电脑是否占用该设备。仅允许一个主控的设备需先断开原会话。"
-        case .negotiationFailed: "可能是被控端的会话描述不兼容，也可能是网络受限。请核对两端版本和网络。若官方端口映射可用，可编辑线路改用「外部客户端」。"
+        case .negotiationFailed: "可能是被控端的会话描述不兼容，也可能是网络受限。请核对两端版本和网络。若已有官方端口映射，可改用「通用 TCP」并填写映射地址和端口。"
         case .sessionLost: "正在自动重连。中断时的连接不会重放，请在应用中重试。"
         case .connecting: "请稍候，会话建立后即可使用。"
         case .targetRefused: "UU 已连通。请确认出口服务正在监听，并核对从被控设备访问的主机和端口。"

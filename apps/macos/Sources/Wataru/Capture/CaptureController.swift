@@ -17,6 +17,7 @@ final class CaptureController {
     private(set) var issue: String?
     @ObservationIgnored private var check: Task<Void, Never>?
     @ObservationIgnored private var attemptedRecovery: Recovery?
+    @ObservationIgnored var validateUpstreams: (CaptureLease, CaptureBridge) async throws -> Void = { _, _ in }
 
     init(directory: URL, system: SystemProxyDriver = SystemProxyDriver(),
          extensions: any ExtensionManaging = CaptureExtensions()) {
@@ -60,6 +61,7 @@ final class CaptureController {
             guard !fixed, let instance = snapshot.instance else { throw CaptureFailure.offline }
             let lease = try CaptureLease(profile, instance: instance)
             let bridge = profile.mode.usesNetworkExtension ? try snapshot.liveBridge() : nil
+            if let bridge { try await validateUpstreams(lease, bridge) }
             try await ledger.locked {
                 if let resuming {
                     guard !resuming.restoring, resuming.belongs(to: instance), try ledger.load() == nil,
@@ -73,8 +75,7 @@ final class CaptureController {
                         try await extensions.activate()
                         if resuming != nil { try await extensions.checkResume(profile) }
                         try Task.checkCancellation()
-                        try ledger.save(lease)
-                        try await extensions.start(lease, bridge: bridge)
+                        try await startExtension(lease, bridge: bridge)
                         try await reportExtension(lease, bridge: bridge)
                     } else {
                         try await system.apply(lease, to: snapshot.proxyListener(), ledger: ledger, resuming: resuming?.proxies)
@@ -89,6 +90,14 @@ final class CaptureController {
     }
 
     func activeLease() throws -> CaptureLease? { try ledger.load() }
+
+    /// 系统授权及偏好写入期间，其余入口仍在采样。启动前后都须确认上游，失败由持锁方撤销本次租约。
+    private func startExtension(_ lease: CaptureLease, bridge: CaptureBridge) async throws {
+        try await validateUpstreams(lease, bridge)
+        try ledger.save(lease)
+        try await extensions.start(lease, bridge: bridge)
+        try await validateUpstreams(lease, bridge)
+    }
 
     func stop(expected: Instance? = nil, owner: String? = nil) async throws {
         try await perform {
@@ -250,11 +259,12 @@ final class CaptureController {
                 try ledger.save(next)
                 return
             }
+            try await validateUpstreams(next, bridge)
             try await extensions.stop(lease)
-            try ledger.save(next)
-            do { try await extensions.start(next, bridge: bridge) }
+            try ledger.clear()
+            do { try await startExtension(next, bridge: bridge) }
             catch {
-                try await release(next)
+                if let pending = try ledger.load() { try await release(pending) }
                 throw error
             }
         }

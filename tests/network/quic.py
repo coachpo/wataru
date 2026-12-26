@@ -1,4 +1,4 @@
-"""隔离的 QUIC 双端与 Linux TUN 入口；stdin/stdout 是 v7 客户端的长度前缀通道。"""
+"""隔离的 QUIC 双端与 Linux TUN 入口；stdin/stdout 是数据报隧道客户端的长度前缀通道。"""
 
 import asyncio
 from collections import Counter
@@ -40,13 +40,13 @@ def ingress(version):
     with ExitStack() as cleanup:
         fd = os.open("/dev/net/tun", os.O_RDWR | os.O_NONBLOCK)
         cleanup.callback(os.close, fd)
-        fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH22x", b"tfclient", 0x9001))  # TUNSETIFF, TUN|NO_PI|TUN_EXCL
+        fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH22x", b"wataruclient", 0x9001))  # TUNSETIFF, TUN|NO_PI|TUN_EXCL
         prefix = "/32" if version == 4 else "/128"
         flags = [] if version == 4 else ["nodad"]
-        ip(family, "address", "add", LEFT[version] + prefix, "dev", "tfclient", *flags)
-        ip("link", "set", "tfclient", "mtu", str(MTU), "up")
+        ip(family, "address", "add", LEFT[version] + prefix, "dev", "wataruclient", *flags)
+        ip("link", "set", "wataruclient", "mtu", str(MTU), "up")
         for num, device, destination, source in (
-            (1, "tfclient", RIGHT[version], LEFT[version]),
+            (1, "wataruclient", RIGHT[version], LEFT[version]),
             (2, "wataru0", LEFT[version], RIGHT[version]),
         ):
             table = str(100 + num)
@@ -84,7 +84,7 @@ async def read_exact(size):
     while len(data) < size:
         chunk = await io(0, lambda: os.read(0, size - len(data)))
         if not chunk:
-            raise EOFError("v7 流意外关闭")
+            raise EOFError("数据报隧道意外关闭")
         data += chunk
     return data
 
@@ -226,7 +226,7 @@ async def exercise(pump, protocol):
     assert sorted(received) == sorted(blocks)
     payload = sum(map(len, blocks))
     for direction in ("tx", "rx"):
-        assert pump.counts[f"{direction}_{protocol}"] > payload, "数据没有完整经过 v7"
+        assert pump.counts[f"{direction}_{protocol}"] > payload, "数据没有完整经过数据报隧道"
     return {"bytes": payload, "elapsedMs": round((time.monotonic() - start) * 1000)}
 
 

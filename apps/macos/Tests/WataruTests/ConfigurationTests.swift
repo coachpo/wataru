@@ -54,9 +54,9 @@ struct ConfigurationTests {
     }
 
     @Test func fixedEntryLaunchConfigIsIndependentOfTransport() throws {
-        let legacy = Data(#"{"listenHost":"127.0.0.1","listenPort":"18080"}"#.utf8)
+        let proxySettings = Data(#"{"listenHost":"127.0.0.1","listenPort":"18080"}"#.utf8)
         var config = configured()
-        config.proxy = try JSONDecoder().decode(ProxyConfig.self, from: legacy)
+        config.proxy = try JSONDecoder().decode(ProxyConfig.self, from: proxySettings)
         for transport in [Transport.cloudflare, .tcp] {
             config.routes[0].transport = transport
             config.routes[0].hostname = "edge.example.test"
@@ -244,32 +244,127 @@ struct ConfigurationTests {
         }
     }
 
-    /// 旧版的 UU 线路指向其他工具建立的本地映射。升级后继续使用原地址，不能指向某台设备，也不能让配置无法读取。
-    @Test func externalMappingsFromEarlierVersionsKeepTheirAddress() throws {
-        try withStore { store in
-            var legacy = configured()
-            legacy.routes[0].transport = .tcp
-            legacy.routes[0].dialHost = "localhost"
-            let expected = legacy
-            var record = ConfigRecord(current: legacy, configRevision: "active")
-            record.previous = legacy
-            record.pending = PendingChange(requestID: "change", supervisorID: "s", phase: .stopping,
-                                           configRevision: "new", config: legacy)
-            record.wizard = WizardDraft(step: 3, endpoint: legacy.endpoints[0], route: legacy.routes[0])
-            _ = try store.save(record)
+    @Test(arguments: [false, true])
+    func savedMappingsSurvivePendingChangesAndRollback(additional: Bool) throws {
+        try withStore { base in
+            let store = additional ? base.child(id: UUID()) : base
+            let selected = additional ? "c" : "u"
+            let other = additional ? "u" : "c"
+            let draftRoute = additional ? RouteJSON.cloudflareMapping : RouteJSON.uuMapping
+            let raw = Data("""
+            {"version":"disk","entryName":"原入口","configRevision":"active",
+             "current":\(RouteJSON.config(selected: selected, port: "54001")),
+             "previous":\(RouteJSON.config(selected: other, port: "54002", seconds: "45")),
+             "pending":{"requestID":"change","supervisorID":"s","phase":"starting","configRevision":"new",
+               "wizardCheck":true,"config":\(RouteJSON.config(selected: selected, port: "54500", seconds: "28"))},
+             "wizard":\(RouteJSON.wizard(draftRoute, fixedProxy: true))}
+            """.utf8)
+            try FileManager.default.createDirectory(at: store.directory, withIntermediateDirectories: true)
             let path = store.directory.appending(path: "config.json")
-            let written = try String(contentsOf: path, encoding: .utf8)
-            let old = written.replacing(#""transport" : "tcp""#, with: #""transport" : "uu""#)
-            #expect(old.ranges(of: #""uu""#).count == 4)
-            try Data(old.utf8).write(to: path)
-
+            try raw.write(to: path)
             let loaded = try store.load()
-            for config in [loaded.current, loaded.previous, loaded.pending?.config] {
-                #expect(config == expected)
-                #expect(config?.launchConfig == expected.launchConfig)
+            #expect(try Data(contentsOf: path) == raw)
+            #expect(loaded.version == "disk" && loaded.configRevision == "active")
+            #expect(loaded.entryName == "原入口")
+            let pending = try #require(loaded.pending)
+            let previous = try #require(loaded.previous)
+            #expect(pending.requestID == "change" && pending.supervisorID == "s" && pending.wizardCheck)
+            #expect(pending.configRevision == "new" && pending.phase == .starting)
+            #expect(loaded.wizard?.route == pending.config.selectedRoute)
+            #expect(loaded.wizard?.usesFixedProxy(in: Configuration()) == true)
+            let configs = [loaded.current, previous, pending.config]
+            #expect(configs.compactMap(\.selectedRouteID) == [selected, other, selected])
+            #expect(configs.map(\.proxy.listenPort) == ["54001", "54002", "54500"])
+            #expect(configs.map(\.limits.connectSeconds) == ["16.125", "45", "28"])
+            for config in configs {
+                #expect(config.routes.map(\.id) == ["u", "c", "t", "device", "edge"])
+                #expect(config.routes.map(\.transport) == [.tcp, .tcp, .tcp, .uu, .cloudflare])
+                #expect(config.routes.map(\.name) == ["映射甲", "映射乙", "Cloudflare 与 UU", "设备", "隧道"])
+                #expect(config.routes.allSatisfy { $0.endpointID == "exit" })
+                #expect(config.routes.filter { $0.transport == .tcp }.map(\.address) ==
+                    ["192.0.2.12:40512", "127.0.0.1:57725", "exit.test:57723"])
+                #expect(config.routes.first { $0.id == "device" }?.uu?.deviceID == "linux-device")
+                #expect(config.routes.first { $0.id == "edge" }?.hostname == "edge.test")
+                #expect(config.policy.mode == .custom && config.routePolicy == .locked)
+                #expect(config.routePolicies == ["wifi": .preferUU, "wired": .preferCloudflare])
+                let rule = try #require(config.policy.rules.first)
+                #expect(rule.id == "rule" && rule.routeID == config.selectedRouteID && rule.endpointID == "exit")
+                let launch = try #require(config.launchConfig)
+                let route = try #require(config.selectedRoute)
+                #expect(launch.routes.map(\.kind) == [.tcp] && launch.uu == nil && launch.cloudflare == nil)
+                #expect(launch.dialHost == route.dialHost && launch.dialPort == Int(route.dialPort))
+                #expect(launch.serverName == "exit.test" && launch.tokenFile == "/fixture/client.token")
+                #expect(launch.caFile == "/fixture/ca.pem" && launch.endpointID == "exit")
             }
-            #expect(loaded.wizard?.route == expected.routes[0])
-            #expect(loaded.configRevision == "active")
+            let saved = try store.save(loaded)
+            #expect(saved.version != loaded.version && saved.pending == pending)
+            let reopened = try store.load()
+            #expect(reopened == saved)
+            #expect(reopened.current.restoring(reopened.previous) == previous)
+            #expect(throws: ConfigStoreError.conflict) { try store.save(loaded) }
+            let cancelled = try store.markCancelling(pending)
+            #expect(cancelled.pending?.phase == .cancelling && cancelled.pending?.config == pending.config)
+            #expect(cancelled.current == loaded.current && cancelled.previous == previous)
+            #expect(try store.load() == cancelled)
+        }
+    }
+
+    @MainActor @Test(arguments: ["u", "c"])
+    func restoringPreviousMappingDoesNotStartTheManagedCandidate(_ id: String) async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ConfigStore(directory: directory)
+        let raw = Data("""
+        {"version":"disk","configRevision":"active",
+         "current":\(RouteJSON.config(selected: "t", port: "54001")),
+         "previous":\(RouteJSON.config(selected: id, port: "54002", seconds: "45")),
+         "pending":{"requestID":"change","phase":"starting","configRevision":"new","wizardCheck":false,
+           "config":\(RouteJSON.config(selected: "device", port: "54003"))}}
+        """.utf8)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try raw.write(to: directory.appending(path: "config.json"))
+        let control = SimulatedControl()
+        let model = AppModel(store: store, control: control)
+        await model.bootstrap()
+        #expect(model.recovery == .candidate)
+        let previous = try #require(model.record.previous)
+        let route = try #require(previous.selectedRoute)
+        model.retryCandidate(restore: true)
+        let confirmation = try #require(model.confirmation)
+        #expect(confirmation.detail.contains("通用 TCP") && confirmation.detail.contains(route.address))
+        #expect(control.actions == [.snapshot])
+        model.confirmation = nil
+        confirmation.perform()
+        await model.operation?.value
+        #expect(control.actions == [.snapshot, .preflight, .start])
+        let launch = try #require(control.calls.last?.config)
+        #expect(launch.selectedRouteID == id && launch.dialHost == route.dialHost && launch.dialPort == Int(route.dialPort))
+        #expect(launch.listenPort == 54002 && launch.connectTimeoutMs == 45_000)
+        #expect(launch.uu == nil && launch.cloudflare == nil && launch.routes.map(\.kind) == [.tcp])
+        let saved = try store.load()
+        #expect(saved.current == previous && saved.previous == previous && saved.pending == nil)
+        #expect(saved.configRevision == control.current.configRevision && saved.configRevision != "new")
+    }
+
+    @Test(arguments: [RouteJSON.uuMapping, RouteJSON.cloudflareMapping, RouteJSON.tcp, RouteJSON.uu, RouteJSON.cloudflare],
+          [false, true])
+    func wizardKeepsTheExplicitProxyPreset(_ route: String, _ applyPreset: Bool) throws {
+        let raw = RouteJSON.wizard(route, fixedProxy: applyPreset)
+        let draft = try JSONDecoder().decode(WizardDraft.self, from: Data(raw.utf8))
+        let current = Configuration()
+        #expect(draft.usesFixedProxy(in: current) == applyPreset)
+        let candidate = draft.applying(to: current)
+        #expect(candidate.policy.mode == (applyPreset ? .proxy : .smart))
+        #expect(candidate.routePolicy == (applyPreset ? .locked : .automatic))
+        #expect(candidate.limits.connectSeconds == (applyPreset ? "45" : "15"))
+        let data = try JSONEncoder().encode(draft)
+        #expect(try JSONDecoder().decode(WizardDraft.self, from: data) == draft)
+    }
+
+    @Test func unknownTransportDoesNotBecomeADialPoint() throws {
+        let raw = RouteJSON.tcp.replacing(#""transport":"tcp""#, with: #""transport":"uu""#)
+        #expect(throws: DecodingError.self) {
+            _ = try JSONDecoder().decode(Route.self, from: Data(raw.utf8))
         }
     }
 
@@ -284,18 +379,16 @@ struct ConfigurationTests {
     }
 
     @Test(arguments: [Transport.uu, .cloudflare])
-    func externalClientPersistsAsAnExplicitChoiceOverPlainTCP(provider: Transport) throws {
+    func switchingToTCPDoesNotActivateSavedHelperSettings(_ transport: Transport) throws {
         try withStore { store in
             var config = configured()
             let original = try #require(config.launchConfig)
             var route = config.routes[0]
-            route.provider = provider
-            #expect(!route.isExternal)
-            #expect(route.errors[provider == .uu ? "device" : "hostname"] != nil)
-            route.isExternal = true
-            #expect(route.provider == provider && route.errors.isEmpty)
+            route.transport = transport
+            #expect(route.errors[transport == .uu ? "device" : "hostname"] != nil)
+            route.transport = .tcp
+            #expect(route.errors.isEmpty)
             #expect(ProxyConfig(listenPort: route.dialPort).conflicts(with: route))
-            // 即使之前选过内置客户端，外部映射也不能启动对应的助手。
             route.uu = UUDestination(deviceID: "device")
             route.hostname = "edge.example.test"
             config.upsert(route)
@@ -304,27 +397,28 @@ struct ConfigurationTests {
             _ = try store.save(ConfigRecord(current: config, wizard: draft))
             let saved = try store.load()
             let restored = try #require(saved.current.selectedRoute)
-            #expect(restored.provider == provider && restored.isExternal)
+            #expect(restored.transport == .tcp && restored.transport.title == "通用 TCP")
             #expect(saved.wizard?.route == restored)
-            #expect(restored.transportTitle.contains("外部"))
             var request = ControlRequest(action: .start, config: saved.current.launchConfig)
             request.attachHelpers(uuClient: URL(filePath: "/bundle/uu-client"),
                                   cloudflared: URL(filePath: "/bundle/cloudflared"), store: store)
             #expect(request.config == original)
 
             var edited = restored
-            edited.isExternal = false
+            edited.transport = transport
             config.upsert(edited)
             let managed = try #require(config.launchConfig)
             #expect(managed.dialHost == nil && managed.dialPort == nil)
-            #expect((managed.uu != nil) == (provider == .uu))
-            #expect((managed.cloudflare != nil) == (provider == .cloudflare))
-            edited.provider = .tcp
+            #expect((managed.uu != nil) == (transport == .uu))
+            #expect((managed.cloudflare != nil) == (transport == .cloudflare))
+            let updated = try #require(saved.wizard?.mergingChanges(from: saved.current, to: config))
+            #expect(updated.route.transport == transport)
+            let before = config
+            edited.transport = .tcp
             config.upsert(edited)
-            #expect(edited.provider == .tcp && !edited.isExternal)
             #expect(config.launchConfig == original)
-            let resumed = try #require(saved.wizard?.mergingChanges(from: saved.current, to: config))
-            #expect(resumed.route.provider == .tcp && resumed.route.externalProvider == nil)
+            let resumed = try #require(updated.mergingChanges(from: before, to: config))
+            #expect(resumed.route == restored)
         }
     }
 
@@ -501,132 +595,6 @@ extension ConfigurationTests {
             let rewritten = try String(contentsOf: file, encoding: .utf8)
             for text in ["corePath", "nodePath", "projectPath", "/other/"] { #expect(!rewritten.contains(text)) }
         }
-    }
-
-    @Test @MainActor func legacyImportIsExplicitReadOnlyAndNeverAdoptsAnOldSupervisor() async throws {
-        let fm = FileManager.default
-        let support = fm.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        defer { try? fm.removeItem(at: support) }
-        let source = support.appending(path: "Simple Tunnel", directoryHint: .isDirectory)
-        let oldState = source.appending(path: "state", directoryHint: .isDirectory)
-        try fm.createDirectory(at: oldState, withIntermediateDirectories: true)
-        let file = source.appending(path: "config.json")
-        let store = ConfigStore(directory: support.appending(path: "Wataru", directoryHint: .isDirectory))
-        var legacy = configured()
-        let endpoint = legacy.endpoints[0]
-        legacy.routes[0].transport = .cloudflare
-        legacy.upsert(Route(name: "旧外部映射", endpointID: endpoint.id, transport: .tcp, dialPort: "42001"))
-        legacy.upsert(Route(name: "内置设备", endpointID: endpoint.id, transport: .uu, uu: .init(deviceID: "old-linux")))
-        legacy.upsert(Route(name: "名称含 Cloudflare 的普通映射", endpointID: endpoint.id, transport: .tcp, dialPort: "42002"))
-        legacy.proxy.fixedTarget = "127.0.0.1:8080"
-        legacy.limits.connectSeconds = "16.125"
-        legacy.probes.connect.url = "https://probe.test/"
-        legacy.preferences.launchAtLogin = true
-        legacy.preferences.appearance = .dark
-        legacy.preferences.showMenuBar = false
-        var current = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any])
-        for key in ["capture", "policy", "routePolicy", "routePolicies", "bypass", "dnsServers"] {
-            current.removeValue(forKey: key)
-        }
-        var routes = try #require(current["routes"] as? [[String: Any]])
-        routes[1]["transport"] = "uu"
-        current["routes"] = routes
-        let obsolete = ["nodePath": "/legacy/node", "projectPath": "/legacy/project"]
-        current["runtime"] = obsolete
-        let old = try JSONSerialization.data(withJSONObject: [
-            "version": "old-disk-version", "configRevision": "old-process-version", "current": current,
-            "previous": ["runtime": obsolete], "wizard": ["runtime": obsolete],
-            "pending": ["config": current, "supervisorID": "old-owner", "phase": "starting"],
-        ])
-        try old.write(to: file)
-        let pid = oldState.appending(path: "client.pid")
-        try Data("123\n".utf8).write(to: pid)
-        let control = SimulatedControl()
-        let model = AppModel(store: store, control: control)
-        await model.bootstrap()
-        #expect(model.canImportLegacy && model.showWizard)
-        model.requestLegacyImport()
-        let before = try store.load()
-        #expect(before.version == nil)
-        let refused = try #require(model.confirmation)
-        model.confirmation = nil
-        refused.perform()
-        #expect(model.issue == LegacyImportError.running.localizedDescription)
-        let blocked = try store.load()
-        #expect(blocked.version == nil)
-        let savedPID = try Data(contentsOf: pid)
-        #expect(savedPID == Data("123\n".utf8))
-        try fm.removeItem(at: pid)
-        model.requestLegacyImport()
-        let confirmed = try #require(model.confirmation)
-        #expect(confirmed.detail.contains("登录项") && confirmed.detail.contains("争用端口"))
-        model.confirmation = nil
-        confirmed.perform()
-        let record = try store.load()
-        #expect(record.version != nil && record.version != "old-disk-version")
-        #expect(record.configRevision == nil && record.previous == nil && record.pending == nil && record.wizard == nil)
-        #expect(record.importedLegacy == true && !model.canImportLegacy)
-        #expect(record.current.capture.mode == .manual && !record.current.capture.dnsProxy)
-        #expect(record.current.policy.mode == .proxy && record.current.routePolicy == .locked)
-        #expect(record.current.proxy == legacy.proxy && record.current.limits == legacy.limits)
-        #expect(record.current.probes == legacy.probes && record.current.endpoints == legacy.endpoints)
-        #expect(record.current.preferences.appearance == .dark && !record.current.preferences.showMenuBar)
-        #expect(!record.current.preferences.launchAtLogin)
-        #expect(record.current.routes.map(\.transport) == [.tcp, .tcp, .uu, .tcp])
-        #expect(record.current.routes.map(\.provider) == [.cloudflare, .uu, .uu, .tcp])
-        #expect(record.current.routes.map(\.isExternal) == [true, true, false, false])
-        #expect(record.current.routes.map(\.id) == legacy.routes.map(\.id))
-        for index in [0, 1, 3] {
-            var selected = record.current
-            selected.selectedRouteID = selected.routes[index].id
-            let launch = try #require(selected.launchConfig)
-            #expect(launch.cloudflare == nil && launch.uu == nil)
-            #expect(launch.routes.count == 1 && launch.routes[0].kind == .tcp)
-            #expect(launch.dialHost == legacy.routes[index].dialHost)
-            #expect(launch.dialPort == Int(legacy.routes[index].dialPort))
-        }
-        #expect(record.current.routes[0].dialPort == "57725" && record.current.routes[1].dialPort == "42001")
-        #expect(record.current.routes[2].uu?.deviceID == "old-linux")
-        #expect(record.current.selectedRouteID == legacy.selectedRouteID)
-        let preserved = try Data(contentsOf: file)
-        #expect(preserved == old)
-        let migrated = try String(contentsOf: store.directory.appending(path: "config.json"), encoding: .utf8)
-        #expect(!migrated.contains("/legacy") && !migrated.contains("old-owner"))
-        #expect(!fm.fileExists(atPath: store.stateDirectory.path))
-        #expect(!fm.fileExists(atPath: store.uuDirectory.path))
-        #expect(control.actions == [.snapshot])
-        var cleared = record
-        cleared.current = Configuration()
-        #expect(throws: LegacyImportError.unavailable) { try store.importingLegacy(into: cleared) }
-        model.toastTimer?.cancel()
-    }
-
-    @Test @MainActor func legacyImportRefusesForwardingIntoAnotherEntry() async throws {
-        let fm = FileManager.default
-        let support = fm.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
-        defer { try? fm.removeItem(at: support) }
-        let source = ConfigStore(directory: support.appending(path: "Simple Tunnel", directoryHint: .isDirectory))
-        let legacy = configured()
-        _ = try source.save(ConfigRecord(current: legacy))
-        let store = ConfigStore(directory: support.appending(path: "Wataru", directoryHint: .isDirectory))
-        let sibling = ConfigStore(directory: store.directory.appending(path: "entries/\(UUID())", directoryHint: .isDirectory),
-                                  isAdditional: true)
-        var other = Configuration()
-        other.proxy.listenPort = legacy.routes[0].dialPort
-        let saved = try sibling.save(ConfigRecord(current: other, entryName: "其他入口"))
-        let entries = EntryCollection(store: store) { AppModel(store: $0, control: SimulatedControl()) }
-        let model = entries.primary
-        await model.bootstrap()
-        model.requestLegacyImport()
-        let confirmed = try #require(model.confirmation)
-        model.confirmation = nil
-        confirmed.perform()
-        #expect(model.issue?.contains("其他入口") == true)
-        #expect(model.canImportLegacy && model.showWizard)
-        let unchanged = try store.load()
-        #expect(unchanged.version == nil)
-        let retained = try sibling.load()
-        #expect(retained == saved)
     }
 }
 

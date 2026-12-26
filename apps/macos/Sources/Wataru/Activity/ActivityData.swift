@@ -84,7 +84,7 @@ struct TunnelRow: Codable, Equatable, Identifiable, Sendable {
 
     func carrierLabel(_ config: Configuration) -> String? {
         guard action == "proxy" else { return nil }
-        return config.observedRoute(endpointID: endpointID, routeID: routeID)?.transportTitle
+        return config.observedRoute(endpointID: endpointID, routeID: routeID)?.transport.title
     }
 
     func ruleLabel(_ config: Configuration) -> String {
@@ -140,7 +140,7 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
     var displayMessage: String {
         if resultByte == 4 { return "目标主机不可达" }
         switch code {
-        case "ERR_TUNNEL_CAPABILITY": return "出口未启用所需能力，请检查版本及 UDP / IP 配置"
+        case "ERR_TUNNEL_CAPABILITY": return "出口未启用所需能力，请检查 UDP 或 IP 隧道配置"
         case "ERR_TUN_DEVICE": return "出口虚拟接口未就绪，请检查占用、权限和转发设置"
         case "ERR_PACKET_CANCELLED": return "对端已取消数据报会话"
         case "ERR_TARGET_DNS": return "出口解析 UDP 目标失败"
@@ -171,14 +171,14 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    /// 历史事件没有保存客户端类型，不能用改过的线路为旧进程补写内置或外部状态。
+    /// 历史事件没有保存传输类型，不能用改过的线路为旧进程补写路径。
     func observedPath(config: Configuration, currentRun: String?) -> String? {
         guard action == "proxy", let endpointID else { return nil }
         let active = runID != nil && runID == currentRun
         let route = active ? config.observedRoute(endpointID: endpointID, routeID: routeID) : nil
         let name = active ? config.endpoints.first(where: { $0.id == endpointID })?.name : nil
         let origin = "出口：\(name ?? endpointID) · 线路：\(route?.name ?? routeID ?? "未知")"
-        if let route { return "\(origin) · \(route.transportTitle)" }
+        if let route { return "\(origin) · \(route.transport.title)" }
         return origin
     }
 

@@ -153,7 +153,7 @@ def main():
     assert Path("/.dockerenv").exists() and os.listdir("/sys/class/net") == ["lo"], "需要一次性的 --network none 容器"
     for version, family in ((4, socket.AF_INET), (6, socket.AF_INET6)):
         assert socket.getaddrinfo(NAMES[version], None, family), f"hosts 中缺少 {NAMES[version]}"
-    with tempfile.TemporaryDirectory(prefix="tf-access-") as work:
+    with tempfile.TemporaryDirectory(prefix="wataru-access-") as work:
         work = Path(work)
         (work / "state").mkdir()
         with Console(args.core, work / "state") as console:

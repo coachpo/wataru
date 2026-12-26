@@ -15,7 +15,7 @@ use uu_wire::Reason;
 const OVERHEAD: usize = 64;
 
 /// Only bytes accepted by the host's target socket replenish this window.
-/// The legacy protocol has no per-flow acknowledgements at all.
+/// The base protocol has no per-flow acknowledgements at all.
 struct Upload {
     window: u64,
     sent: u64,

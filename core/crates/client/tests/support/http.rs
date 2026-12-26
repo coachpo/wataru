@@ -392,9 +392,9 @@ impl Gateway {
                 sock::tune(&stream);
                 let (tls, sender) = (tls.clone(), sender.clone());
                 tokio::spawn(async move {
-                    let (tls, protocol) = tls.accept(stream).await?;
+                    let (tls, _) = tls.accept(stream).await?;
                     let token = Token::parse(TOKEN).unwrap();
-                    let tunnel = admit(tls, protocol, &token, heartbeat, LONG).await?;
+                    let tunnel = admit(tls, &token, heartbeat, LONG).await?;
                     let target = read_target(&tunnel).await?;
                     let _ = sender.send(Session { tunnel, target, buffer: Vec::new() });
                     Ok::<_, Fault>(())

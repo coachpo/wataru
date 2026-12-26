@@ -53,7 +53,7 @@ struct UUStatus: Decodable, Equatable, Sendable {
         case cancelled, localBusy = "local_busy", streamFailure = "stream_failure", unknown
     }
 
-    /// 通道统计只属于这次会话；旧组件未报告的字段没有证据，不能当作零。
+    /// 通道统计只属于这次会话；未报告的计数不能当作零。
     struct Channels: Decodable, Equatable, Sendable {
         enum Stage: String, LenientValue {
             case joining, room, toolGranted = "tool_granted", offer, answer, ice, dtls, sctp

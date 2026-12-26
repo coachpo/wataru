@@ -5,8 +5,8 @@
     "commit": "73fc76dfd2d2af8e9714d0b31fbb81b95e4f40df",
     "source_sha256": "27867a1032400efa3df42efdece0f86f1f46302066054501a1b4f7944e6e817a",
     "sha256": {
-      "cloudflared-darwin-arm64": "d9026e2e0e9bbdd6c74c9f0ad98d88efb0cb4e9a9c2e2752c4f4543346b79731",
-      "cloudflared-darwin-amd64": "45aade2251e356378961ed4ec6d1f62b07b46413638b50e572d1e8f7331c04bd",
+      "cloudflared-darwin-arm64": "b4eb090b3fc048b8cda3b1135c7be389b78ad0e3512cac3365cb062961eb96bc",
+      "cloudflared-darwin-amd64": "4861b347326b833c16e0f69c8d0f12af34049d4323511b473cacfffa04d8c13a",
       "cloudflared-linux-arm64": "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947",
       "cloudflared-linux-amd64": "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
     }

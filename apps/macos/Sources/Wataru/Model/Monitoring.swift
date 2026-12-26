@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 enum Recovery {
     case candidate, writeBack, previousRunning, cancelledStart
@@ -7,14 +8,34 @@ enum Recovery {
 extension AppModel {
     func bootstrap(allowAutoStart: Bool = true) async {
         guard initialRefresh else { return }
-        await syncStatus()
+        // 菜单和订阅也会发起首次查询。不能把 syncStatus 的并发去重当成状态已返回。
+        if isRefreshing {
+            while isRefreshing && !Task.isCancelled {
+                await withCheckedContinuation { ready in
+                    withObservationTracking { _ = isRefreshing } onChange: { ready.resume() }
+                }
+            }
+            // 发起查询的调用方可能已经取消，仍需为自动启动取得首份回执。
+            if snapshot.state == .loading && !Task.isCancelled { await syncStatus() }
+        } else {
+            await syncStatus()
+        }
         await capture.finishReconciliation()
+        guard initialRefresh, !Task.isCancelled else { return }
         initialRefresh = false
-        // 首次状态返回前就可以打开退出确认框，此时再启动会被退出打断，或留在后台。
-        if allowAutoStart, canEdit, confirmation == nil, capture.issue == nil, snapshot.state == .absent, config.preferences.startOnOpen,
-           !showWizard, record.wizard?.route.id != config.selectedRouteID, config.errors.isEmpty {
+        if let entries {
+            await entries.finishedBootstrap(of: self, allowAutoStart: allowAutoStart)
+        } else if allowAutoStart && canStartOnOpen {
             start()
         }
+        updatePeriodicProbe()
+    }
+
+    var canStartOnOpen: Bool {
+        // 首次状态返回前就可以打开退出确认框，此时再启动会被退出打断，或留在后台。
+        canEdit && confirmation == nil && capture.issue == nil && snapshot.state == .absent &&
+            config.preferences.startOnOpen && !showWizard && record.wizard?.route.id != config.selectedRouteID &&
+            config.errors.isEmpty
     }
 
     func refresh() {
@@ -33,6 +54,7 @@ extension AppModel {
         networkID = category.newID()
         pendingNetworkID = networkID
         probe.invalidate()
+        periodicProbe.reset()
         // 首次 NWPath 更新可能先于 bootstrap；不能让额外的刷新抢走自动启动所需的首份快照。
         if !initialRefresh { resumeConnectionSampling() }
         updateNetworkIfNeeded()
@@ -42,7 +64,10 @@ extension AppModel {
     private func updateNetworkIfNeeded() {
         guard networkUpdate == nil, !busy, pendingNetworkID != nil, snapshot.state == .listening else { return }
         networkUpdate = Task {
-            defer { networkUpdate = nil }
+            defer {
+                networkUpdate = nil
+                updatePeriodicProbe()
+            }
             while let next = pendingNetworkID, !busy, snapshot.state == .listening, let expected = snapshot.instance {
                 pendingNetworkID = nil
                 do {
@@ -63,18 +88,25 @@ extension AppModel {
     func syncNetworkState() {
         guard !busy else { return }
         updateNetworkIfNeeded()
+        // 换代可能重新安装扩展。先取得所有入口的首份状态，撤销遗留接管则无需等待。
+        if snapshot.state == .listening, config.capture.mode.usesNetworkExtension,
+           entries?.awaitingInitialStatus == true { return }
         if record.pending?.phase != .cancelling {
             capture.reconcile(config.capture, snapshot: snapshot, fixed: config.proxy.isFixed)
         }
+        updatePeriodicProbe()
     }
 
     func retryCapture() {
         guard canEdit else { return }
         let current = snapshot
+        if current.state == .listening, config.capture.mode.usesNetworkExtension,
+           pauseForCaptureReview(config, then: retryCapture) { return }
         Task {
             guard canEdit, snapshot.instance == current.instance else { return }
             do {
                 if current.state == .listening {
+                    if config.capture.mode != .manual { try captureReview(for: config).validate() }
                     try await capture.start(config.capture, snapshot: current, fixed: config.proxy.isFixed)
                 } else {
                     try await capture.stop()
@@ -133,22 +165,26 @@ extension AppModel {
         let previousEntry = config.proxy.entryName
         if old.instance != value.instance || value.state != .listening {
             probe.reset()
+            periodicProbe.reset()
             selectedComponent = nil
         }
         // 缺失整批采样不表示线路消失。下次仍应与最近一次可观察的代次比较。
         if let routes = value.metrics?.routes, value.state == .listening {
             let current = routes.first { $0.id == value.routeID }
-            if probe.passed == true, let previous = selectedComponent, previous.id == value.routeID,
-               (previous.state == "ready" && current?.state != "ready") ||
-               (previous.generation != nil && previous.generation != current?.generation) {
-                probe.invalidate()
+            if let previous = selectedComponent, previous.id == value.routeID {
+                reconcileProbePath(from: previous, to: current)
             }
             selectedComponent = current
         }
         // 检查通过只说明当时的会话可用。检查本身可能就在等会话建立，进行中的不能取消。
-        if usesUU, !probe.isRunning, old.transport?.generation != value.transport?.generation
-            || (old.transport?.session == .connected && value.transport?.session != .connected) {
-            probe.invalidate()
+        if usesUU {
+            let wasConnected = old.transport?.session == .connected
+            let connected = value.transport?.session == .connected
+            let changed = old.transport?.generation != value.transport?.generation
+            if !probe.isRunning, changed || (wasConnected && !connected) { probe.invalidate() }
+            if (wasConnected && (!connected || changed)) || (!wasConnected && connected && periodicProbe.task == nil) {
+                periodicProbe.reset()
+            }
         }
         snapshot = value
         uu.follow(value.transport)
@@ -173,6 +209,21 @@ extension AppModel {
             reconcile()
             syncNetworkState()
         }
+    }
+
+    private func reconcileProbePath(from previous: RouteHealth, to current: RouteHealth?) {
+        let changed = previous.generation != nil && previous.generation != current?.generation
+        let disconnected = previous.state == "ready" && current?.state != "ready"
+        if probe.passed == true, disconnected || changed { probe.invalidate() }
+        if previous.state == "ready", disconnected || changed {
+            periodicProbe.reset()
+            return
+        }
+        // 检查本身也会产生 OPEN/RESULT 成功采样，不能把它当成恢复事件再拨一次。
+        guard let current, current.state == "ready", periodicProbe.task == nil,
+              current.stage != ProbeStage.target.rawValue else { return }
+        let recovered = previous.healthy == false && current.healthy == true && current.stage == ProbeStage.authentication.rawValue
+        if previous.state != "ready" || recovered { periodicProbe.reset() }
     }
 
     func reconcile() {

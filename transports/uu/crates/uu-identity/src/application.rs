@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DEFAULT_APPLICATION: &str = include_str!(env!("UU_BUNDLED_APPLICATION"));
+const DEFAULT_APPLICATION: &str = include_str!(env!("WATARU_UU_BUNDLED_APPLICATION"));
 
 /// Whether this build signs in to an account service, rather than only to an
 /// isolated issuer on this machine.
@@ -60,7 +60,7 @@ impl DirectConfig {
     }
 
     pub(crate) fn application(&self, local: bool) -> Result<(Application, Url), Error> {
-        let env = std::env::var("UU_SIGN_KEY").ok();
+        let env = std::env::var("WATARU_UU_SIGN_KEY").ok();
         self.prepare(DEFAULT_APPLICATION, env, local)
     }
 
@@ -223,12 +223,9 @@ mod tests {
                 .0
                 .sign_key
         };
-        assert_eq!(select(&config, None), "uu-transport-loopback-fixture-v1");
+        assert_eq!(select(&config, None), "wataru-uu-loopback-fixture-v1");
         config.sign_key = Some(String::new());
-        assert_eq!(
-            select(&config, Some("")),
-            "uu-transport-loopback-fixture-v1"
-        );
+        assert_eq!(select(&config, Some("")), "wataru-uu-loopback-fixture-v1");
         config.sign_key = Some("config".into());
         assert_eq!(select(&config, Some("")), "config");
         assert_eq!(select(&config, Some("env")), "env");

@@ -2750,7 +2750,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uu-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "rustix",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "uu-host"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "tokio",
  "uu-runtime",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "uu-identity"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "hmac 0.12.1",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "uu-mapping"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "serde",
@@ -2815,7 +2815,7 @@ dependencies = [
 
 [[package]]
 name = "uu-rtc"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2843,7 +2843,7 @@ dependencies = [
 
 [[package]]
 name = "uu-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "serde",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "uu-signaling"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2884,7 +2884,7 @@ dependencies = [
 
 [[package]]
 name = "uu-wire"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "serde",

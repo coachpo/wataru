@@ -19,7 +19,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
-from tunnel import (CANCEL, END, HEARTBEAT, Exit, address, authenticated, data, dial, exact, frame, receive, secret)
+from tunnel import (AUTH_VERSION, CANCEL, END, HEARTBEAT, PACKET_ALPN, TCP_ALPN, Exit, address, authenticated, data, dial,
+                    exact, frame, receive, secret)
 
 FIXTURES = ROOT / "core/test/fixtures"
 CERTIFICATE, KEY, CA = (str(FIXTURES / name) for name in ("tls-server.pem", "tls-server-key.pem", "tls-ca.pem"))
@@ -57,13 +58,13 @@ def socks(port, host, target):
     return app, exact(app, 10)[1]
 
 
-def client_speaks_v6(lab):
+def client_speaks_tcp(lab):
     """入口发出的字节与文档一致；应答无论怎样分段都按序还原，半关闭保留反方向。"""
     seen = []
     body = os.urandom(70000)
 
     async def script(session):
-        assert session.version == 6
+        assert session.alpn == TCP_ALPN
         assert await session.greet(lab.token, 1500) == 4000
         opening = address("exit.test", 443) if not seen else address("2001:db8::7", 8443)
         assert await session.read(len(opening)) == opening
@@ -132,9 +133,9 @@ def client_reports_refusals(lab):
 
     async def silent(session):
         # 握手本身可以完成，但没有协商出隧道协议。
-        assert session.version is None and await session.reader.read() == b"", "协议不符时仍收到数据"
+        assert session.alpn is None and await session.reader.read() == b"", "协议不符时仍收到数据"
 
-    for script, protocols in ((reject, ("wataru/tcp-1",)), (silent, ("wataru/5",))):
+    for script, protocols in ((reject, (TCP_ALPN,)), (silent, ("wataru/tcp-2",))):
         with Exit(CERTIFICATE, KEY, script, protocols) as exit, lab.client(exit.port) as port:
             app, reply = socks(port, "exit.test", 80)
             app.close()
@@ -167,8 +168,8 @@ def client_beats(lab):
                 pass
 
 
-def packets_speak_v7(lab):
-    """数据报客户端的线上字节、报文边界、取消，以及只支持 v6 的出口。"""
+def client_speaks_packets(lab):
+    """数据报客户端的线上字节、报文边界、取消，以及不支持数据报的出口。"""
     datagrams = [b"", b"x", os.urandom(40000)]
     wire = b"".join(struct.pack("!H", len(packet)) + packet for packet in datagrams)
     request = {"kind": "udp", "target": {"host": "exit.test", "port": 53}}
@@ -181,7 +182,7 @@ def packets_speak_v7(lab):
 
     async def script(session):
         nonlocal probes
-        assert session.version == 7
+        assert session.alpn == PACKET_ALPN
         await session.greet(lab.token)
         if await session.read(1) == b"\0":
             assert await session.read(2) == b"\0\0"
@@ -210,15 +211,13 @@ def packets_speak_v7(lab):
             assert cancelled or result.stdout == wire
     assert probes == 2
 
-    async def legacy(session):
-        raise AssertionError("只支持 v6 的出口收到了数据报请求")
-
     async def closes(session):
-        assert session.version == 6 and await session.reader.read() == b"", "能力不足时不得发送凭据"
+        assert session.alpn is None and await session.reader.read() == b"", "没有协商出数据报协议时不得发送凭据"
 
-    with Exit(CERTIFICATE, KEY, closes, ("wataru/tcp-1",)) as exit:
+    with Exit(CERTIFICATE, KEY, closes, (TCP_ALPN,)) as exit:
         result = run(exit.port, request)
-        assert result.returncode != 0 and b"ERR_TUNNEL_CAPABILITY" in result.stderr, result.stderr.decode()
+        assert result.returncode != 0 and b"ERR_TUNNEL_ALPN" in result.stderr, result.stderr.decode()
+        assert exit.sessions == 1, "协议不符后重新拨号"
 
 
 def exit_answers(lab):
@@ -227,7 +226,7 @@ def exit_answers(lab):
     with lab.role("server", *options) as port:
         profile = {"address": LO, "port": port, "caFile": CA, "serverName": "localhost", "tokenFile": lab.token_file}
         payload = os.urandom(100000)
-        with socket.create_server((LO, 0)) as target, authenticated(profile, 6) as tunnel:
+        with socket.create_server((LO, 0)) as target, authenticated(profile, packet=False) as tunnel:
             target.settimeout(10)
             for byte in data(address(LO, target.getsockname()[1])):
                 tunnel.sendall(bytes([byte]))
@@ -240,7 +239,7 @@ def exit_answers(lab):
                 upstream.sendall(payload)
                 upstream.shutdown(socket.SHUT_WR)
                 assert receive(tunnel, len(payload)) == payload
-        with socket.socket(type=socket.SOCK_DGRAM) as target, authenticated(profile, 7) as tunnel:
+        with socket.socket(type=socket.SOCK_DGRAM) as target, authenticated(profile, packet=True) as tunnel:
             target.bind((LO, 0))
             target.settimeout(10)
             tunnel.sendall(data(b"\x01\0\0" + address(*target.getsockname())))
@@ -252,18 +251,19 @@ def exit_answers(lab):
                 target.sendto(message[::-1], peer)
             assert receive(tunnel, 7) == b"\0\0\0\x03cba"
             tunnel.sendall(frame(END))
-        with authenticated(profile, 6) as tunnel, socket.create_server((LO, 0)) as closed:
+        with authenticated(profile, packet=False) as tunnel, socket.create_server((LO, 0)) as closed:
             unused = closed.getsockname()[1]
             closed.close()
             tunnel.sendall(data(address(LO, unused)))
             assert receive(tunnel, 1) == b"\x05"
-        for hello, reply in ((bytes([6]) + bytes(32) + b"\0\0\x10\0", b"\x01"), (bytes([5]) + lab.token + b"\0\0\x10\0", b"")):
-            with dial(LO, port, CA, "localhost", 6) as tunnel:
-                tunnel.sendall(hello)
-                try:
-                    assert tunnel.recv(10) == reply
-                except ssl.SSLEOFError:
-                    assert not reply
+        for alpn in (TCP_ALPN, PACKET_ALPN):
+            for version, token, reply in ((AUTH_VERSION, bytes(32), b"\x01"), (b"\x02", lab.token, b"")):
+                with dial(LO, port, CA, "localhost", alpn) as tunnel:
+                    tunnel.sendall(version + token + b"\0\0\x10\0")
+                    try:
+                        assert tunnel.recv(10) == reply
+                    except ssl.SSLEOFError:
+                        assert not reply
 
 
 def main():
@@ -271,9 +271,9 @@ def main():
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument("--lab", type=Path, required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="tf-wire-") as work:
+    with tempfile.TemporaryDirectory(prefix="wataru-wire-") as work:
         lab = Lab(args, Path(work))
-        for check in (client_speaks_v6, client_reports_refusals, client_beats, packets_speak_v7, exit_answers):
+        for check in (client_speaks_tcp, client_reports_refusals, client_beats, client_speaks_packets, exit_answers):
             check(lab)
             print("通过", check.__doc__.split("。")[0], flush=True)
 

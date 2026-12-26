@@ -22,14 +22,14 @@ fn data(payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn credentials_and_lifetimes_have_a_fixed_wire_form() {
-    for (protocol, version) in [(Protocol::Tcp, 6), (Protocol::Packet, 7)] {
+    for protocol in [Protocol::Tcp, Protocol::Packet] {
         let (client, mut server) = channel(protocol).await;
         let key = token(9);
-        let opening = login(client, protocol, &key, Duration::from_millis(90_000));
+        let opening = login(client, &key, Duration::from_millis(90_000));
         let exit = async {
             let mut hello = [0; 37];
             server.read_exact(&mut hello).await.unwrap();
-            assert_eq!(hello[0], version);
+            assert_eq!(hello[0], 1);
             assert_eq!(hello[1..33], [9; 32]);
             assert_eq!(hello[33..], [0, 1, 0x5f, 0x90]);
             // 应答与早到的应用数据同批到达，后者不能丢失。
@@ -45,10 +45,8 @@ async fn credentials_and_lifetimes_have_a_fixed_wire_form() {
 async fn a_wrong_credential_is_refused_on_both_sides() {
     let (client, server) = channel(Protocol::Tcp).await;
     let (wrong, right) = (token(1), token(2));
-    let (client, server) = soon(async {
-        tokio::join!(login(client, Protocol::Tcp, &wrong, SECOND), admit(server, Protocol::Tcp, &right, SECOND, SECOND))
-    })
-    .await;
+    let (client, server) =
+        soon(async { tokio::join!(login(client, &wrong, SECOND), admit(server, &right, SECOND, SECOND)) }).await;
     assert_eq!(client.err().unwrap().code(), "ERR_TUNNEL_AUTH");
     assert_eq!(server.err().unwrap().code(), "ERR_TUNNEL_AUTH");
 }
@@ -56,16 +54,14 @@ async fn a_wrong_credential_is_refused_on_both_sides() {
 #[tokio::test]
 async fn malformed_credentials_end_the_connection_without_a_reply() {
     let key = [2; 32];
-    let valid = [0, 0, 1, 0];
-    for (hello, message) in [
-        ([&[5][..], &key, &valid].concat(), "不支持的隧道认证版本"),
-        ([&[6][..], &key, &[0; 4]].concat(), "对端隧道存活超时超出定时器范围"),
-        ([&[6][..], &key, &[0x80, 0, 0, 0]].concat(), "对端隧道存活超时超出定时器范围"),
-    ] {
+    let unknown = [0, 2, 6, 7, 0xff].map(|version| (version, [0, 0, 1, 0], "不支持的隧道认证版本"));
+    let endless = [[0; 4], [0x80, 0, 0, 0]].map(|lifetime| (1, lifetime, "对端隧道存活超时超出定时器范围"));
+    for (version, lifetime, message) in unknown.into_iter().chain(endless) {
+        let hello = [&[version][..], &key, &lifetime].concat();
         let (mut client, server) = channel(Protocol::Tcp).await;
         client.write_all(&hello).await.unwrap();
         client.flush().await.unwrap();
-        let fault = soon(admit(server, Protocol::Tcp, &token(2), SECOND, SECOND)).await.err().unwrap();
+        let fault = soon(admit(server, &token(2), SECOND, SECOND)).await.err().unwrap();
         assert_eq!(fault.to_string(), message);
         assert!(soon(read_all(&mut client)).await.0.is_empty());
     }
@@ -74,9 +70,9 @@ async fn malformed_credentials_end_the_connection_without_a_reply() {
 #[tokio::test]
 async fn a_silent_client_cannot_hold_the_handshake() {
     let (mut client, server) = channel(Protocol::Tcp).await;
-    client.write_all(&[6, 1, 2]).await.unwrap();
+    client.write_all(&[1, 1, 2]).await.unwrap();
     client.flush().await.unwrap();
-    let fault = soon(admit(server, Protocol::Tcp, &token(2), SECOND, Duration::from_millis(40))).await.err().unwrap();
+    let fault = soon(admit(server, &token(2), SECOND, Duration::from_millis(40))).await.err().unwrap();
     assert_eq!((fault.code(), fault.to_string()), ("ETIMEDOUT", "握手阶段空闲超时（40ms）".into()));
 }
 
@@ -86,7 +82,7 @@ async fn cancelling_authentication_ends_tls_politely() {
     for protocol in [Protocol::Tcp, Protocol::Packet] {
         let (client, mut server) = channel(protocol).await;
         let key = token(3);
-        let opening = tokio::spawn(async move { login(client, protocol, &key, SECOND).await.err() });
+        let opening = tokio::spawn(async move { login(client, &key, SECOND).await.err() });
         server.read_exact(&mut [0; 37]).await.unwrap();
         opening.abort();
         assert_eq!(soon(read_all(&mut server)).await, (Vec::new(), true));
@@ -315,7 +311,7 @@ async fn a_paused_reader_is_not_mistaken_for_a_dead_peer() {
 
 #[tokio::test]
 async fn cancelling_an_idle_tunnel_tells_the_peer_inside_tls() {
-    // v6 用提前的 close_notify，v7 用取消帧；都不补发 END。
+    // TCP 隧道用提前的 close_notify，数据报隧道用取消帧；都不补发 END。
     for (protocol, expected) in [(Protocol::Tcp, (vec![], true)), (Protocol::Packet, (CANCEL_FRAME.to_vec(), false))] {
         let (tunnel, mut peer) = against_raw(protocol, SECOND).await;
         tunnel.destroy(Fault::aborted("用户取消"));
@@ -330,7 +326,7 @@ async fn cancelling_an_idle_tunnel_tells_the_peer_inside_tls() {
 
 #[tokio::test]
 async fn cancelling_after_the_local_end_is_not_a_clean_close() {
-    // v6 的 close_notify 早于对端 END，仍是取消；v7 已经结束写侧，直接关闭连接。
+    // TCP 隧道的 close_notify 早于对端 END，仍是取消；数据报隧道已经结束写侧，直接关闭连接。
     for (protocol, clean) in [(Protocol::Tcp, true), (Protocol::Packet, false)] {
         let (tunnel, mut peer) = against_raw(protocol, SECOND).await;
         tunnel.finish();

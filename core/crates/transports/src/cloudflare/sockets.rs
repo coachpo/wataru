@@ -186,7 +186,7 @@ mod tests {
 
     /// 核对参数后输出固定内容的替身。
     fn stub(name: &str, arguments: &str, listing: &str, status: i32) -> String {
-        let path = std::env::temp_dir().join(format!("tf-lsof-{}-{name}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("wataru-lsof-{}-{name}", std::process::id()));
         let path = path.to_str().unwrap().to_owned();
         let body = format!("#!/bin/sh\n[ \"$*\" = '{arguments}' ] || exit 9\nprintf '{listing}'\nexit {status}\n");
         // 由子进程写入，避免本进程持有的可写描述符使执行报 ETXTBSY。

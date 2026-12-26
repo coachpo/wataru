@@ -43,7 +43,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 签发用的 CA 私钥不会保存。服务器证书有效期为一年；到期前停服，执行 `wataru setup --new-identity` 在新目录生成一套身份并切换配置。将新 CA 和客户端凭据同步给 Mac，重启服务后检查链路。旧目录 `previousIdentity` 会保留；回退到仍有效的旧身份时，用下面的 `--identity` 方式并同步恢复 Mac 上的信任和凭据。
 
-沿用已有出口时先在旧服务管理器中停用旧进程，不导入其 PID、环境文件或控制套接字。用 `wataru setup --identity /absolute/path/identity --name exit.tunnel.test` 引用原目录；该目录需包含 `server-chain.pem`、`server-key.pem`、`client.token` 和私有 CA 场景下的 `ca.pem`。使用公开受信任证书时可省略 CA 文件；只装入系统信任库的私有 CA 不算公开受信任，仍须提供 `ca.pem`。已有文件不会被改写。TLS 身份是证书中的 DNS 名或 IP，不是转发器地址或 Cloudflare 主机名；国际化域名使用 Punycode。
+沿用已有出口时先在旧服务管理器中停用旧进程，不导入其 PID、环境文件或控制套接字。用 `wataru setup --identity /absolute/path/identity --name exit.wataru.test` 引用原目录；该目录需包含 `server-chain.pem`、`server-key.pem`、`client.token` 和私有 CA 场景下的 `ca.pem`。使用公开受信任证书时可省略 CA 文件；只装入系统信任库的私有 CA 不算公开受信任，仍须提供 `ca.pem`。已有文件不会被改写。TLS 身份是证书中的 DNS 名或 IP，不是转发器地址或 Cloudflare 主机名；国际化域名使用 Punycode。
 
 `setup` 保存前、启动出口前及 `doctor` 诊断时，会在回环地址的临时端口进行 TLS 握手，按客户端实际使用的 CA 与服务器名核对证书链和身份，不发送客户端凭据或访问目标。验证失败不会提交新配置。
 
@@ -61,11 +61,9 @@ Mac 客户端的选择独立于 Linux 上由谁管理转发器：
 
 | Mac 线路 | 在 Mac 上填写的地址 |
 |---|---|
-| UU 远程 → 内置客户端 | 扫码后选 Linux 设备，填该设备能访问的出口地址和端口。默认是 Linux 自己的 `127.0.0.1:57723`。 |
-| UU 远程 → 外部客户端 | 先由官方 UU Remote 等建立端口映射，填 **Mac 上**的映射地址和端口。 |
-| Cloudflare → 内置客户端 | 填已发布的 Tunnel 主机名，按需在浏览器中登录 Access。 |
-| Cloudflare → 外部客户端 | 使用独立运行的 cloudflared，填 **Mac 上**的映射地址和端口。 |
-| 通用 TCP | 填 Mac 可连接的地址和端口，可使用其他映射；直接连接时不要将 Linux 回环或通配监听地址当作远端地址。 |
+| UU 远程 | 在渡扫码后选 Linux 设备，填该设备能访问的出口地址和端口。默认是 Linux 自己的 `127.0.0.1:57723`。 |
+| Cloudflare | 填已发布的 Tunnel 主机名，按需在浏览器中登录 Access。 |
+| 通用 TCP | 直连时填 Mac 可访问的出口地址和端口，不填 Linux 回环或通配监听地址。复用官方 UU Remote、独立 cloudflared 等已有映射时，填 **Mac 可访问的映射地址和端口**。 |
 
 外部映射由原程序保持运行。Mac 本地代理的监听端口应与映射端口不同。最后在应用中检查链路并发起实际请求；Linux 的 `doctor` 不经过这些映射。
 
@@ -87,11 +85,11 @@ Mac 客户端的选择独立于 Linux 上由谁管理转发器：
 - `wataru status` 通过私有控制套接字核对运行目录与安装来源。退出码 0 表示所选本地进程在运行、出口已报告监听（如已选择），3 表示全部停止或没有启用的组件，1 表示故障或部分不可用。进程存活不等于线路可用。UU 的 `waiting_login` 表示待扫码，`unmanagedUU` 只报告管理器之外的账号状态；Cloudflare 的 `edgeReady` 来自本代连接器的[本机就绪接口](https://developers.cloudflare.com/tunnel/observability/)，未知时为 `null`。即使为 `true` 也不证明应用路由、Access、内层 TLS 或目标可达。
 - `wataru doctor` 检查配置和组件；本管理器的出口已监听时进行本机 TLS 身份、认证及协议能力探测。不拨业务目标，不代表远程线路实测。若启用 IP，还会以当前用户核对 helper 权限、设备和双栈转发；`wataru ip status` 单独查看这些信息和活动 MTU。检查不创建接口，`helperReady` 不代表接口未被占用或已配置回程。
 - `wataru stop` 后用 `wataru setup` 变更选项，未指定项保留。使用 `--no-uu`、`--no-cloudflare` 停用内置线路。仅需代理特定 TCP 服务时可用 `--allow-target 127.0.0.1:8080`；用 `--unrestricted` 显式解除。TCP 限制和 UDP/IP 不可同时启用。更多参数见 `wataru --help`。
-- TCP 始终使用兼容旧版出口的 `wataru/tcp-1`。需要按目标的 UDP 会话时启用 `--udp`。完整 IP 隧道另外启用 `--tun`，务必先按 [Linux IP 出口](linux-tun.md) 配置权限、回程和恢复方案；普通启停不修改全局转发或防火墙。需要单独由其他进程管理器运行内层出口时使用 `wataru-server --help` 查看原参数；不要同时用两种方式绑定同一端口。
+- TCP 使用 `wataru/tcp-1`，能力探测、UDP 和 IP 使用 `wataru/packet-1`。需要按目标的 UDP 会话时启用 `--udp`。完整 IP 隧道另外启用 `--tun`，务必先按 [Linux IP 出口](linux-tun.md) 配置权限、回程和恢复方案；普通启停不修改全局转发或防火墙。需要单独由其他进程管理器运行内层出口时使用 `wataru-server --help` 查看原参数；不要同时用两种方式绑定同一端口。
 
 ## 存储与 systemd
 
-配置在 `${XDG_CONFIG_HOME:-$HOME/.config}/wataru/config.json`，首次生成的身份在其同级 `identity/`。轮换时使用独立的 `identity-<UUID>/`，沿用外部身份时以实际配置路径为准。监管与日志位于 `${XDG_STATE_HOME:-$HOME/.local/state}/wataru/`，默认 UU 账号在相邻的 `uu-transport/`，账号、私钥和配置目录不随软件包分发。运行时不要手删 PID、锁或套接字。监管者独立重启异常退出的组件；系统重启后再次启动，或使用附带的用户级 systemd 服务。
+配置在 `${XDG_CONFIG_HOME:-$HOME/.config}/wataru/config.json`，首次生成的身份在其同级 `identity/`。轮换时使用独立的 `identity-<UUID>/`，沿用外部身份时以实际配置路径为准。监管与日志位于 `${XDG_STATE_HOME:-$HOME/.local/state}/wataru/`，默认 UU 账号在相邻的 `wataru-uu/`，账号、私钥和配置目录不随软件包分发。运行时不要手删 PID、锁或套接字。监管者独立重启异常退出的组件；系统重启后再次启动，或使用附带的用户级 systemd 服务。
 
 在已安装命令链接且完成配置后，可从软件包目录执行：
 
@@ -126,9 +124,9 @@ systemctl --user status wataru.service
 2. 将新包校验后解压到独立目录，运行新目录的 `bin/wataru install` 切换命令。无需重新生成身份或覆盖账号。按需更新用户服务文件、核对网络权限，重新启动并检查链路。回退时先停止服务，在保留的旧版本目录再次执行安装命令。切回原先独立部署的 `uu-host` 或 TCP 出口时，使用其原有管理方式和保留的文件。
 3. 卸载时先停止服务；若使用用户服务，运行 `systemctl --user disable --now wataru.service`，核对并移除自己安装的单元文件，再执行 `systemctl --user daemon-reload`。按 [Linux IP 出口](linux-tun.md) 撤销专门配置。执行 `wataru uninstall` 撤销当前版本的命令链接，然后核对并删除不再使用的解压目录。配置、身份、UU 账号、连接器令牌与日志保留；不要误删其他独立程序仍在使用的文件。
 
-### 从 1.0.0 旧版升级与退回
+### 从携带 Node.js 的候选包升级与退回
 
-这里的旧版指根目录带有 `runtime/` 和 `core/` 的 1.0.0 软件包。两版的配置、身份、UU 授权和连接器令牌通用，不需要重新初始化，也不要复制运行状态目录。
+这里的旧版指根目录带有 `runtime/` 和 `core/` 的 1.0.0 候选包。两版的配置、身份、UU 授权和连接器令牌通用，不需要重新初始化，也不要复制运行状态目录。
 
 升级：
 

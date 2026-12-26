@@ -186,9 +186,10 @@ def main(path, application, team):
             and app["WataruNetworkProvisioned"] == (team != "LOCALBUILD"), "应用数据目录或扩展构建类型不符")
     resources = contents / "Resources"
     # SwiftPM 的旧构建引擎把资源直接放在资源包里，Swift 6.4 起默认的引擎放进它的 Contents/Resources。
-    images = resources / "Wataru_Wataru.bundle"
+    artwork = resources / "Wataru_Wataru.bundle"
+    images = ("AppIcon.png", "WataruTemplate.png", "WataruTemplate@2x.png")
     require((resources / app["CFBundleIconFile"]).is_file()
-            and any((images / place / "WataruTemplate.png").is_file() for place in ("", "Contents/Resources")),
+            and any(all((artwork / place / name).is_file() for name in images) for place in ("", "Contents/Resources")),
             "应用缺少图标资源")
     plugin = inspect_bundle(extension, identifier + ".network", "WataruNetwork", arch, team)
     network = plugin["NetworkExtension"]

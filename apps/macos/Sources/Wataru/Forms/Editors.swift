@@ -54,8 +54,8 @@ struct RouteEditor: View {
                     VStack(alignment: .leading, spacing: 20) {
                         basicInfo
                         VStack(alignment: .leading, spacing: 12) {
-                            FormCaption("转发方式")
-                            TransportPicker(selection: $draft.provider)
+                            FormCaption("线路类型")
+                            TransportPicker(selection: $draft.transport)
                             ForwardFields(route: $draft, runtime: model.config.runtime, errors: errors)
                             if let message = errors["capture"] {
                                 FieldNote(message + " 请先前往「设置 → 入口」调整。", warning: true)

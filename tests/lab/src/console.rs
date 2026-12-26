@@ -21,7 +21,7 @@ pub struct Scratch(PathBuf);
 impl Scratch {
     pub fn new() -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let name = format!("tf app-{}-{}", std::process::id(), SERIAL.fetch_add(1, Relaxed));
+        let name = format!("wataru app-{}-{}", std::process::id(), SERIAL.fetch_add(1, Relaxed));
         let path = env::temp_dir().join(name);
         fs::create_dir(&path).unwrap();
         fs::create_dir(path.join("state")).unwrap();

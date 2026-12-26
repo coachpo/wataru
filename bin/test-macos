@@ -24,8 +24,8 @@ build="${CARGO_TARGET_DIR:-$PWD/core/target}/macos-test"
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \
   --manifest-path core/Cargo.toml -p wataru-app --features wataru-app/fixture-site -p wataru-lab
 developer=$(xcode-select -p)
-work=$(mktemp -d /private/tmp/tf.XXXXXXXX)
-trap 'rm -r -- "$work"' EXIT
+work=$(mktemp -d /private/tmp/wataru.XXXXXXXX)
+trap 'python3 -IB tests/packaging/detach-metal.py "$work/user"; rm -rx -- "$work"' EXIT
 mkdir "$work/project" "$work/user" "$work/tmp" "$work/bin"
 install -m 755 "$build/$target/debug/"wataru-{core,lab} "$work/bin/"
 # 本地 TUN 用例默认使用刚构建的内核，--with-local-tun 时改用应用包里的。

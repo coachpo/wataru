@@ -9,7 +9,7 @@ use tokio::{
 };
 use wataru_base::{Fault, Target, config::Token};
 use wataru_tunnel::{
-    Protocol, Tunnel,
+    Tunnel,
     handshake::login,
     open::{Exit, open_tcp, stage},
     proto::{Exact, encode_target, status},
@@ -138,7 +138,7 @@ async fn finishing_before_the_target_answers_is_not_leaving() {
         exit.names.hold();
         let view = exit.exit();
         let tls = exit.raw(false).await;
-        let tunnel = soon(login(tls, Protocol::Tcp, &view.identity.token, view.heartbeat)).await.unwrap();
+        let tunnel = soon(login(tls, &view.identity.token, view.heartbeat)).await.unwrap();
         tunnel.push(encode_target(&Target::new("target.test", site.port)).unwrap()).unwrap();
         tunnel.push(&b"request"[..]).unwrap();
         tunnel.finish();

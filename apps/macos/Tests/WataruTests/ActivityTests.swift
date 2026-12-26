@@ -21,22 +21,24 @@ struct ActivityTests {
     @Test func observedCarrierUsesActualEndpointAndRunInsteadOfPreferredRoute() throws {
         let endpoint = Endpoint(name: "实际出口")
         let preferred = Route(name: "首选", endpointID: endpoint.id, transport: .cloudflare)
-        let actual = Route(name: "实际线路", endpointID: endpoint.id, dialPort: "21432", externalProvider: .uu)
+        let actual = Route(name: "实际线路", endpointID: endpoint.id, dialPort: "21432")
         let config = Configuration(endpoints: [endpoint], routes: [preferred, actual], selectedRouteID: preferred.id)
         var row = TunnelRow(tunnelID: "test", protocol: "HTTP", host: "test.invalid", port: 80, openedAt: time,
                             elapsedMs: 20, openMs: 10, phase: "forwarding", upBytes: 3, downBytes: 7,
                             action: "proxy", endpointID: endpoint.id, routeID: actual.id)
         #expect(row.pathLabel(config) == "代理 · 实际出口 · 实际线路")
-        #expect(row.carrierLabel(config) == "UU 远程 · 外部")
+        #expect(row.carrierLabel(config) == "通用 TCP")
         var entry = event(1)
         entry.action = row.action
         entry.runID = "live"
         entry.endpointID = row.endpointID
         entry.routeID = row.routeID
         let observed = try #require(entry.observedPath(config: config, currentRun: "live"))
-        #expect(observed.contains("实际线路") && observed.contains("UU 远程 · 外部"))
-        #expect(entry.observedPath(config: config, currentRun: "new")?.contains("外部") == false)
+        #expect(observed == "出口：实际出口 · 线路：实际线路 · 通用 TCP")
+        #expect(entry.observedPath(config: config, currentRun: "new") == "出口：\(endpoint.id) · 线路：\(actual.id)")
         #expect(!entry.redactedSummary.contains("实际线路"))
+        row.routeID = preferred.id
+        #expect(row.carrierLabel(config) == "Cloudflare")
         row.endpointID = "different"
         #expect(row.carrierLabel(config) == nil)
         row.endpointID = endpoint.id

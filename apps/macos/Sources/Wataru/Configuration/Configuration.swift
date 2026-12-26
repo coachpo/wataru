@@ -11,17 +11,7 @@ struct Endpoint: Codable, Equatable, Identifiable, Sendable {
 }
 
 enum Transport: String, Codable, CaseIterable, Sendable {
-    case cloudflare, uu = "uuRemote", tcp
-
-    /// 值为 "uu" 的旧线路保存的是其他工具建立的本地映射，没有设备信息，按通用 TCP 沿用原地址。
-    init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        let value = try container.decode(String.self)
-        guard let transport = value == "uu" ? .tcp : Self(rawValue: value) else {
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "未知转发方式")
-        }
-        self = transport
-    }
+    case uu = "uuRemote", cloudflare, tcp
 
     var title: String {
         switch self {
@@ -54,43 +44,13 @@ struct Route: Codable, Equatable, Identifiable, Sendable {
     var uu: UUDestination?
     /// Cloudflare 发布的主机名，和 Linux 出口证书名称、本地拨号地址相互独立。
     var hostname: String?
-    /// 外部映射只记录用户选定的提供方。运行时仍走通用 TCP，不启动或登录任何组件。
-    var externalProvider: Transport?
-
-    var provider: Transport {
-        get { transport == .tcp ? externalProvider ?? .tcp : transport }
-        set {
-            let external = newValue != .tcp && isExternal
-            transport = external ? .tcp : newValue
-            externalProvider = external ? newValue : nil
-        }
-    }
-
-    var isExternal: Bool {
-        get { transport == .tcp && provider != .tcp }
-        set {
-            let selected = provider
-            guard selected != .tcp else { return }
-            transport = newValue ? .tcp : selected
-            externalProvider = newValue ? selected : nil
-        }
-    }
-
-    var transportTitle: String {
-        provider == .tcp ? provider.title : "\(provider.title) · \(isExternal ? "外部" : "内置")"
-    }
-
-    var externalClientName: String? {
-        guard isExternal else { return nil }
-        return provider == .uu ? "官方 UU Remote" : "独立 cloudflared"
-    }
 
     var cloudflareHost: String {
         get { hostname ?? "" }
         set { hostname = newValue.isEmpty ? nil : newValue }
     }
 
-    /// 转发去向。内置 UU 显示设备与它的出口端点，外部映射显示实际拨号地址。
+    /// UU 显示设备与它的出口端点；通用 TCP 显示实际拨号地址。
     var address: String {
         if transport == .cloudflare { return cloudflareHost }
         if transport == .uu, let uu { return "\(uu.label) · \(uu.address)" }
@@ -204,7 +164,7 @@ struct Configuration: Codable, Equatable, Sendable {
 
 struct WizardDraft: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
-        case step, endpoint, route, proxy, probes, capture, bypass, externalFixedProxy, managedFixedProxy
+        case step, endpoint, route, proxy, probes, capture, bypass, fixedProxy
     }
 
     var step: Int
@@ -215,9 +175,7 @@ struct WizardDraft: Codable, Equatable, Sendable {
     var probes: ProbeOptions
     var capture: CaptureProfile
     var bypass: [String]
-    /// 两种客户端初值不同，切换时不把一种的手动选择带给另一种。
-    var externalFixedProxy: Bool?
-    var managedFixedProxy: Bool?
+    var fixedProxy = false
 
     init(step: Int = 1, runtime: RuntimeConfig = .init(), endpoint: Endpoint = .init(),
          route: Route? = nil, proxy: ProxyConfig = .init(), probes: ProbeOptions = .init(),

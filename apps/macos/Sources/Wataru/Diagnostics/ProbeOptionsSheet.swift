@@ -58,6 +58,9 @@ private struct ProbeEditor: View {
             FieldNote(draft.mode == .quick
                       ? "通过 CONNECT 请求指定的 HTTPS 网址。每次限时 75 秒。"
                       : "按顺序分别发送一次 GET，每项限时 75 秒。HTTP 正文不会加密。")
+            if model.record.periodicProbeSeconds != nil, !draft.connect.url.utf8.elementsEqual(original.connect.url.utf8) {
+                FieldNote("更改 CONNECT 网址后，需在「诊断」中重新开启定时检查。")
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     ForEach(draft.methods) { method in
@@ -65,11 +68,11 @@ private struct ProbeEditor: View {
                     }
                     if model.probe.canReview && !changed {
                         Divider()
-                        FieldNote("仅当前临时故障：2、5、10 秒后依次复检，最多 3 次。不会重放业务请求。")
-                        Button("自动复检本次") {
+                        FieldNote("上次手动检查遇到临时故障。可在 2、5、10 秒后依次复检，最多 3 次。不会重放业务请求。")
+                        Button("开始自动复检") {
                             guard model.canProbe, conflict == nil else { return }
                             dismiss()
-                            model.probe.startAutomaticReview(run: model.performProbe)
+                            model.reviewCheck()
                         }
                         .disabled(!model.canProbe || conflict != nil)
                     }

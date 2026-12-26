@@ -48,17 +48,19 @@ async fn a_request_sent_with_an_invalid_login_is_never_acted_upon() {
     let udp = Target::new("target.test", datagrams.local_addr().unwrap().port());
     let udp = data(&[&Request::Udp(udp).encode().unwrap()[..], &[0, 5], b"early"].concat());
     let ip = data(&Request::Ip { mtu: 1280 }.encode().unwrap());
-    for (packet, version, request) in [(false, 6, &stream), (true, 7, &udp), (true, 7, &ip)] {
+    for (packet, request) in [(false, &stream), (true, &udp), (true, &ip)] {
         for (login, answer) in [
-            (hello(version, WRONG, LIFETIME), &[1][..]),
+            (hello(1, WRONG, LIFETIME), &[1][..]),
             // 版本或期限无效时直接断开，不给出应答。
-            (hello(13 - version, TOKEN, LIFETIME), &[]),
-            (hello(3, TOKEN, LIFETIME), &[]),
-            (hello(version, TOKEN, 0), &[]),
-            (hello(version, TOKEN, 0x8000_0000), &[]),
+            (hello(0, TOKEN, LIFETIME), &[]),
+            (hello(2, TOKEN, LIFETIME), &[]),
+            (hello(6, TOKEN, LIFETIME), &[]),
+            (hello(7, TOKEN, LIFETIME), &[]),
+            (hello(1, TOKEN, 0), &[]),
+            (hello(1, TOKEN, 0x8000_0000), &[]),
         ] {
             let reply = exchange(&exit, packet, &[&login[..], request].concat()).await;
-            assert_eq!(reply, answer, "协议 {version}，认证 {:?}", &login[..1]);
+            assert_eq!(reply, answer, "数据报 {packet}，认证 {:?}", &login[..1]);
         }
     }
     exit.drained().await;
@@ -75,14 +77,17 @@ async fn an_incomplete_or_unknown_request_is_never_acted_upon() {
     let target = Target::new("target.test", site.port);
     let (stream, udp) = (encode_target(&target).unwrap(), Request::Udp(target).encode().unwrap());
     let ip = Request::Ip { mtu: 1280 }.encode().unwrap();
-    for (packet, version, request) in [
-        (false, 6, &stream[..stream.len() - 1]),
-        (false, 6, &[9, 0, 0]),
-        (true, 7, &udp[..udp.len() - 1]),
-        (true, 7, &ip[..ip.len() - 1]),
-        (true, 7, &[0x7f, 0, 0, 0, 0]),
+    for (packet, request) in [
+        (false, &stream[..stream.len() - 1]),
+        (false, &[9, 0, 0]),
+        (true, &udp[..udp.len() - 1]),
+        (true, &ip[..ip.len() - 1]),
+        (true, &[0x7f, 0, 0, 0, 0]),
+        // 另一种协议的请求。
+        (false, &ip),
+        (true, &stream),
     ] {
-        let bytes = [&hello(version, TOKEN, LIFETIME)[..], &data(request), &END_FRAME].concat();
+        let bytes = [&hello(1, TOKEN, LIFETIME)[..], &data(request), &END_FRAME].concat();
         let reply = exchange(&exit, packet, &bytes).await;
         // 认证通过了，但请求没有得到应答。数据报协议另发取消帧，让对端尽快释放。
         assert_eq!(reply[..1], [0], "{request:?}");
@@ -103,7 +108,7 @@ async fn an_unfinished_request_is_dropped_after_the_idle_limit() {
     let exit = TestExit::start(&[]).await;
     let open = encode_target(&Target::new("target.test", 80)).unwrap();
     let mut tls = exit.raw(false).await;
-    tls.write_all(&[hello(6, TOKEN, LIFETIME), data(&open[..5])].concat()).await.unwrap();
+    tls.write_all(&[hello(1, TOKEN, LIFETIME), data(&open[..5])].concat()).await.unwrap();
     tls.flush().await.unwrap();
     soon(tls.read_exact(&mut [0; 5])).await.unwrap();
     // 出口已经读到开头的字节，正在等待其余部分。
@@ -127,7 +132,7 @@ async fn a_request_sent_with_a_valid_login_is_served() {
     let site = Site::start().await;
     let open = encode_target(&Target::new("only-at-exit.test", site.port)).unwrap();
     let mut tls = exit.raw(false).await;
-    let bytes = [&hello(6, TOKEN, LIFETIME)[..], &data(&[&open[..], b"request"].concat()), &END_FRAME].concat();
+    let bytes = [&hello(1, TOKEN, LIFETIME)[..], &data(&[&open[..], b"request"].concat()), &END_FRAME].concat();
     tls.write_all(&bytes).await.unwrap();
     tls.flush().await.unwrap();
     let mut upstream = site.accept().await;
@@ -146,7 +151,7 @@ async fn a_request_sent_with_a_valid_login_is_served() {
     let target = Target::new("only-at-exit.test", origin.local_addr().unwrap().port());
     let request = [&Request::Udp(target).encode().unwrap()[..], &[0, 8], b"question"].concat();
     let mut tls = exit.raw(true).await;
-    tls.write_all(&[hello(7, TOKEN, LIFETIME), data(&request)].concat()).await.unwrap();
+    tls.write_all(&[hello(1, TOKEN, LIFETIME), data(&request)].concat()).await.unwrap();
     tls.flush().await.unwrap();
     let mut buffer = [0; 32];
     let (length, _) = soon(origin.recv_from(&mut buffer)).await.unwrap();

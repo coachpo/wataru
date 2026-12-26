@@ -24,8 +24,6 @@ pub(crate) struct LineState {
     pub latency: Option<Latency>,
     /// 最近一次因线路故障失败，尚未恢复。
     pub unreachable: bool,
-    /// 出口只支持 v6，没有可供探测的操作。结果改由真实业务和手动检查更新。
-    pub legacy: bool,
     /// 等待探测。
     pub due: bool,
     /// 正在进行的探测。取消后它的结果不再记录。
@@ -39,11 +37,9 @@ pub(crate) struct Health {
     #[serde(flatten)]
     pub capabilities: Option<Capabilities>,
     checked_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    healthy: Option<bool>,
+    healthy: bool,
     stage: Text,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    latency_ms: Option<u64>,
+    latency_ms: u64,
     /// 由调用方与组件的错误码合并后输出。
     #[serde(skip)]
     pub code: Option<Text>,
@@ -103,9 +99,9 @@ impl LineState {
         self.health = Some(Health {
             capabilities: capabilities.or(self.capabilities()),
             checked_at: iso_now(),
-            healthy: Some(fault.is_none()),
+            healthy: fault.is_none(),
             stage,
-            latency_ms: Some(millis(elapsed) as u64),
+            latency_ms: millis(elapsed) as u64,
             code: fault.and_then(|fault| fault.code.clone()),
         });
     }
@@ -130,19 +126,6 @@ impl LineState {
             self.record(elapsed, None, stage, Some(fault));
             self.unreachable |= is_link_failure(fault);
         }
-    }
-
-    /// 协商确认出口只支持 v6。TLS 成功不等于通过认证，因此不给出健康结论。
-    pub fn found_legacy(&mut self) {
-        self.legacy = true;
-        self.health = Some(Health {
-            capabilities: Some(Capabilities::default()),
-            checked_at: iso_now(),
-            healthy: None,
-            stage: stage::CONNECT.into(),
-            latency_ms: None,
-            code: None,
-        });
     }
 }
 
@@ -196,7 +179,7 @@ mod tests {
             Fault::new("ERR_TARGET", "x").at(stage::OPEN),
             Fault::new("ECONNRESET", "x").at(stage::OPEN),
             Fault::new("ERR_TARGET_DNS", "x").at(stage::DNS),
-            Fault::new("ERR_TUNNEL_CAPABILITY", "x").at(stage::CONNECT),
+            Fault::new("ERR_TUNNEL_CAPABILITY", "x").at(stage::OPEN),
         ] {
             line.failed(MOMENT, &fault);
             assert!(line.health.is_none() && !line.unreachable, "{fault:?}");
@@ -205,18 +188,6 @@ mod tests {
         line.failed(MOMENT, &Fault::new("ERR_TUNNEL_AUTH", "x").at(stage::AUTH));
         assert_eq!(health(&line)["stage"], "AUTH");
         assert!(!line.unreachable);
-    }
-
-    #[test]
-    fn an_old_exit_is_neither_healthy_nor_failed() {
-        let mut line = LineState::default();
-        line.found_legacy();
-        assert_eq!(health(&line), json!({"udp": false, "ip": false, "stage": "TCP/TLS", "code": null}));
-        line.opened(MOMENT, None);
-        assert_eq!(
-            health(&line),
-            json!({"udp": false, "ip": false, "healthy": true, "stage": "OPEN/RESULT", "latencyMs": 13, "code": null})
-        );
     }
 
     /// 只有影响连接本身的变化才使测量作废，说明性的字段不会。
@@ -240,14 +211,13 @@ mod tests {
             line.due = false;
             line.verified(MOMENT, UDP);
             line.unreachable = true;
-            line.legacy = true;
             let probe = Abort::new();
             line.probe = Some(probe.clone());
             line.update(status("a", "uu", change.clone()));
             let reset =
                 (line.generation == 2, line.due, line.health.is_none(), line.latency.is_none(), !line.unreachable);
             assert_eq!(reset, (restarts, restarts, restarts, restarts, restarts), "{change}");
-            assert_eq!((probe.is_aborted(), !line.legacy), (restarts, restarts), "{change}");
+            assert_eq!(probe.is_aborted(), restarts, "{change}");
             // 探测任务尚未退出，名额仍被占用。
             assert!(line.probe.is_some());
         }

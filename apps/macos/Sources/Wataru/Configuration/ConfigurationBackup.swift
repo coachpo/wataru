@@ -53,10 +53,10 @@ struct ConfigurationBackup {
         do {
             document = try JSONDecoder().decode(Document.self, from: data)
         } catch {
-            throw BackupFailure("无法识别备份。请选取Wataru导出的完整配置文件，而非分流规则。")
+            throw BackupFailure("无法识别备份。请选取 Wataru 导出的完整配置文件，而非分流规则。")
         }
         guard document.format == "Wataru", document.version == 1 else {
-            throw BackupFailure("此版本无法恢复该备份格式，请核对文件或升级Wataru。")
+            throw BackupFailure("不支持此备份格式，请选择 Wataru 导出的完整配置文件。")
         }
         let backup = Self(items: document.items.map(\.portable))
         try backup.validate()
@@ -95,7 +95,6 @@ struct ConfigurationBackup {
                   config.proxy.errors.isEmpty, config.limits.errors.isEmpty,
                   index == 0 || config.capture.mode == .manual,
                   config.routes.allSatisfy({ route in
-                      (route.externalProvider == nil || route.isExternal) &&
                       route.errors.keys.allSatisfy { route.transport == .uu && $0 == "device" } &&
                       !config.proxy.conflicts(with: route)
                   }) else {
@@ -105,7 +104,7 @@ struct ConfigurationBackup {
                 guard !config.proxy.overlaps(previous.config.proxy),
                       !config.routes.contains(where: previous.config.proxy.conflicts),
                       !previous.config.routes.contains(where: config.proxy.conflicts) else {
-                    throw BackupFailure("“\(previous.name)”与“\(name)”的监听或转发地址冲突。")
+                    throw BackupFailure("“\(previous.name)”与“\(name)”的监听或拨号地址冲突。")
                 }
             }
         }

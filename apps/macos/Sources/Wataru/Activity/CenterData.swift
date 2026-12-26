@@ -89,7 +89,7 @@ struct CenterRow: Identifiable, Equatable, Sendable {
             let bytes = address.rawValue
             return bytes[0] == 198 && (18...19).contains(bytes[1])
         }
-        return v6?.rawValue.starts(with: [0xfd, 0x7a, 0x74, 0x77, 0x69, 0x6e, 0, 0]) == true
+        return v6?.rawValue.starts(with: [0xfd, 0x7a, 0x77, 0x61, 0x74, 0x61, 0x72, 0x75]) == true
     }
 
     mutating func sample(up: Int, down: Int, at: Date, interval: Int?) {

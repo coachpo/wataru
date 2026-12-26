@@ -31,7 +31,7 @@ use wataru_base::{
 /// 握手已完成且全部发出的连接。写入的数据整段接收，不受库内缓冲上限约束，由调用方控制积压。
 pub type TlsStream = tokio_rustls::TlsStream<TcpStream>;
 
-/// 隧道协议。ALPN 决定后续的认证版本与分帧语义。
+/// 隧道协议，由 ALPN 选择，决定后续的分帧语义。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     /// 逐连接转发 TCP。

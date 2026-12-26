@@ -77,19 +77,22 @@ struct UURouteTests {
         }
     }
 
-    @Test func coresWithoutManagedUUCannotReplaceTheRunningRoute() async throws {
+    @Test func failedOrUnconfirmedUUPreflightCannotReplaceTheRunningRoute() async throws {
         try await withFixture { model, control in
             model.selectRoute(model.config.routes[1])
             model.start()
             await model.operation?.value
             let running = try #require(model.snapshot.instance)
-            // 旧版内核或忽略不认识的字段，或因为缺少拨号地址而报错。
-            for error in [nil, DesktopError(code: "ERR_CONTROL", message: "服务器地址不合法")] {
+            for error in [nil, DesktopError(code: "ERR_CONTROL", message: "预检失败")] {
                 control.acceptsUU = false
                 control.preflightError = error
                 model.selectRoute(model.config.routes[0])
                 await model.operation?.value
-                #expect(model.formErrors["corePath"]?.contains("控制组件不配套") == true)
+                if let error {
+                    #expect(model.issue == error.message && model.formErrors.isEmpty)
+                } else {
+                    #expect(model.formErrors["corePath"]?.contains("控制组件不配套") == true)
+                }
                 #expect(model.confirmation == nil && !control.actions.contains(.stop))
                 #expect(model.snapshot.instance == running)
                 #expect(model.config.selectedRouteID == model.config.routes[1].id)
@@ -297,6 +300,31 @@ struct UURouteTests {
         }
     }
 
+    @Test func periodicCheckFollowsTheSessionAndNotTheCarrierPath() async throws {
+        try await withFixture { model, control in
+            model.setPeriodicProbe(seconds: 60)
+            control.onStart = { [weak control] in control?.current.transport = status(.connecting, generation: 0) }
+            model.start()
+            await model.operation?.value
+            #expect(!control.actions.contains(.probe))
+            @MainActor func sample(_ value: UUStatus) async {
+                control.current.transport = value
+                await model.syncStatus()
+                await model.periodicProbe.task?.value
+            }
+            await sample(status(.connected))
+            try #require(model.latestProbe.passed == true)
+            await sample(status(.connected, route: .relay))
+            #expect(control.calls.compactMap(\.probe).count == 1)
+            await sample(status(.reconnecting, problem: .sessionLost))
+            #expect(model.latestProbe.passed == nil)
+            await sample(status(.connected, generation: 2))
+            #expect(model.latestProbe.passed == true)
+            await sample(status(.connected, generation: 3))
+            #expect(control.calls.compactMap(\.probe).count == 3 && model.probe.idle)
+        }
+    }
+
     @Test func aCheckBelongsToTheSessionItFinishedIn() async throws {
         try await withFixture { model, control in
             model.start()
@@ -390,7 +418,7 @@ struct UURouteTests {
         }
     }
 
-    @Test func mappingFailuresRemainDistinctAndOldHelpersDoNotSupplyCounters() {
+    @Test func mappingFailuresRemainDistinctAndMissingCountersStayUnknown() {
         var live = status(.connected)
         #expect(live.mappingLines.isEmpty && live.mappingHeadline == nil)
         let cases: [(UUStatus.Target, UUStatus.Failure, String)] = [
@@ -532,9 +560,9 @@ struct UUAccountTests {
         await account.load(using: runtime)
         #expect(account.identity == .expired && account.failure == nil)
         #expect(account.devices.isEmpty && account.loadedAt == nil)
-        control.failure = DesktopError(code: "ERR_CONTROL", message: "未知控制操作")
+        control.failure = DesktopError(code: "ERR_CONTROL", message: "设备查询失败")
         await account.load(using: runtime)
-        #expect(account.failure?.contains("控制组件不配套") == true)
+        #expect(account.failure == "设备查询失败")
     }
 
     @Test func returningWhileACancelledReadIsStillEndingReadsAgain() async throws {

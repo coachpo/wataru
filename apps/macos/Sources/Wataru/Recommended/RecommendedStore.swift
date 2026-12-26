@@ -100,7 +100,6 @@ final class RecommendedStore {
         guard !busy, !unreadable else { throw ConfigStoreError.conflict }
         var value = preferences
         update(&value)
-        value.version = 1
         if value.enabled && (!preferences.enabled || (!preferences.autoUpdate && value.autoUpdate)) {
             value.enabledAt = now()
             value.lastAttempt = nil

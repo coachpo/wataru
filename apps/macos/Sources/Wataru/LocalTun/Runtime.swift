@@ -380,7 +380,7 @@ final class LocalTunRuntime {
     }
 
     /// 入口仍在监听不表示映射仍可达。未启用 URL-Test 时只参考本轮明确的传输失败；
-    /// 不以 HTTP 状态或业务目标拒绝判断线路故障。旧出口没有周期能力检查，不能永久禁用。
+    /// 不以 HTTP 状态或业务目标拒绝判断线路故障，过期的失败样本也不阻止再次尝试。
     static func usable(_ snapshot: ServiceSnapshot, probePolicy: LocalTunHealthPolicy?, now: Date) -> Bool {
         guard let route = snapshot.metrics?.routes?.first(where: { $0.id == snapshot.routeID }) else {
             return snapshot.state == .listening

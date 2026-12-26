@@ -24,8 +24,8 @@ build="${CARGO_TARGET_DIR:-$root/core/target}/macos-test"
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \
   --manifest-path "$root/core/Cargo.toml" -p wataru-lab
 lab="$build/$target/debug/wataru-lab"
-work=$(mktemp -d /private/tmp/tf-package.XXXXXXXX)
-trap 'rm -r -- "$work"' EXIT
+work=$(mktemp -d /private/tmp/wataru-package.XXXXXXXX)
+trap 'python3 -IB "$root/tests/packaging/detach-metal.py" "$work/user"; rm -rx -- "$work"' EXIT
 app="$work/$name.app"
 ditto "$bundle" "$app"
 cd "$root"

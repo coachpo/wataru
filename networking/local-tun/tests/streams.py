@@ -274,26 +274,42 @@ def verify(args):
         secure.frame(b"after reset")
         print("PASS server reset, no replay, immediate cancellation during SOCKS negotiation")
 
+        # All flows share one packet pump. Interleave WSS echoes on this thread
+        # so a slow bulk transfer cannot trip the test server's idle timeout.
+        frames = 0
+        next_frame = time.monotonic()
+
+        def pulse():
+            nonlocal frames, next_frame
+            if time.monotonic() >= next_frame:
+                secure.frame(os.urandom(64))
+                frames += 1
+                next_frame = time.monotonic() + .25
+
         data = os.urandom(args.mib * 1024 * 1024)
         digest = hashlib.sha256(data).digest()
         stream = connect(7004)
         stream.slow = True
         for offset in range(0, len(data), 8192):
             stream.write(data[offset:offset + 8192])
+            pulse()
             time.sleep(.0003)
         stream.send(dev, 17)
-        assert exact(stream.read, 32) == digest
-        assert hashlib.sha256(exact(stream.read, len(data))).digest() == digest
+
+        def read_bulk(n):
+            pulse()
+            return stream.read(n)
+
+        assert exact(read_bulk, 32) == digest
+        assert hashlib.sha256(exact(read_bulk, len(data))).digest() == digest
         assert stream.read(1) == b""
         secure.frame(b"after bulk")
         print("PASS", args.mib, "MiB each direction, SHA-256, slow sender/receiver, half-close")
 
         reload(Path(root) / "profile", secure, connect)
-        frames = 0
         while time.monotonic() - started < args.seconds:
-            secure.frame(os.urandom(64))
-            frames += 1
-            time.sleep(.25)  # Sustained workload while the other connection remains pending.
+            pulse()
+            time.sleep(max(0, next_frame - time.monotonic()))
         assert first.closed[7001].wait(3), "SOCKS negotiation deadline missed"
         assert 45 <= first.elapsed[7001] <= 50, first.elapsed[7001]
         assert stalled.read(1) == b""

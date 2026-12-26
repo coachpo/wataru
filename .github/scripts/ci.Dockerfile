@@ -18,11 +18,6 @@ RUN cargo fetch --locked --manifest-path core/Cargo.toml \
 # 规则库在编译时读入内核。
 COPY rules/ rules/
 
-FROM core AS integration
-COPY .legacy/ /legacy/
-RUN cargo fetch --locked --manifest-path /legacy/Cargo.toml \
-    --target "$(rustc -vV | sed -n 's/^host: //p')"
-
 FROM core AS linux
 ENV WATARU_RUNTIME_CACHE=/runtime
 COPY packaging/linux/identity/ packaging/linux/identity/

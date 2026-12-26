@@ -1,9 +1,10 @@
 //! 弱网下的数据报：并发与限制、短暂和持续断网、队头阻塞，以及两种隧道上的 QUIC。
 
-use crate::quic::exercise;
+use crate::quic::{INTERFACE, exercise};
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, Ipv6Addr},
+    path::Path,
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
@@ -38,8 +39,10 @@ pub fn site(udp: &Udp) -> Target {
     Target::new(udp.address.ip().to_string(), udp.address.port())
 }
 
+/// 出口关闭管道后，独立的 TUN 组件还要退出，系统才会移除接口。
 pub async fn released(role: &Role, baseline: &Resources) {
-    until("出口释放会话", RELEASE, || role.resources().descriptors == baseline.descriptors).await;
+    let is_idle = || role.resources().descriptors == baseline.descriptors && !Path::new(INTERFACE).exists();
+    until("出口释放会话", RELEASE, is_idle).await;
 }
 
 pub async fn run(helper: &str) {

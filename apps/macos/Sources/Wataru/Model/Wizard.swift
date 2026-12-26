@@ -13,17 +13,11 @@ extension WizardDraft {
     static let fixedProxyTimeout = "45"
 
     func offersFixedProxy(in config: Configuration) -> Bool {
-        config.routes.isEmpty && route.provider != .tcp && !proxy.isFixed && capture.mode == .manual
+        config.routes.isEmpty && !proxy.isFixed && capture.mode == .manual
     }
 
     func usesFixedProxy(in config: Configuration) -> Bool {
-        guard offersFixedProxy(in: config) else { return false }
-        if !route.isExternal { return managedFixedProxy == true }
-        if let externalFixedProxy { return externalFixedProxy }
-        // 主入口初始为智能分流，新建的附加入口初始为全局代理并锁线。
-        return config.limits.connectSeconds == Limits().connectSeconds && config.routePolicies.isEmpty &&
-            ((config.policy == PolicyProfile() && config.routePolicy == .automatic) ||
-             (config.policy == PolicyProfile(mode: .proxy) && config.routePolicy == .locked))
+        fixedProxy && offersFixedProxy(in: config)
     }
 
     func applying(to config: Configuration) -> Configuration {
@@ -61,8 +55,7 @@ extension WizardDraft {
         if old.policy != current.policy || old.routePolicy != current.routePolicy ||
             old.routePolicies != current.routePolicies || old.limits.connectSeconds != current.limits.connectSeconds {
             // 暂缓引导后手动修改的设置优先，仍可在向导中重新选择预设。
-            draft.externalFixedProxy = false
-            draft.managedFixedProxy = false
+            draft.fixedProxy = false
         }
         if old.bypass != current.bypass { draft.bypass = current.bypass }
         if old.proxy.listenHost != current.proxy.listenHost { draft.proxy.listenHost = current.proxy.listenHost }
@@ -78,10 +71,7 @@ extension WizardDraft {
             guard let updated = current.routes.first(where: { $0.id == route.id }) else { return nil }
             if before.name != updated.name { draft.route.name = updated.name }
             if before.endpointID != updated.endpointID { draft.route.endpointID = updated.endpointID }
-            if before.transport != updated.transport || before.externalProvider != updated.externalProvider {
-                draft.route.transport = updated.transport
-                draft.route.externalProvider = updated.externalProvider
-            }
+            if before.transport != updated.transport { draft.route.transport = updated.transport }
             if before.dialHost != updated.dialHost { draft.route.dialHost = updated.dialHost }
             if before.dialPort != updated.dialPort { draft.route.dialPort = updated.dialPort }
             if before.hostname != updated.hostname { draft.route.hostname = updated.hostname }

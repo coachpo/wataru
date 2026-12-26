@@ -1,15 +1,18 @@
 # 规则订阅、策略映射与推荐方案
 
-[本地 TUN](local-tun.md)在普通用户进程中处理规则，不是第三方代理内核。来源只决定规则，不能开启接管、替换入口、修改线路锁定、配置 DNS、安装服务或执行脚本。原入口的 JSON 规则仍由[入口分流编辑器](policy.md)管理。
+> **读取时机**：改动本地 TUN 的规则订阅、Clash / Mihomo 导入、下载与更新授权、策略映射、推荐方案或规则匹配顺序之前
+> **适用路径**：`networking/rule-import/**`、`networking/rule-sources/**`、`networking/local-tun/src/engine/subscriptions.rs`、`networking/local-tun/src/engine/matcher.rs`、`networking/local-tun/src/engine/recommended.rs`、`networking/local-tun/src/engine/decider.rs`、`networking/policy/src/source.rs`、`core/crates/fetch/**`、`apps/macos/Sources/Wataru/Subscriptions/**`、`apps/macos/Sources/Wataru/Recommended/**`、`apps/macos/Sources/Wataru/Model/EntryCollection.swift`、`apps/macos/Sources/Wataru/LocalTun/LocalTunSettings.swift`、`apps/macos/Sources/Wataru/LocalTun/RuntimePlan.swift`、`apps/macos/Sources/Wataru/LocalTun/Runtime.swift`、`networking/local-tun/src/engine/tests/subscriptions.rs`、`networking/local-tun/src/engine/tests/recommended.rs`、`apps/macos/Tests/WataruTests/SubscriptionStoreTests.swift`、`apps/macos/Tests/WataruTests/RecommendedTests.swift`
+
+[本地 TUN](local-tun.md)在普通用户进程中处理规则，不是第三方代理内核。来源只决定规则，不能开启接管、替换入口、修改线路锁定、配置 DNS、安装服务或执行脚本。入口的 JSON 规则由[入口分流编辑器](policy.md)管理。
 
 ## 启用推荐方案
 
 在「本地 TUN → 推荐方案」查看内置快照，开启「智能分流（推荐）」并确认。推荐的常用域名是可修改的初始接管范围，不是规则库全部域名，也不是全机默认路由。未保存范围前不要启动。用户选择全局代理或全局直连时，暂停本层规则匹配。
 
-- 复用[已有分类库](policy.md#数据来源和更新)。[Loyalsoldier/clash-rules 的生成流程](https://github.com/Loyalsoldier/clash-rules/blob/master/.github/workflows/run.yml)使用同源的直连和代理域名表。Wataru使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 同版的直连、代理和 GeoIP 发行件，不再叠加一份重复分类。其他项目的额外集合、重写和脚本不作为默认输入。
+- 推荐方案与[入口分流](policy.md#数据来源和更新)共用分类库。直连域名、代理域名和 GeoIP 来自 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 的同一版发行件。其他项目的额外集合、重写和脚本不作为默认输入。
 - [推荐模板](../networking/local-tun/src/engine/recommended.rs)在本地覆盖和用户订阅之后使用。内网、私有目标和已识别的大陆目标倾向直连，已知境外和未分类目标使用推荐代理。AI 站点使用稳定出口，可指定固定入口；开发及媒体服务使用选定代理策略；只对明确的 Apple 大陆域名应用相应例外。常见广告域名拒绝默认关闭，不是完整去广告数据库。
-- [默认组](../apps/macos/Sources/Wataru/Recommended/RecommendedPlan.swift)按本轮核实的运行入口生成。新推荐设置默认为自动选择；故障转移优先 UU 再 Cloudflare，可调顺序；稳定组优先 Cloudflare，负载均衡逐连接轮转。只有一个成员时照常使用，没有代理时要求用户补齐。固定入口、直连和拒绝是独立动作。用户可在未启用推荐订阅时显式选用内置组，不用把组名变成运行参数。
-- 首次可离线加载。推荐更新默认每 24 小时检查，允许改为 1–168 小时、关闭或「检查更新」。只通过核实的代理入口访问固定的 HTTPS 发行来源，比较同版资源及摘要后原子发布。损坏、断网或缺少入口时保留原版本，不变更系统接管范围。版本、摘要和计数口径见[验收记录](local-tun-e2e.md)。
+- [默认组](../apps/macos/Sources/Wataru/Recommended/RecommendedPlan.swift)按已核实的运行入口生成。推荐方案默认自动选择；故障转移先按用户指定顺序，其余按 UU 远程、Cloudflare、通用 TCP 排列，同类沿用入口顺序。稳定组优先 Cloudflare，负载均衡逐连接轮转。复用映射的入口按通用 TCP 排序，不从名称或端口推断来源。只有一个成员时照常使用，没有代理时要求用户补齐。固定入口、直连和拒绝是独立动作。用户可在未启用推荐订阅时显式选用内置组，不用把组名变成运行参数。
+- 首次可离线加载。推荐更新默认每 24 小时检查，允许改为 1–168 小时、关闭或「检查更新」。只通过核实的代理入口访问固定的 HTTPS 发行来源，比较同版资源及摘要后原子发布。损坏、断网或缺少入口时保留原版本，不变更系统接管范围。
 - 「恢复推荐默认值…」会提示范围，恢复推荐偏好、顺序和离线快照。保留推荐开关、已配置的接管范围、本地规则、自建组、用户订阅和所有入口。不会恢复系统网络或重置登录。
 
 ## 添加和更新用户来源

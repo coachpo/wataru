@@ -38,7 +38,7 @@ extension LocalTunServiceClient {
         let busy: Bool
         do { busy = try status() }
         catch {
-            throw TunServiceError("无法确认服务空闲，已保留安装。请用原安装用户打开匹配的旧版Wataru，检查系统批准状态并停止本地 TUN 后再卸载。")
+            throw TunServiceError("无法确认服务空闲，已保留安装。请用原安装用户打开匹配的 Wataru 版本，检查系统批准状态并停止本地 TUN 后再卸载。")
         }
         guard !busy else { throw TunServiceError("请先停止本地 TUN。") }
         try plan.authorize(.uninstall)
@@ -64,7 +64,7 @@ struct ServiceInstallation {
     private init(app: TunSignature, helper: TunSignature, uid: uid_t, source: URL) throws {
         guard uid != 0, TunSignature.applicationIDs.contains(app.identifier),
               helper.identifier == app.identifier + ".localtun", source.isFileURL,
-              !source.path.utf8.contains(0) else { throw TunServiceError("请从普通用户的Wataru应用中管理服务。") }
+              !source.path.utf8.contains(0) else { throw TunServiceError("请以普通用户身份打开 Wataru 管理服务。") }
         self.app = app
         self.helper = helper
         self.uid = uid
@@ -104,7 +104,7 @@ struct ServiceInstallation {
               let data = try? Data(contentsOf: URL(fileURLWithPath: Self.plist)),
               try matches(receipt: data, installed: installed)
         else {
-            throw TunServiceError("安装用户、版本或服务文件不匹配。请由原安装用户用原版Wataru停止并卸载服务，再授权安装新版。")
+            throw TunServiceError("安装用户、版本或服务文件不匹配。请由原安装用户通过原来的 Wataru 应用停止并卸载服务，再授权安装新版。")
         }
     }
 

@@ -61,12 +61,11 @@ def netease_profile():
     return json.loads((Path(__file__).resolve().parent.parent / NETEASE_PROFILE).read_text())
 
 
-def system_names(role):
-    """What a program may call this system. The v0.1.0 host knows Linux only."""
+def system_name():
     if sys.platform != "darwin":
-        return {platform.freedesktop_os_release()["PRETTY_NAME"]}
+        return platform.freedesktop_os_release()["PRETTY_NAME"]
     version = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
-    return {"macOS " + version} | ({"Linux"} if role == "host" else set())
+    return "macOS " + version
 
 
 class Accounts:
@@ -92,14 +91,14 @@ class Accounts:
             }
             self.fixed_user_agent = profile["user_agent"]
         else:
-            key = "uu-transport-loopback-fixture-v1"
+            key = "wataru-uu-loopback-fixture-v1"
             self.registration_path = "/api/v1/device/test/init"
-            self.meta = {"plat": "91", "pkgn": "test.uu.transport", "chn": "test",
+            self.meta = {"plat": "91", "pkgn": "test.wataru.uu", "chn": "test",
                          "vn": "1.0.0", "vc": "100", "lang": "zh-CN", "cnt": "CN"}
             self.fixed_user_agent = None
         self.registration_op = self.registration_path.removeprefix("/api/v1/")
         self.key = key
-        self.names = {"uu-host": "host", "uu-client": "client"}
+        self.names = {"wataru-uu-host": "host", "wataru-uu-client": "client"}
         self.count = collections.Counter()
         self.installs = {}
         self.challenges = {}
@@ -141,7 +140,7 @@ class Accounts:
             require(headers["User-Agent"] == self.fixed_user_agent,
                     "wrong application identity")
         else:
-            require(headers["User-Agent"].startswith("uu-transport/1.0.0 (" + os_name + "; "),
+            require(headers["User-Agent"].startswith("wataru-uu/1.0.0 (" + os_name + "; "),
                     "wrong application identity")
         op = path.removeprefix("/api/v1/")
         require(path.startswith("/api/v1/"), "unknown API prefix")
@@ -160,7 +159,7 @@ class Accounts:
             for name in ("name", "os", "base_board", "cpu", "screen"):
                 require(isinstance(body[name], str) and body[name].strip(),
                         "missing registration field: " + name)
-            require(body["os"] in system_names(role), "registration platform mismatch")
+            require(body["os"] == system_name(), "registration platform mismatch")
             require(isinstance(body["video"], list) and body["video"] and
                     all(isinstance(v, str) and v.strip() for v in body["video"]),
                     "invalid registration video inventory")
@@ -360,7 +359,7 @@ def login(command, accounts, denied=False, override=None, environment=None, fore
         try:
             env = dict(os.environ if environment is None else environment)
             if override is not None:
-                env["UU_SIGN_KEY"] = override
+                env["WATARU_UU_SIGN_KEY"] = override
             proc = subprocess.Popen([sys.executable, "-IB", "-c", helper, *command], env=env,
                                     start_new_session=True, stdin=slave, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE)

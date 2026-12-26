@@ -189,7 +189,7 @@ impl Selection {
                 Err(fault) => {
                     signal.check()?;
                     self.reject(attempt, &fault);
-                    // 只有数据报会话会因缺少能力被拒绝，另一条线路可能通往更新过的出口。
+                    // 只有数据报会话会因缺少能力被拒绝，另一条线路可能通往启用了它的出口。
                     if !is_link_failure(&fault) && !fault.is(CAPABILITY) {
                         return Err(fault);
                     }

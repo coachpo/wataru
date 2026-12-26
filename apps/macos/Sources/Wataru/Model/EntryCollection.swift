@@ -121,11 +121,7 @@ final class EntryCollection {
         try next.publish(base, replacing: workspace)
         let watched = !monitors.isEmpty
         endMonitoring()
-        for entry in entries {
-            entry.model.generation += 1
-            entry.model.draftSave?.cancel()
-            entry.model.entries = nil
-        }
+        for entry in entries { detach(entry) }
         workspace = next
         center.reset()
         entries = loaded
@@ -151,6 +147,17 @@ final class EntryCollection {
         }
     }
 
+    private func detach(_ entry: ProxyEntry) {
+        let model = entry.model
+        model.periodicProbe.reset()
+        model.pendingAutoStartVersion = nil
+        model.generation += 1
+        model.draftSave?.cancel()
+        model.confirmation = nil
+        model.confirmedDirectTCP.removeAll()
+        model.entries = nil
+    }
+
     var canSwitch: Bool {
         let model = selected.model
         return !stoppingAll && model.canNavigate && !model.showProbeOptions && !model.uu.isSigningIn
@@ -168,7 +175,11 @@ final class EntryCollection {
 
     func select(_ entry: ProxyEntry) {
         guard entry.id != selected.id, entries.contains(where: { $0.model === entry.model }) else { return }
-        leaving { self.selected = entry }
+        leaving {
+            self.selected = entry
+            // 菜单栏切换到有待确认操作的入口后，确认框只能在主窗口中处理。
+            if entry.model.confirmation != nil { self.openConsole() }
+        }
     }
 
     func showExit(_ id: String) {
@@ -194,18 +205,18 @@ final class EntryCollection {
     func conflict(_ proxy: ProxyConfig, excluding model: AppModel?, routes: [Route] = []) -> String? {
         for entry in entries where entry.model !== model {
             let other = entry.model
-            var listeners = [other.config.proxy]
-            if let pending = other.record.pending { listeners.append(pending.config.proxy) }
+            let configs = [other.config, other.record.pending?.config, other.reservedConfiguration].compactMap { $0 }
+            var listeners = configs.map(\.proxy)
             if let address = other.snapshot.boundAddress, let port = other.snapshot.boundPort {
                 listeners.append(ProxyConfig(listenHost: address, listenPort: String(port)))
             }
             if listeners.contains(where: { proxy.overlaps($0) }) {
                 return "监听地址与“\(entry.name)”冲突，请更换端口。"
             }
-            let forwarders = other.config.routes + (other.record.pending?.config.routes ?? [])
+            let forwarders = configs.flatMap(\.routes)
             if forwarders.contains(where: { proxy.conflicts(with: $0) }) ||
                 listeners.contains(where: { listener in routes.contains { listener.conflicts(with: $0) } }) {
-                return "监听地址与“\(entry.name)”的线路互相占用。请分开本地代理端口和转发端口。"
+                return "监听地址与“\(entry.name)”的线路互相占用。请分开本地代理端口和拨号端口。"
             }
         }
         return nil
@@ -213,34 +224,14 @@ final class EntryCollection {
 
     /// 在第一笔异步预检前保留意向，避免两个自动启动的入口同时判断资源空闲。
     func reserve(_ config: Configuration, for owner: AppModel) throws {
-        let mode = config.capture.mode
+        if let message = conflict(config.proxy, excluding: owner, routes: config.routes) {
+            throw DesktopError(code: "ERR_CONFIG", message: message, field: "listenPort")
+        }
+        try owner.captureReview(for: config).validate()
         let routes = config.activeRoutes
         let devices = Set(routes.compactMap { $0.transport == .uu ? $0.uu?.deviceID : nil })
-        let external = routes.contains(where: \.isExternal)
-        func conflict(_ message: String) -> DesktopError {
-            DesktopError(code: "ERR_CONFIG", message: message, field: "capture")
-        }
-        if localTun.ownsCapture {
-            throw conflict("请先停止本地 TUN，再启动或改动入口。")
-        }
-        if owner.store.isAdditional && mode != .manual {
-            throw conflict("请在主入口配置系统接管。")
-        }
-        if mode.usesNetworkExtension && external {
-            throw conflict("无法排除外部转发器的网络流量。请使用手动或系统代理，或选择内置客户端。")
-        }
         for entry in entries where entry.model !== owner {
-            let other = entry.model
-            var peers = [other.reservedConfiguration, other.record.pending?.config].compactMap { $0 }
-            if other.snapshot.state != .absent { peers.append(other.config) }
-            for peer in peers {
-                if mode == .tun || peer.capture.mode == .tun {
-                    throw conflict("TUN 可能接管其他入口的外层流量。请先停止“\(entry.name)”或在主入口关闭 TUN。")
-                }
-                if mode.usesNetworkExtension && peer.activeRoutes.contains(where: \.isExternal) ||
-                    peer.capture.mode.usesNetworkExtension && external {
-                    throw conflict("“\(entry.name)”与本入口的外部转发和系统扩展可能形成回环。请先改用手动代理。")
-                }
+            for peer in entry.model.participatingConfigurations {
                 if peer.activeRoutes.contains(where: { $0.transport == .uu && devices.contains($0.uu?.deviceID ?? "") }) {
                     throw DesktopError(code: "ERR_CONFIG", message: "“\(entry.name)”已选择同一台 UU 主机。请先停止该入口或更换设备。", field: "routes")
                 }
@@ -269,7 +260,7 @@ final class EntryCollection {
                 config.routePolicy = .locked
             }
             if config.routes.contains(where: { config.proxy.conflicts(with: $0) }) {
-                source.issue = "新入口不能与所复制线路的本机转发端口相同。"
+                source.issue = "新入口不能占用所复制线路的本机拨号端口。"
                 return
             }
             let draft = copyCurrent ? nil : WizardDraft(configuration: config)
@@ -317,8 +308,7 @@ final class EntryCollection {
             do {
                 try model.store.retire(version: model.record.version)
                 self.monitors.removeValue(forKey: entry.id)?.cancel()
-                model.generation += 1
-                model.draftSave?.cancel()
+                self.detach(entry)
                 self.selected = self.entries[0]
                 self.entries.removeAll { $0.id == entry.id }
             } catch {
@@ -329,6 +319,43 @@ final class EntryCollection {
 
     func startMonitoring() {
         for entry in entries { monitor(entry) }
+    }
+
+    var isMonitoring: Bool { !monitors.isEmpty }
+    var awaitingInitialStatus: Bool { entries.contains { $0.model.initialRefresh } }
+
+    /// 首次采样并发执行。等最后一个入口完成状态核对及旧租约恢复，再处理同批启动意向。
+    func finishedBootstrap(of model: AppModel, allowAutoStart: Bool) async {
+        if allowAutoStart && model.canStartOnOpen { model.pendingAutoStartVersion = model.record.version }
+        guard !awaitingInitialStatus else { return }
+        let batch = entries
+        defer { for entry in batch { entry.model.pendingAutoStartVersion = nil } }
+        if primary.snapshot.state == .listening, primary.config.capture.mode.usesNetworkExtension {
+            primary.syncNetworkState()
+            await primary.capture.finishReconciliation()
+        }
+        func requested(_ entry: ProxyEntry) -> Bool {
+            let candidate = entry.model
+            // 等待期间已自行操作或更换配置的入口不再消费旧的自动启动请求。
+            guard !Task.isCancelled, !stoppingAll, workspaceIssue == nil, candidate.entries === self,
+                  let version = candidate.pendingAutoStartVersion else { return false }
+            return version == candidate.record.version && candidate.canStartOnOpen
+        }
+        let main = batch[0]
+        // 需要询问时主入口尚不占用资源。先让同批手动入口取得各自的监听回执，
+        // 再一次性列出实际拨号点，避免弹窗刚出现就被同批启动的换代作废。
+        let deferReview = requested(main) && primary.config.capture.mode == .transparent &&
+            primary.captureReview(for: primary.config).needsConfirmation
+        var starting: [Task<Void, Never>] = []
+        for entry in batch where requested(entry) {
+            if deferReview && entry.isPrimary { continue }
+            entry.model.start()
+            if deferReview, let operation = entry.model.operation { starting.append(operation) }
+        }
+        if deferReview {
+            for operation in starting { await operation.value }
+            if requested(main) { main.model.start() }
+        }
     }
 
     private func monitor(_ entry: ProxyEntry, allowAutoStart: Bool = true) {
@@ -365,7 +392,11 @@ final class EntryCollection {
         recommended.deactivate()
         for task in monitors.values { task.cancel() }
         monitors.removeAll()
-        for entry in entries { entry.model.probe.cancel() }
+        for entry in entries {
+            entry.model.pendingAutoStartVersion = nil
+            entry.model.probe.cancel()
+            entry.model.periodicProbe.reset()
+        }
     }
 
     func requestQuit(keepRunning: Bool?) {
@@ -448,7 +479,7 @@ final class EntryCollection {
             return
         }
         model.confirm(Confirmation(symbol: "stop.circle", title: "停止全部入口？",
-            detail: "将断开以下入口的连接：\(active.map(\.name).joined(separator: "、"))。外部客户端继续运行。",
+            detail: "将断开以下入口的连接：\(active.map(\.name).joined(separator: "、"))。不会停止独立运行的转发程序。",
             action: "停止全部", destructive: true) {
             self.stopAll(owners, quit: false)
         })
@@ -456,7 +487,18 @@ final class EntryCollection {
 
     private func stopAll(_ owners: [(ProxyEntry, Instance)], quit: Bool = true) {
         guard !stoppingAll else { return }
-        guard owners.allSatisfy({ !$0.0.model.quitBlocked && $0.0.model.snapshot.instance == $0.1 }) else {
+        guard owners.allSatisfy({ $0.0.model.entries === self && $0.0.model.snapshot.instance == $0.1 }) else {
+            selected.model.issue = DesktopError.conflict.message
+            return
+        }
+        // 已确认全停，不能再消费等待同批回执的自动启动。预检时快照仍可能是 absent，
+        // 不可只检查弹窗里列出的实例，或把未获确认的新实例一起停止。
+        for entry in entries { entry.model.pendingAutoStartVersion = nil }
+        if let blocked = entries.first(where: { $0.model.quitBlocked || $0.model.initialRefresh }) {
+            selected.model.issue = "请等待“\(blocked.name)”完成当前操作后再停止全部入口。"
+            return
+        }
+        guard entries.count(where: { $0.model.snapshot.state != .absent }) == owners.count else {
             selected.model.issue = DesktopError.conflict.message
             return
         }

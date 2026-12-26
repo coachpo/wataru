@@ -7,13 +7,13 @@ import Testing
 struct AssetTests {
     @Test func artworkMatchesItsVisibleAlignmentBox() throws {
         for art in Artwork.allCases {
-            let image = try #require(Bundle.tunnelAssets.image(forResource: art.rawValue))
+            let image = try #require(Bundle.wataruAssets.image(forResource: art.rawValue))
             let rep = try #require(image.representations.first)
             #expect(rep.hasAlpha)
             #expect(CGSize(width: rep.pixelsWide, height: rep.pixelsHigh) == art.canvas)
             #expect(CGRect(origin: .zero, size: art.canvas).contains(art.bounds))
         }
-        let icon = try #require(Bundle.tunnelAssets.image(forResource: "AppIcon"))
+        let icon = try #require(Bundle.wataruAssets.image(forResource: "AppIcon"))
         #expect(icon.representations.first?.pixelsWide == 1024)
         #expect(icon.representations.first?.pixelsHigh == 1024)
     }
@@ -171,7 +171,7 @@ struct AssetTests {
     }
 
     @Test func menuUsesMonochromeTemplatesAndPreservesBothScales() throws {
-        let template = try #require(Bundle.tunnelAssets.image(forResource: "WataruTemplate"))
+        let template = try #require(Bundle.wataruAssets.image(forResource: "WataruTemplate"))
         #expect(Set(template.representations.map(\.pixelsWide)) == [18, 36])
         for representation in template.representations { #expect(representation.hasAlpha) }
         for badge in [nil, "questionmark.circle", "arrow.triangle.2.circlepath", "exclamationmark.circle.fill"] {

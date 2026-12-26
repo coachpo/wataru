@@ -330,7 +330,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=lambda text: Path(text).resolve(strict=True), required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="tf-bridge-") as work:
+    with tempfile.TemporaryDirectory(prefix="wataru-bridge-") as work:
         lab = Lab(args.core, Path(work))
         with lab.console:
             for check in (admission, applications, abandoned, identity, names):
