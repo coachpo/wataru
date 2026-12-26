@@ -93,6 +93,7 @@ private struct EntryTab: View {
     private var model: AppModel { entry.model }
 
     private var problem: String? {
+        if let prompt = model.confirmation { return prompt.title }
         if model.issue != nil || model.notice != nil || model.loadFailed || model.needsReload || model.recovery != nil {
             return model.feedbackMessage
         }
@@ -104,6 +105,7 @@ private struct EntryTab: View {
     }
 
     private var status: String {
+        if model.confirmation != nil { return "待确认" }
         switch model.visibleState {
         case .listening:
             guard let metrics = model.snapshot.metrics else { return "已监听" }

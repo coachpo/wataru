@@ -45,6 +45,22 @@ struct CenterTests {
         center.ingest(try JSONSerialization.data(withJSONObject: event), session: session, entries: entries)
     }
 
+    @Test func onlyTheLiveUURouteCanDisplayASessionPath() throws {
+        try fixtures { entries, center in
+            entries[1].model.record.current.routes[0].transport = .uu
+            for entry in entries {
+                frame(entry, 1, active: [tunnel("same")])
+                entry.model.snapshot.transport = UUStatus(session: .connected, identity: .authorized,
+                                                          generation: 1, route: .relay)
+            }
+            center.update(entries)
+            let tcp = try #require(center.rows.first { $0.entryID == "primary" })
+            let uu = try #require(center.rows.first { $0.entryID == entries[1].localTunID })
+            #expect(tcp.carrier == "通用 TCP" && tcp.uuPath == nil)
+            #expect(uu.carrier == "UU 远程" && uu.uuPath == "TURN 中继")
+        }
+    }
+
     @Test func repeatedIDsAcrossEntriesAndRunsAreNotRepeatedSamples() throws {
         try fixtures { entries, center in
             let row = tunnel("same")

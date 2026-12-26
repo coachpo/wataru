@@ -8,7 +8,7 @@
 
 - 复用[已有分类库](policy.md#数据来源和更新)。[Loyalsoldier/clash-rules 的生成流程](https://github.com/Loyalsoldier/clash-rules/blob/master/.github/workflows/run.yml)使用同源的直连和代理域名表。双渡使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) 同版的直连、代理和 GeoIP 发行件，不再叠加一份重复分类。其他项目的额外集合、重写和脚本不作为默认输入。
 - [推荐模板](../networking/local-tun/recommended.js)在本地覆盖和用户订阅之后使用。内网、私有目标和已识别的大陆目标倾向直连，已知境外和未分类目标使用推荐代理。AI 站点使用稳定出口，可指定固定入口；开发及媒体服务使用选定代理策略；只对明确的 Apple 大陆域名应用相应例外。常见广告域名拒绝默认关闭，不是完整去广告数据库。
-- [默认组](../apps/macos/Sources/TwinFerry/Recommended/RecommendedPlan.swift)按本轮核实的运行入口生成。新推荐设置默认为自动选择；故障转移优先 UU 再 Cloudflare，可调顺序；稳定组优先 Cloudflare，负载均衡逐连接轮转。只有一个成员时照常使用，没有代理时要求用户补齐。固定入口、直连和拒绝是独立动作。用户可在未启用推荐订阅时显式选用内置组，不用把组名变成运行参数。
+- [默认组](../apps/macos/Sources/TwinFerry/Recommended/RecommendedPlan.swift)按本轮核实的运行入口生成。新推荐设置默认为自动选择；故障转移先按用户指定顺序，其余按 UU 远程、Cloudflare、通用 TCP 排列，同类沿用入口顺序。稳定组优先 Cloudflare，负载均衡逐连接轮转。复用映射的入口按通用 TCP 排序，不从名称或端口推断来源。只有一个成员时照常使用，没有代理时要求用户补齐。固定入口、直连和拒绝是独立动作。用户可在未启用推荐订阅时显式选用内置组，不用把组名变成运行参数。
 - 首次可离线加载。推荐更新默认每 24 小时检查，允许改为 1–168 小时、关闭或「检查更新」。只通过核实的代理入口访问固定的 HTTPS 发行来源，比较同版资源及摘要后原子发布。损坏、断网或缺少入口时保留原版本，不变更系统接管范围。版本、摘要和计数口径见[验收记录](local-tun-e2e.md)。
 - 「恢复推荐默认值…」会提示范围，恢复推荐偏好、顺序和离线快照。保留推荐开关、已配置的接管范围、本地规则、自建组、用户订阅和所有入口。不会恢复系统网络或重置登录。
 

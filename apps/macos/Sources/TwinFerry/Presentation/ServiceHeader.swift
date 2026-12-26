@@ -397,9 +397,9 @@ struct CheckSummary: View {
 
     private var detail: String? {
         if let route = model.serviceConfig.selectedRoute, route.transport == .tcp,
-           let failure = probe.failure, failure.stage == .transport,
-           failure.code == "ECONNREFUSED" || route.isExternal {
-            return failure.finding(for: route)?.suggestion
+           let failure = probe.failure, failure.stage == .transport || failure.stage == .uu,
+           let finding = probe.finding(for: route) {
+            return "\(finding.title)。\(finding.suggestion)"
         }
         return probe.detail
     }

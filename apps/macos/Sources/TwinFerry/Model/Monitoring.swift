@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 enum Recovery {
     case candidate, writeBack, previousRunning, cancelledStart
@@ -7,14 +8,33 @@ enum Recovery {
 extension AppModel {
     func bootstrap(allowAutoStart: Bool = true) async {
         guard initialRefresh else { return }
-        await syncStatus()
+        // 菜单和订阅也会发起首次查询。不能把 syncStatus 的并发去重当成状态已返回。
+        if isRefreshing {
+            while isRefreshing && !Task.isCancelled {
+                await withCheckedContinuation { ready in
+                    withObservationTracking { _ = isRefreshing } onChange: { ready.resume() }
+                }
+            }
+            // 发起查询的调用方可能已经取消，仍需为自动启动取得首份回执。
+            if snapshot.state == .loading && !Task.isCancelled { await syncStatus() }
+        } else {
+            await syncStatus()
+        }
         await capture.finishReconciliation()
+        guard initialRefresh, !Task.isCancelled else { return }
         initialRefresh = false
-        // 首次状态返回前就可以打开退出确认框，此时再启动会被退出打断，或留在后台。
-        if allowAutoStart, canEdit, confirmation == nil, capture.issue == nil, snapshot.state == .absent, config.preferences.startOnOpen,
-           !showWizard, record.wizard?.route.id != config.selectedRouteID, config.errors.isEmpty {
+        if let entries {
+            await entries.finishedBootstrap(of: self, allowAutoStart: allowAutoStart)
+        } else if allowAutoStart && canStartOnOpen {
             start()
         }
+    }
+
+    var canStartOnOpen: Bool {
+        // 首次状态返回前就可以打开退出确认框，此时再启动会被退出打断，或留在后台。
+        canEdit && confirmation == nil && capture.issue == nil && snapshot.state == .absent &&
+            config.preferences.startOnOpen && !showWizard && record.wizard?.route.id != config.selectedRouteID &&
+            config.errors.isEmpty
     }
 
     func refresh() {
@@ -63,6 +83,9 @@ extension AppModel {
     func syncNetworkState() {
         guard !busy else { return }
         updateNetworkIfNeeded()
+        // 换代可能重新安装扩展。先取得所有入口的首份状态，撤销遗留接管则无需等待。
+        if snapshot.state == .listening, config.capture.mode.usesNetworkExtension,
+           entries?.awaitingInitialStatus == true { return }
         if record.pending?.phase != .cancelling {
             capture.reconcile(config.capture, snapshot: snapshot, fixed: config.proxy.isFixed)
         }
@@ -71,10 +94,13 @@ extension AppModel {
     func retryCapture() {
         guard canEdit else { return }
         let current = snapshot
+        if current.state == .listening, config.capture.mode.usesNetworkExtension,
+           pauseForCaptureReview(config, then: retryCapture) { return }
         Task {
             guard canEdit, snapshot.instance == current.instance else { return }
             do {
                 if current.state == .listening {
+                    if config.capture.mode != .manual { try captureReview(for: config).validate() }
                     try await capture.start(config.capture, snapshot: current, fixed: config.proxy.isFixed)
                 } else {
                     try await capture.stop()

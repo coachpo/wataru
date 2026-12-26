@@ -163,7 +163,7 @@ private struct ProxySettings: View {
         var result = draft.errors
         if !draft.isFixed { result["capture"] = capture.validationError ?? candidate.tunnelDNSRequirement }
         if let route = model.config.selectedRoute, draft.conflicts(with: route) {
-            result["listenPort"] = "此端口与已选线路的转发端口冲突。"
+            result["listenPort"] = "此端口与已选线路的拨号端口冲突。"
         }
         if let message = model.entries?.conflict(draft, excluding: model) { result["listenPort"] = message }
         return result.merging(model.showingFailedForm ? model.formErrors : [:]) { _, reported in reported }

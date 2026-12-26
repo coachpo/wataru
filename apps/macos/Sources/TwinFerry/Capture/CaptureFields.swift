@@ -33,7 +33,7 @@ struct CaptureFields: View {
             if profile.mode.usesNetworkExtension {
                 Toggle("同时启用独立的 DNS 代理", isOn: $profile.dnsProxy)
                 if profile.mode == .tun {
-                    FieldNote("UU、Cloudflare 或使用域名拨号的通用 TCP 需要此项，避免恢复连接时依赖中断的隧道。纯 IP 通用 TCP 可不选，沿用隧道 DNS。")
+                    FieldNote("UU 远程、Cloudflare 和域名拨号需要此项，避免重连时依赖中断的隧道。仅当所有线路都用 IP 直连出口时可不选。")
                 }
                 FieldNote("启用后会停用其他应用的 DNS 代理，停止后需自行重新启用。", warning: true)
                 FieldNote("需要已签名并具备网络扩展能力的应用，首次启用时请在系统设置中批准。")

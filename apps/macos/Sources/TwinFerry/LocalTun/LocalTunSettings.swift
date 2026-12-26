@@ -6,6 +6,31 @@ extension ProxyEntry {
     var localTunID: String { isPrimary ? "primary" : id.uuidString }
 }
 
+extension EntryCollection {
+    /// 精确 IP 路由对整机生效，未被策略组引用的入口也不能遗漏。
+    var exactIPReview: TCPUpstreamReview { reviewExactIP(running: false) }
+
+    private func reviewExactIP(running: Bool) -> TCPUpstreamReview {
+        var review = TCPUpstreamReview()
+        for entry in entries where entry.model.snapshot.state != .absent {
+            // 启用前不允许按过期配置确认。运行中单个成员缺样时由运行协调器撤回其拨号许可。
+            if !running && !entry.model.hasKnownUpstreams {
+                return TCPUpstreamReview(blocker: "无法核实「\(entry.name)」的运行线路，请先刷新入口状态。")
+            }
+            review.include(entry.model.config, of: entry.model, numericOnly: true)
+        }
+        return review
+    }
+
+    func checkExactIPUpstreams(running: Bool = false) throws {
+        let review = reviewExactIP(running: running)
+        if let message = review.blocker { throw CaptureFailure(message) }
+        if review.needsConfirmation {
+            throw CaptureFailure("接管目标 IP 前，请确认所有运行线路直连出口。使用端口映射时请只用分域 Fake-IP。")
+        }
+    }
+}
+
 struct LocalTunEntry: Codable, Equatable, Sendable {
     let id: String
     let port: Int
@@ -189,6 +214,7 @@ struct LocalTunSettings: Codable, Equatable, Sendable {
     @MainActor
     func resolve(in collection: EntryCollection, additionalTargets: Set<String> = []) throws -> [LocalTunEntry] {
         try validate()
+        if !networks.isEmpty { try collection.checkExactIPUpstreams() }
         guard additionalTargets.allSatisfy({ $0 == "reject" || validTarget($0, in: collection, enabled: true) }) else {
             throw CaptureFailure("订阅引用的入口或策略组不可用，请检查映射。")
         }
@@ -215,13 +241,6 @@ struct LocalTunSettings: Codable, Equatable, Sendable {
             let listener = try Self.eligibleEntry(entry)
             guard !result.contains(where: { $0.port == listener.port }) else {
                 throw CaptureFailure("有多个入口使用同一监听端口，请核对「\(entry.name)」。")
-            }
-            if !networks.isEmpty {
-                guard let route = model.record.current.selectedRoute, route.transport == .tcp, !route.isExternal,
-                      Self.validAddress(route.dialHost), !route.dialHost.contains("/"),
-                      !ProxyConfig(listenHost: route.dialHost).isLoopback else {
-                    throw CaptureFailure("「\(entry.name)」的外层地址无法固定。请只使用 Fake-IP 分域接管，不填目标 IP。")
-                }
             }
             result.append(listener)
         }

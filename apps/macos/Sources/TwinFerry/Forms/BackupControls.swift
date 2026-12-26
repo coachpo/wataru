@@ -127,7 +127,9 @@ struct BackupPreview: View {
             ForEach(backup.items.indices, id: \.self) { index in
                 entry(at: index)
             }
-            FieldNote("请重新确认账号登录、设备选择与系统接管权限。外部映射仍由原客户端提供。")
+            if backup.items.contains(where: { $0.config.routes.contains { $0.transport == .tcp } }) {
+                FieldNote("通用 TCP 如使用端口映射，请先在原程序中恢复映射。")
+            }
         }
         .padding(.trailing, 10)
     }
@@ -166,7 +168,7 @@ struct BackupPreview: View {
                         let label = route.id == config.selectedRouteID ? "已选线路" : "线路"
                         let address = route.transport == .uu
                             ? "请重新选择设备 · 远端 \(route.uu?.address ?? "待设置")" : route.address
-                        Text("\(label)：\(route.name) · \(route.transportTitle) · \(address)")
+                        Text("\(label)：\(route.name) · \(route.transport.title) · \(address)")
                             .font(.callout)
                     }
                     RestoreFiles(endpoint: $backup.items[index].config.endpoints[endpointIndex])

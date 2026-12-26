@@ -67,6 +67,14 @@ struct BrandIcon: View {
 }
 
 extension Transport {
+    var symbol: String {
+        switch self {
+        case .cloudflare: "cloud"
+        case .uu: "link"
+        case .tcp: "network"
+        }
+    }
+
     var artwork: Artwork {
         switch self {
         case .cloudflare: .cloud

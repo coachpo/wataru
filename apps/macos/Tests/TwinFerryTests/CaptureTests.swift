@@ -70,6 +70,8 @@ final class ExtensionFixture: ExtensionManaging {
     var competingExtension = false
     var sessions: [(mode: CaptureMode, dns: Bool, port: Int)] = []
     var stopped: [String] = []
+    var beforeActivation: (() -> Void)?
+    var duringStart: (() -> Void)?
     var beforeStop: (() async throws -> Void)?
     var fail = false
     var current = ExtensionStatus(phase: .connecting, dnsEnabled: false)
@@ -81,9 +83,13 @@ final class ExtensionFixture: ExtensionManaging {
     func checkResume(_ profile: CaptureProfile) async throws {
         if competingExtension { throw CaptureFailure.changed }
     }
-    func activate() async throws { activations += 1 }
+    func activate() async throws {
+        activations += 1
+        beforeActivation?()
+    }
     func start(_ lease: CaptureLease, bridge: CaptureBridge) async throws {
         sessions.append((lease.profile.mode, lease.profile.dnsProxy, bridge.bridgePort))
+        duringStart?()
         if fail { throw CaptureFailure("extension failed") }
         activeBridge = bridge
     }
@@ -262,7 +268,7 @@ struct CaptureTests {
             let endpoint = Endpoint(name: "测试出口", serverName: "exit.test", tokenFile: "/fixture/one")
             var config = Configuration(capture: system)
             config.upsert(endpoint)
-            config.upsert(Route(name: "通用 TCP", endpointID: endpoint.id, dialPort: "57725"))
+            config.upsert(Route(name: "通用 TCP", endpointID: endpoint.id, dialHost: "192.0.2.1", dialPort: "57725"))
             _ = try store.save(ConfigRecord(current: config))
             let control = SimulatedControl()
             let capture = controller(directory, proxy, ext)
@@ -278,7 +284,8 @@ struct CaptureTests {
             candidate.capture.mode = mode
             ext.provisioned = duringConfirmation
             model.apply(candidate)
-            await model.operation?.value
+            #expect(model.confirmation?.detail.contains("192.0.2.1:57725") == true)
+            try await LifecycleTests().confirm(model)
             if duringConfirmation {
                 ext.provisioned = false
                 try await LifecycleTests().confirm(model)
@@ -296,6 +303,186 @@ struct CaptureTests {
             #expect(proxy.attempts == 0)
             model.requestStop()
             try await LifecycleTests().confirm(model)
+        }
+    }
+
+    @Test(arguments: [CaptureMode.transparent, .tun])
+    func automaticStartNeedsDirectConfirmationBeforePreflightAndCannotUseAStalePrompt(_ mode: CaptureMode) async throws {
+        try await isolated { directory, proxy, ext in
+            let store = ConfigStore(directory: directory)
+            let json = LegacyRouteJSON.config(selected: "u", port: "54001")
+            var config = try JSONDecoder().decode(Configuration.self, from: Data(json.utf8))
+            config.capture.mode = mode
+            // 地址式 TUN 只能用 IP 规则；域名锁线由原生预检用例验证拒绝路径。
+            if mode == .tun { config.policy = .init(mode: .proxy) }
+            config.preferences.startOnOpen = true
+            let original = try store.save(ConfigRecord(current: config))
+            let control = SimulatedControl()
+            control.onStart = { [weak control] in control?.current.bridge = try CaptureBridge.fixture() }
+            let capture = controller(directory, proxy, ext)
+            let model = AppModel(store: store, control: control, capture: capture)
+            await model.bootstrap()
+            #expect(model.confirmation?.detail.contains("192.0.2.12:40512") == true)
+            #expect(control.actions == [.snapshot] && ext.activations == 0)
+            model.confirmation = nil
+            #expect(try store.load() == original)
+
+            model.start()
+            model.ingest(ServiceSnapshot(state: .unknown))
+            try await LifecycleTests().confirm(model)
+            #expect(control.actions == [.snapshot] && ext.activations == 0)
+            #expect(try store.load() == original)
+            model.ingest(ServiceSnapshot(state: .absent))
+            model.start()
+            try await LifecycleTests().confirm(model)
+            await capture.finishReconciliation()
+            #expect(control.actions == [.snapshot, .preflight, .start, .snapshot, .snapshot, .snapshot])
+            #expect(ext.sessions.map(\.mode) == [mode])
+            #expect(model.config == config && model.record.pending == nil)
+            let live = try #require(model.snapshot.instance)
+            #expect(try capture.activeLease()?.belongs(to: live) == true)
+
+            var changed = config
+            changed.routes[0].dialPort = "40519"
+            model.apply(changed)
+            #expect(model.confirmation?.detail.contains("192.0.2.12:40519") == true)
+            model.confirmation = nil
+            #expect(model.snapshot.instance == live && model.config == config && ext.stopped.isEmpty)
+            model.requestStop()
+            try await LifecycleTests().confirm(model)
+            #expect(try capture.activeLease() == nil)
+        }
+    }
+
+    @Test func correctingAnOpaqueTCPAddressDoesNotLeaveTheWizardBlocked() async throws {
+        try await isolated { directory, proxy, ext in
+            let store = ConfigStore(directory: directory)
+            let control = SimulatedControl()
+            let model = AppModel(store: store, control: control, capture: controller(directory, proxy, ext))
+            defer { model.draftSave?.cancel(); model.confirmation = nil }
+            await model.bootstrap()
+            let exit = Endpoint(name: "测试", serverName: "exit.test", tokenFile: "/fixture/test")
+            let mapping = Route(name: "线路", endpointID: exit.id, dialPort: "57725")
+            model.wizard = WizardDraft(step: 3, endpoint: exit, route: mapping,
+                                       probes: .init(connect: .init(url: "https://probe.test/")),
+                                       capture: .init(mode: .transparent))
+            model.launchWizard(check: true)
+            await model.operation?.value
+            #expect(model.issue?.contains(mapping.address) == true)
+            #expect(model.confirmation == nil && model.record.pending == nil)
+            #expect(control.actions == [.snapshot] && ext.activations == 0)
+            model.wizard.route.dialHost = "direct.example.test"
+            model.draftChanged(to: model.wizardCandidate)
+            #expect(model.formErrors.isEmpty && model.wizard.canSubmit(check: true))
+            model.launchWizard(check: true)
+            #expect(model.confirmation?.detail.contains("direct.example.test:57725") == true)
+            #expect(control.actions == [.snapshot] && ext.activations == 0)
+        }
+    }
+
+    @Test(arguments: ["activate", "start", "resume", "rebind"])
+    func extensionActivationRechecksUpstreamsAcrossAsyncBoundaries(_ boundary: String) async throws {
+        try await isolated { directory, proxy, ext in
+            let capture = controller(directory, proxy, ext)
+            let profile = CaptureProfile(mode: .transparent)
+            let active = try bridgedSnapshot()
+            var valid = true
+            capture.validateUpstreams = { _, _ in if !valid { throw CaptureFailure("入口已变化") } }
+            if boundary == "resume" || boundary == "rebind" {
+                try await capture.start(profile, snapshot: active, fixed: false)
+                let original = try #require(try capture.activeLease())
+                if boundary == "resume" {
+                    try await capture.stop(expected: active.instance, owner: original.owner)
+                    ext.beforeActivation = { valid = false }
+                    await #expect(throws: CaptureFailure("入口已变化")) {
+                        try await capture.resume(original, snapshot: active)
+                    }
+                } else {
+                    ext.beforeStop = { valid = false }
+                    var replacement = active
+                    replacement.runID = "next"
+                    replacement.bridge = try CaptureBridge.fixture(port: 57009)
+                    capture.reconcile(profile, snapshot: replacement, fixed: false)
+                    await capture.finishReconciliation()
+                }
+                #expect(ext.stopped == [original.owner])
+                #expect(ext.sessions.count == 1)
+            } else {
+                if boundary == "activate" { ext.beforeActivation = { valid = false } }
+                else { ext.duringStart = { valid = false } }
+                await #expect(throws: CaptureFailure("入口已变化")) {
+                    try await capture.start(profile, snapshot: active, fixed: false)
+                }
+                #expect(ext.sessions.count == (boundary == "start" ? 1 : 0))
+                #expect(ext.stopped.count == ext.sessions.count)
+            }
+            #expect(capture.issue == "入口已变化")
+            #expect(try capture.activeLease() == nil)
+        }
+    }
+
+    @Test(arguments: [ServiceState.unknown, .absent, .listening])
+    func delayedActivationCannotAttachToALostOrReplacedListener(_ state: ServiceState) async throws {
+        try await isolated { directory, proxy, ext in
+            let store = ConfigStore(directory: directory)
+            let route = Route(id: "route", name: "隧道", endpointID: "exit", transport: .cloudflare,
+                              hostname: "edge.test")
+            let endpoint = Endpoint(id: "exit", name: "出口", serverName: "exit.test", tokenFile: "/fixture/test")
+            let config = Configuration(endpoints: [endpoint], routes: [route], selectedRouteID: route.id,
+                                       capture: .init(mode: .transparent))
+            _ = try store.save(ConfigRecord(current: config, configRevision: "rev"))
+            let capture = controller(directory, proxy, ext)
+            let control = SimulatedControl()
+            let model = AppModel(store: store, control: control, capture: capture)
+            let active = try bridgedSnapshot()
+            control.current = active
+            model.ingest(active)
+            // 重试开始前发出的轮询可能在系统授权等待期间返回。
+            ext.beforeActivation = {
+                var latest = state == .listening ? active : ServiceSnapshot(state: state)
+                if state == .listening { latest.runID = "another" }
+                model.ingest(latest)
+            }
+            defer { ext.beforeActivation = nil }
+            await #expect(throws: CaptureFailure.conflict) {
+                try await capture.start(config.capture, snapshot: active, fixed: false)
+            }
+            #expect(ext.activations == 1 && ext.sessions.isEmpty)
+            #expect(try capture.activeLease() == nil)
+        }
+    }
+
+    @Test(arguments: ["absent", "replacement", "listener", "bridge"], [false, true])
+    func activationChecksTheActualBackendEvenWhenPollingIsPaused(_ change: String, duringStart: Bool) async throws {
+        try await isolated { directory, proxy, ext in
+            let store = ConfigStore(directory: directory)
+            let route = Route(id: "route", name: "隧道", endpointID: "exit", transport: .cloudflare,
+                              hostname: "edge.test")
+            let endpoint = Endpoint(id: "exit", name: "出口", serverName: "exit.test", tokenFile: "/fixture/test")
+            let config = Configuration(endpoints: [endpoint], routes: [route], selectedRouteID: route.id,
+                                       capture: .init(mode: .transparent))
+            _ = try store.save(ConfigRecord(current: config, configRevision: "rev"))
+            let capture = controller(directory, proxy, ext)
+            let control = SimulatedControl()
+            let model = AppModel(store: store, control: control, capture: capture)
+            let active = try bridgedSnapshot()
+            control.current = active
+            model.ingest(active)
+            let replacement = try CaptureBridge.fixture(tokenByte: 0x7d)
+            let mutate = {
+                if change == "absent" { control.current = ServiceSnapshot(state: .absent) }
+                else if change == "replacement" { control.current.runID = "another" }
+                else if change == "listener" { control.current.boundPort = 57003 }
+                else { control.current.bridge = replacement }
+            }
+            if duringStart { ext.duringStart = mutate } else { ext.beforeActivation = mutate }
+            await #expect(throws: CaptureFailure.conflict) {
+                try await capture.start(config.capture, snapshot: active, fixed: false)
+            }
+            #expect(model.snapshot.instance == active.instance && model.snapshot.bridge == active.bridge)
+            #expect(ext.activations == 1 && ext.sessions.count == (duringStart ? 1 : 0))
+            #expect(ext.stopped.count == ext.sessions.count)
+            #expect(try capture.activeLease() == nil)
         }
     }
 

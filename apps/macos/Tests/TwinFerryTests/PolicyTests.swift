@@ -90,7 +90,7 @@ struct PolicyTests {
         let metrics = try JSONDecoder().decode(Metrics.self, from: Data(raw.utf8))
         #expect(metrics.routes?.first?.summary == "未检查")
         #expect(metrics.routes?.last?.summary.contains("客户端认证 · 通过") == true)
-        #expect(metrics.routingTitle == "Wi-Fi · 内置 Cloudflare 优先")
+        #expect(metrics.routingTitle == "Wi-Fi · Cloudflare 优先")
         #expect(metrics.directUpBytes == 0 && metrics.proxyUpBytes == 1220)
         let row = try #require(metrics.tunnels.first)
         #expect(row.captureLabel == "透明代理")

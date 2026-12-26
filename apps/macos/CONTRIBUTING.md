@@ -1,6 +1,6 @@
 # 构建和验证 macOS 应用
 
-从仓库根执行构建和验收命令。构建机需要 macOS 14 或更高版本、Swift 6 / SwiftPM 和 macOS SDK、Rust 1.100.1（含 Cargo）、Python 3.9+、curl 和系统命令行工具。应用内置 [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1)、UU 组件和 cloudflared，运行时不需要开发工具、外部 Node.js 或项目目录。只有内置模式不依赖另行运行的映射工具；外部模式须单独验证映射归属及停用后仍由原工具管理。
+从仓库根执行构建和验收命令。构建机需要 macOS 14 或更高版本、Swift 6 / SwiftPM 和 macOS SDK、Rust 1.100.1（含 Cargo）、Python 3.9+、curl 和系统命令行工具。应用内置 [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1)、UU 组件和 cloudflared，运行时不需要开发工具、外部 Node.js 或项目目录。
 
 只构建和验证本机原生目标。Apple Silicon 本机只生成 arm64，Intel x64 交给[原生 Intel CI](../../.github/workflows/macos.yml)。脚本按 [Apple 的进程转译检测](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment) 拒绝 Rosetta，不提供跨架构选项。可用 `python3 -IB packaging/macos/verify.py --native-arch` 确认当前环境。
 
@@ -25,6 +25,8 @@ bin/build-macos --loopback --dmg
 原生 Intel 构建的 Node 用 [`--jitless`](https://github.com/nodejs/node/blob/v26.15.1/doc/api/cli.md#--jitless) 解释执行，不申请 JIT 或未签名可执行内存例外。该选项可能降低脚本性能；规则更新使用 [Node HTTPS](../../networking/policy/source.js)，不依赖 WebAssembly。桌面控制桥固定提供选项，不使用终端传入的 `NODE_OPTIONS`；独立 Node 守卫使用自身启动参数，不把选项传给外层组件。
 
 ## 验证边界
+
+按[线路验收场景](../../docs/product-acceptance.md#c--三种线路类型)分别验证 UU 远程、Cloudflare、通用 TCP 直连及复用已有映射。锁定通用 TCP 后不应触发 UU、Access 或受管转发组件；停用入口后独立转发器仍应可用。映射成功不代表内置组件可用。
 
 仅在获准运行原生测试的机器上执行：
 

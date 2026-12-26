@@ -95,7 +95,6 @@ struct ConfigurationBackup {
                   config.proxy.errors.isEmpty, config.limits.errors.isEmpty,
                   index == 0 || config.capture.mode == .manual,
                   config.routes.allSatisfy({ route in
-                      (route.externalProvider == nil || route.isExternal) &&
                       route.errors.keys.allSatisfy { route.transport == .uu && $0 == "device" } &&
                       !config.proxy.conflicts(with: route)
                   }) else {
@@ -105,7 +104,7 @@ struct ConfigurationBackup {
                 guard !config.proxy.overlaps(previous.config.proxy),
                       !config.routes.contains(where: previous.config.proxy.conflicts),
                       !previous.config.routes.contains(where: config.proxy.conflicts) else {
-                    throw BackupFailure("“\(previous.name)”与“\(name)”的监听或转发地址冲突。")
+                    throw BackupFailure("“\(previous.name)”与“\(name)”的监听或拨号地址冲突。")
                 }
             }
         }

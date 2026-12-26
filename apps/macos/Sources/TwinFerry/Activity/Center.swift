@@ -234,7 +234,7 @@ final class ConnectionCenter {
                     row.route = tunnel.pathLabel(config)
                     row.carrier = tunnel.carrierLabel(config)
                     row.endpoint = config.endpoints.first(where: { $0.id == tunnel.endpointID })?.name
-                    if live, tunnel.routeID == model.snapshot.routeID, let status = model.snapshot.transport,
+                    if live, tunnel.routeID == model.snapshot.routeID, let status = model.uuStatus,
                        status.session == .connected {
                         if status.route == .p2p { row.uuPath = "P2P" }
                         if status.route == .relay { row.uuPath = "TURN 中继" }

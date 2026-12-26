@@ -22,14 +22,18 @@ private actor RecommendedRecorder {
 @MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct RecommendedTests {
-    private func fixtures(_ body: (ConfigStore, EntryCollection, RecommendedStore, RecommendedRecorder) async throws -> Void) async throws {
+    private func fixtures(
+        primary: Route = Route(name: "Cloudflare", transport: .cloudflare, hostname: "edge.test"),
+        secondary: Route = Route(name: "UU 远程", transport: .uu, uu: UUDestination(deviceID: "device")),
+        _ body: (ConfigStore, EntryCollection, RecommendedStore, RecommendedRecorder) async throws -> Void
+    ) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ConfigStore(directory: directory)
-        for (index, destination) in [store, store.child(id: UUID())].enumerated() {
+        for (destination, source) in [(store, primary), (store.child(id: UUID()), secondary)] {
             let ep = Endpoint(name: "测试", serverName: "exit.test", tokenFile: "/fixture/unused")
-            let route = Route(name: "外部", endpointID: ep.id, dialPort: String(33000 + index),
-                              externalProvider: index == 0 ? .cloudflare : .uu)
+            var route = source
+            route.endpointID = ep.id
             var config = Configuration(proxy: ProxyConfig(listenPort: "0"), endpoints: [ep],
                                        routes: [route], selectedRouteID: route.id)
             config.policy.mode = .proxy
@@ -206,6 +210,37 @@ struct RecommendedTests {
             #expect(!review.valid("代理", in: collection, settings: input))
             let missing = try managed.plan(for: input, in: collection)
             #expect(throws: CaptureFailure.self) { try missing.settings.resolve(in: collection) }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func tcpMappingsKeepEntryOrderRegardlessOfFormerProvider(reverse: Bool) async throws {
+        let legacy = #"""
+        [{"id":"cf","name":"Cloudflare","endpointID":"a","transport":"tcp","externalProvider":"cloudflare",
+          "dialHost":"127.0.0.1","dialPort":"57725"},
+         {"id":"uu","name":"UU 远程","endpointID":"b","transport":"tcp","externalProvider":"uuRemote",
+          "dialHost":"127.0.0.1","dialPort":"40512"}]
+        """#
+        let routes = try JSONDecoder().decode([Route].self, from: Data(legacy.utf8))
+        try await fixtures(primary: routes[reverse ? 1 : 0], secondary: routes[reverse ? 0 : 1]) {
+            store, collection, managed, _ in
+            let secondary = collection.entries[1].localTunID
+            let order = ["primary", secondary]
+            let groups = managed.groups(in: collection)
+            #expect(groups.count == 4)
+            #expect(groups.allSatisfy { $0.members == order })
+            try managed.configure {
+                $0.strategy = .fallback
+                $0.fallbackOrder = [secondary, "primary"]
+            }
+            managed.activate(store, in: collection)
+            let fallback = managed.groups(in: collection).first { $0.mode == .fallback }
+            #expect(fallback?.members == [secondary, "primary"])
+            #expect(try RecommendedEntries(collection).downloadPort(for: managed.preferences) == 37022)
+            collection.entries[1].model.record.current.routePolicy = .automatic
+            let remaining = managed.groups(in: collection)
+            #expect(remaining.count == 4)
+            #expect(remaining.allSatisfy { $0.members == ["primary"] })
         }
     }
 

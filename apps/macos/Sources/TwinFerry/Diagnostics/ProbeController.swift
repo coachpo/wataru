@@ -60,8 +60,8 @@ final class ProbeController {
     var rejectedOptions: ProbeFinding? {
         state == .rejected ? .invalidOptions(fixed: request?.mode == .fixed) : nil
     }
-    var finding: ProbeFinding? { rejectedOptions ?? failure?.finding }
-    var repair: ProbeRepair? { finding?.repair }
+    func finding(for route: Route?) -> ProbeFinding? { rejectedOptions ?? failure?.finding(for: route) }
+    var repair: ProbeRepair? { finding(for: nil)?.repair }
     var currentStage: String? { current?.stage.rawValue }
     var timeText: String? { ordered.last?.timeText }
     var durationText: String? {

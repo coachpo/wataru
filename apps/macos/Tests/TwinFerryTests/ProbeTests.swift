@@ -493,7 +493,7 @@ struct ProbeTests {
         #expect(probe.report.contains("CONNECT · UU · failed") && probe.report.contains("ERR_UU_LOGIN_EXPIRED"))
         await check(.targetRefused, retryable: true)
         #expect(probe.repair == .route && probe.canReview)
-        #expect(ProbeStage.steps(fixed: false, managed: true) == ProbeStage.allCases)
+        #expect(ProbeStage.steps(fixed: false, usesUU: true) == ProbeStage.allCases)
         #expect(!ProbeStage.steps(fixed: false).contains(.uu) && !ProbeStage.steps(fixed: true).contains(.uu))
     }
 
@@ -504,7 +504,7 @@ struct ProbeTests {
         let finding = try #require(failure.finding(for: route))
         #expect(finding.repair == .route)
         #expect(finding.suggestion.contains("会话描述") && finding.suggestion.contains("网络"))
-        #expect(finding.suggestion.contains("外部客户端"))
+        #expect(finding.suggestion.contains("通用 TCP") && finding.suggestion.contains("官方端口映射"))
         #expect(!finding.suggestion.contains("允许发出 UDP"))
         let refused = result(request, request.cases[0], error: .uu, code: "ERR_UU_TARGET_REFUSED")
         let endpoint = try #require(refused.finding(for: route))
@@ -512,21 +512,24 @@ struct ProbeTests {
         #expect(!endpoint.suggestion.contains("Linux"))
     }
 
-    @Test(arguments: [Transport.cloudflare, .uu])
-    func externalMappingFailureDoesNotInventManagedSessionOrObscureIdentity(provider: Transport) throws {
+    @Test(arguments: ["127.0.0.1", "192.0.2.1", "2001:db8::1", "exit.test"])
+    func tcpFailureDoesNotInventManagedSessionOrObscureIdentity(host: String) throws {
         let request = try #require(ProbeRequest(quick))
-        let route = Route(dialPort: "21432", externalProvider: provider)
-        let name = try #require(route.externalClientName)
+        let route = Route(name: "UU · Cloudflare", dialHost: host, dialPort: "21432",
+                          uu: UUDestination(deviceID: "previous-device"), hostname: "old.test")
         let health = RouteHealth(id: route.id, endpointID: route.endpointID, kind: "tcp", state: "ready")
-        let status = route.diagnosticCarrier(health)
-        #expect(status.contains(route.address) && status.contains(name) && !status.contains("已就绪"))
-        for code in ["ECONNREFUSED", "ETIMEDOUT", "ECONNRESET"] {
+        #expect(route.diagnosticCarrier(health) == "拨号地址：\(route.address)")
+        for (code, reason) in [("ECONNREFUSED", "拒绝"), ("ETIMEDOUT", "超时"), ("ECONNRESET", "中断"),
+                               ("EPIPE", "中断"), ("ERR_TUNNEL_CLOSED", "中断")] {
             let failure = result(request, request.cases[0], error: .transport, code: code)
             let finding = try #require(failure.finding(for: route))
             #expect(finding.repair == .route)
-            #expect(finding.suggestion.contains(name) && finding.suggestion.contains(route.address))
+            #expect(finding.title.contains(reason) && finding.suggestion.contains(route.address))
+            #expect(failure.finding?.title == finding.title)
+            for label in ["UU", "Cloudflare", "Access", "登录", "设备", "previous-device", "old.test"] {
+                #expect(!finding.title.contains(label) && !finding.suggestion.contains(label))
+            }
             #expect(!failure.reportLine.contains(route.address))
-            #expect(failure.finding(for: Route(dialPort: "21432"))?.suggestion.contains(name) == false)
         }
         let cert = result(request, request.cases[0], error: .transport, code: "CERT_HAS_EXPIRED")
         let token = result(request, request.cases[0], error: .authentication, code: "ERR_TUNNEL_AUTH")
@@ -534,6 +537,24 @@ struct ProbeTests {
         #expect(cert.finding(for: route)?.repair == .identity)
         #expect(token.finding(for: route)?.repair == .identity)
         #expect(target.finding(for: route)?.repair == .target)
+    }
+
+    @Test func accessLoginAdviceAppliesOnlyToCloudflare() throws {
+        let request = try #require(ProbeRequest(quick))
+        let failure = result(request, request.cases[0], error: .transport, code: "ERR_CLOUDFLARE_LOGIN_REQUIRED")
+        let tunnel = Route(transport: .cloudflare, hostname: "edge.test")
+        let tcp = Route(name: "Cloudflare", dialPort: "57725", hostname: "edge.test")
+        #expect(failure.finding(for: tunnel)?.title.contains("Access") == true)
+        let finding = try #require(failure.finding(for: tcp))
+        #expect(!finding.title.contains("Access") && !finding.suggestion.contains("Access"))
+        #expect(finding.suggestion.contains(tcp.address))
+        let uu = result(request, request.cases[0], error: .uu, code: "ERR_UU_LOGIN_REQUIRED")
+        #expect(uu.finding(for: Route(transport: .uu))?.repair == .account)
+        let generic = try #require(uu.finding(for: tcp))
+        #expect(generic.repair == .route && !generic.title.contains("登录"))
+        let health = RouteHealth(id: tcp.id, endpointID: tcp.endpointID, kind: "tcp", state: "ready",
+                                 code: failure.code, path: "relay")
+        #expect(!health.details.contains("登录") && !health.details.contains("TURN"))
     }
 
     @Test func capabilityLabelsRequireReportedEvidence() {

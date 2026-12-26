@@ -117,8 +117,12 @@ struct ProbeStepRow: View {
                     Text("出口端点：\(uu.address)（在该设备上访问）")
                 }
             case .transport:
-                if let route = model.serviceConfig.selectedRoute, route.transport != .uu {
-                    Text("转发地址：\(route.address)")
+                if let route = model.serviceConfig.selectedRoute {
+                    switch route.transport {
+                    case .tcp: Text("拨号地址：\(route.address)")
+                    case .cloudflare: Text("Tunnel 主机名：\(route.address)")
+                    case .uu: EmptyView()
+                    }
                 }
                 if let endpoint = model.serviceConfig.selectedEndpoint {
                     Text("出口证书名称：\(endpoint.serverName)")

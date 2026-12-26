@@ -15,7 +15,7 @@ struct SetupRouteFields: View {
 
     var body: some View {
         SetupHeading(title: "添加第一条线路", subtitle: "选择这台 Mac 连接\(draft.endpoint.name)的方式。")
-        TransportPicker(selection: $draft.route.provider)
+        TransportPicker(selection: $draft.route.transport)
         ForwardFields(route: $draft.route, runtime: draft.runtime, errors: errors, includeName: true)
         EntryModeFields(proxy: $draft.proxy, errors: errors)
             .onChange(of: draft.proxy.isFixed) { _, fixed in
@@ -53,18 +53,11 @@ struct SetupRouteFields: View {
 
     private var fixedProxySettings: some View {
         let config = model.config
-        let enabled = draft.usesFixedProxy(in: config)
         return VStack(alignment: .leading, spacing: 6) {
-            Toggle("沿用固定代理设置", isOn: Binding(
-                get: { draft.usesFixedProxy(in: config) },
-                set: {
-                    if draft.route.isExternal { draft.externalFixedProxy = $0 }
-                    else { draft.managedFixedProxy = $0 }
-                }
-            ))
-            .toggleStyle(.switch)
+            Toggle("沿用固定代理设置", isOn: $draft.fixedProxy)
+                .toggleStyle(.switch)
             FieldNote("开启后使用全局代理，锁定所选线路，建链超时 \(WizardDraft.fixedProxyTimeout) 秒。已有规则仍生效，回环地址、组件通信和必要的系统地址除外。")
-            if !enabled {
+            if !draft.fixedProxy {
                 FieldNote("保留当前设置：\(config.policy.mode.title) · \(config.routePolicy.title) · 建链超时 \(config.limits.connectSeconds) 秒。")
             }
         }

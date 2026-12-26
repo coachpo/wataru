@@ -11,13 +11,10 @@ extension RouteHealth {
 
 extension Route {
     func diagnosticCarrier(_ health: RouteHealth?) -> String {
-        if let client = externalClientName {
-            return "外部映射：\(address) · 请在 \(client) 中查看会话状态"
-        }
         switch transport {
         case .tcp: return "拨号地址：\(address)"
-        case .uu: return "内置 UU：\(health?.component ?? "状态未知")"
-        case .cloudflare: return "内置 cloudflared：\(health?.component ?? "状态未知") · \(address)"
+        case .uu: return "UU 组件：\(health?.component ?? "状态未知")"
+        case .cloudflare: return "cloudflared：\(health?.component ?? "状态未知") · \(address)"
         }
     }
 }
@@ -161,15 +158,14 @@ struct DiagnosticsView: View {
 
     private func routeBar(compact: Bool) -> some View {
         let route = model.serviceConfig.selectedRoute
-        let symbol = route?.provider == .cloudflare ? "cloud" : route?.provider == .uu ? "link" : "network"
         let target = model.serviceConfig.proxy.fixedTarget ?? probe.selectedItem?.url ?? model.serviceConfig.probes.connect.url
         return HStack(spacing: 12) {
-            Image(systemName: symbol).font(.title2).foregroundStyle(Palette.accent)
+            Image(systemName: route?.transport.symbol ?? "network").font(.title2).foregroundStyle(Palette.accent)
             Text(model.routeLabel)
                 .font(.headline)
                 .help(model.routeLabel)
             if let route {
-                Text(route.transportTitle).foregroundStyle(Palette.secondary).fixedSize()
+                Text(route.transport.title).foregroundStyle(Palette.secondary).fixedSize()
                     .textSelection(.enabled)
             }
             Spacer(minLength: 0)
@@ -263,7 +259,7 @@ struct DiagnosticsView: View {
             }
             .padding(.bottom, 10)
             Divider()
-            ForEach(ProbeStage.steps(fixed: model.serviceConfig.proxy.isFixed, managed: model.usesUU), id: \.self) { stage in
+            ForEach(ProbeStage.steps(fixed: model.serviceConfig.proxy.isFixed, usesUU: model.usesUU), id: \.self) { stage in
                 ProbeStepRow(stage: stage, compact: compact, status: probe.status(at: stage), result: probe.selectedResult,
                              item: probe.selectedItem, expanded: $expandedStage, repair: repair)
             }

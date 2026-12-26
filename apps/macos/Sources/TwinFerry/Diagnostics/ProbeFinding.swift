@@ -38,25 +38,10 @@ extension ProbeProgress {
         "UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "UNABLE_TO_GET_ISSUER_CERT",
     ]
 
-    /// 外部客户端只提供 TCP 映射，不能从端口拒绝或超时推断账号、设备会话或 Access 状态。
-    func finding(for route: Route?) -> ProbeFinding? {
-        guard outcome == .failed, stage == .transport, let route, route.transport == .tcp else { return finding }
-        let client = route.externalClientName
-        switch code {
-        case "ECONNREFUSED":
-            let suggestion = client.map { "请在\($0)中确认已开启 \(route.address) 的端口映射。" }
-                ?? "无法连接 \(route.address)，请核对转发地址和线路状态。"
-            return ProbeFinding(client == nil ? "转发端口拒绝连接" : "外部映射端口拒绝连接", suggestion, .route)
-        case "ETIMEDOUT", "ECONNRESET", "EPIPE", "ERR_TUNNEL_CLOSED":
-            guard let client else { return finding }
-            return ProbeFinding(code == "ETIMEDOUT" ? "通过外部映射建链超时" : "通过外部映射建链中断",
-                                "请在\(client)中检查 \(route.address) 的映射和连接状态，再核对远端出口服务。", .route)
-        default: return finding
-        }
-    }
+    var finding: ProbeFinding? { finding(for: nil) }
 
     /// 仅依据本项的阶段和稳定错误码归因。目标站与出口各有独立的 TLS 身份。
-    var finding: ProbeFinding? {
+    func finding(for route: Route?) -> ProbeFinding? {
         guard outcome == .failed else { return nil }
         switch stage {
         case .local:
@@ -68,35 +53,41 @@ extension ProbeProgress {
             }
             return ProbeFinding("本地入口不可达", "请刷新本地状态并核对监听地址。", .proxy)
         case .uu:
+            if let route, route.transport != .uu {
+                return ProbeFinding("线路连接失败", "请核对所选线路并重新检查。", .route)
+            }
             return code.flatMap(UUProblem.init(rawValue:))?.finding
                 ?? ProbeFinding("UU 会话不可用", "请查看日志了解原因。")
         case .transport:
-            if let message = CloudflareIssue.message(for: code) {
+            if route == nil || route?.transport == .cloudflare, let message = CloudflareIssue.message(for: code) {
                 return ProbeFinding(message, "检查 Tunnel 主机名、Access 登录状态和出口连接器。", .route)
             }
+            let check = if let route, route.transport == .tcp { "请核对 \(route.address)" } else { "请核对线路地址" }
             switch code {
             case "ERR_ROUTE_RULE":
                 return ProbeFinding("线路选择与规则冲突", "请在「分流规则」中核对指定出口、线路与当前锁定的线路。")
             case "ERR_ROUTE_UNAVAILABLE":
-                return ProbeFinding("所选线路不可用", "请核对当前线路的转发方式、连接状态和出口配置。", .route)
+                return ProbeFinding("所选线路不可用", "请核对线路类型、连接状态和出口配置。", .route)
             case "ERR_TUNNEL_CAPABILITY":
                 return ProbeFinding("出口不支持请求的协议", "检查 Linux 端版本及 UDP、IP 隧道能力。", .route)
             case "ERR_TUN_DEVICE":
                 return ProbeFinding("出口虚拟接口未就绪", "请在 Linux 端检查 TUN 设备权限和转发设置。")
             case "ERR_SELF":
-                return ProbeFinding("转发地址指向本地入口", "请将线路改为出口 TLS 服务或其独立映射端口。", .route)
+                return ProbeFinding("拨号地址指向本地入口", "请将线路改为出口 TLS 服务或其独立映射端口。", .route)
             case "ECONNREFUSED":
-                return ProbeFinding("转发端口拒绝连接", "请确认线路地址及转发工具是否正在运行。", .route)
+                return ProbeFinding("TCP 连接被拒绝", "\(check)，确认出口服务或已有映射正在监听。", .route)
+            case "ETIMEDOUT":
+                return ProbeFinding("TCP/TLS 建链超时", "\(check)，检查网络和出口服务是否可达。", .route)
+            case "ECONNRESET", "EPIPE", "ERR_TUNNEL_CLOSED":
+                return ProbeFinding("TCP/TLS 建链中断", "\(check)，检查出口服务或已有映射的连接状态。", .route)
             case "ERR_TLS_CERT_ALTNAME_INVALID":
                 return ProbeFinding("证书名称不匹配", "请填写出口证书中的 DNS 名称或 IP 地址。", .identity)
             case let code? where Self.certificateErrors.contains(code):
                 return ProbeFinding("出口证书验证失败", "请核对信任证书、证书有效期和系统时间。", .identity)
             case "ERR_TUNNEL_ALPN", "ERR_TUNNEL_TLS_VERSION", "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL":
                 return ProbeFinding("隧道协议不匹配", "请核对两端版本和转发目标。", .route)
-            case "ETIMEDOUT":
-                return ProbeFinding("TCP/TLS 建链超时", "请检查转发地址及网络连接。", .route)
             default:
-                return ProbeFinding("TCP/TLS 建链失败", "请检查转发地址、出口身份和两端日志。", .route)
+                return ProbeFinding("TCP/TLS 建链失败", "\(check)、出口身份和两端日志。", .route)
             }
         case .authentication:
             if code == "ERR_TUNNEL_AUTH" {

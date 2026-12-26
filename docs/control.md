@@ -11,14 +11,14 @@
 
 ## 配置
 
-初始工作区的主入口沿用应用数据目录。新增入口位于工作区的 `entries/<UUID>/`，名称仅用于展示；重命名不会移动目录或更换运行版本。每个入口各自保存配置、状态和内置客户端授权。不以同名线路或相同端口推断实例归属，也不从独立 CLI 接管进程。移除已停止的附加入口会将其目录移至工作区的 `Removed Entries/`，不改动共享身份库或外部文件。
+初始工作区的主入口沿用应用数据目录。新增入口位于工作区的 `entries/<UUID>/`，名称仅用于展示；重命名不会移动目录或更换运行版本。每个入口各自保存配置、状态和内置组件授权。不以同名线路或相同端口推断实例归属，也不从独立 CLI 接管进程。移除已停止的附加入口会将其目录移至工作区的 `Removed Entries/`，不改动共享身份库或外部文件。
 
 [配置恢复](../apps/macos/docs/backup.md)在应用数据目录的 `Workspaces/<UUID>/` 中创建新的工作区。所有入口都写入并核对后才原子发布 `workspace.json`，记录当前和上一个工作区。读取时只有新包能决定运行位置；恢复不加载旧绝对路径、设备绑定和进程状态。所有工作区的托管材料位于应用数据目录的 `Identities/`，由用户逐次选择导入，版本目录相互独立，不自动轮换其他出口。
 
 [Swift 配置与启动参数](../apps/macos/Sources/TwinFerry/Configuration/Configuration.swift)和 [Node 预检](../core/src/control/preflight.js)必须来自同一版本。配置读写以磁盘版本解决并发冲突，进程归属使用运行配置版本。两端须共同遵守以下约束：
 
 - 入口方式、业务分流、出口身份和线路策略独立。`config.routes` 提供已选线路及必要的候选；每条线路使用自己的 `uu`、`cloudflare` 或一组 `dialHost`、`dialPort`。[NodeControl](../apps/macos/Sources/TwinFerry/Control/NodeControl.swift) 只在发送时补入本次安装的 `helper` 和 `stateDir`，它们不属于导入配置。所选线路与备用线路的拨号端点可以不同；预检失败时，按具体 `routeID` 定位。
-- [外部 UU 和 Cloudflare](transports.md)与通用 TCP 使用相同的 `tcp` 拨号契约。`externalProvider` 只保存用户明确选择的提供方，不会使控制桥创建内置组件；无提供方的通用 TCP 不按端口推断来源。
+- 线路类型只取自 `transport`。TwinFerry 保存的 `uuRemote`、`cloudflare` 分别选择内置 UU 和 Cloudflare；`tcp` 一律按[通用 TCP](transports.md#通用-tcp)直接拨号，包括复用已有映射。控制桥不为 TCP 线路补入组件或账号参数。Simple Tunnel 格式中的同名值另按[一次性导入规则](../apps/macos/docs/migration.md#哪些内容会迁移)解释。
 - 省略 `fixedTarget` 表示 SOCKS5 / HTTP 代理；非空目标映射为客户端 `--target`，空字符串无效。更改模式或目标会改变运行参数版本。预检未确认相同目标、设备或线路时不启动，避免固定入口变成普通代理。出口的 `--allow-target` 由服务端单独配置，控制台不改变它。
 - 主锁定优先于按网络设置的线路偏好。外层地址排除、DNS、业务策略和线路身份独立；换网即使回到同一类别也不能沿用旧代学习。规则预览、导出与实时结果见[规则管理](policy.md)。
 
@@ -51,7 +51,7 @@ Swift 与 [desktop.js](../core/desktop.js) 通过匿名管道逐行交换 JSON�
 | 代理 | `quick` 只有 CONNECT；`full` 按 SOCKS5、HTTP、CONNECT 顺序。每项提供 url、expectedStatus 与可选 expectedText | 依次通过 LOCAL、TCP/TLS、AUTH、OPEN/RESULT、RESPONSE。验证完整响应，匹配状态和预期片段；不跟随重定向，目标站 TLS 使用独立信任 |
 | 固定 TCP | `fixed` 只有一项 `{"caseID":"fixed","protocol":"TCP"}`，不带 URL 和响应预期 | 前四阶段通过，OPEN/RESULT 成功交接即返回；不发送代理或业务字节，不等目标响应，不进入 RESPONSE |
 
-UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudflare 线路可在外层连接失败时报告 Access 登录或拒绝信息。外层状态只能解释对应线路上的连接类错误，不能把证书、内层认证、目标拒绝或 HTTP 状态码误归因于传输组件。分项进度与最终结果使用同一次归因，后续状态变化不改写已结束分项。
+UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudflare 线路可在外层连接失败时报告 Access 登录或拒绝信息。通用 TCP 只报告可观察到的拨号结果，不能据此推断设备或登录状态。外层状态只能解释对应线路上的连接类错误，不能把证书、内层认证、目标拒绝或 HTTP 状态码误归因于传输组件。分项进度与最终结果使用同一次归因，后续状态变化不改写已结束分项。
 
 固定检查会真实拨通目标。成功后关闭检查写侧，后台排空可能的欢迎语，超过该项剩余期限时回收专属连接。成功结果不是排空完成或应用可用的证明。检查不计入业务连接数和流量。
 

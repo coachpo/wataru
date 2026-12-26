@@ -151,6 +151,17 @@ extension AppModel {
                 _ body: @escaping @MainActor () async throws -> Void,
                 success: @escaping () -> Void = {}, failure: @escaping () -> Void = {}) {
         guard !busy else { return }
+        pendingAutoStartVersion = nil
+        if case .launch(let candidate, _, _) = command,
+           pauseForCaptureReview(candidate, then: {
+               self.serial(command, body, success: success, failure: failure)
+           }) { return }
+        // 与上面的确认检查同在一次主线程执行中完成预留。下一入口必须先看到本次意向再决定是否询问。
+        let reservation = Result {
+            if case .launch(let candidate, _, _) = command, let entries {
+                try entries.reserve(candidate, for: self)
+            }
+        }
         generation += 1
         switch command {
         case .stopping: phase = .stopping
@@ -163,10 +174,7 @@ extension AppModel {
             var verifiedRuntime: RuntimeConfig?
             do {
                 if case .launch(let candidate, let args, _) = command {
-                    if let message = entries?.conflict(candidate.proxy, excluding: self, routes: candidate.routes) {
-                        throw DesktopError(code: "ERR_CONFIG", message: message, field: "listenPort")
-                    }
-                    try entries?.reserve(candidate, for: self)
+                    try reservation.get()
                     try await preflight(args, using: candidate.runtime)
                     acceptPreflight(candidate)
                     verifiedRuntime = candidate.runtime
@@ -175,9 +183,11 @@ extension AppModel {
                 completed = true
             } catch {
                 if !(error is CancellationError), error as? ConfigStoreError != .write {
-                    // 切换也是先预检新环境、再通过旧环境停机。停机错误只属于当前实例，
-                    // 不能依据进入操作时的阶段或普通表单的 dirty 推断错误字段。
-                    if phase == .stopping {
+                    // 停旧回执和候选启动之间仍须核对接管范围。收到 absent 才能区分
+                    // 候选被拒与停旧失败；两者都不应把旧环境的错误标在新表单上。
+                    if phase == .stopping, snapshot.state == .absent, case .launch = command {
+                        issue = "原服务已停止，新配置尚未启动：\(UUProblem.describe(error))"
+                    } else if phase == .stopping {
                         issue = "停止本地服务失败：\(UUProblem.describe(error))"
                     } else if phase == .starting, record.pending == nil, snapshot.state == .listening {
                         issue = "本地入口已启动，但系统接管失败：\(error.localizedDescription)"

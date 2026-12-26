@@ -51,8 +51,8 @@ enum ProbeStage: String, CaseIterable, Codable, Sendable {
     case target = "OPEN/RESULT"
     case response = "RESPONSE"
 
-    static func steps(fixed: Bool, managed: Bool = false) -> [ProbeStage] {
-        allCases.filter { ($0 != .uu || managed) && ($0 != .response || !fixed) }
+    static func steps(fixed: Bool, usesUU: Bool = false) -> [ProbeStage] {
+        allCases.filter { ($0 != .uu || usesUU) && ($0 != .response || !fixed) }
     }
 
     var title: String {

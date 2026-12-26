@@ -37,7 +37,7 @@ extension UUStatus {
         case (.timeout, .remoteTimeout), (.failed, .remoteRejected), (.refused, _):
             return "请核对被控设备上实际可达的隧道服务地址和端口，不要填本机映射端口。"
         case (.failed, .malformed), (.failed, .unexpectedReply):
-            return "请核对两端版本。若官方映射可用，可编辑线路手动选择外部客户端。"
+            return "请核对两端版本。若已有官方端口映射，可改用「通用 TCP」并填写映射地址和端口。"
         default:
             return nil
         }

@@ -91,6 +91,58 @@ struct ConfigurationBackupTests {
         }
     }
 
+    @Test func versionOneBackupRestoresMappingsAsTCPAndCanSwitchBack() async throws {
+        try await withStore { base, collection in
+            let original = try base.load()
+            let raw = Data("""
+            {"format":"TwinFerry","version":1,"items":[
+              {"name":"甲","config":\(LegacyRouteJSON.config(selected: "u", port: "54001", seconds: "45", portable: true))},
+              {"name":"乙","config":\(LegacyRouteJSON.config(selected: "c", port: "54002", portable: true))}
+            ]}
+            """.utf8)
+            let backup = try ConfigurationBackup.read(raw)
+            try collection.restore(backup)
+            let reopened = open(base)
+            defer { reopened.endMonitoring() }
+            #expect(reopened.entries.map(\.name) == ["甲", "乙"])
+            let configs = reopened.entries.map { $0.model.config }
+            #expect(configs == backup.items.map(\.config))
+            #expect(configs.compactMap(\.selectedRouteID) == ["u", "c"])
+            #expect(configs.compactMap(\.selectedRoute?.address) == ["192.0.2.12:40512", "127.0.0.1:57725"])
+            #expect(configs.map(\.proxy.listenPort) == ["54001", "54002"])
+            #expect(configs.map(\.limits.connectSeconds) == ["45", "16.125"])
+            for entry in reopened.entries {
+                let model = entry.model
+                await model.bootstrap()
+                let control = try #require(model.control as? SimulatedControl)
+                #expect(control.actions == [.snapshot])
+                var config = model.config
+                #expect(config.routes.map(\.id) == ["u", "c", "t"])
+                #expect(config.routes.allSatisfy { $0.transport == .tcp && $0.endpointID == "exit" })
+                #expect(config.routePolicy == .locked && config.policy.mode == .custom)
+                #expect(config.routePolicies == ["wifi": .preferUU, "wired": .preferCloudflare])
+                let rule = try #require(config.policy.rules.first)
+                #expect(rule.routeID == config.selectedRouteID && rule.endpointID == "exit")
+                var endpoint = try #require(config.selectedEndpoint)
+                #expect(endpoint.tokenFile.isEmpty && endpoint.caFile.isEmpty && endpoint.requiresPrivateCA == true)
+                #expect(config.launchConfig == nil)
+                endpoint.caFile = "/fresh/ca.pem"
+                endpoint.tokenFile = "/fresh/client.token"
+                config.upsert(endpoint)
+                let launch = try #require(config.launchConfig)
+                let route = try #require(config.selectedRoute)
+                #expect(launch.routes.map(\.kind) == [.tcp] && launch.uu == nil && launch.cloudflare == nil)
+                #expect(launch.dialHost == route.dialHost && launch.dialPort == Int(route.dialPort))
+            }
+            let exported = try reopened.exportBackup()
+            #expect(!String(decoding: exported, as: UTF8.self).contains("externalProvider"))
+            #expect(try ConfigurationBackup.read(exported).items.map(\.config) == configs)
+            try reopened.undoRestore()
+            #expect(open(base).primary.record == original)
+            #expect(!reopened.hasBackground)
+        }
+    }
+
     @Test func foreignPathsCannotSelectLocalCredentialsOrSilentlyChangeTrust() throws {
         // 直接编码未清理的输入，模拟非本程序生成的文件，不能依赖导出端先行过滤。
         struct Foreign: Encodable {

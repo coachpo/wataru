@@ -39,7 +39,7 @@ struct RouteHealth: Codable, Equatable, Identifiable, Sendable {
     }
 
     var details: String {
-        let carrier: String? = switch path {
+        let carrier: String? = switch kind == "uu" ? path : nil {
         case "p2p": "P2P 直连"
         case "relay": "TURN 中继"
         default: nil
@@ -47,7 +47,11 @@ struct RouteHealth: Codable, Equatable, Identifiable, Sendable {
         let datagram = udp.map { $0 ? "支持 UDP" : "不支持 UDP" }
         let packets = ip.map { $0 ? "支持 IP 隧道" : "不支持 IP 隧道" }
         let label = kind == "tcp" ? "TCP 拨号" : "本地组件：\(component)"
-        let problem = CloudflareIssue.message(for: code) ?? code.flatMap(UUProblem.init(rawValue:))?.title ?? code
+        let problem = switch kind {
+        case "cloudflare": CloudflareIssue.message(for: code) ?? code
+        case "uu": code.flatMap(UUProblem.init(rawValue:))?.title ?? code
+        default: code
+        }
         return [label, carrier, datagram, packets, problem]
             .compactMap { $0 }.joined(separator: " · ")
     }

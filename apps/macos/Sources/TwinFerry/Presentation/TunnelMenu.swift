@@ -5,7 +5,7 @@ struct MenuLabel: View {
 
     private var badge: String? {
         if model.entries?.entries.contains(where: {
-            $0.model !== model && ($0.model.snapshot.restarting || $0.model.issue != nil ||
+            $0.model !== model && ($0.model.confirmation != nil || $0.model.snapshot.restarting || $0.model.issue != nil ||
                                    $0.model.capture.issue != nil || $0.model.selectedHealth?.healthy == false)
         }) == true { return "exclamationmark.circle.fill" }
         return switch model.visibleState {
@@ -86,7 +86,8 @@ struct TunnelMenu: View {
                     }
                 )) {
                     ForEach(collection.entries) { entry in
-                        Text("\(entry.name) · \(entry.model.serviceTitle)").tag(entry.id)
+                        let status = entry.model.confirmation == nil ? entry.model.serviceTitle : "待确认"
+                        Text("\(entry.name) · \(status)").tag(entry.id)
                     }
                 }
                 .disabled(!collection.canSwitch)
@@ -176,9 +177,8 @@ struct TunnelMenu: View {
             for endpoint in model.serviceConfig.endpoints {
                 menu.addItem(.sectionHeader(title: endpoint.name))
                 for route in model.serviceConfig.routes where route.endpointID == endpoint.id {
-                    let glyph = route.provider == .cloudflare ? "cloud" : route.provider == .uu ? "link" : "network"
                     let active = route.id == model.serviceConfig.selectedRouteID
-                    menu.addAction(route.name, glyph, subtitle: "\(route.transportTitle) · \(route.address)",
+                    menu.addAction(route.name, route.transport.symbol, subtitle: "\(route.transport.title) · \(route.address)",
                                    enabled: model.canEdit && !active && !model.showWizard, checked: active) {
                         dismiss()
                         model.selectRoute(route)

@@ -30,13 +30,14 @@ struct FormsSetupTests {
     }
 
     @MainActor
-    @Test(arguments: [Transport.uu, .cloudflare])
-    func firstExternalProxyUsesTheSamePresetForSaveAndLaunch(provider: Transport) async throws {
+    @Test(arguments: ["127.0.0.1", "192.0.2.18", "exit.test"], [false, true])
+    func firstTCPRouteUsesOnlyTheChosenPresetForSaveAndLaunch(host: String, preset: Bool) async throws {
         let store = ConfigStore(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: store.directory) }
         var draft = configuredDraft()
-        draft.route.provider = provider
-        draft.route.isExternal = true
+        draft.route.dialHost = host
+        #expect(!draft.usesFixedProxy(in: Configuration()))
+        draft.fixedProxy = preset
         draft.proxy.listenPort = "41902"
         draft.route.dialPort = "41901"
         draft.probes.connect.url = "https://example.test/"
@@ -45,11 +46,12 @@ struct FormsSetupTests {
         defer { model.draftSave?.cancel(); model.toastTimer?.cancel(); model.probe.cancel() }
         model.ingest(control.current)
         model.wizard = draft
-        #expect(draft.usesFixedProxy(in: model.config))
+        #expect(draft.usesFixedProxy(in: model.config) == preset)
         let expected = try #require(model.wizardCandidate.launchConfig)
-        #expect(expected.policy.mode == .proxy && expected.routePolicy == .locked)
-        #expect(expected.connectTimeoutMs == 45_000)
-        #expect(expected.listenPort == 41902 && expected.dialPort == 41901)
+        #expect(expected.policy.mode == (preset ? .proxy : .smart))
+        #expect(expected.routePolicy == (preset ? .locked : .automatic))
+        #expect(expected.connectTimeoutMs == (preset ? 45_000 : 15_000))
+        #expect(expected.listenPort == 41902 && expected.dialHost == host && expected.dialPort == 41901)
         #expect(expected.uu == nil && expected.cloudflare == nil)
         model.launchWizard(check: true)
         await model.operation?.value
@@ -59,26 +61,28 @@ struct FormsSetupTests {
         var launched = expected
         launched.networkID = model.networkID
         #expect(control.calls.first { $0.action == .start }?.config == launched)
+        #expect(!control.actions.contains(.uu) && !control.actions.contains(.cloudflareLogin))
         #expect(!draft.offersFixedProxy(in: saved.current))
     }
 
-    @Test func externalPresetRespectsPreviousDecisionsAndOnlyAppliesToFirstManualMapping() throws {
+    @Test func fixedPresetRespectsPreviousDecisionsAndOnlyAppliesToFirstManualProxy() throws {
         let store = ConfigStore(directory: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
         defer { try? FileManager.default.removeItem(at: store.directory) }
         var draft = configuredDraft()
-        draft.route.externalProvider = .uu
         var config = Configuration()
         config.policy.mode = .proxy
         config.routePolicy = .locked
-        #expect(draft.usesFixedProxy(in: config))
-        draft.externalFixedProxy = false
+        #expect(!draft.usesFixedProxy(in: config))
+        let additional = draft.applying(to: config)
+        #expect(additional.policy.mode == .proxy && additional.routePolicy == .locked)
+        #expect(additional.limits.connectSeconds == "15")
         _ = try store.save(ConfigRecord(wizard: draft))
         draft = try #require(store.load().wizard)
         let untouched = draft.applying(to: Configuration())
         #expect(untouched.policy.mode == .smart && untouched.routePolicy == .automatic)
         #expect(untouched.limits.connectSeconds == "15")
 
-        draft.externalFixedProxy = true
+        draft.fixedProxy = true
         var custom = config
         custom.limits.connectSeconds = "28"
         custom.policy.mode = .custom
@@ -86,6 +90,8 @@ struct FormsSetupTests {
         let resumed = try #require(draft.mergingChanges(from: config, to: custom))
         #expect(!resumed.usesFixedProxy(in: custom))
         #expect(resumed.applying(to: custom).limits == custom.limits)
+        #expect(resumed.applying(to: custom).policy == custom.policy)
+        #expect(resumed.applying(to: custom).routePolicy == custom.routePolicy)
         var saved = untouched
         saved.limits.connectSeconds = "28"
         #expect(draft.applying(to: saved).limits == saved.limits)
@@ -94,34 +100,34 @@ struct FormsSetupTests {
         draft.proxy.fixedTarget = "localhost:8080"
         #expect(!draft.offersFixedProxy(in: config))
         draft.proxy.fixedTarget = nil
-        draft.route.isExternal = false
-        #expect(!draft.usesFixedProxy(in: config))
-        draft.route.provider = .tcp
+        draft.capture.mode = .system
         #expect(!draft.usesFixedProxy(in: config))
     }
 
     @Test(arguments: [Transport.uu, .cloudflare])
-    func firstManagedRouteOptsInSeparatelyFromExternalMapping(provider: Transport) throws {
+    func presetBelongsToTheEntryNotTheTransport(transport: Transport) throws {
         let config = Configuration()
         var draft = configuredDraft()
-        draft.route.provider = provider
+        draft.route.transport = transport
         draft.route.uu = UUDestination(deviceID: "desktop")
         draft.route.hostname = "edge.example.test"
         #expect(draft.offersFixedProxy(in: config) && !draft.usesFixedProxy(in: config))
         #expect(draft.applying(to: config).policy.mode == .smart)
-        draft.managedFixedProxy = true
-        draft.route.isExternal = true
-        draft.externalFixedProxy = false
+        draft.fixedProxy = true
         draft = try JSONDecoder().decode(WizardDraft.self, from: JSONEncoder().encode(draft))
-        #expect(!draft.usesFixedProxy(in: config))
-        draft.route.isExternal = false
+        #expect(draft.usesFixedProxy(in: config))
         let launch = try #require(draft.applying(to: config).launchConfig)
         #expect(launch.policy.mode == .proxy && launch.routePolicy == .locked)
         #expect(launch.connectTimeoutMs == 45_000 && launch.dialPort == nil)
-        #expect((launch.uu != nil) == (provider == .uu))
-        #expect((launch.cloudflare != nil) == (provider == .cloudflare))
-        draft.route.provider = .tcp
-        #expect(!draft.offersFixedProxy(in: config))
+        #expect((launch.uu != nil) == (transport == .uu))
+        #expect((launch.cloudflare != nil) == (transport == .cloudflare))
+        draft.route.transport = .tcp
+        #expect(draft.usesFixedProxy(in: config))
+        let tcp = try #require(draft.applying(to: config).launchConfig)
+        #expect(tcp.uu == nil && tcp.cloudflare == nil && tcp.dialPort == 57725)
+        draft.fixedProxy = false
+        draft.route.transport = transport
+        #expect(!draft.usesFixedProxy(in: config))
     }
 
     @Test func completedCheckBelongsToCurrentListenerRouteAndExpectation() throws {

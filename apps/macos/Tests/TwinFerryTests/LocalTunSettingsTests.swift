@@ -11,8 +11,7 @@ struct LocalTunSettingsTests {
         let store = ConfigStore(directory: directory)
         for (index, destination) in [store, store.child(id: UUID())].enumerated() {
             let ep = Endpoint(name: "测试", serverName: "exit.test", tokenFile: "/fixture/unused")
-            let route = Route(name: "外部", endpointID: ep.id, dialPort: String(31000 + index),
-                              externalProvider: index == 0 ? .cloudflare : .uu)
+            let route = Route(name: "已有映射", endpointID: ep.id, dialPort: String(31000 + index))
             var config = Configuration(proxy: ProxyConfig(listenPort: "0"), endpoints: [ep],
                                        routes: [route], selectedRouteID: route.id)
             config.policy.mode = .proxy
@@ -104,18 +103,120 @@ struct LocalTunSettingsTests {
     @Test func explicitAddressCaptureCannotUseAnOpaqueForwarder() throws {
         try fixtures { _, collection in
             var settings = LocalTunSettings(defaultEntry: "primary", networks: ["1.1.1.1/32"])
+            let primary = collection.primary
+            let other = collection.entries[1].model
+            other.snapshot = ServiceSnapshot(state: .absent)
+            for host in ["127.0.0.1", "localhost.", "::1", "::ffff:127.0.0.3", "0.0.0.0", "::", "example.test"] {
+                primary.record.current.routes[0].dialHost = host
+                #expect(!collection.exactIPReview.needsConfirmation)
+                #expect(throws: CaptureFailure.self) { try settings.resolve(in: collection) }
+                #expect(throws: CaptureFailure.self) {
+                    try LocalTunConfig.exclusions(collection, domains: [], networks: settings.networks)
+                }
+            }
+            primary.record.current.routes[0].dialHost = "192.0.2.21"
             #expect(throws: CaptureFailure.self) { try settings.resolve(in: collection) }
-            collection.primary.record.current.routes[0].externalProvider = nil
-            #expect(throws: CaptureFailure.self) { try settings.resolve(in: collection) }
-            collection.primary.record.current.routes[0].dialHost = "::ffff:127.0.0.3"
-            #expect(throws: CaptureFailure.self) { try settings.resolve(in: collection) }
-            collection.primary.record.current.routes[0].dialHost = "8.8.8.8"
+            let review = collection.exactIPReview
+            #expect(review.needsConfirmation && review.detail.contains("192.0.2.21:31000"))
+            try #require(collection.exactIPReview.confirmDirect(matching: review))
             let resolved = try settings.resolve(in: collection)
             #expect(resolved.count == 1)
+            let outside = try LocalTunConfig.exclusions(collection, domains: [], networks: settings.networks)
+            #expect(outside.contains("192.0.2.21"))
+            primary.record.current.routes[0].dialPort = "31001"
+            #expect(throws: CaptureFailure.self) { try settings.resolve(in: collection) }
+            #expect(throws: CaptureFailure.self) {
+                try LocalTunConfig.exclusions(collection, domains: [], networks: settings.networks, running: true)
+            }
+            primary.record.current.routes[0].dialHost = "2001:db8::1"
+            let ipv6 = collection.exactIPReview
+            try #require(collection.exactIPReview.confirmDirect(matching: ipv6))
+            #expect(try settings.resolve(in: collection) == resolved)
             settings.networks = ["0.0.0.0/0"]
             #expect(throws: CaptureFailure.self) { try settings.validate() }
             settings.networks = ["::/0"]
             #expect(throws: CaptureFailure.self) { try settings.validate() }
+        }
+    }
+
+    @Test(arguments: [LegacyRouteJSON.uuMapping, LegacyRouteJSON.cloudflareMapping])
+    func legacyDialPointsRemainUsableForSplitDNSButNeverImplyKnownUpstreams(json: String) throws {
+        try fixtures { _, collection in
+            let primary = collection.primary
+            let other = collection.entries[1].model
+            let mapped = try JSONDecoder().decode(Route.self, from: Data(json.utf8))
+            primary.record.current.routes[0].dialHost = "192.0.2.20"
+            let previous = other.snapshot
+            other.snapshot = ServiceSnapshot(state: .absent)
+            let direct = collection.exactIPReview
+            try #require(collection.exactIPReview.confirmDirect(matching: direct))
+            other.record.current.routes[0].dialHost = mapped.dialHost
+            other.record.current.routes[0].dialPort = mapped.dialPort
+            other.snapshot = previous
+            let split = LocalTunSettings(defaultEntry: collection.entries[1].localTunID, fakeIP: true,
+                                         domains: ["app.test"])
+            #expect(try split.resolve(in: collection).map(\.port) == [37002])
+            #expect(try LocalTunConfig.exclusions(collection, domains: split.domains, networks: []).contains(mapped.dialHost))
+
+            // 即使转发线路不在策略组内，或者业务选了全局直连，精确路由仍覆盖它的进程。
+            var exact = LocalTunSettings(defaultEntry: "primary", networks: ["1.1.1.1/32"])
+            #expect(throws: CaptureFailure.self) { try exact.resolve(in: collection) }
+            exact.mode = .direct
+            #expect(throws: CaptureFailure.self) { try exact.resolve(in: collection) }
+            #expect(throws: CaptureFailure.self) {
+                try LocalTunConfig.exclusions(collection, domains: [], networks: exact.networks)
+            }
+            other.snapshot = ServiceSnapshot(state: .absent)
+            #expect(try exact.resolve(in: collection).isEmpty)
+        }
+    }
+
+    @Test(arguments: ["serverName", "caFile", "tokenFile"])
+    func confirmingADialPointDoesNotAuthorizeAReplacementIdentity(_ field: String) throws {
+        try fixtures { _, collection in
+            let primary = collection.primary
+            collection.entries[1].model.snapshot = ServiceSnapshot(state: .absent)
+            primary.record.current.routes[0].dialHost = "192.0.2.21"
+            let settings = LocalTunSettings(defaultEntry: "primary", networks: ["1.1.1.1/32"])
+            let initial = collection.exactIPReview
+            #expect(initial.detail.contains("exit.test"))
+            #expect(!initial.detail.contains("/fixture/unused"))
+            try #require(collection.exactIPReview.confirmDirect(matching: initial))
+            primary.record.current.endpoints[0].name = "新名称"
+            primary.record.current.routes[0].name = "新线路名"
+            let resolved = try settings.resolve(in: collection)
+            #expect(resolved.map(\.id) == ["primary"])
+            let original = primary.config
+            var candidate = original
+            switch field {
+            case "serverName": candidate.endpoints[0].serverName = "another.test"
+            case "caFile": candidate.endpoints[0].caFile = "/fixture/another.pem"
+            default: candidate.endpoints[0].tokenFile = "/fixture/another.token"
+            }
+            var transparent = candidate
+            transparent.capture.mode = .transparent
+            #expect(primary.captureReview(for: transparent).needsConfirmation)
+            primary.record.current = candidate
+            #expect(throws: CaptureFailure.self) { try settings.resolve(in: collection) }
+            primary.record.current = original
+            #expect(throws: CaptureFailure.self) { try settings.resolve(in: collection) }
+        }
+    }
+
+    @Test func exactIPConfirmationDoesNotOutliveTheDisplayedPeer() throws {
+        try fixtures { _, collection in
+            for entry in collection.entries { entry.model.record.current.routes[0].dialHost = "192.0.2.21" }
+            let review = collection.exactIPReview
+            try #require(review.needsConfirmation)
+            let peer = collection.entries[1].model
+            peer.snapshot.runID = UUID().uuidString
+            #expect(!collection.exactIPReview.confirmDirect(matching: review))
+            let later = collection.exactIPReview
+            #expect(later.needsConfirmation)
+            #expect(later.detail.contains("192.0.2.21:31000") && later.detail.contains("192.0.2.21:31001"))
+            peer.snapshot = ServiceSnapshot(state: .unknown)
+            #expect(collection.exactIPReview.blocker != nil)
+            #expect(!collection.exactIPReview.needsConfirmation)
         }
     }
 

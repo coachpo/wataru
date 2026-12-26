@@ -76,9 +76,9 @@ extension Route {
             }
             return result
         }
-        if !validHost(dialHost) { result["dialHost"] = "请填写转发主机，不要包含协议或端口。" }
+        if !validHost(dialHost) { result["dialHost"] = "请填写主机名或 IP 地址，不要包含协议或端口。" }
         if decimal(dialPort, in: 1...65535) == nil {
-            result["dialPort"] = "转发端口必须为 1–65535 的整数。"
+            result["dialPort"] = "端口必须为 1–65535 的整数。"
         }
         return result
     }
@@ -119,6 +119,36 @@ private enum ListenerHost: Equatable {
         if self == .v6(.any) { return remote.isLoopback }
         if self == .v4(.any), case .v4 = remote { return remote.isLoopback }
         return false
+    }
+}
+
+/// 拨号点只能标识一次直连确认的范围。即使是非回环 IP，也可能是别处的转发端口。
+struct TCPDialPoint: Hashable, Sendable {
+    let routeID: String
+    let endpointID: String
+    let serverName: String
+    private let caFile: String
+    private let tokenFile: String
+    let host: String
+    let port: Int
+
+    init?(_ route: Route, in config: Configuration) {
+        guard route.transport == .tcp, validHost(route.dialHost),
+              let port = decimal(route.dialPort, in: 1...65535),
+              let endpoint = config.endpoints.first(where: { $0.id == route.endpointID }) else { return nil }
+        let address = ListenerHost(route.dialHost)
+        guard !address.isLoopback, address != .v4(.any), address != .v6(.any) else { return nil }
+        routeID = route.id
+        endpointID = endpoint.id
+        serverName = endpoint.serverName
+        caFile = endpoint.caFile
+        tokenFile = endpoint.tokenFile
+        host = route.dialHost
+        self.port = port
+    }
+
+    var isNumeric: Bool {
+        !host.contains("%") && (IPv4Address(host) != nil || IPv6Address(host) != nil)
     }
 }
 
@@ -207,7 +237,7 @@ extension Configuration {
             result["endpointID"] = "请选择所属出口。"
         }
         if proxy.conflicts(with: route) {
-            result["dialPort"] = "转发端口与本地监听端口 \(proxy.listenPort) 冲突。"
+            result["dialPort"] = "拨号端口与本地监听端口 \(proxy.listenPort) 冲突。"
         }
         return result
     }
@@ -262,7 +292,7 @@ extension Configuration {
         guard let route = activeRoutes.first(where: { route in
             route.transport != .tcp || (IPv4Address(route.dialHost) == nil && IPv6Address(route.dialHost) == nil)
         }) else { return nil }
-        let name = route.name.isEmpty ? route.transportTitle : route.name
+        let name = route.name.isEmpty ? route.transport.title : route.name
         return "线路「\(name)」需要引导解析。使用 TUN 时请勾选「同时启用独立的 DNS 代理」，否则隧道断线后可能无法重连。"
     }
 

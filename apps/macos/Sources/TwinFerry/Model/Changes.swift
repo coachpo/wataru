@@ -3,7 +3,7 @@ import Foundation
 extension Configuration {
     func routeSummary(_ route: Route) -> String {
         let endpoint = endpoints.first { $0.id == route.endpointID }?.name ?? "出口"
-        return "\(endpoint) · \(route.name) · \(route.transportTitle) · \(route.address)"
+        return "\(endpoint) · \(route.name) · \(route.transport.title) · \(route.address)"
     }
 
     /// 恢复最近一次监听所需的参数，不用历史列表覆盖其后保存的其他线路、名称和偏好。
@@ -13,9 +13,6 @@ extension Configuration {
               let currentEndpoint = endpoints.first(where: { $0.id == endpoint.id }) else { return nil }
         var merged = self
         route.name = currentRoute.name
-        if route.transport == .tcp && currentRoute.transport == .tcp && route.address == currentRoute.address {
-            route.externalProvider = currentRoute.externalProvider
-        }
         if let device = currentRoute.uu, device.deviceID == route.uu?.deviceID { route.uu?.deviceName = device.deviceName }
         endpoint.name = currentEndpoint.name
         merged.upsert(route)
@@ -39,7 +36,7 @@ extension Configuration {
             if let before, let after, before != after { lines.append("\(title)：\(before) → \(after)") }
         }
         let (before, after) = (old.selectedRoute, selectedRoute)
-        change("转发方式", before?.transportTitle, after?.transportTitle)
+        change("线路类型", before?.transport.title, after?.transport.title)
         if before?.transport == .uu && after?.transport == .uu {
             if before?.uu?.deviceID != after?.uu?.deviceID {
                 lines.append("UU 设备：\(before?.uu?.label ?? "未选择") → \(after?.uu?.label ?? "未选择")")
@@ -48,8 +45,8 @@ extension Configuration {
         } else if before?.transport != .tcp || after?.transport != .tcp {
             change("连接到", before?.address, after?.address)
         } else {
-            change("转发地址", before?.dialHost, after?.dialHost)
-            change("转发端口", before?.dialPort, after?.dialPort)
+            change("拨号地址", before?.dialHost, after?.dialHost)
+            change("拨号端口", before?.dialPort, after?.dialPort)
         }
         change("证书名称", old.selectedEndpoint?.serverName, selectedEndpoint?.serverName)
         if reload || old.selectedEndpoint?.tokenFile != selectedEndpoint?.tokenFile ||
@@ -235,6 +232,7 @@ extension AppModel {
                               retryCheck: Bool? = nil) async throws {
         guard let routeID = candidate.selectedRouteID, owner == snapshot.instance else { throw DesktopError.conflict }
         if owner == nil { try await capture.prepareToLaunch() }
+        try captureReview(for: candidate).validate()
         var next = record
         let change = PendingChange(supervisorID: owner?.supervisorID,
                                    phase: owner == nil ? .starting : .stopping, config: candidate,
@@ -246,6 +244,7 @@ extension AppModel {
         if let owner {
             try await stop(owner)
             try await capture.prepareToLaunch()
+            try captureReview(for: candidate).validate()
             next = record
             next.pending?.phase = .starting
             guard persist(next) else { throw ConfigStoreError.write }

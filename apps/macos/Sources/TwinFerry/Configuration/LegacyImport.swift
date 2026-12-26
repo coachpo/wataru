@@ -15,8 +15,7 @@ private struct LegacyRecord: Decodable {
         let preferences: Preferences
     }
 
-    // 在旧格式中 cloudflare 和 uu 是外部映射，只有 uuRemote 是内置客户端。
-    // 直接解码成当前的 Transport 会把 uu 和普通 TCP 合并，无法再区分。
+    // Simple Tunnel 的 cloudflare 是已有映射，不是 TwinFerry 中受管的 Cloudflare 线路。
     struct SavedRoute: Decodable {
         enum Kind: String, Decodable { case cloudflare, uu, uuRemote, tcp }
         let id, name, endpointID, dialHost, dialPort: String
@@ -24,17 +23,8 @@ private struct LegacyRecord: Decodable {
         let uu: UUDestination?
 
         var migrated: Route {
-            var route = Route(id: id, name: name, endpointID: endpointID,
-                              dialHost: dialHost, dialPort: dialPort)
-            switch transport {
-            case .cloudflare: route.externalProvider = .cloudflare
-            case .uu: route.externalProvider = .uu
-            case .uuRemote:
-                route.transport = .uu
-                route.uu = uu
-            case .tcp: break
-            }
-            return route
+            Route(id: id, name: name, endpointID: endpointID, transport: transport == .uuRemote ? .uu : .tcp,
+                  dialHost: dialHost, dialPort: dialPort, uu: transport == .uuRemote ? uu : nil)
         }
     }
 }
