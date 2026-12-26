@@ -52,7 +52,9 @@ if [ "$developer" = /Library/Developer/CommandLineTools ]; then
     -Xlinker "-F$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
     -Xlinker -rpath -Xlinker "$developer/Library/Developer/usr/lib")
 fi
+# 只使用默认工具链，避免 Xcode 在临时用户目录中挂载只读的 Metal 工具链。
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$SDKROOT"} \
+  TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault \
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" XDG_STATE_HOME="$work/xdg" \
   CLANG_MODULE_CACHE_PATH="$work/cache/modules" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
   WATARU_FIXTURE_ROOT="$work/project/core" WATARU_TEST_NODE="$node_bin" \

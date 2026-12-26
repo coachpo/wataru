@@ -180,6 +180,7 @@ def check_flows(linux, config, call, isolated):
 
 def test(work, linux):
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+           "TOOLCHAINS": "com.apple.dt.toolchain.XcodeDefault",
            "HOME": str(work), "TMPDIR": str(work), "CFFIXED_USER_HOME": str(work),
            "CLANG_MODULE_CACHE_PATH": str(work / "modules"), "XDG_STATE_HOME": str(work / "xdg"),
            "TUNNEL_STATE_DIR": str(work / "state"), "TUNNEL_ENV": str(work / "unused")}

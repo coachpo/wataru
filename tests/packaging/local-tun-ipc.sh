@@ -11,6 +11,7 @@ cp -R apps/macos/Sources/{LocalTunService,LocalTunIPC} "$work/"
 cp apps/macos/Sources/Wataru/LocalTun/{ServiceClient,ServiceInstallation}.swift tests/packaging/TunPeer.swift "$work/"
 cd "$work"
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 HOME="$work/user" \
+  TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault \
   CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" XDG_STATE_HOME="$work/xdg" \
   TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" CLANG_MODULE_CACHE_PATH="$work/modules" \
   NATIVE_ARCH="$arch" bash -eu <<'CHECK'
