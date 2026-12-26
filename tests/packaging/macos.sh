@@ -16,7 +16,7 @@ bundle=$1
 root=$(cd "$(dirname "$0")/../.." && pwd)
 arch=$(python3 -IB "$root/packaging/macos/verify.py" --native-arch)
 work=$(mktemp -d /private/tmp/wataru-package.XXXXXXXX)
-trap 'rm -r -- "$work"' EXIT
+trap 'python3 -IB "$root/tests/packaging/detach-metal.py" "$work/user"; rm -rx -- "$work"' EXIT
 app="$work/$name.app"
 ditto "$bundle" "$app"
 cd "$root"
@@ -33,7 +33,6 @@ cp tests/packaging/{macos,local-tun}.cjs core/test/fixtures/{tls-ca,tls-server,t
 mkdir "$work/user" "$work/state" "$work/tmp"
 cd "$work"
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$SDKROOT"} \
-  TOOLCHAINS=com.apple.dt.toolchain.XcodeDefault \
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" \
   CLANG_MODULE_CACHE_PATH="$work/modules" XDG_STATE_HOME="$work/xdg" \
   TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" bash "$root/tests/packaging/build-peer.sh"
