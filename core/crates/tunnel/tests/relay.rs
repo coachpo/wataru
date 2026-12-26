@@ -68,7 +68,10 @@ async fn carries_both_directions_to_a_clean_end() {
 /// TLS 可以先于应用读完而关闭，已收到的内容仍要完整交付。
 #[tokio::test]
 async fn a_slow_application_still_gets_everything() {
-    let (mut app, far, task) = bridge(Protocol::Tcp, PATIENT).await;
+    // 发送方等待 TLS 关闭的期限就是存活期限，应用要在这之内把积压读到低水位。
+    let (near, far) = tunnels(Protocol::Tcp, PATIENCE, PATIENCE).await;
+    let (mut app, local) = sockets().await;
+    let task = tokio::spawn(relay(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), PATIENT));
     app.shutdown().await.unwrap();
     assert_eq!(soon(collect(&far)).await.unwrap(), b"");
     let body = pattern(1_500_000, 13);

@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 from bridge import Channel, authenticate, connect, exactly
 from console import Console
 import dns
-from tunnel import CANCEL, END, Exit, data, frame, secret
+from tunnel import CANCEL, END, TCP_ALPN, Exit, data, frame, secret
 
 FIXTURES = ROOT / "core/test/fixtures"
 CERTIFICATE, KEY, CA = (str(FIXTURES / name) for name in ("tls-server.pem", "tls-server-key.pem", "tls-ca.pem"))
@@ -200,7 +200,7 @@ def abandoned(lab):
         entered, released, opened = threading.Event(), threading.Event(), []
 
         async def script(session):
-            if session.version == 6:
+            if session.alpn == TCP_ALPN:
                 await session.reader.readexactly(37)
                 entered.set()
                 # 一直不回应 AUTH，客户端撤销后不得再收到 OPEN。

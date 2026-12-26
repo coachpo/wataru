@@ -98,6 +98,9 @@ class Channel:
                         self.tls.unwrap()
                     except (ssl.SSLWantReadError, ssl.SSLWantWriteError):
                         pass
+                    else:
+                        # 对端的结束已经先到，不会再有回包。
+                        return self.close()
             if waiting:
                 try:
                     waiting = waiting[self.tls.send(waiting):]

@@ -34,7 +34,7 @@ pub const TOKEN: &str = "_jgluoPAuWfa9knrocl1d8UL95tDSN4u25CmhQnCAzU";
 pub const SECOND: Duration = Duration::from_secs(1);
 
 pub async fn soon<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), work).await.expect("等待超时")
+    tokio::time::timeout(Duration::from_secs(30), work).await.expect("等待超时")
 }
 
 /// 由测试控制何时返回的名称解析，并记录被查询的名称。

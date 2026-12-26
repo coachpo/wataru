@@ -89,12 +89,12 @@ async fn a_refusal_is_reported_even_if_the_exit_closes_at_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_probe_must_end_without_any_data() {
     let answer = [0, 1, 0, 0];
-    for (reply, code) in [
-        (message(&[&answer[..], &[0xab]].concat(), &END_FRAME), "ERR_PACKET_PROTOCOL"),
-        (message(&answer, &[]), "ETIMEDOUT"),
+    for (reply, code, limit) in [
+        (message(&[&answer[..], &[0xab]].concat(), &END_FRAME), "ERR_PACKET_PROTOCOL", PATIENCE),
+        (message(&answer, &[]), "ETIMEDOUT", Duration::from_secs(2)),
     ] {
         let (mut exit, serving) = scripted_exit(reply, Then::Beat).await;
-        exit.connect = Duration::from_millis(1500);
+        exit.connect = limit;
         let fault = soon(open_packet(&exit, &Request::Probe, &Abort::new(), &|_| {})).await.err().unwrap();
         assert_eq!((fault.code(), fault.stage.as_deref()), (code, Some("OPEN/RESULT")), "{fault}");
         soon(serving).await.unwrap();

@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
 from console import Console
 
 HOST = "127.0.0.1"
+BODY = b"Wataru-package\n"
 POLICY = {"mode": "smart", "defaultAction": "proxy", "unknownAction": "auto", "rules": []}
 CORE = Path(sys.argv[1])
 STATE = Path(os.environ["TUNNEL_STATE_DIR"])
@@ -43,9 +44,9 @@ class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.visits.append(self.path)
         self.send_response(200)
-        self.send_header("Content-Length", "18")
+        self.send_header("Content-Length", str(len(BODY)))
         self.end_headers()
-        self.wfile.write(b"Wataru-package\n")
+        self.wfile.write(BODY)
 
 
 def fetch(port, path):
@@ -53,7 +54,7 @@ def fetch(port, path):
     try:
         connection.request("GET", path)
         response = connection.getresponse()
-        assert (response.status, response.read()) == (200, b"Wataru-package\n")
+        assert (response.status, response.read()) == (200, BODY)
     finally:
         connection.close()
 

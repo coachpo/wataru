@@ -217,7 +217,7 @@ def client_speaks_packets(lab):
     with Exit(CERTIFICATE, KEY, closes, (TCP_ALPN,)) as exit:
         result = run(exit.port, request)
         assert result.returncode != 0 and b"ERR_TUNNEL_ALPN" in result.stderr, result.stderr.decode()
-        assert exit.sessions == 1, "协议不符后重新拨号"
+    assert exit.sessions == 1, "协议不符后重新拨号"
 
 
 def exit_answers(lab):

@@ -138,9 +138,12 @@ pub async fn a_busy_port_is_retried_and_reported_until_it_is_free() {
 
     drop(blocker);
     seen("已监听").await;
-    let status = fixture.manage("server", "--status").await;
-    let (actual, supervisor, worker) = running(&status.text);
-    assert_eq!((status.code, actual, Some(supervisor)), (Some(0), port, daemon.id()));
+    // 入口的日志和就绪通知分两路送达，状态可能稍后才更新。
+    let status = eventually("状态更新为运行中", async || {
+        Some(fixture.manage("server", "--status").await).filter(|status| status.code == Some(0))
+    });
+    let (actual, supervisor, worker) = running(&status.await.text);
+    assert_eq!((actual, Some(supervisor)), (port, daemon.id()));
 
     // 监管者被强制结束后，入口自行退出，输出随之读尽。
     kill(supervisor.into());

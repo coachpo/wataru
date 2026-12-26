@@ -70,6 +70,25 @@ async fn failed_probes_name_the_step_that_failed() {
     assert_eq!((&route["code"], &route["stage"]), (&json!("ECONNREFUSED"), &json!("TCP/TLS")));
 }
 
+/// 没有探测过的线路，由第一次成功的业务证明它已接通。认证没有通过时两种途径都不得上报。
+#[tokio::test]
+async fn only_an_authenticated_connection_is_reported() {
+    let (exit, refusing, names) =
+        (Exit::start("exit").await, Exit::with("refusing", "tls-server.pem", [1; 32], 0).await, Names::default());
+    let (connected, notify) = notices();
+    let network = network_with(&[line("plain", "tcp", exit.port)], &names, json!({}), Some(notify));
+    assert_eq!(post(&network, &target("a.test", 80), "tcp").await.0.as_deref(), Ok("exit"));
+    assert_eq!(exit.probes(), 0);
+    assert_eq!(*connected.lock().unwrap(), [("plain".to_owned(), exit.port)]);
+
+    let (connected, notify) = notices();
+    let network = network_with(&[line("refusing", "tcp", refusing.port)], &names, json!({}), Some(notify));
+    assert!(post(&network, &target("a.test", 80), "tcp").await.0.unwrap_err().is("ERR_TUNNEL_AUTH"));
+    bind(&network);
+    settled(&network, "refusing", |route| route["code"] == "ERR_TUNNEL_AUTH").await;
+    assert!(connected.lock().unwrap().is_empty());
+}
+
 /// 同一出口可能只接受一条连接，它的线路依次探测；其他出口不受影响。
 #[tokio::test]
 async fn lines_of_one_exit_are_probed_in_turn() {

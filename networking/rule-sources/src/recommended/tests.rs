@@ -487,12 +487,19 @@ async fn unanswered(update: Value, arrived: impl Fn() -> usize) -> (String, u32)
             continue;
         }
         waits += 1;
-        skip(Duration::from_secs(9)).await;
-        sleep(Duration::from_millis(50)).await;
-        assert!(arrived() == waits as usize && !update.is_finished(), "没到期限就放弃了等待");
-        skip(Duration::from_secs(1)).await;
+        assert_eq!(arrived(), waits as usize);
+        // 分两段跳过，提前放弃的会在第一段之后就结束或再次请求，总时长不足。
+        for part in [9, 1] {
+            skip(Duration::from_secs(part)).await;
+            sleep(Duration::from_millis(50)).await;
+            if update.is_finished() || arrived() > waits as usize {
+                break;
+            }
+        }
     }
-    assert!(started.elapsed() < Duration::from_secs(10) * waits + Duration::from_secs(5), "超过期限仍在等待");
+    let (took, full) = (started.elapsed(), Duration::from_secs(10) * waits);
+    assert!(took >= full, "没到期限就放弃了等待：{took:?}");
+    assert!(took < full + Duration::from_secs(5), "超过期限仍在等待：{took:?}");
     (update.await.unwrap(), waits)
 }
 

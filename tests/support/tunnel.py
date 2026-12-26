@@ -154,6 +154,8 @@ class Exit:
         self.context.minimum_version = ssl.TLSVersion.TLSv1_3
         self.context.load_cert_chain(certificate, key)
         self.context.set_alpn_protocols(protocols)
+        # 不发会话票据：客户端在握手后立即关闭时，在途的票据会让这一端收到复位，读不到正常结尾。
+        self.context.num_tickets = 0
         self.script = script
         self.sessions, self.failures, self.running = 0, [], set()
         self.loop = asyncio.new_event_loop()

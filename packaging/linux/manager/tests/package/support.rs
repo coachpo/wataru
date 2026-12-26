@@ -31,7 +31,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 /// 以 PID 文件代表账号的唯一实例，与真实组件一样由 `XDG_STATE_HOME` 定位。
 const UU_HOST: &str = r#"
-state="$XDG_STATE_HOME/uu-transport"
+state="$XDG_STATE_HOME/wataru-uu"
 running() { [ -f "$state/pid" ] && kill -0 "$(cat "$state/pid")" 2>/dev/null; }
 case "$1" in
 version) echo "uu-host 0.0.0" ;;
@@ -188,7 +188,7 @@ impl User {
             ("XDG_STATE_HOME", self.home.join("state").as_os_str()),
             ("XDG_CONFIG_HOME", self.home.join("config").as_os_str()),
         ]);
-        for name in ["TUNNEL_TOKEN", "HTTPS_PROXY", "LD_LIBRARY_PATH", "NODE_OPTIONS", "UU_SIGN_KEY"] {
+        for name in ["TUNNEL_TOKEN", "HTTPS_PROXY", "LD_LIBRARY_PATH", "NODE_OPTIONS", "WATARU_UU_SIGN_KEY"] {
             command.env(name, MARKER);
         }
         // 出口的环境回退值，不能影响管理器的结论。

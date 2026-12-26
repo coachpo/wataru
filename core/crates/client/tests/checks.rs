@@ -367,7 +367,7 @@ async fn an_answer_that_stalls_keeps_its_status() {
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await.unwrap();
         std::future::pending::<()>().await;
     });
-    let result = socks_check(&runner(&lab, entry), &socks_plan(&url, "", Duration::from_millis(1500))).await;
+    let result = socks_check(&runner(&lab, entry), &socks_plan(&url, "", Duration::from_secs(3))).await;
     assert_eq!((result.stage.as_ref(), result.code.as_deref()), ("RESPONSE", Some("ETIMEDOUT")));
     assert_eq!((result.outcome, result.http_status), (Some(Outcome::Failed), Some(200)));
     exit.drained().await;

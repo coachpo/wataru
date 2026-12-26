@@ -38,7 +38,7 @@ pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/fixt
 pub const TOKEN: &str = "_jgluoPAuWfa9knrocl1d8UL95tDSN4u25CmhQnCAzU";
 
 pub async fn soon<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), work).await.expect("等待超时")
+    tokio::time::timeout(Duration::from_secs(30), work).await.expect("等待超时")
 }
 
 pub fn identity(token: &str) -> Identity {

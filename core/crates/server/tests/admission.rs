@@ -83,6 +83,9 @@ async fn an_incomplete_or_unknown_request_is_never_acted_upon() {
         (true, &udp[..udp.len() - 1]),
         (true, &ip[..ip.len() - 1]),
         (true, &[0x7f, 0, 0, 0, 0]),
+        // MTU 越过两端各一。
+        (true, &[2, 0x04, 0xff]),
+        (true, &[2, 0x23, 0x29]),
         // 另一种协议的请求。
         (false, &ip),
         (true, &stream),
