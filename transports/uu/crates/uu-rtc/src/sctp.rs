@@ -138,9 +138,9 @@ impl Shortest {
 /// One FILE channel per association. Do not pace it until the host has
 /// accepted a stream without upload credit. Never change the wire format.
 #[derive(Clone, Default)]
-pub(crate) struct LegacyUpload(Arc<AtomicUsize>);
+pub(crate) struct BurstLimit(Arc<AtomicUsize>);
 
-impl LegacyUpload {
+impl BurstLimit {
     pub fn negotiated(&self, credit: bool) {
         // A subsequent SYN_ACK cannot reset a learned bandwidth estimate.
         let initial = if credit { MAX_QUEUED } else { uu_wire::CHUNK };
@@ -167,7 +167,7 @@ struct Path {
     /// the acknowledgement that allowed it left.
     awaited: Option<(u64, Instant)>,
     received: u64,
-    legacy: LegacyUpload,
+    burst: BurstLimit,
     sample: Option<(u32, Instant)>,
 }
 
@@ -184,7 +184,7 @@ impl Path {
             sent: None,
             awaited: None,
             received: 0,
-            legacy: LegacyUpload::default(),
+            burst: BurstLimit::default(),
             sample: None,
         }
     }
@@ -194,13 +194,13 @@ impl Path {
         elapsed > base + (base / 6).max(QUEUE_GRANULARITY)
     }
 
-    /// Bound bursts into a legacy host without imposing a fixed upload rate.
+    /// Bound bursts without imposing a fixed upload rate on peers that lack credit.
     /// SACKs measure transport delivery, not bytes consumed by the TCP target.
     /// Average at least one RTT and avoid treating compressed local ACKs as
     /// sustained bandwidth. A high/low pair of 2 BDP / 1 BDP allows refilling
     /// the channel while a round trip's worth of bytes is still in flight.
     fn sample_upload(&mut self, cumulative: u32, now: Instant) {
-        if self.legacy.high() == MAX_QUEUED {
+        if self.burst.high() == MAX_QUEUED {
             return;
         }
         let (previous, since) = *self.sample.get_or_insert((cumulative, now));
@@ -212,7 +212,7 @@ impl Path {
         self.sample = Some((cumulative, now));
         let bytes = u128::from(cumulative.wrapping_sub(previous)) * u128::from(PACKET);
         let burst = 2 * bytes * rtt.as_micros() / elapsed.as_micros();
-        self.legacy
+        self.burst
             .0
             .fetch_max(burst.min(MAX_QUEUED as u128) as usize, Ordering::Relaxed);
     }
@@ -329,14 +329,14 @@ pub(crate) struct Tuned {
 }
 
 impl Tuned {
-    pub fn with_upload_queue(transport: Transport) -> (Self, LegacyUpload) {
+    pub fn with_upload_queue(transport: Transport) -> (Self, BurstLimit) {
         let path = Path::new(Instant::now());
-        let legacy = path.legacy.clone();
+        let burst = path.burst.clone();
         let tuned = Self {
             transport,
             path: Mutex::new(path),
         };
-        (tuned, legacy)
+        (tuned, burst)
     }
 }
 
@@ -489,7 +489,7 @@ mod tests {
     fn only_a_plain_ack_enables_burst_control_for_this_association() {
         let now = Instant::now();
         let mut path = Path::new(now);
-        let queue = path.legacy.clone();
+        let queue = path.burst.clone();
         let start = u32::MAX - 10;
         let ack = |path: &mut Path, count: u32, at| {
             let n = start.wrapping_add(count);
@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(queue.high(), uu_wire::CHUNK);
 
         let mut long = Path::new(now);
-        let distant = long.legacy.clone();
+        let distant = long.burst.clone();
         distant.negotiated(false);
         long.base.add(TRIP, now);
         ack(&mut long, 0, now);
@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(distant.high(), MAX_QUEUED);
         assert_eq!(queue.high(), uu_wire::CHUNK);
 
-        let credited = LegacyUpload::default();
+        let credited = BurstLimit::default();
         credited.negotiated(true);
         assert_eq!(credited.high(), MAX_QUEUED);
     }

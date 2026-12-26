@@ -118,7 +118,7 @@ function main() {
     return;
   }
   for (const key of Object.keys(process.env)) {
-    if (key.startsWith('TUNNEL_') || key.startsWith('SIMPLE_TUNNEL_')) delete process.env[key];
+    if (key.startsWith('TUNNEL_') || key.startsWith('WATARU_')) delete process.env[key];
   }
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const pending = new Map();

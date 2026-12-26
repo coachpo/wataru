@@ -21,8 +21,8 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = (ROOT / "VERSION").read_text().strip()
 NODE = json.loads((ROOT / "packaging/runtime/lock.json").read_text())["node"]["version"]
-APP = ROOT / "apps/macos/.build/TwinFerry Loopback.app"
-PACKAGE = f"twinferry-v{VERSION}-linux-arm64.tar.gz"
+APP = ROOT / "apps/macos/.build/Wataru Loopback.app"
+PACKAGE = f"wataru-v{VERSION}-linux-arm64.tar.gz"
 DOCKER = ["docker"]
 if Path("/Applications/OrbStack.app").is_dir() or shutil.which("orb"):
     DOCKER.extend(["--context", "orbstack"])
@@ -55,7 +55,7 @@ class Exit:
         assert re.fullmatch("[0-9a-f]{64}", container)
         info = subprocess.check_output([
             *DOCKER, "inspect", "-f",
-            '{{index .Config.Labels "local.twinferry.pair"}} {{.HostConfig.NetworkMode}} {{.Config.WorkingDir}}',
+            '{{index .Config.Labels "local.wataru.pair"}} {{.HostConfig.NetworkMode}} {{.Config.WorkingDir}}',
             container], text=True)
         assert info.strip() == "1 none /tmp/pair", info
         self.command = [*DOCKER, "exec", "-i", container]
@@ -66,7 +66,7 @@ class Exit:
         return subprocess.check_output([*self.command, *args], timeout=60, **options)
 
     def cli(self, *args):
-        return json.loads(self.run("twinferry/bin/twinferry", *args))
+        return json.loads(self.run("wataru/bin/wataru", *args))
 
     def prepare(self):
         files = [f"dist/{PACKAGE}", f"dist/{PACKAGE}.sha256", "tests/network/quic.py",
@@ -79,12 +79,12 @@ class Exit:
         self.run("bash", "-ec", 'cd dist; sha256sum --strict -c "$1.sha256"; tar -xzf "$1" -C ..',
                  "--", PACKAGE)
         versions = self.cli("version")
-        assert (versions["twinferry"], versions["node"], versions["arch"]) == (VERSION, NODE, "arm64")
+        assert (versions["wataru"], versions["node"], versions["arch"]) == (VERSION, NODE, "arm64")
         return self.cli("setup", "--udp", "--tun", "--mtu", "1280")
 
     def exercise(self, peer, kind, version, dns):
         # 入口目标发生器和 TUN 都在 Linux 命名空间。通过标准流把真实数据报交给 Swift；
-        # 业务回程必须反过来经过同一 Mac、成品客户端和真实的 v7 隧道。
+        # 业务回程必须反过来经过同一 Mac、成品客户端和真实的 IP 隧道。
         mtu = self.cli("ip", "status")["activeMTU"]
         assert mtu == (1280 if kind == "ip" else None)
         subprocess.run([*self.command, "bash", "-ec",
@@ -113,7 +113,7 @@ def forward(linux, port):
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
-            subprocess.run([*linux.command, "twinferry/lib/native-node", "-e", """
+            subprocess.run([*linux.command, "wataru/lib/native-node", "-e", """
                 const socket = require('node:net').connect({
                   port: Number(process.argv[1]), host: '127.0.0.1', allowHalfOpen: true,
                 });
@@ -144,7 +144,7 @@ def client(call, config):
 
 
 def check_flows(linux, config, call, isolated):
-    with process([*linux.command, "twinferry/lib/native-node", "tests/packaging/paired-targets.cjs"]) as origin:
+    with process([*linux.command, "wataru/lib/native-node", "tests/packaging/paired-targets.cjs"]) as origin:
         targets = read_line(origin)
         challenges = json.loads(targets)
         fixed = dict(config, capture={"mode": "manual"}, fixedTarget="127.0.0.1:8080", policy={"mode": "direct"})
@@ -218,7 +218,7 @@ def test(work, linux):
             config = dict(**route, listenHost="127.0.0.1", listenPort=0, selectedRouteID="pipe",
                           routePolicy="locked", routes=[route], policy={"mode": "smart", "rules": []},
                           networkID="other/pair", capture={"mode": "tun", "mtu": 1500}, bypass=[],
-                          dnsServers=["10.77.0.1", "fd77:7477:696e::1"], maxConnections=16,
+                          dnsServers=["10.77.0.1", "fd77:7761:7461:7275::1"], maxConnections=16,
                           connectTimeoutMs=10000, heartbeatTimeoutMs=30000, stallTimeoutMs=30000)
             questions = check_flows(linux, config, call, isolated)
             with client(call, config) as runtime:
@@ -249,5 +249,5 @@ def test(work, linux):
 if __name__ == "__main__":
     if not __debug__ or sys.platform != "darwin" or len(sys.argv) != 2:
         raise SystemExit("用法：python3 -IB tests/packaging/native-pair.py 专用容器完整ID")
-    with tempfile.TemporaryDirectory(prefix="tf-pair.", dir="/private/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="wataru-pair.", dir="/private/tmp") as tmp:
         test(Path(tmp), Exit(sys.argv[1]))

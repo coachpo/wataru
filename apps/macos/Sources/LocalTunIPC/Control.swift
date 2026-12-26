@@ -3,7 +3,7 @@ import Security
 
 /// The helper owns network settings, never traffic, account state or proxy credentials.
 /// The one transferred descriptor is a duplicate of the lease's utun socket.
-@objc(TwinFerryTunControl)
+@objc(WataruTunControl)
 public protocol TunControl {
     func exchange(_ request: Data, reply: @escaping (Data, FileHandle?) -> Void)
 }
@@ -27,9 +27,9 @@ public struct TunServiceError: LocalizedError, Sendable {
 
 /// Pin each side to the exact approved build. Identifiers alone are not unique for ad-hoc signatures.
 public struct TunSignature: Sendable {
-    public static let label = "local.twinferry.localtun"
+    public static let label = "local.wataru.localtun"
     public static let launchRecord = "/Library/LaunchDaemons/" + label + ".plist"
-    public static let applicationIDs = ["local.twinferry.app", "local.twinferry.loopback"]
+    public static let applicationIDs = ["local.wataru.app", "local.wataru.loopback"]
     public let identifier: String
     public let hash: String
     public var requirement: String { "identifier \"\(identifier)\" and cdhash H\"\(hash)\"" }
@@ -46,7 +46,7 @@ public struct TunSignature: Sendable {
         }
     }
 
-    private static let invalid = TunServiceError("无法核验双渡或本地 TUN 服务的签名，请重新安装匹配的应用。")
+    private static let invalid = TunServiceError("无法核验 Wataru 或本地 TUN 服务的签名，请重新安装匹配的应用。")
 
     public init(file: URL, identifier: String, nested: Bool = false) throws {
         var code: SecStaticCode?

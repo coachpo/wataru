@@ -401,7 +401,7 @@ test('桌面监管：认领已送达但首次采样前角色退出，启动调�
   // 只在本测试派生的角色内，在收到监管者的第一条消息、尚未发回应答时终止。
   const gate = path.join(path.dirname(stateDir), 'exit-on-claim.js');
   fs.writeFileSync(gate, `
-    if (process.env.SIMPLE_TUNNEL_DESKTOP === '1') {
+    if (process.env.WATARU_DESKTOP === '1') {
       process.once('message', () => process.exit(44));
     }
   `);

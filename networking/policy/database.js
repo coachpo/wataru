@@ -53,7 +53,7 @@ function databaseIndex(data, lazy = false) {
   const { version, format } = data;
   if (typeof version !== 'string' || !version.trim()) throw new Error('缺少规则版本');
   if (format !== undefined) {
-    if (format !== 'twinferry.geo/1') throw new Error('未知规则库格式');
+    if (format !== 'wataru.geo/1') throw new Error('未知规则库格式');
     const unpack = (type, decode) => (chunks, name) => {
       const text = gunzipSync(Buffer.from(chunks.join(''), 'base64')).toString('utf8');
       const header = version + ' ' + type + ':' + name + '\n';

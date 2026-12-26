@@ -17,14 +17,14 @@ struct WorkerVerificationTests {
 
     @Test func signedWorkerMustOwnBothTheListenerAndAcceptedSocketInTheRightGeneration() throws {
         let fs = FileManager.default
-        let fixture = try #require(ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_FIXTURE_ROOT"])
-        let node = try #require(ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_TEST_NODE"])
+        let fixture = try #require(ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"])
+        let node = try #require(ProcessInfo.processInfo.environment["WATARU_TEST_NODE"])
         let dir = URL(fileURLWithPath: fixture).deletingLastPathComponent().appending(path: UUID().uuidString)
         let copy = dir.appending(path: "Fixture.app/Contents/Helpers/node")
         try fs.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
         defer { try? fs.removeItem(at: dir) }
         try fs.copyItem(at: URL(fileURLWithPath: node).resolvingSymlinksInPath(), to: copy)
-        let id = "local.twinferry.loopback.node"
+        let id = "local.wataru.loopback.node"
         let sign = Process()
         sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
         sign.arguments = ["--force", "--sign", "-", "--timestamp=none", "--identifier", id, copy.path]
@@ -37,7 +37,7 @@ struct WorkerVerificationTests {
         let yes = Data("{\"verified\":true}\n".utf8)
         let no = Data("{\"verified\":false}\n".utf8)
         try withWorker(copy, port: 0) { first, release in
-            pipe.worker = WorkerIdentity(node: copy, identifier: "local.twinferry.app.node")
+            pipe.worker = WorkerIdentity(node: copy, identifier: "local.wataru.app.node")
             #expect(pipe.accept(first.line()) == no)
             pipe.worker = WorkerIdentity(node: copy.deletingLastPathComponent().appending(path: "other"), identifier: id)
             #expect(pipe.accept(first.line()) == no)

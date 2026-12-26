@@ -164,7 +164,7 @@ test('自动组只采纳本次请求的合法回执，替换端口后按稳定�
 });
 
 function measured(t, groups, options = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'tf-group-'));
+  const dir = mkdtempSync(join(tmpdir(), 'wataru-group-'));
   t.after(() => rmSync(dir, { recursive: true }));
   const healthPath = join(dir, 'health.json');
   let time = 0;

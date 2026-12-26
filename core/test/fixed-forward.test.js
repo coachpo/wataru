@@ -451,7 +451,7 @@ test('同端口拨号：排除自指候选但保留其他解析结果及顺序',
 });
 
 async function scriptFixture(t, settings) {
-  const state = await fs.mkdtemp(path.join(os.tmpdir(), 'simple-tunnel-fixed-'));
+  const state = await fs.mkdtemp(path.join(os.tmpdir(), 'wataru-fixed-'));
   const env = childEnv({
     TUNNEL_STATE_DIR: state, TUNNEL_ENV: path.join(state, 'unused.env'),
     TUNNEL_TLS_CERT_FILE: CERT_FILE, TUNNEL_TLS_KEY_FILE: KEY_FILE,

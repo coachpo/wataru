@@ -14,13 +14,13 @@ async function pinnedSocket({ bridgePort, certificate }) {
   const der = Buffer.from(certificate, 'base64');
   const socket = tls.connect({
     host: '127.0.0.1', port: bridgePort, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3',
-    ALPNProtocols: ['twinferry/local-2'], ciphers: 'TLS_CHACHA20_POLY1305_SHA256',
+    ALPNProtocols: ['wataru/local-1'], ciphers: 'TLS_CHACHA20_POLY1305_SHA256',
     ca: new X509Certificate(der).toString(), rejectUnauthorized: true,
   });
   socket.on('error', () => {});
   try {
     await once(socket, 'secureConnect');
-    if (!socket.authorized || socket.getProtocol() !== 'TLSv1.3' || socket.alpnProtocol !== 'twinferry/local-2' ||
+    if (!socket.authorized || socket.getProtocol() !== 'TLSv1.3' || socket.alpnProtocol !== 'wataru/local-1' ||
         socket.getCipher().standardName !== 'TLS_CHACHA20_POLY1305_SHA256' || !socket.getPeerCertificate().raw.equals(der)) {
       throw failure('ERR_BRIDGE_IDENTITY', '控制桥身份或协议不匹配');
     }

@@ -1,4 +1,4 @@
-name: UU compatibility and four-process tests
+name: Wataru transport and four-process tests
 on:
   workflow_call:
 
@@ -11,41 +11,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Materialize the original host from TwinFerry history
-        shell: bash
+      - name: Prepare the locked transport and network dependencies
         run: |
-          mkdir .legacy
-          bin/test-integration --archive-legacy-host | tar -xf - -C .legacy
-          docker build --target integration -t twinferry-integration -f .github/scripts/ci.Dockerfile .
-          docker build --target network -t twinferry-network -f .github/scripts/ci.Dockerfile .
-      - name: Check both directions against the original v6 exit and client
+          docker build --target rust -t wataru-integration -f .github/scripts/ci.Dockerfile .
+          docker build --target network -t wataru-network -f .github/scripts/ci.Dockerfile .
+      - name: Check the client and exit in separate processes
         run: |
-          tunnel=a55fe83182269b6cacee4f7c778f04aef53c67a3
-          git merge-base --is-ancestor "$tunnel" HEAD
-          git archive --prefix=legacy/ "$tunnel" -- client.js server.js src test/fixtures/path-role.js package.json |
-            tar -xf -
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-network bash -ec '
-              node --test tests/integration/compatibility.js
-              node tests/dns/compatibility.js legacy
-              node tests/dns/compatibility.js core
-            '
-      - name: Build current and released hosts independently
+            -v "$PWD:/src:ro" -w /src wataru-network node --test tests/integration/transport.test.js
+      - name: Build the UU client, host and relay fixture
         id: binaries
         run: |
           mkdir "$RUNNER_TEMP/lab"
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -w /src/transports/uu -v "$RUNNER_TEMP/lab:/out" twinferry-integration bash -ec '
+            -w /src/transports/uu -v "$RUNNER_TEMP/lab:/out" wataru-integration bash -ec '
               cargo build --locked --release -p uu-client -p uu-host
               cargo build --locked --release -p uu-rtc --example relay-fixture
-              cargo build --locked --release --target-dir /released -p uu-host --manifest-path /legacy/Cargo.toml
-              install /build/release/uu-client /build/release/examples/relay-fixture /out/
-              install -D /build/release/uu-host /out/current/uu-host
-              install -D /released/release/uu-host /out/released/uu-host
+              install /build/release/{uu-client,uu-host,examples/relay-fixture} /out/
             '
-      - name: Test login, transport faults and both tunnel protocols with both hosts
+      - name: Test login, transport faults and both tunnel protocols
         run: |
           # The frozen TURN/TCP case needs a small send buffer; IP forwarding is
           # restricted to the disposable container's private network namespace.
@@ -54,32 +39,30 @@ jobs:
             --device /dev/net/tun:/dev/net/tun:rw --sysctl net.ipv4.ip_forward=1 \
             --sysctl net.ipv6.conf.all.forwarding=1 \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
-            twinferry-network bash -ec '
-              cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/twinferry-tun
-              bin/test-integration --binaries /bin-test --tun-helper /tmp/twinferry-tun --quic
+            wataru-network bash -ec '
+              cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/wataru-tun
+              bin/test-integration --binaries /bin-test --tun-helper /tmp/wataru-tun --quic
             '
       - name: Exercise UU and the official cloudflared together against isolated services
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
         shell: bash
         run: |
-          docker build --target connector -t twinferry-dual -f .github/scripts/ci.Dockerfile .
+          docker build --target connector -t wataru-dual -f .github/scripts/ci.Dockerfile .
           failed=0
-          for host in current released; do
-            route=direct
-            if [[ "$host" == released ]]; then route=tls; fi
+          for route in direct tls; do
             docker run --rm --init --network none --env-file .github/scripts/isolated.env \
               --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
               --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-              --dns 127.0.0.1 --add-host edge.twinferry.test:127.0.0.1 \
+              --dns 127.0.0.1 --add-host edge.wataru.test:127.0.0.1 \
               -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
-              twinferry-dual bash -ec '
-                openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=edge.twinferry.test \
-                  -addext subjectAltName=DNS:edge.twinferry.test -keyout /tmp/edge.key \
-                  -out /etc/ssl/certs/twinferry-edge.pem
-                cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/twinferry-tun
+              wataru-dual bash -ec '
+                openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=edge.wataru.test \
+                  -addext subjectAltName=DNS:edge.wataru.test -keyout /tmp/edge.key \
+                  -out /etc/ssl/certs/wataru-edge.pem
+                cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/wataru-tun
                 timeout 240 python3 -IB transports/uu/tests/dual.py \
-                  --client /bin-test/uu-client --host "/bin-test/$1/uu-host" --relay /bin-test/relay-fixture \
-                  --route "$2" --cloudflared /helpers/cloudflared --tun-helper /tmp/twinferry-tun
-              ' -- "$host" "$route" || failed=1
+                  --client /bin-test/uu-client --host /bin-test/uu-host --relay /bin-test/relay-fixture \
+                  --route "$1" --cloudflared /helpers/cloudflared --tun-helper /tmp/wataru-tun
+              ' -- "$route" || failed=1
           done
           exit "$failed"

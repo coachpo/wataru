@@ -512,9 +512,9 @@ async fn exhausted_credit_pauses_one_upload_but_not_its_peer_or_other_streams() 
     let mut text = [0; 5];
     first.read_exact(&mut text).await.unwrap();
     assert_eq!(&text, b"hello");
-    let (mut second, legacy) = script.open(&viewer).await;
-    second.write_all(b"legacy").await.unwrap();
-    expect(&mut script, &legacy, b"legacy").await;
+    let (mut second, plain) = script.open(&viewer).await;
+    second.write_all(b"plain").await.unwrap();
+    expect(&mut script, &plain, b"plain").await;
     script.reply(&key, Reply::Written(2)).await;
     expect(&mut script, &key, b"de").await;
     script.reply(&key, Reply::Written(2)).await;
@@ -523,7 +523,7 @@ async fn exhausted_credit_pauses_one_upload_but_not_its_peer_or_other_streams() 
     expect(&mut script, &key, b"fgh").await;
     script.reply(&key, Reply::End(Ok(8))).await;
     assert!(read_all(&mut first).await.unwrap().is_empty());
-    script.reply(&legacy, Reply::Fin).await;
+    script.reply(&plain, Reply::Fin).await;
     assert!(read_all(&mut second).await.unwrap().is_empty());
     assert_eq!(viewer.stats.snapshot().credited, 1);
     viewer.finish().await;
@@ -628,7 +628,7 @@ async fn malformed_replies_cancel_the_host_flow_but_real_rejections_do_not() {
     let mut script = viewer.script().await;
     let mut app = viewer.connect().await;
     let key = script.syn().await;
-    let invalid = br#"{"version":1,"ok":true,"twinferry_credit":1,"twinferry_window":0}"#;
+    let invalid = br#"{"version":1,"ok":true,"wataru_credit":1,"wataru_window":0}"#;
     script.reply(&key, Reply::parse(3, invalid).unwrap()).await;
     assert!(script.fin().await == key);
     assert_reset(&mut app).await;
@@ -637,7 +637,7 @@ async fn malformed_replies_cancel_the_host_flow_but_real_rejections_do_not() {
     assert_eq!(m.malformed, 1);
     assert_eq!(m.ack_rejected, 0);
     assert_eq!(m.last_target_failure, Some(MappingFailure::Malformed));
-    for kind in [0x5446_0001, 0x5446_0002, 0x5446_0003] {
+    for kind in [0x5741_0001, 0x5741_0002, 0x5741_0003] {
         let mut active = viewer.connect().await;
         let key = script.syn().await;
         script.reply(&key, Reply::Window(32)).await;

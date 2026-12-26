@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const { isAbsolute } = require('node:path');
 const { provider, condition, indexed, match } = require('./subscriptions-match.js');
 
-// 此处只读双渡编译出的单文件快照，不执行来源中的 URL、路径、策略组定义或程序。
+// 此处只读取 Wataru 编译的单文件快照，不执行来源中的 URL、路径、策略组定义或程序。
 const MAX_BYTES = 48 * 1024 * 1024;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 

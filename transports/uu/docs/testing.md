@@ -4,7 +4,7 @@
 
 在一次性 Linux 容器的源码副本中执行。安装有 OrbStack 时使用 `docker --context orbstack`。准备 Rust 1.100.1（含 rustfmt 和 Clippy）、系统 C 工具链、Python 3.10+、OpenSSL 和 `readelf`。只将容器内的临时卷用于依赖和构建产物；隔离 `HOME`、`XDG_STATE_HOME`、`TUNNEL_ENV` 和 `TUNNEL_STATE_DIR`，不要挂载用户状态目录。
 
-从 TwinFerry 仓库根执行。准备依赖之后在无外网容器（`--network none`）内检查：
+从 Wataru 仓库根执行。准备依赖之后在无外网容器（`--network none`）内检查：
 
 ```sh
 target=$(rustc -vV | sed -n 's/^host: //p')
@@ -18,9 +18,9 @@ bin/test-uu
 ## 选择验证层
 
 - 主控端应答兼容：在 [UU 工作流](../../../.github/workflows/uu.yml) 的无外网 Chromium 容器中运行 `python3 -IB /lab/tests/answerer.py /bin-test --chromium <浏览器路径>`。`/bin-test/examples` 需包含 `viewer-fixture` 和 `relay-fixture`。浏览器作为应答方，核对主动握手、CONTROL 和 FILE 的奇数流号、Echo 和无关消息、拒绝与异常确认、成功开流、真实 TCP 双向 DATA 和 FIN，以及伪造指纹时建立零条通道。与 `acceptance.py` 中浏览器作为发起方的检查方向相反。
-- 主控端关联：在[映射用例](../crates/uu-mapping/tests/viewer.rs)中使用独立构造的固定 v1 首字段，覆盖旧会话迟到应答、乱序和类型不符。只依赖自建主机原样回显无法检出发送键的互通问题。真实被控端另按[官方 macOS 实测](official-macos.md)分层验证。
-- 只改身份、房间、RTC 或映射流，先在本工作区验证对应 crate。涉及独立主控、主机或设备卡片时，按[单元互通](transport-e2e.md)核对独立 Chromium 和两版主机；慢读与时延对照见[上传压力](legacy-upload-e2e.md)。
-- 变更主机基线、内核协议、运行监管或多线路时，从仓库根执行[四进程与双线路检查](../../../docs/uu-e2e.md#一次跑完-uu-与内核互通)。需要主线完整历史及旧版锁文件依赖；外部构建目录不能以相同的主机文件冒充新旧两个版本。
+- 主控端关联：在[映射用例](../crates/uu-mapping/tests/viewer.rs)中使用独立构造的固定 v1 首字段，覆盖旧会话迟到应答、乱序和类型不符。只依赖自建主机原样回显无法检出发送键的互通问题。真实被控端另按[官方 macOS 联调](official-macos.md)分层验证。
+- 只改身份、房间、RTC 或映射流，先在本工作区验证对应 crate。涉及主控、主机或设备卡片时，按[单元互通](transport-e2e.md)核对独立 Chromium、双端数据、逐流背压和时延。
+- 变更内核协议、运行监管或多线路时，从仓库根执行[四进程与双线路检查](../../../docs/uu-e2e.md#一次跑完-uu-与内核互通)。
 - 合成服务、面向真实服务的构件和用户授权互不替代。离线验证只能用回环版和每次独立创建的测试身份；真实联调的分工和条件见[现场检查](transport-e2e.md#真实-uu)。
 
 ### 单项检查的目录
@@ -29,7 +29,7 @@ bin/test-uu
 
 ```sh
 cd transports/uu
-unset UU_SIGN_KEY UU_TRANSPORT_APPLICATION
+unset WATARU_UU_SIGN_KEY WATARU_UU_APPLICATION
 export CARGO_NET_OFFLINE=true
 ```
 

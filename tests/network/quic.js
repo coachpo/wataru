@@ -54,7 +54,7 @@ async function exercise(config, kind, version, dnsCases = []) {
     stream.destroy();
     if (kind === 'ip') {
       const deadline = performance.now() + 10000;
-      while (existsSync('/sys/class/net/twinferry0')) {
+      while (existsSync('/sys/class/net/wataru0')) {
         assert.ok(performance.now() < deadline, '旧 IP 会话未回收');
         await delay(10);
       }

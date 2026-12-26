@@ -9,7 +9,7 @@ const { clientArgs, childEnv } = require('./tls.js');
 async function startDesktopClient(t, remotePort, env = {}, options = []) {
   const [entry, ...args] = clientArgs(remotePort, 0, options);
   const client = fork(entry, args, {
-    silent: true, env: childEnv({ SIMPLE_TUNNEL_DESKTOP: '1', SIMPLE_TUNNEL_SUPERVISED: '1', ...env }),
+    silent: true, env: childEnv({ WATARU_DESKTOP: '1', WATARU_SUPERVISED: '1', ...env }),
   });
   client.stdout.resume();
   client.stderr.pipe(process.stderr, { end: false });

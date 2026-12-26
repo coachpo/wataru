@@ -273,7 +273,7 @@ async function main() {
     }
     return;
   }
-  const config = JSON.parse(readFileSync(process.env.TF_LOCAL_TUN_CONFIG_PATH, 'utf8'));
+  const config = JSON.parse(readFileSync(process.env.WATARU_LOCAL_TUN_CONFIG_PATH, 'utf8'));
   const engine = createDecider(config, { event: send });
   send({ ready: true });
   const running = new Set();

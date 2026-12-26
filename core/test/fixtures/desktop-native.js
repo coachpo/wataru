@@ -40,7 +40,7 @@ async function main() {
   }
   const [entry, ...args] = serverArgs(0, ['--token-file', path.resolve('client.token')]);
   const exit = fork(path.resolve(__dirname, '../..', entry), args, {
-    env: { ...process.env, SIMPLE_TUNNEL_SUPERVISED: '1' },
+    env: { ...process.env, WATARU_SUPERVISED: '1' },
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
   const [{ port }] = await once(exit, 'message', { signal: AbortSignal.timeout(10_000) });

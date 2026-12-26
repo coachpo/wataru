@@ -15,8 +15,8 @@ const { DEFAULT_MTU, validMtu } = require('../core/src/packet/protocol.js');
 const { createTlsServer, dialTls } = require('../core/src/tunnel/tls-transport.js');
 
 const root = resolve(__dirname, '..');
-const configDir = join(process.env.XDG_CONFIG_HOME, 'twinferry');
-const state = join(process.env.XDG_STATE_HOME, 'twinferry');
+const configDir = join(process.env.XDG_CONFIG_HOME, 'wataru');
+const state = join(process.env.XDG_STATE_HOME, 'wataru');
 const configFile = join(configDir, 'config.json');
 const bin = (name) => join(root, 'bin', name);
 const paths = (name) => ({
@@ -24,7 +24,7 @@ const paths = (name) => ({
   token: join(name, 'client.token'), ca: join(name, 'ca.pem'),
 });
 const defaults = {
-  name: 'exit.twinferry.test', identity: join(configDir, 'identity'),
+  name: 'exit.wataru.test', identity: join(configDir, 'identity'),
   host: '127.0.0.1', port: 57723, udp: false, tun: false, mtu: DEFAULT_MTU, uu: false,
 };
 const advanced = ['connect-timeout', 'heartbeat-timeout', 'stall-timeout', 'max-connections', 'dns-ttl'];
@@ -36,7 +36,7 @@ const options = Object.fromEntries([
 
 function readSettings(optional = false) {
   if (optional && !fs.existsSync(configFile)) return;
-  if (!fs.existsSync(configFile)) throw new Error('请先运行 twinferry setup');
+  if (!fs.existsSync(configFile)) throw new Error('请先运行 wataru setup');
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
   for (const key of Object.keys(config)) {
     if (!Object.hasOwn(options, key)) throw new Error('未知配置项：' + key);
@@ -61,7 +61,7 @@ function serverArgs(c) {
     if (c[key] !== undefined) args.push('--' + key, c[key]);
   }
   if (c.udp) args.push('--udp', '1');
-  if (c.tun) args.push('--tun-helper', bin('twinferry-tun'), '--mtu', String(c.mtu));
+  if (c.tun) args.push('--tun-helper', bin('wataru-tun'), '--mtu', String(c.mtu));
   return args;
 }
 
@@ -73,7 +73,7 @@ function environment(role) {
   const { PATH, LANG, TERM, HOME, XDG_STATE_HOME } = process.env;
   if (role === 'uu') return { PATH, LANG, TERM, HOME, XDG_STATE_HOME };
   if (role === 'cloudflare') return { PATH, LANG, HOME: join(state, 'cloudflare') };
-  return { PATH, LANG, SIMPLE_TUNNEL_SUPERVISED: '1' };
+  return { PATH, LANG, WATARU_SUPERVISED: '1' };
 }
 
 function checkName(name) {
@@ -174,7 +174,7 @@ async function setup(args) {
     if (fresh) {
       identity = join(stage, 'identity');
       fs.mkdirSync(identity, { mode: 0o700 });
-      execFileSync(join(root, 'lib', 'twinferry-identity'), [config.name], { cwd: identity, env: {} });
+      execFileSync(join(root, 'lib', 'wataru-identity'), [config.name], { cwd: identity, env: {} });
       fs.writeFileSync(paths(identity).token, randomBytes(32).toString('base64url') + '\n',
         { flag: 'wx', mode: 0o600 });
     }

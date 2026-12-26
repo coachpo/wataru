@@ -33,7 +33,7 @@ async function until(check) {
 }
 
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'twinferry transport-'));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wataru transport-'));
   const stateDir = path.join(root, 'Cloudflare Access');
   const uuDir = path.join(root, 'UU');
   for (const dir of [stateDir, uuDir]) fs.mkdirSync(dir);

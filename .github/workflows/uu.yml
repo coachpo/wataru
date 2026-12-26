@@ -14,11 +14,11 @@ jobs:
           persist-credentials: false
       - name: Check and build both programs and the independent peer fixtures
         run: |
-          docker build --target checks -t twinferry-uu -f .github/scripts/ci.Dockerfile .
+          docker build --target checks -t wataru-uu -f .github/scripts/ci.Dockerfile .
           mkdir -p "$RUNNER_TEMP/fixture/examples"
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             -v "$PWD:/src:ro" -v "$RUNNER_TEMP/fixture:/out" -e CARGO_PROFILE_DEV_DEBUG=0 \
-            twinferry-uu bash -ec '
+            wataru-uu bash -ec '
               bin/test-uu
               install /build/debug/uu-host /out/
               install /build/debug/examples/{direct-fixture,relay-fixture,viewer-fixture} /out/examples/
@@ -34,7 +34,7 @@ jobs:
             --user pwuser --shm-size=512m --security-opt "seccomp=$RUNNER_TEMP/chromium.json" \
             -v "$PWD/transports/uu:/lab:ro" -v "$RUNNER_TEMP/fixture:/bin-test:ro" \
             mcr.microsoft.com/playwright:v1.65.0-noble bash -ec '
-              mkdir -p /tmp/twinferry
+              mkdir -p /tmp/wataru
               python3 -IB /lab/tests/answerer.py /bin-test \
                 --chromium /ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell
               for route in direct udp tcp tls; do

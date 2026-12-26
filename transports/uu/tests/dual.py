@@ -156,7 +156,7 @@ def tunnel(joint, peer, profile, primary, backup):
     spec.loader.exec_module(echo)
     first = start(joint, profile, capture={"mode": "tun", "mtu": 1500, "dnsProxy": True},
                   policy={"mode": "smart", "rules": []})
-    interface = Path("/sys/class/net/twinferry0")
+    interface = Path("/sys/class/net/wataru0")
 
     def owns_tun(server):
         children = Path(f"/proc/{server.pid}/task/{server.pid}/children").read_text().split()
@@ -223,7 +223,7 @@ def main():
     args = parser.parse_args()
     require(sys.platform == "linux" and Path("/.dockerenv").exists(), "use an isolated Linux Docker container")
     isolated()
-    hostname = "edge.twinferry.test"
+    hostname = "edge.wataru.test"
     require(socket.gethostbyname(hostname) == LO, "use the isolated edge fixture")
     with tempfile.TemporaryDirectory(prefix="dual-") as work, contextlib.ExitStack() as stack:
         joint = Joint(stack, Path(work), args)

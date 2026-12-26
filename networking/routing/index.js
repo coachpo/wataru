@@ -154,7 +154,7 @@ function createNetwork(config, { profile, states, rulesFile, notify }) {
     return { tunnel: connection.result, learned: learned('proxy') };
   }
 
-  // 无论原查询是 UDP 还是 TCP，出口 DNS 均使用 RFC 1035 TCP 消息格式，v6 也能使用。
+  // 无论原查询是 UDP 还是 TCP，出口 DNS 均使用 RFC 1035 TCP 消息格式。
   // 只允许在发送问题前换解析器，问题提交后不重放，尤其不能降级为本机解析。
   async function exchangeDNS(packet, { signal }, decision) {
     if (decision.action !== 'proxy') throw Object.assign(new Error('使用原解析器'), { code: 'ERR_DNS_LOCAL' });

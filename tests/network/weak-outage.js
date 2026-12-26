@@ -9,7 +9,7 @@ const { listen, until } = require('../../core/test/fixtures/path.js');
 const { exercise, isolated } = require('./quic.js');
 const { laboratory, install, echo, session, TARGET } = require('./weak-lab.js');
 
-test('持续断网：默认存活期限过后 v6、v7、TUN 释放，恢复后只用全新会话', { timeout: 210000 }, async (t) => {
+test('持续断网：默认存活期限过后 TCP、UDP、TUN 释放，恢复后只用全新会话', { timeout: 210000 }, async (t) => {
   const { config, server, change, stats } = await laboratory(t, process.argv[2]);
   const tcp = await listen((socket) => socket.pipe(socket));
   t.after(() => tcp.close());
@@ -20,7 +20,7 @@ test('持续断网：默认存活期限过后 v6、v7、TUN 释放，恢复后�
   const connection = async () => {
     const stream = await openRemote(config, { host: '127.0.0.1', port: tcp.port }, t.signal);
     t.after(() => stream.destroy());
-    const block = Buffer.from('v6 TCP');
+    const block = Buffer.from('TCP');
     stream.write(block);
     assert.deepEqual(await stream.readExactly(block.length), block);
     return stream;

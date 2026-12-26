@@ -39,7 +39,7 @@ async fn run() -> io::Result<()> {
         return Err(invalid());
     }
 
-    let path = std::env::var_os("TF_LOCAL_TUN_CONFIG_PATH").ok_or_else(invalid)?;
+    let path = std::env::var_os("WATARU_LOCAL_TUN_CONFIG_PATH").ok_or_else(invalid)?;
     let file = session::private_file(&PathBuf::from(path))?;
     let mut interfaces: Interfaces = serde_json::from_reader(BufReader::new(file))?;
     let lease = interfaces.lease_path.take();

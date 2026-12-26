@@ -11,7 +11,7 @@ struct WorkerIdentity {
               let tool = ProcessStamp.read(getpid()),
               tool.executable.lastPathComponent == "LocalTunOwner", tool.parent > 1,
               let signed = SignedIdentity.read(getpid(), executable: tool.executable),
-              let app = ["local.twinferry.app", "local.twinferry.loopback"].first(where: {
+              let app = ["local.wataru.app", "local.wataru.loopback"].first(where: {
                   signed.signingID == $0 + ".LocalTunOwner"
               }) else { return nil }
         let helpers = tool.executable.deletingLastPathComponent()

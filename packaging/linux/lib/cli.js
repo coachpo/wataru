@@ -11,7 +11,7 @@ const { request, commands, serve, manage } = require('./control.js');
 const { linkCommands } = require('./install.js');
 
 const help = [
-  '用法：twinferry <命令>，或 twinferry <server|uu|cloudflare> <命令>',
+  '用法：wataru <命令>，或 wataru <server|uu|cloudflare> <命令>',
   '  install | uninstall          将本目录下的管理命令和出口程序链接到 ~/.local/bin，或撤销链接',
   '  setup [--name DNS或IP] [--identity 既有目录 | --new-identity] [--host IP] [--port 端口]',
   '        [--uu | --uu-config 文件] [--cloudflare-token 文件] [--udp] [--tun] [--mtu 1280..9000]',
@@ -34,7 +34,7 @@ function print(value) {
 function version() {
   const part = (program, command) => execFileSync(bin(program), [command], { env: {}, encoding: 'utf8' }).trim();
   return {
-    twinferry: fs.readFileSync(join(root, 'VERSION'), 'utf8').trim(),
+    wataru: fs.readFileSync(join(root, 'VERSION'), 'utf8').trim(),
     arch: process.arch, node: process.version, uu: part('uu-host', 'version'),
     cloudflared: part('cloudflared', '--version'),
   };
@@ -42,8 +42,8 @@ function version() {
 
 function ipStatus(config) {
   const sysctl = (file) => fs.readFileSync('/proc/sys/net/' + file, 'utf8').trim() === '1';
-  const mtu = '/sys/class/net/twinferry0/mtu';
-  const check = config.tun && spawnSync(bin('twinferry-tun'), ['--check'], { env: {}, encoding: 'utf8' });
+  const mtu = '/sys/class/net/wataru0/mtu';
+  const check = config.tun && spawnSync(bin('wataru-tun'), ['--check'], { env: {}, encoding: 'utf8' });
   return {
     configured: config.tun, maxMTU: config.mtu,
     helperReady: config.tun ? check.status === 0 : undefined,
@@ -91,7 +91,7 @@ async function main(args) {
   const role = roles.includes(args[0]) ? args.shift() : undefined;
   const action = args.shift() ?? 'status';
   if (!role && action === 'setup') {
-    if (await request('status')) throw new Error('配置前请先用 twinferry stop 停止服务');
+    if (await request('status')) throw new Error('配置前请先用 wataru stop 停止服务');
     return print(await setup(args));
   }
   if (!role && action === 'ip' && args.length === 1 && args[0] === 'status') return print(ipStatus(readSettings()));
@@ -136,6 +136,6 @@ async function main(args) {
 }
 
 main(process.argv.slice(2)).catch((error) => {
-  console.error('twinferry: ' + error.message);
+  console.error('wataru: ' + error.message);
   process.exitCode = 1;
 });

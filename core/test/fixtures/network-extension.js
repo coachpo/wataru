@@ -16,7 +16,7 @@ const assert = require('node:assert/strict');
 
 function tlsOptions({ key, cert }) {
   return {
-    key, cert, ALPNProtocols: ['twinferry/local-2'],
+    key, cert, ALPNProtocols: ['wataru/local-1'],
     minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256',
   };
 }
@@ -32,7 +32,7 @@ async function scripted() {
   publish({ token, certificate, bridgePort: server.address().port });
   const [socket] = await accepted;
   server.close();
-  assert.equal(socket.alpnProtocol, 'twinferry/local-2');
+  assert.equal(socket.alpnProtocol, 'wataru/local-1');
   const reader = new SocketReader(socket);
   assert.ok((await reader.read(32)).equals(Buffer.from(token, 'base64')));
   assert.equal(reader.release().length, 0, '应答前不得发送扩展请求');

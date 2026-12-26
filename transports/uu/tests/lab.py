@@ -1,8 +1,4 @@
-"""An offline account service, one real uu-host and one real uu-client.
-
-The host may be any build. Nothing here depends on either end sharing its
-source with the other. Use a disposable Linux network namespace only.
-"""
+"""An isolated account and signaling service for loopback builds of uu-host and uu-client."""
 import contextlib
 import hashlib
 import json
@@ -285,7 +281,7 @@ class Lab:
         # Longer than a socket address allows, as below a home directory.
         self.directory = root / ("client-" * 20)
         self.env = dict(os.environ, XDG_STATE_HOME=str(root / "state"))
-        self.env.pop("UU_SIGN_KEY", None)
+        self.env.pop("WATARU_UU_SIGN_KEY", None)
         # A supervised client gets neither HOME nor a runtime directory.
         self.bare = {"PATH": self.env["PATH"], "LANG": "C.UTF-8"}
         self.host = None
@@ -319,7 +315,7 @@ class Lab:
         self.host_state = root / "host.json"
         self.host_config = root / "host.toml"
         self.host_config.write_text(f'[identity.direct]\nstate_file="{self.host_state.name}"\n' + settings)
-        self.accounts.names["uu-transport"] = "host"
+        self.accounts.names["wataru-uu"] = "host"
 
     def client(self, *arguments, directory=None):
         return [self.client_binary, "--json", "--state-dir", directory or self.directory,

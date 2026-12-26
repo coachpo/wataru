@@ -1,7 +1,7 @@
 # 智能分流与规则库
 
 > **读取时机**：改动规则语义、优先级、地址投影、数据源或导入导出之前
-> **适用路径**：`networking/policy/**`、`rules/**`、`apps/macos/Sources/TwinFerry/Policy/**`
+> **适用路径**：`networking/policy/**`、`rules/**`、`apps/macos/Sources/Wataru/Policy/**`
 
 先选[接管方式](../apps/macos/docs/capture.md)，再选业务策略。系统代理、手动代理、透明代理和远端 IP 隧道的可见信息不同。开启 TUN 不等于把所有连接都交给出口；手动监听开启也不等于其他应用已经使用它。
 
@@ -51,14 +51,14 @@
 | `geosite` | 域名集合：`cn` 或 `foreign`。 |
 | `geoip` | 双栈 IP 集合：`cn` 或 `foreign`。未收录的地址不因缺少大陆记录就推断为境外。 |
 
-命令行客户端可在现有参数后添加 `--policy-file /path/to/policy.json`。这是单条通用 TCP 线路；未指定策略文件时保留原入口的代理语义。**固定 TCP 的业务目标始终相对于 Linux 出口**，例如 `--target 127.0.0.1:8080` 不会指向 Mac。线路拨号、出口身份检查和主动链路诊断也不是普通业务请求。
+命令行客户端使用单条通用 TCP 线路。默认将代理请求交给出口；要按规则分流，添加 `--policy-file /path/to/policy.json`。**固定 TCP 的业务目标始终相对于 Linux 出口**，例如 `--target 127.0.0.1:8080` 不会指向 Mac。线路拨号、出口身份检查和主动链路诊断也不是普通业务请求。
 
 ## 接管边界
 
 - 选择透明代理时，按系统实际提供的应用标识、目标名称和地址处理。独立 DNS 代理需另行选择。手动/系统代理连接一般不提供可靠的来源应用标识。不解析 HTTPS 路径，不做中间人解密。
 - 透明 UDP 不具备 TCP 建链语义，`auto` 使用直接路径，不复制或重放数据报。远端 IP 隧道只能事先投影地址规则；`auto` 对投影的 IP 目标按进入隧道处理，不在虚拟接口中重新选择路径。应用、域名、GeoSite 或按目标指定出口/线路的规则无法表示为普通系统 IP 路由，按需求选择透明代理或本地 TUN 的已接管范围。
 - 远端 IP 隧道投影需要排除防循环地址，并纳入指定的隧道 DNS 地址。DNS 不能与排除项、回环或保留地址重叠。系统路由按 IP 而非端口生效，指定解析器的同地址其他流量也走隧道。大规模地址规则需由系统接受，不能把生成路由表当作系统已完成接管。详见[系统扩展](../apps/macos/docs/extensions.md)。
-- 若有效的 IP、CIDR 或 GeoIP 规则强制代理防循环排除项（`ERR_POLICY_BYPASS_ROUTE`），或强制直连隧道 DNS 地址（`ERR_POLICY_DNS_ROUTE`），双渡拒绝该投影，不会暗中改道。可换用其他解析器，或将必要的端点直连、DNS 代理例外放在相应网段规则之前。默认智能分类不属于用户强制规则。
+- 若有效的 IP、CIDR 或 GeoIP 规则强制代理防循环排除项（`ERR_POLICY_BYPASS_ROUTE`），或强制直连隧道 DNS 地址（`ERR_POLICY_DNS_ROUTE`），Wataru 拒绝该投影，不会暗中改道。可换用其他解析器，或将必要的端点直连、DNS 代理例外放在相应网段规则之前。默认智能分类不属于用户强制规则。
 
 ## 数据来源和更新
 
@@ -68,7 +68,7 @@
 - `geoip.dat` 按 [GeoIPList、GeoIP、CIDR 的公开定义](https://github.com/v2fly/v2ray-core/blob/master/app/router/routercommon/common.proto)读取。仅使用两字母国家或地区组，非 CN 组归并后扣除 CN 覆盖的范围；不把 ASN、服务商或 PRIVATE 条目当成境外地址。
 - 通过 [GitHub 的发行件接口](https://docs.github.com/en/rest/releases/assets#get-a-release-asset)获取同一版的三个文件，逐一核对大小及 SHA-256。校验全部分组后，在状态目录中原子替换 `rules.json`，不改动应用包。下载取消、传输中断、校验或写入失败不替换上次有效文件。运行客户端重新载入后清理旧 DNS 与学习结果；如果存储版本与运行版本不同，请核对后台状态再重载或重启。
 
-开发时从仓库根执行 `node rules/build.js 输出文件` 可生成最新版。在隔离环境中复现某一版本，可将对应 [Release 元数据](https://docs.github.com/en/rest/releases/releases#get-a-release-by-tag-name)保存为 `release.json`，连同三个同版发行件放在一个目录，再运行 `node rules/build.js 输出文件 发行数据目录`。生成文件的 `twinferry.geo/1` 格式按 `geosite`、`geoip` 和地域分块；每组拼接 Base64 后以 gzip 解压，首行是版本与组名，后续为域名或十六进制左闭右开地址区间，IPv6 键加 2 的 128 次方。分组按需建索引，不要手工修改压缩数据。
+开发时从仓库根执行 `node rules/build.js 输出文件` 可生成最新版。在隔离环境中复现某一版本，可将对应 [Release 元数据](https://docs.github.com/en/rest/releases/releases#get-a-release-by-tag-name)保存为 `release.json`，连同三个同版发行件放在一个目录，再运行 `node rules/build.js 输出文件 发行数据目录`。生成文件的 `wataru.geo/1` 格式按 `geosite`、`geoip` 和地域分块；每组拼接 Base64 后以 gzip 解压，首行是版本与组名，后续为域名或十六进制左闭右开地址区间，IPv6 键加 2 的 128 次方。分组按需建索引，不要手工修改压缩数据。
 
 ### 开发验证
 

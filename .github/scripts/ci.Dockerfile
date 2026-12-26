@@ -8,13 +8,8 @@ RUN cargo fetch --locked --manifest-path transports/uu/Cargo.toml \
 FROM rust AS checks
 RUN rustup component add clippy rustfmt
 
-FROM rust AS integration
-COPY .legacy/ /legacy/
-RUN cargo fetch --locked --manifest-path /legacy/Cargo.toml \
-    --target "$(rustc -vV | sed -n 's/^host: //p')"
-
 FROM checks AS linux
-ENV TWINFERRY_RUNTIME_CACHE=/runtime
+ENV WATARU_RUNTIME_CACHE=/runtime
 COPY packaging/linux/identity/ packaging/linux/identity/
 COPY packaging/runtime/ packaging/runtime/
 RUN cargo fetch --locked --manifest-path packaging/linux/identity/Cargo.toml \

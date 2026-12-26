@@ -63,7 +63,7 @@ function fixture(t) {
       return server.address().port;
     },
     directory() {
-      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'simple-tunnel-security-'));
+      const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wataru-security-'));
       temporary.push(directory);
       return directory;
     },

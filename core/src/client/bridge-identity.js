@@ -15,7 +15,7 @@ const sequence = (...items) => der(0x30, ...items);
 const oid = (bytes) => der(0x06, Buffer.from(bytes, 'hex'));
 const critical = der(0x01, Buffer.of(0xff));
 const ecdsaWithSHA256 = sequence(oid('2a8648ce3d040302'));
-const name = sequence(der(0x31, sequence(oid('550403'), der(0x0c, Buffer.from('TwinFerry Loopback')))));
+const name = sequence(der(0x31, sequence(oid('550403'), der(0x0c, Buffer.from('Wataru Loopback')))));
 const extensions = der(0xa3, sequence(
   sequence(oid('551d13'), critical, der(0x04, sequence())), // basicConstraints: CA=false
   sequence(oid('551d0f'), critical, der(0x04, der(0x03, Buffer.of(7, 0x80)))), // digitalSignature

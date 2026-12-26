@@ -5,7 +5,7 @@
 ## 应用描述
 
 - 默认编译使用 [loopback.json](src/loopback.json)，只能与显式配置的回环测试源通信。
-- 发行包通过 `UU_TRANSPORT_APPLICATION` 指定 [netease.json](src/netease.json) 的绝对路径并嵌入二进制，内置参数与用户的登录令牌不同，不能作为不可提取的秘密。正式包不接受 `api_base`。
+- 发行包通过 `WATARU_UU_APPLICATION` 指定 [netease.json](src/netease.json) 的绝对路径并嵌入二进制，内置参数与用户的登录令牌不同，不能作为不可提取的秘密。正式包不接受 `api_base`。
 - HTTPS 验证服务端身份，不跟随重定向，不自动重放账号请求。应用参数的选择顺序和状态目录见[配置说明](../../docs/configuration.md)。
 
 ## 登录和恢复

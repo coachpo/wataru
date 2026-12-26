@@ -8,7 +8,7 @@
 
 透明代理和独立 DNS 接管使用不同的 Provider。按目的地址工作的远端 IP 隧道在接管前把地址规则转成系统路由；已接管的包只能发往远端，不再转成本机 TCP 代理。具体边界见[扩展数据路径](../apps/macos/docs/extensions.md)和 [DNS 分流](../docs/dns.md)。[本地 TUN](../docs/local-tun.md)是独立的工作区数据面，经现有回环 SOCKS 入口复用内核，不在此处启用第二个远端协议。
 
-隧道 TLS 在客户端与出口终止。每条 v6 隧道只承载一个 TCP 目标；外层映射即使共用设备会话，也要为每条隧道提供独立、有序、双向的字节流。内层帧表达方向结束、尾部排空和错误，不能假定外层能传递 TCP 半关闭。TwinFerry 不池化业务 TCP 隧道，不恢复旧流，不重放请求。v7 的 IP 会话承载多个 IP 流，报文边界和队头阻塞见[数据报协议](../docs/packet.md)。
+隧道 TLS 在客户端与出口终止。每条 TCP 隧道只承载一个目标；外层映射即使共用设备会话，也要为每条隧道提供独立、有序、双向的字节流。内层帧表达方向结束、尾部排空和错误，不能假定外层能传递 TCP 半关闭。Wataru 不池化业务 TCP 隧道，不恢复旧流，不重放请求。单个 IP 会话可承载多个流，报文边界和队头阻塞见[数据报协议](../docs/packet.md)。
 
 ## 模块职责
 
@@ -31,8 +31,8 @@
 | 手动配置 TLS 证书、CA 和独立客户端凭据 | [身份与凭据](docs/identity.md) · [安全边界](../docs/security.md) |
 | 查参数、启动单个角色或同机双端、排查故障 | [运行手册](docs/operations.md) · [快捷脚本配置模板](tunnel.env.example) |
 | 接入外部转发工具或固定 TCP 服务 | [通用 TCP 与端口映射](docs/port-mapping.md) · [固定目标示例](docs/port-mapping.md#固定-tcp-映射) · [手动 Cloudflare](docs/cloudflare.md) |
-| 核对 TCP、UDP 或 IP 隧道的线上字节 | [v6 TCP](docs/tcp.md#线上协议) · [v7 UDP 与 IP](../docs/packet.md) |
+| 核对隧道线上字节 | [TCP](docs/tcp.md#线上协议) · [UDP 与 IP](../docs/packet.md) |
 | 了解桌面进程、请求、探测和计量 | [控制与扩展接口](../docs/control.md) |
-| 验证源代码和交付边界 | [内核贡献与回归](CONTRIBUTING.md) · [全仓贡献](../CONTRIBUTING.md) · [开发约束](../AGENTS.md) · [TwinFerry 验收](../docs/product-e2e.md) |
+| 验证源代码和交付边界 | [内核贡献与回归](CONTRIBUTING.md) · [全仓贡献](../CONTRIBUTING.md) · [开发约束](../AGENTS.md) · [Wataru 验收](../docs/product-e2e.md) |
 
-使用完整产品时，参见 [macOS 控制台](../apps/macos/docs/operations.md)、[Linux 出口](../docs/linux.md)、[内置线路](../docs/transports.md)和[接管与恢复](../apps/macos/docs/capture.md)。[Simple Tunnel 原生验收记录](docs/legacy-macos-e2e.md)仅用于历史追溯。
+使用完整产品时，参见 [macOS 控制台](../apps/macos/docs/operations.md)、[Linux 出口](../docs/linux.md)、[内置线路](../docs/transports.md)和[接管与恢复](../apps/macos/docs/capture.md)。

@@ -44,7 +44,7 @@ function listener(port) {
 }
 
 async function policy() {
-  const settings = JSON.parse(readFileSync(process.env.TF_LOCAL_TUN_CONFIG_PATH, 'utf8'));
+  const settings = JSON.parse(readFileSync(process.env.WATARU_LOCAL_TUN_CONFIG_PATH, 'utf8'));
   const helpers = dirname(process.execPath);
   const scripts = join(helpers, '../Resources/networking/local-tun');
   const owner = require(join(scripts, 'owner.js'));

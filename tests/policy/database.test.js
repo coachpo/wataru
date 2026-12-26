@@ -18,7 +18,7 @@ const old = {
 };
 
 function storage(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'twinferry-rules-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wataru-rules-'));
   t.after(() => fs.rmSync(directory, { recursive: true }));
   const file = path.join(directory, 'rules.json');
   installDatabase(file, old);
@@ -63,7 +63,7 @@ function release() {
 async function serve(t, { metadata, files }, intercept = () => {}, ca = CA) {
   const server = https.createServer({ key: KEY, cert: CERT }, async (request, response) => {
     const url = new URL(request.url, 'https://' + request.headers.host);
-    assert.equal(request.headers['user-agent'], 'TwinFerry');
+    assert.equal(request.headers['user-agent'], 'Wataru');
     if (url.href === 'https://api.github.com/repos/Loyalsoldier/v2ray-rules-dat/releases/latest') {
       return response.end(JSON.stringify(metadata));
     }
@@ -193,7 +193,7 @@ test('错误摘要、HTTP 失败、无效版本与截断的数据都不能替换
   data.metadata.tag_name = 'unversioned';
   await assert.rejects(updateDatabase(file), /版本/);
   for (const content of ['{', { ...old, version: '' }, { ...old, geosite: { cn: ['bad..test'], foreign: [] } },
-    { ...old, geoip: { ...old.geoip, foreign: ['::/129'] } }, { ...old, format: 'twinferry.geo/1' }]) {
+    { ...old, geoip: { ...old.geoip, foreign: ['::/129'] } }, { ...old, format: 'wataru.geo/1' }]) {
     assert.throws(() => installDatabase(file, content), { code: 'ERR_POLICY_DATABASE' });
   }
   assert.deepEqual(fs.readFileSync(file), before);

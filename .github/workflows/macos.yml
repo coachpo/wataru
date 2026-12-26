@@ -28,12 +28,12 @@ jobs:
           for crate in transports/uu networking/local-tun/stack networking/rule-import; do
             cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path "$crate/Cargo.toml"
           done
-          export TWINFERRY_RUNTIME_CACHE="$RUNNER_TEMP/runtime"
+          export WATARU_RUNTIME_CACHE="$RUNNER_TEMP/runtime"
           python3 -IB packaging/runtime/fetch.py darwin ${{ matrix.arch }} "$RUNNER_TEMP/helpers"
           echo "$RUNNER_TEMP/helpers" >> "$GITHUB_PATH"
           {
-            echo "TWINFERRY_RUNTIME_CACHE=$TWINFERRY_RUNTIME_CACHE"
-            echo "TWINFERRY_RUNTIME_OFFLINE=1"
+            echo "WATARU_RUNTIME_CACHE=$WATARU_RUNTIME_CACHE"
+            echo "WATARU_RUNTIME_OFFLINE=1"
             echo "CARGO_NET_OFFLINE=true"
             echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target"
           } >> "$GITHUB_ENV"
@@ -51,24 +51,24 @@ jobs:
         run: |
           bin/build-macos --dmg
           bin/test-macos --with-local-tun --filter LocalTunRuntimeTests
-          bash tests/packaging/macos.sh --service "apps/macos/.build/TwinFerry.app"
+          bash tests/packaging/macos.sh --service "apps/macos/.build/Wataru.app"
       - name: Build and verify the ad hoc Loopback app
         run: |
           bin/build-macos --loopback --dmg
-          bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
+          bash tests/packaging/macos.sh "apps/macos/.build/Wataru Loopback.app"
       - name: Verify and hash both test images for this Mac
         working-directory: dist
         run: |
           version=$(cat ../VERSION)
           for variant in local Loopback; do
-            file="TwinFerry-$variant-v$version-macos-${{ matrix.arch }}.dmg"
+            file="Wataru-$variant-v$version-macos-${{ matrix.arch }}.dmg"
             hdiutil verify "$file"
             shasum -a 256 "$file" > "$file.sha256"
           done
       - name: Run policy tests with the packaged Intel interpreter
         if: matrix.arch == 'x64'
         run: |
-          helpers="$PWD/apps/macos/.build/TwinFerry Loopback.app/Contents/Helpers"
+          helpers="$PWD/apps/macos/.build/Wataru Loopback.app/Contents/Helpers"
           work=$(mktemp -d "$RUNNER_TEMP/policy.XXXXXXXX")
           env -i PATH="$helpers:/usr/bin:/bin" HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work" \
             XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
@@ -78,7 +78,7 @@ jobs:
         with:
           name: candidate-macos-${{ matrix.arch }}
           path: |
-            dist/TwinFerry-local-v*-macos-${{ matrix.arch }}.dmg*
-            dist/TwinFerry-Loopback-v*-macos-${{ matrix.arch }}.dmg*
+            dist/Wataru-local-v*-macos-${{ matrix.arch }}.dmg*
+            dist/Wataru-Loopback-v*-macos-${{ matrix.arch }}.dmg*
           if-no-files-found: error
           retention-days: 1

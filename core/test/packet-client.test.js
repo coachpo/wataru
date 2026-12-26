@@ -13,7 +13,7 @@ const timeout = 5000;
 const request = { kind: 'udp', target: { host: '127.0.0.1', port: 53 } };
 
 // 对端手工读写线上字节，不复用被测客户端的消息编码与认证。
-async function peer(t, alpn = 'twinferry/7') {
+async function peer(t, alpn = 'wataru/packet-1') {
   const sockets = new Set();
   const server = tls.createServer(serverOptions({ ALPNProtocols: [alpn], allowHalfOpen: false }));
   server.on('tlsClientError', (_, socket) => socket.destroy());
@@ -44,10 +44,10 @@ async function peer(t, alpn = 'twinferry/7') {
   const config = clientConfig(server.address().port, 2000, { heartbeatTimeoutMs: 2000 });
   async function handshake() {
     const { socket, reader } = await accepted.promise;
-    assert.equal(socket.alpnProtocol, 'twinferry/7');
+    assert.equal(socket.alpnProtocol, 'wataru/packet-1');
     assert.equal(socket.getCipher().standardName, 'TLS_CHACHA20_POLY1305_SHA256');
     const hello = await reader.read(37);
-    assert.equal(hello[0], 7);
+    assert.equal(hello[0], 1);
     assert.deepEqual(hello.subarray(1, 33), TOKEN);
     assert.equal(hello.readUInt32BE(33), 2000);
     socket.write(Buffer.from([0, 0, 0, 7, 208]));
@@ -63,11 +63,12 @@ async function peer(t, alpn = 'twinferry/7') {
 }
 
 for (const [name, alpn, options, code] of [
-  ['旧 TCP 出口', 'simple-tunnel/6', {}, /^ERR_TUNNEL_CAPABILITY$/],
-  ['证书身份错误', 'twinferry/7', { servername: 'other.invalid' }, /^ERR_TLS_CERT_ALTNAME_INVALID$/],
-  ['CA 错误', 'twinferry/7', { ca: WRONG_CA }, /CERT|VERIFY|SELF_SIGNED/],
+  ['TCP 协议', 'wataru/tcp-1', {}, /SSL|TLS/],
+  ['本机桥协议', 'wataru/local-1', {}, /SSL|TLS/],
+  ['证书身份错误', 'wataru/packet-1', { servername: 'other.invalid' }, /^ERR_TLS_CERT_ALTNAME_INVALID$/],
+  ['CA 错误', 'wataru/packet-1', { ca: WRONG_CA }, /CERT|VERIFY|SELF_SIGNED/],
 ]) {
-  test(`v7 遇到${name}不发凭据、不重拨`, { timeout }, async (t) => {
+  test(`数据报遇到${name}不发凭据、不重拨`, { timeout }, async (t) => {
     const server = await peer(t, alpn);
     await assert.rejects(openPacket({ ...server.config, ...options }, request), (error) => code.test(error.code));
     await server.closed;
@@ -75,7 +76,7 @@ for (const [name, alpn, options, code] of [
   });
 }
 
-test('v7 非法能力、MTU、未知应答不得交接给调用方', { timeout }, async (t) => {
+test('非法能力、MTU、未知应答不得交接给调用方', { timeout }, async (t) => {
   for (const result of [[0, 4, 0, 0], [0, 0, 0, 0], [0, 2, 0, 0], [0, 2, 5, 1], [0, 1, 5, 0], [99, 2, 5, 0]]) {
     const server = await peer(t);
     const denied = assert.rejects(openPacket(server.config, { kind: 'ip' }), { code: 'ERR_PACKET_PROTOCOL' });
@@ -87,7 +88,7 @@ test('v7 非法能力、MTU、未知应答不得交接给调用方', { timeout }
   }
 });
 
-test('v7 能力探测拒绝 RESULT 后的业务字节', { timeout }, async (t) => {
+test('能力探测拒绝 RESULT 后的业务字节', { timeout }, async (t) => {
   const server = await peer(t);
   const denied = assert.rejects(openPacket(server.config, { kind: 'probe' }),
     { code: 'ERR_PACKET_PROTOCOL', stage: 'OPEN/RESULT' });
@@ -98,7 +99,7 @@ test('v7 能力探测拒绝 RESULT 后的业务字节', { timeout }, async (t) =
   await server.closed;
 });
 
-test('v7 RESULT 与回包粘连、UDP 回包跨 DATA 及心跳；END 结束整条会话并等待 TLS 关闭', { timeout }, async (t) => {
+test('RESULT 与回包粘连、UDP 回包跨 DATA 及心跳；END 结束整条会话并等待 TLS 关闭', { timeout }, async (t) => {
   const server = await peer(t);
   const opening = openPacket(server.config, request);
   const { socket, reader, body } = await server.handshake();
@@ -120,7 +121,7 @@ test('v7 RESULT 与回包粘连、UDP 回包跨 DATA 及心跳；END 结束整�
   await completion;
 });
 
-test('v7 收到非法 IP 回包或不完整帧时不向虚拟接口交付任何字节', { timeout }, async (t) => {
+test('收到非法 IP 回包或不完整帧时不向虚拟接口交付任何字节', { timeout }, async (t) => {
   for (const tail of [[0, 0, 2, 5, 1], [0, 0, 2, 0, 20, 1, 0, 0], [0, 0, 22, 0, 20, ...Buffer.alloc(20)]]) {
     const server = await peer(t);
     const opening = openPacket(server.config, { kind: 'ip' });
@@ -136,7 +137,7 @@ test('v7 收到非法 IP 回包或不完整帧时不向虚拟接口交付任何�
   }
 });
 
-test('v7 取消等待 AUTH 的建链，回收 TLS，不再发送 OPEN', { timeout }, async (t) => {
+test('数据报取消等待 AUTH 的建链，回收 TLS，不再发送 OPEN', { timeout }, async (t) => {
   const server = await peer(t);
   const controller = new AbortController();
   const reason = new Error('test shutdown');
@@ -149,7 +150,7 @@ test('v7 取消等待 AUTH 的建链，回收 TLS，不再发送 OPEN', { timeou
   assert.deepEqual(server.counts(), { attempts: 1, sent: 37 });
 });
 
-test('v7 认证回调仅在成功应答后触发；在回调内取消时不发 OPEN', { timeout }, async (t) => {
+test('数据报认证回调仅在成功应答后触发；在回调内取消时不发 OPEN', { timeout }, async (t) => {
   const server = await peer(t);
   const controller = new AbortController();
   const reason = new Error('test cancellation');
@@ -172,7 +173,7 @@ test('v7 认证回调仅在成功应答后触发；在回调内取消时不发 O
   assert.equal(reader.length, 0);
 });
 
-test('v7 本地主动取消与对端取消都不伪装成正常 END', { timeout }, async (t) => {
+test('数据报本地主动取消与对端取消都不伪装成正常 END', { timeout }, async (t) => {
   for (const remote of [false, true]) {
     const server = await peer(t);
     const controller = new AbortController();
@@ -192,7 +193,7 @@ test('v7 本地主动取消与对端取消都不伪装成正常 END', { timeout 
   }
 });
 
-test('v7 探测与数据报关闭都有期限，心跳不能代替对端 END', { timeout }, async (t) => {
+test('探测与数据报关闭都有期限，心跳不能代替对端 END', { timeout }, async (t) => {
   for (const kind of ['probe', 'udp']) {
     const server = await peer(t);
     const options = { ...server.config, connectTimeoutMs: 500, stallTimeoutMs: 200 };
@@ -214,7 +215,7 @@ test('v7 探测与数据报关闭都有期限，心跳不能代替对端 END', {
   }
 });
 
-test('v7 出站停读时取消，当前、排队和结束回调各收尾一次', { timeout }, async (t) => {
+test('数据报出站停读时取消，当前、排队和结束回调各收尾一次', { timeout }, async (t) => {
   const server = await peer(t);
   const controller = new AbortController();
   const opening = openPacket(server.config, { ...request, signal: controller.signal });

@@ -11,7 +11,7 @@ const { childEnv, clientConfig, serverArgs, WRONG_TOKEN } = require('../../core/
 
 async function main(helper, stop = 'cancel') {
   assert.notEqual(process.getuid(), 0);
-  const [script, ...args] = serverArgs(57723, ['--tun-helper', helper, '--mtu', '1280']);
+  const [script, ...args] = serverArgs(0, ['--tun-helper', helper, '--mtu', '1280']);
   const server = fork(script, args, {
     cwd: resolve(__dirname, '../../core'), env: childEnv(),
     stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
@@ -30,7 +30,7 @@ async function main(helper, stop = 'cancel') {
     await assert.rejects(openPacket({ ...config, token: WRONG_TOKEN }, { kind: 'ip' }),
       { code: 'ERR_TUNNEL_AUTH' });
     assert.equal((await openPacket(config, { kind: 'probe' })).capabilities.ip, true);
-    assert.equal(existsSync('/sys/class/net/twinferry0'), false);
+    assert.equal(existsSync('/sys/class/net/wataru0'), false);
 
     const cancel = new AbortController();
     const { mtu, stream } = await start(cancel.signal);

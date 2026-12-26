@@ -103,7 +103,7 @@ test('不允许排除整个接管范围、捕获上游 DNS、使用回环或保�
   for (const dns of [
     { exclude: ['app.test'] }, { exclude: ['test'] }, { ttl: 0 }, { poolSize: 65536 },
     { mode: 'custom' }, { rules: [{ suffix: 'a.app.test', mode: 'custom' }] },
-    ...['127.0.0.1', '192.0.2.1', '198.18.1.1', '::1', 'fd7a:7477:696e::99', 'resolver.test']
+    ...['127.0.0.1', '192.0.2.1', '198.18.1.1', '::1', 'fd7a:7761:7461:7275::99', 'resolver.test']
       .map((host) => ({ mode: 'custom', upstreams: [host] })),
   ]) assert.throws(() => createNames({ ...config, dns }));
   for (const name of ['lan', 'example.lan', 'site.local', 'localhost', 'home.arpa', 'example.internal', 'x.invalid']) {

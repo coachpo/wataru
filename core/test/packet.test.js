@@ -23,7 +23,7 @@ const { childEnv, clientConfig, connectTls, serverArgs, serverOptions, TOKEN, WR
 
 const host = '127.0.0.1';
 const domain = 'only-at-exit.test';
-const protocol = 'twinferry/7';
+const protocol = 'wataru/packet-1';
 const timeout = 10000;
 
 async function exitServer(t, extra = [], gated = false) {
@@ -86,7 +86,7 @@ async function echo(t, ipv6 = false) {
 // 仅验证管道握手、数据报边界和回收；真实 Linux 转发另在独立网络空间验证。
 function helper(t, script) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'packet-test-'));
-  const executable = path.join(directory, 'twinferry-tun');
+  const executable = path.join(directory, 'wataru-tun');
   const marker = path.join(directory, 'opened');
   fs.writeFileSync(executable, `#!/bin/sh
 set -e
@@ -134,16 +134,16 @@ test('限定 TCP 目标不可叠加 UDP 或 IP，MTU 和组件路径非法时不
   const target = ['--allow-target', '127.0.0.1:8080'];
   assert.throws(() => loadConfig([...target, '--udp', '1']), /allow-target/);
   assert.throws(() => loadConfig([...target, '--tun-helper', '/bin/false']), /allow-target/);
-  assert.throws(() => loadConfig(['--tun-helper', 'twinferry-tun']), /绝对路径/);
+  assert.throws(() => loadConfig(['--tun-helper', 'wataru-tun']), /绝对路径/);
   assert.throws(() => loadConfig(['--udp', 'true']), /--udp/);
   for (const mtu of ['1279', '9001', 'mtu']) assert.throws(() => loadConfig(['--mtu', mtu]), /--mtu/);
 });
 
-test('同一 TLS 入口区分 v6 TCP 与 v7，关闭的数据面不查询目标也不降级', { timeout }, async (t) => {
+test('同一 TLS 入口区分 TCP 和数据报，关闭的数据面不查询目标也不降级', { timeout }, async (t) => {
   const server = await exitServer(t, ['--allow-target', '127.0.0.1:9']);
   const tcp = await connectTls(server.port);
   t.after(() => tcp.destroy());
-  assert.equal(tcp.alpnProtocol, 'simple-tunnel/6');
+  assert.equal(tcp.alpnProtocol, 'wataru/tcp-1');
   const tunnel = await clientHandshake(tcp, TOKEN);
   tunnel.write(Buffer.from([1, 127, 0, 0, 1, 0, 10]));
   assert.deepEqual(await tunnel.readExactly(1), Buffer.from([2]));
@@ -157,7 +157,7 @@ test('同一 TLS 入口区分 v6 TCP 与 v7，关闭的数据面不查询目标�
   await server.drained();
 });
 
-test('v7 未认证、交叉版本或截断 OPEN 不得启动组件、查询或投递 UDP', { timeout }, async (t) => {
+test('未认证、协议不符或截断 OPEN 不得启动组件、查询或投递 UDP', { timeout }, async (t) => {
   const device = helper(t, 'exit 1');
   const server = await exitServer(t, ['--udp', '1', '--tun-helper', device.executable]);
   const target = await echo(t);
@@ -167,10 +167,10 @@ test('v7 未认证、交叉版本或截断 OPEN 不得启动组件、查询或�
   ]);
   const tun = Buffer.from([2, 5, 0]);
   for (const [alpn, version, token, body] of [
-    [protocol, 6, TOKEN, udp], [protocol, 7, WRONG_TOKEN, udp],
-    [protocol, 7, WRONG_TOKEN, tun], ['simple-tunnel/6', 7, TOKEN, tun],
-    [protocol, 7, TOKEN, udp.subarray(0, -4)], [protocol, 7, TOKEN, tun.subarray(0, 2)],
-    [protocol, 7, TOKEN, Buffer.from([2, 0, 1])], [protocol, 7, TOKEN, Buffer.from([3, 0, 0])],
+    [protocol, 6, TOKEN, udp], [protocol, 7, TOKEN, tun], [protocol, 1, WRONG_TOKEN, udp],
+    [protocol, 1, WRONG_TOKEN, tun], ['wataru/tcp-1', 1, TOKEN, tun],
+    [protocol, 1, TOKEN, udp.subarray(0, -4)], [protocol, 1, TOKEN, tun.subarray(0, 2)],
+    [protocol, 1, TOKEN, Buffer.from([2, 0, 1])], [protocol, 1, TOKEN, Buffer.from([3, 0, 0])],
   ]) {
     const raw = await connectTls(server.port, { ALPNProtocols: [alpn] });
     raw.resume();
@@ -187,7 +187,7 @@ test('v7 未认证、交叉版本或截断 OPEN 不得启动组件、查询或�
   assert.equal(fs.existsSync(device.marker), false);
 });
 
-test('v7 独立字节向量：AUTH、早到 OPEN、UDP 数据、心跳、双向会话终止', { timeout }, async (t) => {
+test('数据报独立字节向量：AUTH、早到 OPEN、UDP 数据、心跳、双向会话终止', { timeout }, async (t) => {
   const server = await exitServer(t, ['--udp', '1']);
   const target = await echo(t);
   const raw = await connectTls(server.port, { ALPNProtocols: [protocol] });
@@ -196,7 +196,7 @@ test('v7 独立字节向量：AUTH、早到 OPEN、UDP 数据、心跳、双向�
   assert.equal(raw.getCipher().standardName, 'TLS_CHACHA20_POLY1305_SHA256');
   const reader = new SocketReader(raw);
   const request = Buffer.from([1, 0, 0, 1, 127, 0, 0, 1, target.port >> 8, target.port & 255, 0, 1, 0x42]);
-  raw.write(Buffer.concat([Buffer.from([7]), TOKEN, Buffer.from([0, 1, 95, 144, 0]), frame(request), Buffer.from([2, 0, 0])]));
+  raw.write(Buffer.concat([Buffer.from([1]), TOKEN, Buffer.from([0, 1, 95, 144, 0]), frame(request), Buffer.from([2, 0, 0])]));
   assert.deepEqual(await reader.read(5), Buffer.from([0, 0, 1, 95, 144]));
   assert.deepEqual(await reader.read(7), Buffer.from([0, 0, 4, 0, 1, 0, 0]));
   assert.deepEqual(await reader.read(6), Buffer.from([0, 0, 3, 0, 1, 0x42]));
@@ -326,7 +326,7 @@ async function mapping(t, port) {
   return clientConfig(relay.address().port);
 }
 
-for (const alpn of ['simple-tunnel/6', protocol]) {
+for (const alpn of ['wataru/tcp-1', protocol]) {
   test(`外层不传播 FIN 时，${alpn} 取消 AUTH 等待仍关闭出口，绝不发送 OPEN`, { timeout: 4000 }, async (t) => {
     const held = Promise.withResolvers();
     const server = createTlsServer(serverOptions({ allowPackets: true }), (raw) => {
@@ -355,7 +355,7 @@ for (const alpn of ['simple-tunnel/6', protocol]) {
   });
 }
 
-test('外层不传播 FIN 时，撤销 v6 RESULT 立即取消目标解析，迟到 DNS 不得交接', { timeout: 4000 }, async (t) => {
+test('外层不传播 FIN 时，撤销 TCP RESULT 立即取消目标解析，迟到 DNS 不得交接', { timeout: 4000 }, async (t) => {
   const server = await exitServer(t, ['--connect-timeout', '10000'], true);
   const config = await mapping(t, server.port);
   let visits = 0;
@@ -380,25 +380,18 @@ test('外层不传播 FIN 时，撤销 v6 RESULT 立即取消目标解析，迟�
   assert.equal(visits, 0);
 });
 
-test('外层不传播 FIN 时，v7 识别旧出口也能通过 TLS 结束其认证等待', { timeout }, async (t) => {
-  const peer = Promise.withResolvers();
-  const server = createTlsServer(serverOptions(), (socket) => {
-    let bytes = 0;
-    socket.on('data', (data) => { bytes += data.length; });
-    socket.once('end', () => {
-      socket.end();
-      peer.resolve(bytes);
-    });
-  });
+test('外层不传播 FIN 时，能力探测不能与仅接受 TCP 的端点协商或交接 AUTH', { timeout }, async (t) => {
+  const server = createTlsServer(serverOptions(), () => assert.fail('不得降级到 TCP'));
+  const rejected = once(server, 'tlsClientError');
   server.listen(0, host);
   await once(server, 'listening');
   t.after(() => server.close());
   const config = await mapping(t, server.address().port);
-  await assert.rejects(openPacket(config, { kind: 'probe' }), { code: 'ERR_TUNNEL_CAPABILITY', stage: 'TCP/TLS' });
-  assert.equal(await peer.promise, 0);
+  await assert.rejects(openPacket(config, { kind: 'probe' }), { code: /SSL|TLS/, stage: 'TCP/TLS' });
+  assert.match((await rejected)[0].code, /NO_APPLICATION_PROTOCOL/);
 });
 
-test('外层不传播 FIN 时，v7 取消帧仍能释放远端 UDP 和独占 IP 组件', { timeout }, async (t) => {
+test('外层不传播 FIN 时，数据报取消帧仍能释放远端 UDP 和独占 IP 组件', { timeout }, async (t) => {
   const device = helper(t, "printf '\\000\\000'; exec /bin/cat");
   const server = await exitServer(t, ['--udp', '1', '--tun-helper', device.executable]);
   const config = await mapping(t, server.port);

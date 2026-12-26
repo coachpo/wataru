@@ -27,7 +27,7 @@ fn limit(value: &str, fallback: &str) -> String {
 
 pub(crate) fn details(session: &Session, name: String) -> Value {
     json!({
-        "name": limit(&name, "uu-transport"),
+        "name": limit(&name, "wataru-uu"),
         "client_id": session.client_id,
         "system_id": session.system_id,
         "machine_guid": session.machine_guid,

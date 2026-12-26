@@ -1,13 +1,13 @@
 {
-  "name": "twinferry-core",
+  "name": "wataru-core",
   "version": "1.0.0",
   "private": true,
   "description": "TLS 1.3 隧道：服务器证书、独立客户端凭据、分流代理、TCP 和数据报（零依赖）",
   "type": "commonjs",
   "main": "server.js",
   "bin": {
-    "twinferry-server": "./server.js",
-    "twinferry-client": "./client.js"
+    "wataru-server": "./server.js",
+    "wataru-client": "./client.js"
   },
   "scripts": {
     "start": "node server.js",

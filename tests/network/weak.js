@@ -11,7 +11,7 @@ const { resources, latency } = require('./performance-stats.js');
 const { exercise } = require('./quic.js');
 const { laboratory, install, echo, session, TARGET, tc } = require('./weak-lab.js');
 
-test('v7 UDP：双栈并发、目标限制、短暂中断和连续断线恢复', { timeout: 120000 }, async (t) => {
+test('UDP：双栈并发、目标限制、短暂中断和连续断线恢复', { timeout: 120000 }, async (t) => {
   const { config, server, change, stats } = await laboratory(t);
   const ipv4 = await echo(t, TARGET);
   const ipv6 = await echo(t, '::1');
@@ -89,7 +89,7 @@ test('v7 UDP：双栈并发、目标限制、短暂中断和连续断线恢复',
   t.diagnostic(JSON.stringify({ outer: stats(), target: stats(2), initial: empty, final: server() }));
 });
 
-test('v7 队头阻塞：外层 TCP 已收到乱序数据但必须等到缺口修复才交付第二个数据报', { timeout: 15000 }, async (t) => {
+test('数据报隧道 队头阻塞：外层 TCP 已收到乱序数据但必须等到缺口修复才交付第二个数据报', { timeout: 15000 }, async (t) => {
   const { config, change, stats } = await laboratory(t);
   const udp = await echo(t, TARGET);
   const channel = await session(t, config, udp.target);
@@ -117,9 +117,9 @@ test('v7 队头阻塞：外层 TCP 已收到乱序数据但必须等到缺口修
   t.diagnostic(JSON.stringify({ queued: queued() - before, elapsedMs: Math.round(performance.now() - start) }));
 });
 
-test('v7 QUIC 经 UDP 及真实 IP 隧道，双栈 DNS、TCP-over-TCP、延迟抖动与随机丢包', { timeout: 420000 }, async (t) => {
+test('QUIC 经 UDP 及真实 IP 隧道，双栈 DNS、TCP-over-TCP、延迟抖动与随机丢包', { timeout: 420000 }, async (t) => {
   const helper = process.argv[2];
-  assert.ok(helper, '需传入已构建的 twinferry-tun 的绝对路径');
+  assert.ok(helper, '需传入已构建的 wataru-tun 的绝对路径');
   const { config, server, change, stats } = await laboratory(t, helper);
   const dns = [4, 6].map((version) => {
     const request = query('tunnel.test', version === 4 ? 1 : 28, version);

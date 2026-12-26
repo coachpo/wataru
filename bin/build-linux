@@ -24,11 +24,11 @@ if [[ $host != "$target" || $("$compiler" -dumpmachine) != "$cpu"-*linux-gnu* ]]
 fi
 version=$(< VERSION)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'VERSION 无效' >&2; exit 1; }
-name="twinferry-v$version-linux-$arch.tar.gz"
+name="wataru-v$version-linux-$arch.tar.gz"
 mkdir -p dist
 work=$(mktemp -d "$PWD/dist/.linux-$arch.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
-app="$work/twinferry"
+app="$work/wataru"
 mkdir -p "$app"/{bin,lib,systemd,examples,core/src/control}
 
 python3 -IB packaging/runtime/fetch.py linux "$arch" "$app/runtime"
@@ -43,13 +43,13 @@ if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TA
 install -m 755 "$CARGO_TARGET_DIR/release-host/$target/release/uu-host" "$app/bin/"
 install -m 644 transports/uu/LICENSE "$app/uu-host-LICENSE"
 cargo build --locked --offline --release --target "$target" --manifest-path packaging/linux/identity/Cargo.toml
-install -m 755 "$CARGO_TARGET_DIR/$target/release/twinferry-identity" "$app/lib/"
+install -m 755 "$CARGO_TARGET_DIR/$target/release/wataru-identity" "$app/lib/"
 cc=("$compiler" -std=c11 -O2 -Wall -Wextra -Werror)
 "${cc[@]}" packaging/linux/child.c -o "$app/lib/child"
-"${cc[@]}" networking/packet/linux/tun.c -o "$app/bin/twinferry-tun"
-install -m 755 networking/packet/linux/tun-network "$app/bin/twinferry-tun-network"
+"${cc[@]}" networking/packet/linux/tun.c -o "$app/bin/wataru-tun"
+install -m 755 networking/packet/linux/tun-network "$app/bin/wataru-tun-network"
 install -m 755 packaging/linux/lib/native-node "$app/lib/"
-objects=("$app"/{runtime/node,lib/child,lib/twinferry-identity,bin/uu-host,bin/cloudflared,bin/twinferry-tun})
+objects=("$app"/{runtime/node,lib/child,lib/wataru-identity,bin/uu-host,bin/cloudflared,bin/wataru-tun})
 # Node 26 的 GNU 发行文件可能依赖 libatomic，精简系统不一定预装。
 if [[ $(readelf -d "$app/runtime/node") == *'[libatomic.so.1]'* ]]; then
   atomic=$("$compiler" -print-file-name=libatomic.so.1)
@@ -65,9 +65,9 @@ locked_node=$(python3 -IB -c 'import json; print(json.load(open("packaging/runti
 [[ "$("$app/lib/native-node" --version)" == "$locked_node" ]] ||
   { echo "内置 Node.js 与锁定版本 $locked_node 不符" >&2; exit 1; }
 
-install -m 755 packaging/linux/bin/{twinferry,twinferry-server} "$app/bin/"
+install -m 755 packaging/linux/bin/{wataru,wataru-server} "$app/bin/"
 install -m 644 packaging/linux/lib/*.js "$app/lib/"
-install -m 644 packaging/linux/systemd/twinferry.service "$app/systemd/"
+install -m 644 packaging/linux/systemd/wataru.service "$app/systemd/"
 install -m 644 packaging/linux/examples/cloudflared.yml "$app/examples/"
 install -m 644 packaging/linux/package.json "$app/"
 install -m 644 core/server.js "$app/core/"
@@ -79,7 +79,7 @@ done
 install -m 644 VERSION docs/linux-tun.md "$app/"
 install -m 644 docs/linux.md "$app/README.md"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
-  -C "$work" -cf - twinferry | gzip -n > "$work/$name"
+  -C "$work" -cf - wataru | gzip -n > "$work/$name"
 (cd "$work" && sha256sum "$name" > "$name.sha256")
 mv "$work/$name" "$work/$name.sha256" dist/
 (cd dist && sha256sum -c "$name.sha256" && cat "$name.sha256")

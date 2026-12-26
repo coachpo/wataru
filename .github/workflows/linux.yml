@@ -23,14 +23,14 @@ jobs:
       - name: Prepare locked Rust dependencies and runtime archives
         run: |
           test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
-          docker build --target linux -t twinferry-linux -f .github/scripts/ci.Dockerfile .
-          docker build --target linux-verify -t twinferry-verifier -f .github/scripts/ci.Dockerfile .
+          docker build --target linux -t wataru-linux -f .github/scripts/ci.Dockerfile .
+          docker build --target linux-verify -t wataru-verifier -f .github/scripts/ci.Dockerfile .
       - name: Check identity generation and build the complete GNU package offline
         shell: bash
         run: |
           mkdir "$RUNNER_TEMP/packages"
           git archive HEAD | docker run --rm --init -i --network none --env-file .github/scripts/isolated.env \
-            -w /tmp/project -v "$RUNNER_TEMP/packages:/out" twinferry-linux bash -ec '
+            -w /tmp/project -v "$RUNNER_TEMP/packages:/out" wataru-linux bash -ec '
               tar -xf -
               manifest=packaging/linux/identity/Cargo.toml
               cargo fmt --manifest-path "$manifest" -- --check
@@ -45,14 +45,14 @@ jobs:
               test "$(/tmp/standalone/uu-host version)" = "uu-host ${version%-linux-*}"
               /tmp/standalone/uu-host check-config
               /tmp/standalone/uu-host status
-              cp dist/twinferry-v*-linux-${{ matrix.arch }}.tar.gz{,.sha256} /out/
+              cp dist/wataru-v*-linux-${{ matrix.arch }}.tar.gz{,.sha256} /out/
             '
       - name: Verify the package without a system Node.js or UU credentials
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/packages:/packages:ro" \
-            twinferry-verifier bash -ec '
-              file="twinferry-v$(cat VERSION)-linux-${{ matrix.arch }}.tar.gz"
+            wataru-verifier bash -ec '
+              file="wataru-v$(cat VERSION)-linux-${{ matrix.arch }}.tar.gz"
               (cd /packages && sha256sum --strict --check "$file.sha256")
               python3 -IB tests/packaging/linux.py "/packages/$file"
             '
@@ -62,8 +62,8 @@ jobs:
             --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
             --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/packages:/packages:ro" \
-            twinferry-verifier bash -ec '
-              file="twinferry-v$(cat VERSION)-linux-${{ matrix.arch }}.tar.gz"
+            wataru-verifier bash -ec '
+              file="wataru-v$(cat VERSION)-linux-${{ matrix.arch }}.tar.gz"
               python3 -IB tests/packaging/linux-ip.py "/packages/$file"
             '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

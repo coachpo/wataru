@@ -15,14 +15,14 @@ case "${1:-all}" in
     bash tests/network/linux-check "${@:2}" ;;
   weak|outage)
     work=$(mktemp -d)
-    trap 'if [[ -f $work/twinferry-tun ]]; then unlink "$work/twinferry-tun"; fi; rmdir "$work"' EXIT
-    cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o "$work/twinferry-tun"
+    trap 'if [[ -f $work/wataru-tun ]]; then unlink "$work/wataru-tun"; fi; rmdir "$work"' EXIT
+    cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o "$work/wataru-tun"
     script=weak
     if [[ $1 == outage ]]; then script=weak-outage; fi
-    node "tests/network/$script.js" "$work/twinferry-tun" ;;
+    node "tests/network/$script.js" "$work/wataru-tun" ;;
   performance)
     case "${2:-}" in
-      ""|policy) node tests/network/performance.js core "${@:2}" ;;
+      ""|policy) (cd core && node ../tests/network/performance.js "${@:2}") ;;
       rules) node --expose-gc tests/network/performance-rules.js ;;
       *) echo '用法: bin/test-network performance [policy|rules]' >&2; exit 2 ;;
     esac ;;

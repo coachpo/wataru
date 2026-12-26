@@ -76,7 +76,7 @@ impl Viewer {
             Channels::dial(
                 association,
                 send_limit,
-                self.link.legacy.take(),
+                self.link.burst.take(),
                 role,
                 self.progress(),
             )

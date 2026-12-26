@@ -1,4 +1,4 @@
-name: TwinFerry CI
+name: Wataru CI
 on:
   push:
     branches: [main]
@@ -39,9 +39,9 @@ jobs:
         working-directory: dist
         run: |
           version=$(cat ../VERSION)
-          packages=("twinferry-v$version-linux-"{amd64,arm64}.tar.gz
-                    "TwinFerry-local-v$version-macos-"{arm64,x64}.dmg
-                    "TwinFerry-Loopback-v$version-macos-"{arm64,x64}.dmg)
+          packages=("wataru-v$version-linux-"{amd64,arm64}.tar.gz
+                    "Wataru-local-v$version-macos-"{arm64,x64}.dmg
+                    "Wataru-Loopback-v$version-macos-"{arm64,x64}.dmg)
           for package in "${packages[@]}"; do
             sha256sum "$package" | cmp - "$package.sha256"
           done

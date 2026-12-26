@@ -68,7 +68,7 @@ def verify(bundle, root):
         with tempfile.NamedTemporaryFile("w", dir=root, encoding="utf-8") as file:
             json.dump(settings, file)
             file.flush()
-            yield {**env, "TF_LOCAL_TUN_CONFIG_PATH": file.name}
+            yield {**env, "WATARU_LOCAL_TUN_CONFIG_PATH": file.name}
 
     frames.worker_env = private_config
     with ExitStack() as servers:
@@ -105,5 +105,5 @@ if __name__ == "__main__":
     app = parser.parse_args().bundle.resolve(strict=True)
     if sys.platform != "darwin" or os.geteuid() == 0 or app.suffix != ".app" or "Applications" in app.parts:
         parser.error("test an isolated macOS application copy as an ordinary user")
-    with tempfile.TemporaryDirectory(prefix="tf-proof.", dir="/private/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="wataru-proof.", dir="/private/tmp") as tmp:
         verify(app, Path(tmp))

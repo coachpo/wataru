@@ -2,11 +2,10 @@
 
 const net = require('node:net');
 
-const ALPN_PROTOCOL = 'simple-tunnel/6';
-const AUTH_VERSION = 0x06;
-const PACKET_ALPN = 'twinferry/7';
-const BRIDGE_ALPN = 'twinferry/local-2';
-const PACKET_AUTH_VERSION = 0x07;
+const TCP_ALPN = 'wataru/tcp-1';
+const PACKET_ALPN = 'wataru/packet-1';
+const BRIDGE_ALPN = 'wataru/local-1';
+const AUTH_VERSION = 0x01;
 const AUTH_OK = 0x00;
 const AUTH_REJECTED = 0x01;
 const STATUS = {
@@ -88,6 +87,6 @@ function encodeTarget(host, port) {
 }
 
 module.exports = {
-  ALPN_PROTOCOL, AUTH_VERSION, PACKET_ALPN, PACKET_AUTH_VERSION, BRIDGE_ALPN, AUTH_OK, AUTH_REJECTED,
+  TCP_ALPN, PACKET_ALPN, BRIDGE_ALPN, AUTH_VERSION, AUTH_OK, AUTH_REJECTED,
   STATUS, STATUS_LABEL, ConnectError, mapConnectError, encodeTarget,
 };

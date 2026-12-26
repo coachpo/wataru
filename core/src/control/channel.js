@@ -18,7 +18,7 @@ function readPid(pidFile, source = pidFile) {
 }
 
 function socketName(pid) {
-  return `.simple-tunnel-${pid}.sock`;
+  return `.wataru-${pid}.sock`;
 }
 
 // Node 未导出 O_EXLOCK。仅在这些系统上按 sys/fcntl.h 的值传给 open(2)。
@@ -27,7 +27,7 @@ const lockOnOpen = ['darwin', 'freebsd', 'openbsd', 'netbsd'].includes(process.p
 
 function lockAddress(dev, ino) {
   // 只占用内核名字，不创建锁文件。目录别名、cwd 和临时目录均不参与归属判断。
-  const name = `simple-tunnel-clean-${dev}-${ino}`;
+  const name = `wataru-clean-${dev}-${ino}`;
   if (process.platform === 'linux' || process.platform === 'android') return `\0${name}`;
   if (process.platform === 'win32') return `\\\\.\\pipe\\${name}`;
   throw new Error(`当前平台不支持互斥清理失效的监管记录: ${process.platform}`);
@@ -85,7 +85,7 @@ async function clearStale(pidFile, pid, query) {
 
 /** 服务端在状态目录中监听，避免 macOS 将过长的 Unix socket 路径截断。 */
 function controlAddress(pid) {
-  return process.platform === 'win32' ? `\\\\.\\pipe\\simple-tunnel-${pid}` : `./${socketName(pid)}`;
+  return process.platform === 'win32' ? `\\\\.\\pipe\\wataru-${pid}` : `./${socketName(pid)}`;
 }
 
 function connectControl(pidFile, pid) {

@@ -7,7 +7,7 @@ integration=
 if [ "${1:-}" = --with-local-tun ]; then
   # 仅从本轮隔离副本的构件取普通用户程序，不连接、安装或启动系统服务。
   shift
-  integration="$PWD/apps/macos/.build/TwinFerry.app/Contents/Helpers"
+  integration="$PWD/apps/macos/.build/Wataru.app/Contents/Helpers"
 fi
 for option in "$@"; do
   case "$option" in
@@ -18,7 +18,7 @@ done
 node_bin=$(command -v node)
 lipo "$node_bin" -verify_arch "$arch" || { echo "需要本机原生架构的 Node.js" >&2; exit 1; }
 developer=$(xcode-select -p)
-work=$(mktemp -d /private/tmp/tf.XXXXXXXX)
+work=$(mktemp -d /private/tmp/wataru.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 mkdir "$work/project" "$work/user" "$work/tmp"
 expected=$(plutil -extract node.version raw packaging/runtime/lock.json)
@@ -55,6 +55,6 @@ fi
 env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$SDKROOT"} \
   HOME="$work/user" CFFIXED_USER_HOME="$work/user" TMPDIR="$work/tmp" XDG_STATE_HOME="$work/xdg" \
   CLANG_MODULE_CACHE_PATH="$work/cache/modules" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
-  SIMPLE_TUNNEL_FIXTURE_ROOT="$work/project/core" SIMPLE_TUNNEL_TEST_NODE="$node_bin" \
-  TWINFERRY_TEST_LOCAL_TUN="$local_tun" \
+  WATARU_FIXTURE_ROOT="$work/project/core" WATARU_TEST_NODE="$node_bin" \
+  WATARU_TEST_LOCAL_TUN="$local_tun" \
   swift test "${args[@]}" "$@"

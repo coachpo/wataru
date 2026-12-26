@@ -3,7 +3,7 @@
 //! The viewer opens channels via DCEP. Dispatch by label, never by stream ID.
 use crate::{
     Error, Progress,
-    sctp::{LegacyUpload, MAX_QUEUED},
+    sctp::{BurstLimit, MAX_QUEUED},
     session::DtlsRole,
 };
 use bytes::Bytes;
@@ -247,7 +247,7 @@ pub struct Channels {
     seq: Sequence,
     drain: Arc<Notify>,
     send_limit: usize,
-    legacy: Option<LegacyUpload>,
+    burst: Option<BurstLimit>,
     /// When the last message arrived.
     heard: Arc<watch::Sender<Instant>>,
     /// Only a viewer asks its host for an echo.
@@ -272,7 +272,7 @@ impl Channels {
     pub async fn dial(
         assoc: Arc<Association>,
         send_limit: usize,
-        legacy: Option<LegacyUpload>,
+        burst: Option<BurstLimit>,
         role: DtlsRole,
         progress: Progress,
     ) -> Result<Self, Error> {
@@ -288,7 +288,7 @@ impl Channels {
         )?;
         let seq = Arc::new(AtomicU64::new(1));
         let mut channels = Self::new(data, seq.clone(), send_limit, JoinSet::new());
-        channels.legacy = legacy;
+        channels.burst = burst;
         channels.progress = Some(progress.clone());
         let (ready, greeting) = oneshot::channel();
         let control = Arc::new(control);
@@ -333,7 +333,7 @@ impl Channels {
             seq,
             drain,
             send_limit,
-            legacy: None,
+            burst: None,
             heard: Arc::new(watch::Sender::new(Instant::now())),
             ask: None,
             background,
@@ -367,10 +367,10 @@ impl Channels {
                 progress.received(kind);
             }
             if let Some(frame) = frame {
-                if let Some(legacy) = &self.legacy
+                if let Some(burst) = &self.burst
                     && let Some(credit) = frame.kind.upload_credit()
                 {
-                    legacy.negotiated(credit);
+                    burst.negotiated(credit);
                 }
                 tx.send(frame).await.map_err(|_| Error::Closed)?;
             }
@@ -391,7 +391,7 @@ impl Channels {
         timeout(STALL, async {
             // Install the matching wakeup threshold before checking the
             // queue. The same bound applies to each fragment of a split DATA.
-            let high = self.legacy.as_ref().map_or(MAX_QUEUED, LegacyUpload::high);
+            let high = self.burst.as_ref().map_or(MAX_QUEUED, BurstLimit::high);
             if self.data.buffered_amount_low_threshold() != high / 2 {
                 self.data.set_buffered_amount_low_threshold(high / 2);
             }

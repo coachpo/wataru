@@ -10,11 +10,11 @@ fi
     exit 1
 }
 work=$(mktemp -d)
-trap 'if [[ -f $work/twinferry-tun ]]; then unlink "$work/twinferry-tun"; fi; rmdir "$work"' EXIT
+trap 'if [[ -f $work/wataru-tun ]]; then unlink "$work/wataru-tun"; fi; rmdir "$work"' EXIT
 chmod 755 "$work"
-cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o "$work/twinferry-tun"
-setcap cap_net_admin=ep "$work/twinferry-tun"
-timeout 90 python3 -B tests/network/linux-tun.py "$work/twinferry-tun"
+cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o "$work/wataru-tun"
+setcap cap_net_admin=ep "$work/wataru-tun"
+timeout 90 python3 -B tests/network/linux-tun.py "$work/wataru-tun"
 if [[ $# == 1 ]]; then
-    timeout "$((90 + $1))" python3 -Bu tests/network/linux-soak.py "$work/twinferry-tun" "$1"
+    timeout "$((90 + $1))" python3 -Bu tests/network/linux-soak.py "$work/wataru-tun" "$1"
 fi

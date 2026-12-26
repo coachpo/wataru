@@ -23,7 +23,7 @@ fi
 profile="$PWD/crates/uu-identity/src/netease.json"
 build="${CARGO_TARGET_DIR:-target}/release-host"
 out="dist/uu-host-$tag-linux-$arch.tar.gz"
-UU_TRANSPORT_APPLICATION="$profile" cargo build --locked --offline --release \
+WATARU_UU_APPLICATION="$profile" cargo build --locked --offline --release \
   --target-dir "$build" --target "$target" -p uu-host
 bin="$build/$target/release"
 bash tests/network-only.sh "$target" "$bin"

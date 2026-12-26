@@ -927,7 +927,7 @@ test('无效凭据长度不能被发送到 TLS 通道', { timeout: 5_000 }, asyn
   assert.equal(bytes, 0);
 });
 
-for (const version of [0x03, 0x04, 0x05]) {
+for (const version of [0x00, 0x02, 0x06, 0x07, 0xff]) {
   test(`TLS 内错误认证版本 0x${version.toString(16)} 不能交付目标`, { timeout: 5_000 }, async (t) => {
     let called = false;
     const server = await startServer(TOKEN, async () => { called = true; });

@@ -44,7 +44,7 @@ function clientWriteBarrier(client, signal) {
   });
 }
 
-/** 仅完成一条 v6 连接。调用者在 OPEN 之前仍可取消，不得把目标失败当作线路故障。 */
+/** 仅完成一条 TCP 隧道连接。调用者在 OPEN 之前仍可取消，不得把目标失败当作线路故障。 */
 async function openRemote(config, target, signal, onStage, barrier, onAuthenticated) {
   let raw;
   let tunnel;

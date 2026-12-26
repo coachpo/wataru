@@ -71,7 +71,7 @@ async function checkLock(stateDir, config, route) {
 
 async function run(helper) {
   assert.notEqual(process.getuid(), 0);
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-bridge-'));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wataru-bridge-'));
   const [script, ...args] = serverArgs(0, ['--tun-helper', helper]);
   const server = fork(script, args, {
     cwd: path.resolve(__dirname, '../../core'), env: childEnv(), stdio: ['ignore', 'ignore', 'inherit', 'ipc'],

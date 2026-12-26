@@ -21,7 +21,7 @@ const { SocketReader } = require('../../src/shared/socket-reader.js');
 const { childEnv, clientConfig, serverArgs, WRONG_TOKEN } = require('./tls.js');
 const { listen, until } = require('./path.js');
 
-const HOSTNAME = 'edge.twinferry.test';
+const HOSTNAME = 'edge.wataru.test';
 const LOOPBACK = '127.0.0.1';
 
 function frame(data, opcode = 2) {
@@ -136,7 +136,7 @@ async function main(helper, tun) {
     onChange: ([state]) => snapshots.push(state.outside),
   });
   const edge = https.createServer({
-    cert: fs.readFileSync('/etc/ssl/certs/twinferry-edge.pem'), key: fs.readFileSync('/tmp/edge.key'),
+    cert: fs.readFileSync('/etc/ssl/certs/wataru-edge.pem'), key: fs.readFileSync('/tmp/edge.key'),
   });
   const [script, ...args] = serverArgs(0, ['--udp', '1', ...(tun ? ['--tun-helper', tun] : [])]);
   const server = fork(script, args, {

@@ -12,7 +12,7 @@ const { laboratory, echo, session, TARGET } = require('./weak-lab.js');
 const seconds = Number(process.argv[2] ?? 1800);
 assert.ok(Number.isSafeInteger(seconds) && seconds > 0, '用法: bin/test-network soak-udp [秒数]');
 
-test('v7 双栈 UDP 长连接与交替能力探测', { timeout: seconds * 1000 + 30000 }, async (t) => {
+test('数据报隧道 双栈 UDP 长连接与交替能力探测', { timeout: seconds * 1000 + 30000 }, async (t) => {
   const { config, server } = await laboratory(t);
   const targets = await Promise.all([echo(t, TARGET), echo(t, '::1')]);
   const baseline = server();

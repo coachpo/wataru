@@ -3,7 +3,7 @@ import Network
 import Security
 
 enum BridgeTLS {
-    private static let alpn = "twinferry/local-2"
+    private static let alpn = "wataru/local-1"
 
     static func socket(_ config: BridgeConfiguration) -> NWConnection {
         let tls = NWProtocolTLS.Options()

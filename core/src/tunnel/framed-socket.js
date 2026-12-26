@@ -3,7 +3,7 @@
 const tls = require('node:tls');
 const { Duplex } = require('node:stream');
 const { ipv6ToString } = require('../shared/address.js');
-const { ALPN_PROTOCOL, PACKET_ALPN, BRIDGE_ALPN, STATUS, ConnectError } = require('./protocol.js');
+const { TCP_ALPN, PACKET_ALPN, BRIDGE_ALPN, STATUS, ConnectError } = require('./protocol.js');
 const ATYP_IPV4 = 0x01;
 const ATYP_DOMAIN = 0x03;
 const ATYP_IPV6 = 0x04;
@@ -17,11 +17,11 @@ const MAX_PAYLOAD_LENGTH = 16 * 1024;
 const PLAIN_HIGH_WATER = 256 * 1024;
 const PLAIN_LOW_WATER = 64 * 1024;
 
-function assertTlsChannel(raw, client = false, alpn = ALPN_PROTOCOL) {
+function assertTlsChannel(raw, client = false, alpn = TCP_ALPN) {
   if (!(raw instanceof tls.TLSSocket) || !raw.encrypted || raw.getProtocol() !== 'TLSv1.3') {
     throw new Error('隧道只接受 TLS 1.3 连接');
   }
-  if (![ALPN_PROTOCOL, PACKET_ALPN, BRIDGE_ALPN].includes(alpn) || raw.alpnProtocol !== alpn) {
+  if (![TCP_ALPN, PACKET_ALPN, BRIDGE_ALPN].includes(alpn) || raw.alpnProtocol !== alpn) {
     throw new Error('隧道 ALPN 不匹配');
   }
   if (client && !raw.authorized) throw new Error('隧道服务器证书未通过验证');
@@ -437,8 +437,8 @@ class FramedSocket extends Duplex {
     return super.destroy(err);
   }
 
-  // 外层端口映射不一定传播 TCP FIN。v6 以提前的 TLS close_notify 表示取消，绝不补应用 END；
-  // v7 使用专用取消帧。两种写入都有期限，完成不代表对端已经清理。
+  // 外层端口映射不一定传播 TCP FIN。TCP 隧道用提前的 TLS close_notify 表示取消，绝不补应用 END；
+  // 数据报隧道使用专用取消帧。两种写入都有期限，完成不代表对端已经清理。
   sendCancellation(err, callback) {
     let completed = false;
     const finish = () => {
@@ -466,7 +466,7 @@ class FramedSocket extends Duplex {
       return;
     }
     // 仅主动取消可请求 TLS 结束。不得为关闭通知而强制 uncork 或排空尚在等待的 DATA / END。
-    const closeNotify = this.raw.alpnProtocol === ALPN_PROTOCOL && !this.failure &&
+    const closeNotify = this.raw.alpnProtocol === TCP_ALPN && !this.failure &&
       !this.raw.writableCorked && !this.cancelWrite && !this.cancelFinal;
     this.failure = err ?? new Error('隧道已关闭');
     this.settleExact();

@@ -81,19 +81,19 @@ struct OwnerLookupTests {
     }
 
     @Test func intermediateProgramsDoNotBecomeSourceApps() {
-        for path in ["/test/TwinFerry.app/Contents/Helpers/node", "/test/uu-client",
+        for path in ["/test/Wataru.app/Contents/Helpers/node", "/test/uu-client",
                      "/test/local-tun-stack", "/test/cloudflared", "/test/UURemote"] {
             let owner = Owner.identify(pid: 1, url: URL(fileURLWithPath: path), signed: nil, parent: nil)
             #expect(owner == Owner(originStatus: "forwarder"))
         }
-        let helper = SignedIdentity(signingID: "local.twinferry.app.node", bundle: nil, appName: nil)
+        let helper = SignedIdentity(signingID: "local.wataru.app.node", bundle: nil, appName: nil)
         let owner = Owner.identify(pid: 1, url: URL(fileURLWithPath: "/test/renamed"), signed: helper, parent: nil)
         #expect(owner == Owner(originStatus: "forwarder"))
     }
 
     @Test func browserChildReportsItsOwnSignedBundleAndVerifiedParent() throws {
         let fs = FileManager.default
-        let fixture = try #require(ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_FIXTURE_ROOT"])
+        let fixture = try #require(ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"])
         let root = URL(fileURLWithPath: fixture).deletingLastPathComponent().appending(path: UUID().uuidString)
         defer { try? fs.removeItem(at: root) }
         let outer = root.appending(path: "Parent.app")
@@ -111,9 +111,9 @@ struct OwnerLookupTests {
             let replies = try result.split(separator: 10).map {
                 try JSONDecoder().decode(Owner.self, from: $0)
             }
-            let child = Owner(process: "Child", bundle: "test.twinferry.child", pid: pid,
-                              processPath: helper.path, signingID: "test.twinferry.child",
-                              appName: "Child App", parentBundle: "test.twinferry.parent", originStatus: "socket")
+            let child = Owner(process: "Child", bundle: "test.wataru.child", pid: pid,
+                              processPath: helper.path, signingID: "test.wataru.child",
+                              appName: "Child App", parentBundle: "test.wataru.parent", originStatus: "socket")
             #expect(replies == [child, .unknown, child])
             pipe.lookup.processes = { [pid] }
             #expect(pipe.lookup.resolve([flow]).first?.parentBundle == nil)
@@ -124,10 +124,10 @@ struct OwnerLookupTests {
         let fs = FileManager.default
         let contents = app.appending(path: "Contents")
         let copy = contents.appending(path: "MacOS/" + name)
-        let node = try #require(ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_TEST_NODE"])
+        let node = try #require(ProcessInfo.processInfo.environment["WATARU_TEST_NODE"])
         try fs.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fs.copyItem(at: URL(fileURLWithPath: node).resolvingSymlinksInPath(), to: copy)
-        let id = "test.twinferry." + name.lowercased()
+        let id = "test.wataru." + name.lowercased()
         let plist = ["CFBundleIdentifier": id, "CFBundleExecutable": name,
                      "CFBundleName": name + " App", "CFBundlePackageType": "APPL"]
         try PropertyListEncoder().encode(plist).write(to: contents.appending(path: "Info.plist"))
@@ -144,7 +144,7 @@ struct OwnerLookupTests {
     private func withConnections(executable: URL? = nil, parent: URL? = nil,
                                  _ test: (Process, pid_t, [Flow]) throws -> Void) throws {
         let child = Process()
-        let node = try #require(ProcessInfo.processInfo.environment["SIMPLE_TUNNEL_TEST_NODE"])
+        let node = try #require(ProcessInfo.processInfo.environment["WATARU_TEST_NODE"])
         child.executableURL = executable ?? URL(fileURLWithPath: node)
         child.arguments = ["-e", """
             const net = require('node:net');

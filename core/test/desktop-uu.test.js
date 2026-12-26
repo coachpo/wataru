@@ -91,7 +91,7 @@ async function exit(t) {
   site.listen(0, '127.0.0.1');
   await once(site, 'listening');
   const [entry, ...args] = serverArgs(0);
-  const server = fork(entry, args, { env: childEnv({ SIMPLE_TUNNEL_SUPERVISED: '1' }), stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const server = fork(entry, args, { env: childEnv({ WATARU_SUPERVISED: '1' }), stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
   const [{ port }] = await once(server, 'message');
   t.after(async () => {
     site.closeAllConnections();

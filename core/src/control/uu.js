@@ -142,7 +142,7 @@ async function checkHelper({ helper, stateDir }) {
     throw failure('ERR_UU_HELPER', '内置 UU 组件无法运行，请重新安装应用。');
   }
   if (version.name !== 'uu-client' || version.control !== CONTROL) {
-    throw Object.assign(failure('ERR_PROJECT', '内置 UU 组件与 TwinFerry 不配套，请重新安装应用。', 'projectPath'),
+    throw Object.assign(failure('ERR_PROJECT', '内置 UU 组件与 Wataru 不配套，请重新安装应用。', 'projectPath'),
       { capability: 'uu' });
   }
 }

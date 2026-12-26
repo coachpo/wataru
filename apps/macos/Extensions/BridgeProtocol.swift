@@ -7,12 +7,12 @@ enum BridgeFailure: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .configuration: "双渡后台连接参数不可用，请重新启用接管。"
+        case .configuration: "Wataru 后台连接参数不可用，请重新启用接管。"
         case .identity: "本机桥的会话身份或协议不匹配，请重新启用接管。"
-        case .framing: "双渡后台返回了不完整或无效的数据。"
+        case .framing: "Wataru 后台返回了不完整或无效的数据。"
         case .endpoint: "无法识别连接目标。"
-        case .timeout: "双渡后台或 DNS 应答超时。"
-        case .closed: "双渡后台已断开。"
+        case .timeout: "Wataru 后台或 DNS 应答超时。"
+        case .closed: "Wataru 后台已断开。"
         case .packet: "IP 包与隧道设置不符。"
         case .settings: "出口返回了无法应用的地址、路由、DNS 或 MTU。"
         case .rejected("ERR_TUNNEL_CAPABILITY"): "出口不支持所需的隧道能力。请升级出口并启用相应功能。"
@@ -21,7 +21,7 @@ enum BridgeFailure: LocalizedError, Equatable {
         case .rejected("ERR_POLICY_DNS_ROUTE"): "隧道 DNS 与排除路由或强制直连规则冲突，请检查解析器地址。"
         case .rejected("ERR_POLICY_BYPASS_ROUTE"): "强制代理规则与防循环排除项冲突，请调整规则后重试。"
         case .rejected("ERR_POLICY"): "当前规则无法转换为 IP 路由；应用或域名规则请使用透明代理。"
-        case .rejected(let code): "双渡后台无法建立通路（\(code)）。"
+        case .rejected(let code): "Wataru 后台无法建立通路（\(code)）。"
         }
     }
 }

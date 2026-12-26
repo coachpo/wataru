@@ -82,7 +82,7 @@ class Service {
   }
 
   async start() {
-    if (!this.enabled) throw new Error(this.role + ' 未启用，请先运行 twinferry setup');
+    if (!this.enabled) throw new Error(this.role + ' 未启用，请先运行 wataru setup');
     if (this.worker || this.timer || this.checking) return;
     const attempt = this.checking = Symbol();
     this.phase = 'starting';
@@ -108,7 +108,7 @@ class Service {
   launch() {
     const log = fs.openSync(logPath(this.role), 'a', 0o600);
     const started = Date.now();
-    const note = (message) => fs.writeSync(log, new Date().toISOString() + ' [twinferry] ' + message + '\n');
+    const note = (message) => fs.writeSync(log, new Date().toISOString() + ' [wataru] ' + message + '\n');
     let worker;
     try {
       worker = spawnWorker(this.role, this.config, log, (line) => {

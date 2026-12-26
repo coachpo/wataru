@@ -21,12 +21,12 @@ TEST_IP = '192.0.2.9'
 
 def prepare():
     if (sys.platform != "linux" or not Path("/.dockerenv").is_file() or
-            os.environ.get("TWINFERRY_ISOLATED_TUN") != "1" or
+            os.environ.get("WATARU_ISOLATED_TUN") != "1" or
             socket.if_nameindex() != [(1, "lo")]):
         raise SystemExit("use a disposable --network none Linux container with only lo")
     # Keep the existing 127.0.0.1 listener space for the two SOCKS servers.
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as control:
-        add = struct.pack("16sH2x4s16x", b"lo:tf", socket.AF_INET, socket.inet_aton(TEST_IP))
+        add = struct.pack("16sH2x4s16x", b"lo:wataru", socket.AF_INET, socket.inet_aton(TEST_IP))
         fcntl.ioctl(control.fileno(), 0x8916, add)  # SIOCSIFADDR
 
 

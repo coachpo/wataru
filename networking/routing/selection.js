@@ -56,7 +56,6 @@ function createSelection(profile, config, notify) {
     entry.health = undefined;
     entry.history = undefined;
     entry.unreachable = false;
-    entry.legacy = false;
     entry.pending?.abort();
     entry.pending = undefined;
   }

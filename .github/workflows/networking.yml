@@ -13,17 +13,17 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare network tools, QUIC peers and the locked cloudflared binary
-        run: docker build --target connector -t twinferry-network -f .github/scripts/ci.Dockerfile .
+        run: docker build --target connector -t wataru-network -f .github/scripts/ci.Dockerfile .
       - name: Run real packet and traffic-control tests in a private namespace
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
             --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-            -v "$PWD:/src:ro" -w /src twinferry-network bin/test-network
+            -v "$PWD:/src:ro" -w /src wataru-network bin/test-network
       - name: Compare proxy throughput and latency with policy enabled
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-network bash -ec '
+            -v "$PWD:/src:ro" -w /src wataru-network bash -ec '
               bin/test-network performance policy
               bin/test-network performance rules
             '
@@ -32,21 +32,21 @@ jobs:
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
             --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-            --add-host edge.twinferry.test:127.0.0.1 -v "$PWD:/src:ro" -w /src twinferry-network bash -ec '
-              openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=edge.twinferry.test \
-                -addext subjectAltName=DNS:edge.twinferry.test -keyout /tmp/edge.key \
-                -out /etc/ssl/certs/twinferry-edge.pem
-              cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/twinferry-tun
-              timeout 480 node core/test/fixtures/cloudflare-edge.js /helpers/cloudflared /tmp/twinferry-tun
+            --add-host edge.wataru.test:127.0.0.1 -v "$PWD:/src:ro" -w /src wataru-network bash -ec '
+              openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=edge.wataru.test \
+                -addext subjectAltName=DNS:edge.wataru.test -keyout /tmp/edge.key \
+                -out /etc/ssl/certs/wataru-edge.pem
+              cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/wataru-tun
+              timeout 480 node core/test/fixtures/cloudflare-edge.js /helpers/cloudflared /tmp/wataru-tun
             '
       - name: Monitor resource recovery for 30 minutes per TCP model, UDP and IP
         if: github.event_name == 'workflow_dispatch'
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-network bin/test-network soak 1800
+            -v "$PWD:/src:ro" -w /src wataru-network bin/test-network soak 1800
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-network bin/test-network soak-udp 1800
+            -v "$PWD:/src:ro" -w /src wataru-network bin/test-network soak-udp 1800
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
             --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
-            -v "$PWD:/src:ro" -w /src twinferry-network bin/test-network packet 1800
+            -v "$PWD:/src:ro" -w /src wataru-network bin/test-network packet 1800

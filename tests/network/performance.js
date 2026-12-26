@@ -1,6 +1,5 @@
 'use strict';
 
-// 只从指定的内核副本加载现有 TLS 及出口 DNS 测试夹具，旧版本无需改动源码。
 const assert = require('node:assert/strict');
 const { randomBytes } = require('node:crypto');
 const { join } = require('node:path');
@@ -8,12 +7,11 @@ const test = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const { latency, resources } = require('./performance-stats.js');
 
-process.chdir(process.argv[2] ?? 'core');
-const { createPath, exchange, listen, open, roundtrip } = require(join(process.cwd(), 'test/fixtures/path.js'));
-const policy = process.argv[3] === 'policy';
+const { createPath, exchange, listen, open, roundtrip } = require('../../core/test/fixtures/path.js');
+const policy = process.argv[2] === 'policy';
 
 for (const model of ['A', 'B']) {
-  test(`v6 模型 ${model}：独立建链、持久连接和并发回传`, { timeout: 120000 }, async (t) => {
+  test(`TCP 模型 ${model}：独立建链、持久连接和并发回传`, { timeout: 120000 }, async (t) => {
     const route = await createPath(model, { heartbeat: 90000, connect: 15000, idle: 300000 });
     t.after(() => route.close());
     if (policy) {

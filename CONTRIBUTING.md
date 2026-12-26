@@ -1,14 +1,14 @@
-# TwinFerry 开发和验证
+# Wataru 开发和验证
 
 [仓库操作规则](AGENTS.md) · [架构与专题](ARCHITECTURE.md) · [验收索引](docs/product-e2e.md)
 
 ## 工作区和环境
 
-从仓库根执行命令。历史兼容检查需要完整 Git 历史，不依赖单独的标签引用；运行不需要旧仓。内核使用 CommonJS、[Node.js `^26.15.1`](core/package.json) 和内置模块，无第三方运行依赖，不需要 npm 安装。UU、本地 TCP 栈和规则解析器使用 Rust 1.100.1 及各自的 Cargo.lock；Linux 身份工具有自己的 manifest 和锁文件。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
+从仓库根执行命令。内核使用 CommonJS、[Node.js `^26.15.1`](core/package.json) 和内置模块，无第三方运行依赖，不需要 npm 安装。UU、本地 TCP 栈和规则解析器使用 Rust 1.100.1 及各自的 Cargo.lock；Linux 身份工具有自己的 manifest 和锁文件。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
 
 使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 的公开测试材料和测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
 
-打包、CI 和原生测试锁定 [Node.js 26.15.1 LTS](packaging/runtime/lock.json)。只构建和验证本机架构，Apple 芯片本机只用 arm64，macOS x64 与 GNU amd64 分别由原生 CI 验证。不能用转译、交叉编译或其他 Node 系列代验。产品版本以 [VERSION](VERSION) 为准，不据此推导内核协议或 UU 协商能力。
+打包、CI 和原生测试锁定 [Node.js 26.15.1 LTS](packaging/runtime/lock.json)。只构建和验证本机架构，Apple 芯片本机只用 arm64，macOS x64 与 GNU amd64 分别由原生 CI 验证。不能用转译、交叉编译或其他 Node 系列代验。产品和自有组件统一以 [VERSION](VERSION) 为准。协议与线路能力分别协商。
 
 ## 设计与实现
 
@@ -34,8 +34,8 @@
 ### 跨单元约束
 
 - 接管、目标识别、分流、线路和出口身份分别维护。入口策略由 [networking/policy](networking/policy/) 解释；[本地 TUN 适配](networking/local-tun/)复用已有匹配、分类和 DNS 组件，规则预览须走相同的决策逻辑，不能在 Swift 再实现一套。固定 TCP 目标始终由 Linux 出口解析和拨号，线路端点和诊断不走普通业务分流。
-- [TCP 协议](core/docs/tcp.md#线上协议)固定 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、`simple-tunnel/6` 和 AUTH `0x06`。UDP/IP 用独立 `twinferry/7` 协商，不能无提示回退。变更套件时核对记录用量和 KeyUpdate 支持。协议字段变化必须保证端点准确识别协商结果。
-- 校验证书链、预期服务器身份和 ALPN 后才能发送独立客户端凭据。服务器仅在认证成功且完整解析 OPEN 后访问目标。服务端不用 mTLS，不以 TLS 的 `authorized` 判断应用认证。本机桥使用独立 `twinferry/local-2`；核对本代证书后再提交令牌，收到单字节确认前不发目标信息。变更本机桥要验证独立 Swift 进程，不能只依赖 SwiftPM 测试宿主。
+- [TCP](core/docs/tcp.md#线上协议) 和[数据报](docs/packet.md)使用 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256` 和 AUTH `0x01`。按用途只提出 `wataru/tcp-1` 或 `wataru/packet-1`，不得降级。变更套件时核对记录用量和 KeyUpdate 支持。
+- 校验证书链、预期服务器身份和 ALPN 后才能发送独立客户端凭据。服务器仅在认证成功且完整解析 OPEN 后访问目标。服务端不用 mTLS，不以 TLS 的 `authorized` 判断应用认证。本机桥使用独立 `wataru/local-1`；核对本代证书后再提交令牌，收到单字节确认前不发目标信息。变更本机桥要验证独立 Swift 进程，不能只依赖 SwiftPM 测试宿主。
 - 内置 UU 只提供本机回环上的 TCP 字节流。组件不得获得隧道凭据或私钥，断线由组件自己恢复，进程退出由监管者恢复，不另建重连循环。UU 会话、路径和本地端口的变化不改变配置版本。
 - 远端 IP 隧道在接管之前配置系统路由，接管后的包只送往真实出口；不能用 Packet Tunnel 做本地代理、内容过滤或 DNS 拦截器。透明代理和 DNS 是独立 Provider。禁止在未授权的主机上启用扩展或改动系统网络。
 - [本地 TUN](docs/local-tun.md)与现行系统接管互斥。系统服务只管理已核验的临时接口、限域路由与 DNS；传输、订阅、规则执行和应用识别不提权。不得向服务开放命令或用户自选路径。只在已确认的同代代理监听上交付业务，缺少身份、归属或权限时不能猜测、直连或借用其他入口。
@@ -48,8 +48,6 @@
 - 默认不保留向后兼容性。仅在用户明确要求或经验证仍需支持的调用方、升级、恢复或其他契约确实依赖时，保留兼容层、别名、回退、双路径或格式转换。
 - 获准替换实现时，同步更新受影响的调用方、配置、派生契约、测试和文档，在授权范围内移除过时实现，只保留一个当前实现。
 
-TwinFerry 明确要求继续支持 v6 客户端与旧 TCP 出口双向互通、v0.1.0 UU 主机及旧配置的单次导入和回退。版本更新不代表对端已支持 v7 或上传额度；能力按实际协商判断。兼容入口仅用于这些已确认的边界，不能回退到不安全的传输或重放请求。
-
 ### 数据迁移
 
 - 只有非生产数据受影响且没有保留要求时，可直接切换表结构或数据，不为保留可丢弃的数据引入分阶段迁移、回填、双读双写或数据转换。
@@ -58,7 +56,7 @@ TwinFerry 明确要求继续支持 v6 客户端与旧 TCP 出口双向互通、v
 - 出现新的生产部署配置、部署作业、生产环境文件或其他实质性证据时，重新核对迁移基线的适用条件。
 - 已有生产部署时，不改写或合并已发布的迁移。本地数据可丢弃不构成删除迁移历史的依据。部署事实的更新本身不改变现行迁移政策。
 
-用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用只导入[已保存的业务配置](apps/macos/docs/migration.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。 验证[托管身份迁移](apps/macos/docs/migration.md#解除对外部身份文件的依赖)时同时核对当前、待处理和回退配置，原件不可用后须用新连接复验。
+用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用只恢复[完整配置备份](apps/macos/docs/backup.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。验证[托管身份迁移](apps/macos/docs/migration.md#解除对外部身份文件的依赖)时同时核对当前、待处理和回退配置，原件不可用后须用新连接复验。
 
 ## 验证改动
 
@@ -98,7 +96,7 @@ image=node:26.15.1-bookworm
 run_core() {
   COPYFILE_DISABLE=1 tar --format=ustar -cf - \
     bin/test-{core,policy,dns} core/{*.js,package.json,src,test,bin/tunnel,tunnel.env.example} \
-    networking rules tests/{policy,dns} |
+    networking rules tests/{policy,dns,integration} tests/network/performance-stats.js |
     "${engine[@]}" run --rm --init -i --network none -w /tmp/project \
       --env-file .github/scripts/isolated.env "$image" \
       bash -ec 'tar xf -; node --version; exec "$@"' -- "$@"
@@ -106,11 +104,12 @@ run_core() {
 run_core bin/test-core
 run_core bin/test-policy
 run_core bin/test-dns
+run_core node --test tests/integration/transport.test.js
 ```
 
 内核跨模块回归为 `npm --prefix core test`，等价于 `bin/test-core`。窄范围命令见[内核回归表](core/CONTRIBUTING.md#按改动选择检查)。
 
-`bin/test-policy` 验证规则、双栈投影和数据库；`bin/test-dns` 含内核 DNS 队列测试与真实进程解析路径。旧端的 TCP 兼容和解析分别见[协议复现](docs/protocol-e2e.md#复现)、[DNS 复现](docs/dns-e2e.md#复现)。Git 工作区另查 `git diff --check`、`git diff --cached --check`。
+`bin/test-policy` 验证规则、双栈投影和数据库；`bin/test-dns` 含内核 DNS 队列测试与真实进程解析路径。独立进程检查见[协议复现](docs/protocol-e2e.md#复现)和 [DNS 复现](docs/dns-e2e.md#复现)。Git 工作区另查 `git diff --check`、`git diff --cached --check`。
 
 ### 本地 TUN 与订阅
 
@@ -118,7 +117,7 @@ run_core bin/test-dns
 
 ### UU 和四进程
 
-[UU 工作区指南](transports/uu/CONTRIBUTING.md)说明从源码构建两种独立程序。准备[锁定依赖和回环描述](transports/uu/docs/testing.md)，再按[四进程验收](docs/uu-e2e.md#一次跑完-uu-与内核互通)准备原版主机；在临时 Linux 副本内执行，Cargo 输出设置为独立临时位置：
+[UU 工作区指南](transports/uu/CONTRIBUTING.md)说明从源码构建两种独立程序。准备[锁定依赖和回环描述](transports/uu/docs/testing.md)，按[四进程验收](docs/uu-e2e.md#一次跑完-uu-与内核互通)在临时 Linux 副本内执行，Cargo 输出设置为独立临时位置：
 
 ```bash
 bin/test-uu
@@ -133,7 +132,7 @@ cargo clippy --locked --manifest-path transports/uu/Cargo.toml --workspace --all
 cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-targets
 ```
 
-后者从原版提交独立构建旧主机，不能以当前源码替代。若容器不带 Git 或 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。新旧主机在上传窗口方面的差异见 [UU 验收](docs/uu-e2e.md)。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。 官方主控连接自建主机与内置主控连接官方被控端是两个互通方向。[独立浏览器和自建主机](transports/uu/docs/testing.md)的检查不能替代[官方被控端现场验收](transports/uu/docs/official-macos.md)。
+若测试容器不带 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。Rust 默认应用描述只连接本地实验环境；发行包不用于合成账号登录。官方主控连接自建主机与内置主控连接官方被控端是两个互通方向。[独立浏览器和自建主机](transports/uu/docs/testing.md)的检查不能替代[官方被控端现场验收](transports/uu/docs/official-macos.md)。
 
 ### 网络、恢复和资源
 
@@ -150,17 +149,17 @@ cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-t
 target=aarch64-unknown-linux-gnu
 cargo fetch --locked --target "$target" --manifest-path transports/uu/Cargo.toml
 cargo fetch --locked --target "$target" --manifest-path packaging/linux/identity/Cargo.toml
-TWINFERRY_RUNTIME_CACHE=/cache python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/preflight
+WATARU_RUNTIME_CACHE=/cache python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/preflight
 ```
 
 保留临时缓存，在离线源码副本中：
 
 ```bash
-export CARGO_NET_OFFLINE=true TWINFERRY_RUNTIME_CACHE=/cache TWINFERRY_RUNTIME_OFFLINE=1
+export CARGO_NET_OFFLINE=true WATARU_RUNTIME_CACHE=/cache WATARU_RUNTIME_OFFLINE=1
 bin/build-linux arm64
 ```
 
-将成品只读挂载到没有预装 Node 的临时验证容器，在仓库副本运行 `python3 -IB tests/packaging/linux.py /packages/twinferry-v1.0.0-linux-arm64.tar.gz`。另在有 TUN 和 NET_ADMIN 的专用空间运行 `tests/packaging/linux-ip.py`。具体参数见 [linux.yml](.github/workflows/linux.yml)。不要以测试权限配置真实出口。
+将成品只读挂载到没有预装 Node 的临时验证容器，在仓库副本运行 `python3 -IB tests/packaging/linux.py /packages/wataru-v1.0.0-linux-arm64.tar.gz`。另在有 TUN 和 NET_ADMIN 的专用空间运行 `tests/packaging/linux-ip.py`。具体参数见 [linux.yml](.github/workflows/linux.yml)。不要以测试权限配置真实出口。
 
 ## 原生控制台
 

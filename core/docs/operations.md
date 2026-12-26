@@ -2,9 +2,9 @@
 
 [文档导航](../ARCHITECTURE.md) · [身份与凭据](identity.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
 
-使用 Node.js `^26.15.1`，各终端先从 TwinFerry 仓库根执行 `cd core`，再执行本文命令。内核使用 Node.js 内置模块，示例使用 Bash 语法。分机部署时，入口电脑只运行 client，出口电脑只运行 server。使用外部转发器时由其原管理程序维持。
+使用 Node.js `^26.15.1`，各终端先从 Wataru 仓库根执行 `cd core`，再执行本文命令。内核使用 Node.js 内置模块，示例使用 Bash 语法。分机部署时，入口电脑只运行 client，出口电脑只运行 server。使用外部转发器时由其原管理程序维持。
 
-使用 [TwinFerry.app](../../apps/macos/docs/operations.md) 或 [Linux 软件包](../../docs/linux.md)时，无需另启相同角色。两者各自维护配置和状态，不执行本文快捷脚本的环境文件。不要让不同的管理器占用同一端口。`bin/tunnel up` 仅用于同机启动双端，不是 Linux 出口管理命令。
+使用 [Wataru.app](../../apps/macos/docs/operations.md) 或 [Linux 软件包](../../docs/linux.md)时，无需另启相同角色。两者各自维护配置和状态，不执行本文快捷脚本的环境文件。不要让不同的管理器占用同一端口。`bin/tunnel up` 仅用于同机启动双端，不是 Linux 出口管理命令。
 
 ## 直接运行
 
@@ -12,23 +12,23 @@
 
 ```bash
 # 出口电脑
-D="$HOME/.simple-tunnel/identity"
+D="$HOME/.wataru/identity"
 node server.js --host 127.0.0.1 --port 57723 --token-file "$D/client.token" \
   --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem"
 ```
 
 ```bash
 # 入口电脑
-D="$HOME/.simple-tunnel/identity"
+D="$HOME/.wataru/identity"
 node client.js --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
-  --server-name exit.tunnel.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
+  --server-name exit.wataru.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
 ```
 
 前台用 Ctrl+C 或向对应角色发送 SIGTERM 停止，再执行启动命令即可重启。停止会关闭监听和在途连接。用启动日志确认监听地址，用[应用请求](#应用与连通性检查)验证整条链路。前台直接运行的进程不受 `bin/tunnel status` 管理。
 
 ### 手动代理分流
 
-命令行客户端默认把所有代理目标交给出口。要启用智能分流，可把以下内容保存为 `$HOME/.simple-tunnel/policy.json`：
+命令行客户端默认把所有代理目标交给出口。要启用智能分流，可把以下内容保存为 `$HOME/.wataru/policy.json`：
 
 ```json
 {
@@ -40,7 +40,7 @@ node client.js --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
 }
 ```
 
-在上面的 `node client.js` 命令末尾追加 `--policy-file "$HOME/.simple-tunnel/policy.json"` 后启动。此例强制 `example.com` 经出口，其他目标使用[智能分流](../../docs/policy.md)，未知目标按允许的建链失败条件决定是否转代理。策略文件在启动时读取，修改后重启。保留仓库根的 `networking/` 和 `rules/`。文件不提供其他线路或凭据，桌面导出的策略若引用特定出口、线路或来源应用，不能直接假设在此入口也能匹配。
+在上面的 `node client.js` 命令末尾追加 `--policy-file "$HOME/.wataru/policy.json"` 后启动。此例强制 `example.com` 经出口，其他目标使用[智能分流](../../docs/policy.md)，未知目标按允许的建链失败条件决定是否转代理。策略文件在启动时读取，修改后重启。保留仓库根的 `networking/` 和 `rules/`。文件不提供其他线路或凭据，桌面导出的策略若引用特定出口、线路或来源应用，不能直接假设在此入口也能匹配。
 
 命令行入口只有 `--server` 这一条外层线路。即使走直连，也须为客户端配置有效格式的出口身份和凭据。固定 TCP 目标始终交给出口，不受业务分流影响。需要同一出口多线路、网络类型策略和自动换线时使用[桌面端](../../docs/routing.md)。
 
@@ -54,7 +54,7 @@ node client.js --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
 
 `--target` 和 `--allow-target` 均要求显式端口：`主机:端口` 或 `[IPv6]:端口`。IPv6 只接受十六进制分组及 `::`，不带区域标识或点分十进制尾段。空字符串会报错；要取消设置，删除选项并取消相应环境变量。客户端固定目标不是出口权限控制，详见[身份与授权](../../docs/security.md#身份与授权)。
 
-`--udp 1` 并不会为本地 SOCKS5 监听增加 UDP ASSOCIATE。`--tun-helper` 启用的是出口 IP 数据面，须先按 [Linux IP 出口](../../docs/linux-tun.md)准备接口权限、双栈转发和回程。IP 隧道可以承载 UDP 和 QUIC，不要求同时开启单目标 UDP。不要把内核参数 `--udp 1`、`--tun-helper` 与管理命令 `twinferry setup --udp --tun` 的参数形式混用。见[新旧协议及能力协商](../../docs/packet.md)。
+`--udp 1` 不为本地 SOCKS5 监听增加 UDP ASSOCIATE。`--tun-helper` 启用出口 IP 数据面，须先按 [Linux IP 出口](../../docs/linux-tun.md)准备接口权限、双栈转发和回程。IP 隧道可以承载 UDP 和 QUIC，不要求同时开启单目标 UDP。不要把内核参数与管理命令 `wataru setup --udp --tun` 混用。见[协议及能力协商](../../docs/packet.md)。
 
 ## 期限与恢复
 
@@ -76,14 +76,14 @@ TCP keepalive 首探延迟为 30 秒，只作用于当前一跳。出口对不�
 
 ## 快捷脚本
 
-`bin/tunnel` 需要 Bash、Node.js 和常用命令行工具。它通过环境变量启动基本 TCP 角色，不接收 `--policy-file`、`--udp`、`--tun-helper` 或 `--mtu`；这些参数可直接传给角色，或用 [daemon.js](#长期运行) 转交。先根据 [tunnel.env.example](../tunnel.env.example) 在两台电脑分别写好角色配置。只为出口配置服务器私钥。下面假设两台电脑各自使用 `$HOME/.simple-tunnel/role.env`。
+`bin/tunnel` 需要 Bash、Node.js 和常用命令行工具。它通过环境变量启动基本 TCP 角色，不接收 `--policy-file`、`--udp`、`--tun-helper` 或 `--mtu`；这些参数可直接传给角色，或用 [daemon.js](#长期运行) 转交。先根据 [tunnel.env.example](../tunnel.env.example) 在两台电脑分别写好角色配置。只为出口配置服务器私钥。下面假设两台电脑各自使用 `$HOME/.wataru/role.env`。
 
 ```bash
-export TUNNEL_ENV="$HOME/.simple-tunnel/role.env"
-export TUNNEL_STATE_DIR="$HOME/.simple-tunnel/state"
+export TUNNEL_ENV="$HOME/.wataru/role.env"
+export TUNNEL_STATE_DIR="$HOME/.wataru/state"
 ```
 
-在执行各命令的终端保持这两个路径一致。脚本首先按调用方环境确定状态目录和配置路径。状态目录默认 `$HOME/.simple-tunnel`，配置文件默认仓库下的 `core/tunnel.env`。脚本依次用 Bash 加载存在的 `$TUNNEL_STATE_DIR/env` 和 `$TUNNEL_ENV`，自动导出赋值。后加载的赋值可以覆盖调用方环境。不要加载不受信任的文件。
+在执行各命令的终端保持这两个路径一致。脚本首先按调用方环境确定状态目录和配置路径。状态目录默认 `$HOME/.wataru`，配置文件默认仓库下的 `core/tunnel.env`。脚本依次用 Bash 加载存在的 `$TUNNEL_STATE_DIR/env` 和 `$TUNNEL_ENV`，自动导出赋值。后加载的赋值可以覆盖调用方环境。不要加载不受信任的文件。
 
 | 脚本设置 | 用途和默认值 |
 | --- | --- |
@@ -126,8 +126,8 @@ bin/tunnel status client
 也可使用快捷脚本内置的 `daemon.js`。它监管角色进程，自身随主机退出时需要外部启动机制。下面展示在出口单独使用 daemon 的方式，状态目录必须存在。
 
 ```bash
-D="$HOME/.simple-tunnel/identity"
-S="$HOME/.simple-tunnel/state"
+D="$HOME/.wataru/identity"
+S="$HOME/.wataru/state"
 mkdir -p "$S"
 node daemon.js --entry server.js --detach --pid-file "$S/server.pid" --log "$S/server.log" -- \
   --token-file "$D/client.token" --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem"
@@ -136,7 +136,7 @@ node daemon.js --entry server.js --pid-file "$S/server.pid" --status
 
 停止该实例时，在同一终端执行 `node daemon.js --entry server.js --pid-file "$S/server.pid" --stop`。
 
-- `--` 后原样传角色。监管参数 `--entry` 默认为同目录的 `server.js`，`--pid-file` 默认 `/tmp/simple-tunnel-daemon.pid`，`--log` 默认 `/tmp/simple-tunnel.log`，只用于后台输出。多实例使用不同路径。`--status`、`--stop` 和 `--detach` 互斥。控制命令需使用相同入口和 PID 文件。
+- `--` 后原样传角色。监管参数 `--entry` 默认为同目录的 `server.js`，`--pid-file` 默认 `/tmp/wataru-daemon.pid`，`--log` 默认 `/tmp/wataru.log`，只用于后台输出。多实例使用不同路径。`--status`、`--stop` 和 `--detach` 互斥。控制命令需使用相同入口和 PID 文件。
 - 不加 `--detach` 时前台监管，初次子进程退出也会重试。后台模式等内置角色第一次监听，普通脚本只确认已产生子进程。就绪后子进程退出均重启，包括退出码 0。快速退出按[监管退避策略](../daemon.js)延后重试；`--max-delay` 不得小于 `--restart-delay`。
 - 停止监管使用 `--stop` 或向监管进程发送 SIGINT / SIGTERM。监管者停止重启并转发信号，5 秒未退出则结束子进程。内置角色与监管者的 IPC 断开时退出。
 - 后台日志持续追加，没有内建轮转。长期运行时交给宿主日志服务管理，或采用适用于持续打开文件描述符的外部轮转方式。检查可用磁盘、证书期限、设备在线和映射状态。仅重命名日志文件不会让在运行的进程重新打开路径。
@@ -154,7 +154,7 @@ curl --noproxy "" -fsS --max-time 75 -x "http://$P" http://example.com/
 curl --noproxy "" -fsS --max-time 75 -x "http://$P" https://example.com/
 ```
 
-在应用内选择 SOCKS5 并启用代理端域名解析，或设 HTTP 和 HTTPS 代理为同一个本地地址。支持环境变量的命令行程序可在单条命令前使用 `https_proxy="socks5h://$P"` 或 `http_proxy="http://$P"`。SOCKS5h 将名称交给双渡，不强制目标走出口。开启分流时，检查出口路径应使用明确的代理规则，同时核对出口目标日志与应用的预期响应。确认直连时可用可控的目标查看其收到的实际连接来源。仅凭入口监听或响应状态码不能区分两条路径。
+在应用内选择 SOCKS5 并启用代理端域名解析，或设 HTTP 和 HTTPS 代理为同一个本地地址。支持环境变量的命令行程序可在单条命令前使用 `https_proxy="socks5h://$P"` 或 `http_proxy="http://$P"`。SOCKS5h 将名称交给本地代理，不强制目标走出口。开启分流时，检查出口路径应使用明确的代理规则，同时核对出口目标日志与应用的预期响应。确认直连时可用可控的目标查看其收到的实际连接来源。仅凭入口监听或响应状态码不能区分两条路径。
 
 ## 切换转发方式
 
@@ -179,7 +179,7 @@ curl --noproxy "" -fsS --max-time 75 -x "http://$P" https://example.com/
 | `握手失败 [TLS]`、`[AUTH]`、`[OPEN]` | 服务端按阶段在 10 秒窗口聚合总数、超时数、最近一次错误。仅连接端口的健康探测也可能触发。聚合行不能定位中间哪个网络节点失败 |
 | `session connected`、`next attempt in` | 来自受管 UU 组件的会话或重连状态，不是目标请求结果。核对[线路状态](../../docs/transports.md#状态和恢复)和 [macOS 诊断](../../apps/macos/docs/operations.md#观察与排障) |
 | `隧道`、`隧道 [HTTP]` 等 | 表示目标 TCP 接通或代理开始转发。入口的此类文本不证明请求已走出口或业务已结束，须核对实际路径与目标记录 |
-| `ERR_TUNNEL_CAPABILITY`、`ERR_TUN_DEVICE` | 区分仅支持 TCP 的旧出口、新出口未开启相应能力与 Linux 接口分配失败。检查版本、UDP/IP 开关、接口占用及权限 |
+| `ERR_TUNNEL_CAPABILITY`、`ERR_TUN_DEVICE` | 前者检查出口 UDP/IP 开关；后者检查 Linux 虚拟接口占用、权限及双栈转发 |
 | SOCKS5 非零 REP、HTTP 400 / 502 / 504 | 查[结果码](tcp.md#目标与结果)。400 表示本地 HTTP 输入问题。建链超时或普通请求无进展可返回 504。其他网关故障包括已建隧道失联可返回 502。响应已开始时可能直接重置连接 |
 | `中断`、`转发中断`、`请求无进展` | 区分隧道收不到对端数据、TCP 写入积压、半关闭后无数据、普通 HTTP 无进展或等待 TLS 关闭。检查两端日志、应用读写和目标状态，确认新请求能否成功 |
 | `连接数已达上限` | 10 秒内拒绝的连接数。检查未完成握手和停滞连接、系统文件描述符和转发器状态 |

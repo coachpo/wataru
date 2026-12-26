@@ -2,11 +2,11 @@
 import PackageDescription
 
 let package = Package(
-    name: "TwinFerry",
+    name: "Wataru",
     platforms: [.macOS(.v14)],
     products: [
-        .executable(name: "TwinFerry", targets: ["TwinFerry"]),
-        .executable(name: "TwinFerryNetwork", targets: ["TwinFerryNetwork"]),
+        .executable(name: "Wataru", targets: ["Wataru"]),
+        .executable(name: "WataruNetwork", targets: ["WataruNetwork"]),
         .executable(name: "LocalTunService", targets: ["LocalTunService"]),
         .executable(name: "LocalTunOwner", targets: ["LocalTunOwner"]),
     ],
@@ -14,14 +14,14 @@ let package = Package(
         .target(name: "LocalTunIPC"),
         .executableTarget(name: "LocalTunService", dependencies: ["LocalTunIPC"]),
         .executableTarget(name: "LocalTunOwner"),
-        .executableTarget(name: "TwinFerry", dependencies: ["LocalTunIPC"], resources: [.process("Resources")]),
+        .executableTarget(name: "Wataru", dependencies: ["LocalTunIPC"], resources: [.process("Resources")]),
         .executableTarget(
-            name: "TwinFerryNetwork", path: "Extensions",
+            name: "WataruNetwork", path: "Extensions",
             exclude: ["Info.plist", "App.entitlements", "Network.entitlements"]
         ),
-        .testTarget(name: "TwinFerryTests", dependencies: ["TwinFerry"]),
+        .testTarget(name: "WataruTests", dependencies: ["Wataru"]),
         .testTarget(name: "LocalTunServiceTests", dependencies: ["LocalTunService", "LocalTunIPC"]),
         .testTarget(name: "LocalTunOwnerTests", dependencies: ["LocalTunOwner"]),
-        .testTarget(name: "TwinFerryNetworkTests", dependencies: ["TwinFerryNetwork"]),
+        .testTarget(name: "WataruNetworkTests", dependencies: ["WataruNetwork"]),
     ]
 )

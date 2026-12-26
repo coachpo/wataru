@@ -108,7 +108,7 @@ def browser(root, chromium, ws, status, route, count, size, flags, lan, stun, af
 
 def exercise(args, root, stack):
     env = dict(os.environ, XDG_STATE_HOME=str(root / "state"))
-    env.pop("UU_SIGN_KEY", None)
+    env.pop("WATARU_UU_SIGN_KEY", None)
     examples = args.bin / "examples"
     # Chromium does not advertise host candidates in a network namespace
     # without a default route. A local STUN binding supplies a reachable pair.
@@ -158,7 +158,7 @@ def exercise(args, root, stack):
     proc = login(command(), accounts, environment=env, foreground=stack)
     wait_until(online, "automatic login and publication")
     require(cli("devices") == [{"id": OTHER["id"], "online": True}], "the other devices of the account")
-    account = root / "state/uu-transport/host.account.json"
+    account = root / "state/wataru-uu/host.account.json"
     require(account.stat().st_mode & 0o777 == 0o600, "account permissions")
     saved = account.read_bytes()
     receipt = account.with_name(account.name + ".card.sha256")

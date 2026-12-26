@@ -31,4 +31,4 @@
 | 组件退出、会话恢复和诊断归因 | `node --test test/transports*.test.js` |
 | UDP、IP、能力协商与主动取消 | `node --test test/packet*.test.js` |
 
-本机桥变更另按[独立进程验证](../apps/macos/CONTRIBUTING.md#验证边界)核对 Swift 对端；旧客户端与出口的互通不能只靠同一版本的两端自测。
+本机桥变更另按[独立进程验证](../apps/macos/CONTRIBUTING.md#验证边界)核对 Swift 对端。变更出口协议时，用[独立 Python 对端](../tests/packaging/linux.py)核对协商、认证与报文边界。

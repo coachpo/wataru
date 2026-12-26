@@ -3,23 +3,23 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
-    <key>CFBundleDisplayName</key><string>TwinFerry 网络扩展</string>
-    <key>CFBundleExecutable</key><string>TwinFerryNetwork</string>
-    <key>CFBundleIdentifier</key><string>local.twinferry.app.network</string>
+    <key>CFBundleDisplayName</key><string>Wataru 网络扩展</string>
+    <key>CFBundleExecutable</key><string>WataruNetwork</string>
+    <key>CFBundleIdentifier</key><string>local.wataru.app.network</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>TwinFerryNetwork</string>
+    <key>CFBundleName</key><string>WataruNetwork</string>
     <key>CFBundlePackageType</key><string>SYSX</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSSystemExtensionUsageDescription</key>
-    <string>根据你的选择处理透明代理连接、DNS 查询，或通过双渡 Linux 出口转发 IP 包。</string>
+    <string>根据你的选择处理透明代理连接、DNS 查询，或通过 Wataru 的 Linux 出口转发 IP 包。</string>
     <key>NetworkExtension</key>
     <dict>
-        <key>NEMachServiceName</key><string>TEAMID.local.twinferry.app.network.service</string>
+        <key>NEMachServiceName</key><string>TEAMID.local.wataru.app.network.service</string>
         <key>NEProviderClasses</key>
         <dict>
-            <key>com.apple.networkextension.packet-tunnel</key><string>TwinFerryNetwork.PacketTunnelProvider</string>
-            <key>com.apple.networkextension.app-proxy</key><string>TwinFerryNetwork.TransparentProxyProvider</string>
-            <key>com.apple.networkextension.dns-proxy</key><string>TwinFerryNetwork.DNSProxyProvider</string>
+            <key>com.apple.networkextension.packet-tunnel</key><string>WataruNetwork.PacketTunnelProvider</string>
+            <key>com.apple.networkextension.app-proxy</key><string>WataruNetwork.TransparentProxyProvider</string>
+            <key>com.apple.networkextension.dns-proxy</key><string>WataruNetwork.DNSProxyProvider</string>
         </dict>
     </dict>
 </dict>

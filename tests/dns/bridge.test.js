@@ -16,7 +16,7 @@ const { local, remote, reply, resolvers, startExit } = require('./lab.js');
 const { database, query } = require('./messages.js');
 
 async function startClient(t, dialPort, connectTimeoutMs = 3000) {
-  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-dns-'));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wataru-dns-'));
   t.after(async () => {
     const expected = await command({ stateDir, action: 'snapshot' });
     if (expected.state !== 'absent') await command({ stateDir, action: 'stop', expected });
@@ -92,7 +92,7 @@ async function ask(bridge, packet, extra) {
   }
 }
 
-test('DNS bridge：按域名和应用分流双栈，真实 v6 出口解析、切网失效及故障不直连', { timeout: 30000 }, async (t) => {
+test('DNS bridge：按域名和应用分流双栈，真实 TCP 出口解析、切网失效及故障不直连', { timeout: 30000 }, async (t) => {
   const requests = await resolvers(t);
   const exit = await startExit(t);
   const { bridge, changeNetwork } = await startClient(t, exit.port);

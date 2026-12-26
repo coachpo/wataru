@@ -42,7 +42,7 @@ async function fetch(port, requestPath) {
   let data = '';
   for await (const chunk of response) data += chunk;
   assert.equal(response.statusCode, 200);
-  assert.equal(data, 'TwinFerry-package');
+  assert.equal(data, 'Wataru-package');
 }
 
 // 只连接内核已启动的回环桥，不激活系统扩展。拒绝过期凭据后同一实例必须仍可用。
@@ -56,14 +56,14 @@ async function probeBridge({ bridgePort, token, certificate }) {
     const socket = tls.connect({
       host, port: bridgePort, signal: AbortSignal.timeout(5000),
       minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3',
-      ciphers: 'TLS_CHACHA20_POLY1305_SHA256', ALPNProtocols: ['twinferry/local-2'],
+      ciphers: 'TLS_CHACHA20_POLY1305_SHA256', ALPNProtocols: ['wataru/local-1'],
       ca: new X509Certificate(der).toString(), rejectUnauthorized: true,
     });
     socket.on('error', () => {});
     try {
       await once(socket, 'secureConnect');
       assert(socket.authorized);
-      assert.equal(socket.alpnProtocol, 'twinferry/local-2');
+      assert.equal(socket.alpnProtocol, 'wataru/local-1');
       assert.equal(socket.getProtocol(), 'TLSv1.3');
       assert.equal(socket.getCipher().standardName, 'TLS_CHACHA20_POLY1305_SHA256');
       assert(socket.getPeerCertificate().raw.equals(der));
@@ -146,7 +146,7 @@ test('独立应用中的桌面控制、后台重接、扩展桥认证、HTTP、�
   const visits = [];
   const target = http.createServer((request, response) => {
     visits.push(request.url);
-    response.end('TwinFerry-package');
+    response.end('Wataru-package');
   });
   target.listen(0, host);
   await once(target, 'listening');
@@ -154,7 +154,7 @@ test('独立应用中的桌面控制、后台重接、扩展桥认证、HTTP、�
     '--host', host, '--port', '0', '--token-file', tokenFile,
     '--cert-file', path.resolve('tls-server.pem'), '--key-file', path.resolve('tls-server-key.pem'),
   ], {
-    env: { ...process.env, SIMPLE_TUNNEL_SUPERVISED: '1' },
+    env: { ...process.env, WATARU_SUPERVISED: '1' },
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
   const closed = once(exit, 'exit');

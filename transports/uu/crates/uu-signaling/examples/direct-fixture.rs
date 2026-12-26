@@ -168,7 +168,7 @@ async fn relay(
                 }
                 if data["type"]=="answer" {
                     let sdp=data["sdp"].as_str().ok_or("missing answer")?;
-                    if sdp.contains("x-uu-transport-cert") || !sdp.contains("a=max-message-size:262144") {
+                    if sdp.contains("a=x-") || !sdp.contains("a=max-message-size:262144") {
                         return Err("invalid webRTC answer".into());
                     }
                     fs::write(root.join(format!("answered-{generation}")),[])?;

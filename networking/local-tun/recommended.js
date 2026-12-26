@@ -50,7 +50,7 @@ function stamp(file) {
 
 function decode(bytes, packaged) {
   const { snapshotDigest, ...data } = JSON.parse(bytes);
-  if (data.repository !== source || data.format !== 'twinferry.geo/1' || !/^\d{12}$/.test(data.version) ||
+  if (data.repository !== source || data.format !== 'wataru.geo/1' || !/^\d{12}$/.test(data.version) ||
       !assets.every((name) => /^sha256:[0-9a-f]{64}$/.test(data.digests?.[name])) ||
       (!packaged && snapshotDigest !== digest(JSON.stringify(data)))) {
     throw new Error('推荐规则摘要或版本无效');

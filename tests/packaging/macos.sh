@@ -2,10 +2,10 @@
 # 仅在明确获准的 Mac 上运行；不注册扩展、不启用代理、不启动真实外层线路。
 set -euo pipefail
 application=loopback
-name="TwinFerry Loopback"
+name="Wataru Loopback"
 if [ "${1:-}" = --service ]; then
   application=service
-  name=TwinFerry
+  name=Wataru
   shift
 fi
 if [ "$#" -ne 1 ]; then
@@ -15,7 +15,7 @@ fi
 bundle=$1
 root=$(cd "$(dirname "$0")/../.." && pwd)
 arch=$(python3 -IB "$root/packaging/macos/verify.py" --native-arch)
-work=$(mktemp -d /private/tmp/tf-package.XXXXXXXX)
+work=$(mktemp -d /private/tmp/wataru-package.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 app="$work/$name.app"
 ditto "$bundle" "$app"

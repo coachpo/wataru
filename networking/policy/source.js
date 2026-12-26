@@ -127,7 +127,7 @@ function buildRelease(metadata, files) {
   for (const [name, ranges] of Object.entries(decodeGeoIP(files['geoip.dat']))) {
     geoip[name] = pack('geoip:' + name, ranges.map(({ start, end }) => start.toString(16) + '-' + end.toString(16)));
   }
-  return { version, repository, digests, format: 'twinferry.geo/1', geosite, geoip };
+  return { version, repository, digests, format: 'wataru.geo/1', geosite, geoip };
 }
 
 // 发行件是固定版本的公开静态资源。慢链路上一次 GET 可能超过控制台期限，
@@ -165,7 +165,7 @@ async function request(url, headers, signal, { agent, validateURL, readBody = bu
   for (let redirects = 0;; redirects++) {
     validateURL?.(url);
     const response = await new Promise((resolve, reject) => {
-      const req = https.get(url, { agent, signal, headers: { 'User-Agent': 'TwinFerry', ...headers } }, resolve);
+      const req = https.get(url, { agent, signal, headers: { 'User-Agent': 'Wataru', ...headers } }, resolve);
       const timer = setTimeout(() => req.destroy(Object.assign(new Error('等待规则响应超时'), { code: 'ETIMEDOUT' })), 10_000);
       req.once('response', () => clearTimeout(timer));
       req.once('close', () => clearTimeout(timer));

@@ -44,7 +44,7 @@ async fn negotiated_mid_and_only_data_active_even_with_media_offered() {
             .iter()
             .any(|l| l.starts_with("a=fingerprint:sha-256 ") && !l.ends_with(FP))
     );
-    assert!(!answer.sdp.contains("x-uu-transport-cert"));
+    assert!(!answer.sdp.contains("a=x-"));
     assert!(matches!(host.connect().await, Err(Error::NoRoute)));
     host.close().await.unwrap();
 }

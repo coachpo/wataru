@@ -66,18 +66,18 @@ struct Owner: Codable, Equatable {
 
     private static let forwarders: Set<String> = [
         "local-tun-stack", "localtunstack", "localtunowner", "localtunservice",
-        "twinferry", "twinferry loopback", "twinferrynetwork", "uu-client", "uu-host",
+        "wataru", "wataru loopback", "watarunetwork", "uu-client", "uu-host",
         "cloudflared", "uuremote", "uuremotehelper", "uuremoteservice", "uuremoteserver", "uuremotedaemon",
     ]
 
     static func identify(pid: pid_t, url: URL, signed: SignedIdentity?, parent: String?) -> Owner {
         let name = url.lastPathComponent
         let internalID = [signed?.signingID, signed?.bundle].compactMap { $0?.lowercased() }.contains { id in
-            ["local.twinferry", "com.netease.uuremote", "com.cloudflare.cloudflared"].contains {
+            ["local.wataru", "com.netease.uuremote", "com.cloudflare.cloudflared"].contains {
                 id == $0 || id.hasPrefix($0 + ".")
             }
         }
-        // 普通 Node 应用不是双渡的控制内核；不能仅凭可执行名称一并排除。
+        // 普通 Node 应用不是 Wataru 的控制内核；不能仅凭可执行名称一并排除。
         let bundledNode = name == "node" && url.path.hasSuffix("/Contents/Helpers/node")
         if internalID || bundledNode || forwarders.contains(name.lowercased()) {
             return Owner(originStatus: "forwarder")

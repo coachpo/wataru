@@ -29,7 +29,7 @@ def pair(app=True):
     file = "App.entitlements" if app else "Network.entitlements"
     template = (ROOT / "apps/macos/Extensions" / file).read_text()
     signed = plistlib.loads(template.replace("TEAMID", TEAM).encode())
-    identifier = "local.twinferry.app" + ("" if app else ".network")
+    identifier = "local.wataru.app" + ("" if app else ".network")
     profile = {
         "Entitlements": deepcopy(signed), "TeamIdentifier": [TEAM],
         "ExpirationDate": datetime(2099, 1, 1), "ProvisionsAllDevices": True,

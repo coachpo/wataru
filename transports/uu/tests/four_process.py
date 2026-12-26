@@ -1,4 +1,4 @@
-"""TwinFerry core over uu-client and uu-host: four real processes and their supervisor.
+"""Wataru core over uu-client and uu-host: four real processes and their supervisor.
 
 application -> client.js -> uu-client <-> uu-host -> server.js -> target
 
@@ -661,7 +661,7 @@ def cancel_packet(joint, client, port, **request):
         client.idle()
         wait_until(lambda: not joint.lab.host_status()["streams"]["active"], "host streams to close")
         if request["kind"] == "ip":
-            wait_until(lambda: not Path("/sys/class/net/twinferry0").exists(), "cancelled TUN to close")
+            wait_until(lambda: not Path("/sys/class/net/wataru0").exists(), "cancelled TUN to close")
 
 
 def quic(joint, client, port):
@@ -724,8 +724,8 @@ def packets(joint, stack):
                 require(len(packet) == 1280, "not at the negotiated MTU")
                 app.sendall(frame(packet))
                 echo.verify(receive(app), version, data)
-                require(Path("/sys/class/net/twinferry0").exists(), "no Linux TUN")
-        wait_until(lambda: not Path("/sys/class/net/twinferry0").exists(), "the tunnel device to close")
+                require(Path("/sys/class/net/wataru0").exists(), "no Linux TUN")
+        wait_until(lambda: not Path("/sys/class/net/wataru0").exists(), "the tunnel device to close")
         cancel_packet(joint, client, port, kind="ip", mtu=1280)
     client.idle()
     stats = client.current()["streams"]

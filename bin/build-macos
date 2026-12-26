@@ -5,19 +5,19 @@ cd "$(dirname "$0")/.."
 project="$PWD/apps/macos"
 transport="$PWD/transports/uu"
 version=$(<VERSION)
-name=TwinFerry
-identifier=local.twinferry.app
+name=Wataru
+identifier=local.wataru.app
 application=service
-label=TwinFerry-local
+label=Wataru-local
 distribution=0
 dmg=0
 for option in "$@"; do
   case "$option" in
     --loopback)
-      name="TwinFerry Loopback"
-      identifier=local.twinferry.loopback
+      name="Wataru Loopback"
+      identifier=local.wataru.loopback
       application=loopback
-      label=TwinFerry-Loopback ;;
+      label=Wataru-Loopback ;;
     --distribution) distribution=1 ;;
     --dmg) dmg=1 ;;
     *) echo "用法: bin/build-macos [--loopback | --distribution] [--dmg]" >&2; exit 2 ;;
@@ -28,14 +28,14 @@ team=LOCALBUILD
 sign=(--force --options runtime --sign - --timestamp=none)
 if (( distribution )); then
   [ "$application" = service ] || { echo "Loopback 不能作为分发包" >&2; exit 2; }
-  : "${TWINFERRY_SIGN_IDENTITY:?需要 Developer ID Application 签名身份}"
-  : "${TWINFERRY_APP_PROFILE:?需要 App 的 Developer ID 描述文件}"
-  : "${TWINFERRY_NETWORK_PROFILE:?需要 System Extension 的 Developer ID 描述文件}"
-  team=${TWINFERRY_TEAM_ID:?需要 Team ID}
-  [[ "$team" =~ ^[A-Z0-9]{10}$ && "$team" != LOCALBUILD && "$TWINFERRY_SIGN_IDENTITY" != - ]] ||
+  : "${WATARU_SIGN_IDENTITY:?需要 Developer ID Application 签名身份}"
+  : "${WATARU_APP_PROFILE:?需要 App 的 Developer ID 描述文件}"
+  : "${WATARU_NETWORK_PROFILE:?需要 System Extension 的 Developer ID 描述文件}"
+  team=${WATARU_TEAM_ID:?需要 Team ID}
+  [[ "$team" =~ ^[A-Z0-9]{10}$ && "$team" != LOCALBUILD && "$WATARU_SIGN_IDENTITY" != - ]] ||
     { echo "分发身份无效" >&2; exit 2; }
-  sign=(--force --options runtime --sign "$TWINFERRY_SIGN_IDENTITY" --timestamp)
-  label=TwinFerry
+  sign=(--force --options runtime --sign "$WATARU_SIGN_IDENTITY" --timestamp)
+  label=Wataru
 fi
 
 arch=$(python3 -IB packaging/macos/verify.py --native-arch)
@@ -58,9 +58,9 @@ bundle="$work/$name.app"
 contents="$bundle/Contents"
 extension="$contents/Library/SystemExtensions/$identifier.network.systemextension"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$extension/Contents/MacOS"
-cp "$products/TwinFerry" "$contents/MacOS/"
-cp "$products/TwinFerryNetwork" "$extension/Contents/MacOS/"
-cp -R "$products/TwinFerry_TwinFerry.bundle" "$contents/Resources/"
+cp "$products/Wataru" "$contents/MacOS/"
+cp "$products/WataruNetwork" "$extension/Contents/MacOS/"
+cp -R "$products/Wataru_Wataru.bundle" "$contents/Resources/"
 cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
 python3 -IB packaging/macos/stage.py "$contents/Resources"
 python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
@@ -72,7 +72,7 @@ build_local_helper() (
   export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=none
   local separator=$'\x1f' registry=${CARGO_HOME:-~/.cargo} sysroot
   sysroot=$(rustc --print sysroot)
-  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=twinferry${separator}--remap-path-prefix=$registry=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
+  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=wataru${separator}--remap-path-prefix=$registry=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
   export CFLAGS="-ffile-prefix-map=$registry=cargo"
   cargo fetch --locked --target "$target" --manifest-path "$manifest"
   cargo build --locked --offline --release --target "$target" --manifest-path "$manifest" --target-dir "$build"
@@ -92,7 +92,7 @@ build_local_helper networking/rule-import/Cargo.toml rule-import
 # Bundle 身份、系统扩展名和 NEMachServiceName 必须作为整体切换。
 cp "$project/Info.plist" "$contents/"
 render() {
-  sed -e "s/TEAMID/$team/g" -e "s/local\\.twinferry\\.app/$identifier/g" "$project/Extensions/$1" |
+  sed -e "s/TEAMID/$team/g" -e "s/local\\.wataru\\.app/$identifier/g" "$project/Extensions/$1" |
     plutil -convert xml1 -o "$2" -
 }
 render Info.plist "$extension/Contents/Info.plist"
@@ -100,7 +100,7 @@ for plist in "$contents/Info.plist" "$extension/Contents/Info.plist"; do
   plutil -insert CFBundleVersion -string "$version" "$plist"
   plutil -insert CFBundleShortVersionString -string "$version" "$plist"
 done
-for key in CFBundleName CFBundleDisplayName TwinFerryDataDirectory; do
+for key in CFBundleName CFBundleDisplayName WataruDataDirectory; do
   plutil -replace "$key" -string "$name" "$contents/Info.plist"
 done
 plutil -replace CFBundleIdentifier -string "$identifier" "$contents/Info.plist"
@@ -112,7 +112,7 @@ for pt in 16 32 128 256 512; do
     suffix=""
     if [ "$scale" -eq 2 ]; then suffix="@2x"; fi
     px=$((pt * scale))
-    sips -z "$px" "$px" "$project/Sources/TwinFerry/Resources/AppIcon.png" \
+    sips -z "$px" "$px" "$project/Sources/Wataru/Resources/AppIcon.png" \
       --out "$icons/icon_${pt}x${pt}${suffix}.png" >/dev/null
   done
 done
@@ -129,9 +129,9 @@ codesign "${node_sign[@]}" "$contents/Helpers/node"
 if (( distribution )); then
   render App.entitlements "$work/App.entitlements"
   render Network.entitlements "$work/Network.entitlements"
-  cp "$TWINFERRY_APP_PROFILE" "$contents/embedded.provisionprofile"
-  cp "$TWINFERRY_NETWORK_PROFILE" "$extension/Contents/embedded.provisionprofile"
-  plutil -replace TwinFerryNetworkProvisioned -bool YES "$contents/Info.plist"
+  cp "$WATARU_APP_PROFILE" "$contents/embedded.provisionprofile"
+  cp "$WATARU_NETWORK_PROFILE" "$extension/Contents/embedded.provisionprofile"
+  plutil -replace WataruNetworkProvisioned -bool YES "$contents/Info.plist"
   codesign "${sign[@]}" --entitlements "$work/Network.entitlements" "$extension"
   codesign "${sign[@]}" --entitlements "$work/App.entitlements" "$bundle"
 else
@@ -152,12 +152,12 @@ if (( dmg )); then
   mkdir -p "$work/image" dist
   ditto "$app" "$work/image/$name.app"
   ln -s /Applications "$work/image/Applications"
-  hdiutil create -quiet -volname "$name" -srcfolder "$work/image" -format UDZO "$work/twinferry.dmg"
+  hdiutil create -quiet -volname "$name" -srcfolder "$work/image" -format UDZO "$work/wataru.dmg"
   if (( distribution )); then
-    codesign --sign "$TWINFERRY_SIGN_IDENTITY" --timestamp --identifier "$identifier.dmg" "$work/twinferry.dmg"
-    codesign --verify --strict "$work/twinferry.dmg"
+    codesign --sign "$WATARU_SIGN_IDENTITY" --timestamp --identifier "$identifier.dmg" "$work/wataru.dmg"
+    codesign --verify --strict "$work/wataru.dmg"
   fi
-  hdiutil verify -quiet "$work/twinferry.dmg"
-  mv "$work/twinferry.dmg" "$image"
+  hdiutil verify -quiet "$work/wataru.dmg"
+  mv "$work/wataru.dmg" "$image"
   shasum -a 256 "$image"
 fi

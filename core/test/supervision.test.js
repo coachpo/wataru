@@ -36,7 +36,7 @@ async function until(check, description) {
 }
 
 function fixture(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'simple-tunnel-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wataru-'));
   // 含空格的长目录用于检查 Unix socket 路径限制和子进程相对证书路径。
   const state = path.join(directory, 'isolated state '.repeat(8).trim());
   const env = f.childEnv({

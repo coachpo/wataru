@@ -40,7 +40,7 @@ struct NetworkIP: Hashable {
 
     var synthetic: Bool {
         if v4 { return bytes[0] == 198 && (bytes[1] == 18 || bytes[1] == 19) }
-        return bytes.starts(with: [0xfd, 0x7a, 0x74, 0x77, 0x69, 0x6e, 0, 0])
+        return bytes.starts(with: [0xfd, 0x7a, 0x77, 0x61, 0x74, 0x61, 0x72, 0x75])
     }
 
     var publicHost: Bool {
@@ -119,7 +119,7 @@ struct NetworkPlan {
 
     var routes: [[String]] {
         var result: [[String]] = domains.isEmpty ? [] : [
-            ["-inet", "-net", "198.18.0.0/15"], ["-inet6", "-net", "fd7a:7477:696e::/64"]
+            ["-inet", "-net", "198.18.0.0/15"], ["-inet6", "-net", "fd7a:7761:7461:7275::/64"]
         ]
         for ip in hosts { result.append([ip.v4 ? "-inet" : "-inet6", "-host", ip.text]) }
         return result

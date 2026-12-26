@@ -8,7 +8,7 @@ function target(link) {
   try { return fs.readlinkSync(link); }
   catch (error) {
     if (error.code === 'ENOENT') return;
-    if (error.code === 'EINVAL') throw new Error('不是 TwinFerry 管理的链接：' + link);
+    if (error.code === 'EINVAL') throw new Error('不是 Wataru 管理的链接：' + link);
     throw error;
   }
 }
@@ -17,8 +17,8 @@ function target(link) {
 function linkCommands(action) {
   const local = join(process.env.HOME, '.local');
   const dir = join(local, 'bin');
-  const active = join(local, 'opt/twinferry-current');
-  const commands = ['twinferry', 'twinferry-server'].map((name) => ({
+  const active = join(local, 'opt/wataru-current');
+  const commands = ['wataru', 'wataru-server'].map((name) => ({
     link: join(dir, name), to: join(active, 'bin', name),
   }));
   const previous = target(active);

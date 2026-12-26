@@ -26,7 +26,7 @@ async function begin(bridge, request) {
   const socket = await bridgeSocket(bridge);
   const closed = new Promise((resolve) => socket.once('close', resolve));
   const reader = new SocketReader(socket);
-  assert.equal(socket.alpnProtocol, 'twinferry/local-2');
+  assert.equal(socket.alpnProtocol, 'wataru/local-1');
   const bytes = Buffer.from(JSON.stringify(request) + '\n');
   socket.write(bytes.subarray(0, 7));
   socket.write(bytes.subarray(7));
@@ -224,7 +224,7 @@ for (const kind of ['tcp', 'udp', 'ip']) {
     let opened = false;
     const server = createTlsServer(serverOptions({ allowPackets: true }), (raw) => {
       const run = async () => {
-        if (raw.alpnProtocol === 'simple-tunnel/6') {
+        if (raw.alpnProtocol === 'wataru/tcp-1') {
           entered.resolve();
           const reader = new SocketReader(raw);
           await reader.read(37);
@@ -235,7 +235,7 @@ for (const kind of ['tcp', 'udp', 'ip']) {
           released.resolve();
           return;
         }
-        const tunnel = await serverHandshake(raw, TOKEN, 5000, 'twinferry/7');
+        const tunnel = await serverHandshake(raw, TOKEN, 5000, 'wataru/packet-1');
         const request = await readRequest(tunnel);
         if (request.kind === 'probe') {
           tunnel.end(encodeResult(0, { udp: true, tunHelper: 'available', mtu: 1280 }));

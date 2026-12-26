@@ -28,8 +28,8 @@ const HELP = [
   '  --detach                 转入后台运行（内置角色等待首次监听）',
   '  --status                 查询该 pid 文件与入口对应的监管状态',
   '  --stop                   请求对应的守护进程停止并等待子进程退出',
-  '  --log <路径>             后台模式的日志文件（默认 /tmp/simple-tunnel.log）',
-  '  --pid-file <路径>        pid 文件（默认 /tmp/simple-tunnel-daemon.pid）',
+  '  --log <路径>             后台模式的日志文件（默认 /tmp/wataru.log）',
+  '  --pid-file <路径>        pid 文件（默认 /tmp/wataru-daemon.pid）',
   '  --help                   显示本帮助',
   '',
   '示例:',
@@ -52,8 +52,8 @@ function parseArgs(argv) {
     restartDelayMs: 1_000,
     maxDelayMs: 30_000,
     action: null,
-    logFile: '/tmp/simple-tunnel.log',
-    pidFile: '/tmp/simple-tunnel-daemon.pid',
+    logFile: '/tmp/wataru.log',
+    pidFile: '/tmp/wataru-daemon.pid',
     help: false,
   };
 
@@ -267,9 +267,9 @@ function supervise(config, desktop) {
     const worker = spawn(process.execPath, [config.entry, ...config.proxyArgs, ...endpoint], {
       cwd,
       env: role ? {
-        ...process.env, SIMPLE_TUNNEL_SUPERVISED: '1',
-        SIMPLE_TUNNEL_DESKTOP: session ? '1' : undefined,
-        TWINFERRY_NETWORK: pool ? '1' : undefined,
+        ...process.env, WATARU_SUPERVISED: '1',
+        WATARU_DESKTOP: session ? '1' : undefined,
+        WATARU_NETWORK: pool ? '1' : undefined,
       } : process.env,
       stdio: role ? ['ignore', 'inherit', 'inherit', 'ipc'] : ['ignore', 'inherit', 'inherit'],
     });

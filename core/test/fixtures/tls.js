@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const tls = require('node:tls');
 const { once } = require('node:events');
-const { ALPN_PROTOCOL } = require('../../src/tunnel/protocol.js');
+const { TCP_ALPN } = require('../../src/tunnel/protocol.js');
 
 const CA_FILE = path.join(__dirname, 'tls-ca.pem');
 const CERT_FILE = path.join(__dirname, 'tls-server.pem');
@@ -22,7 +22,7 @@ const TOKEN_TEXT = TOKEN.toString('base64url');
 
 function serverOptions(extra = {}) {
   return {
-    key: KEY, cert: CERT, minVersion: 'TLSv1.3', ALPNProtocols: [ALPN_PROTOCOL],
+    key: KEY, cert: CERT, minVersion: 'TLSv1.3', ALPNProtocols: [TCP_ALPN],
     allowHalfOpen: true, handshakeTimeout: 5000, ...extra,
   };
 }
@@ -30,7 +30,7 @@ function serverOptions(extra = {}) {
 function clientOptions(port, extra = {}) {
   return {
     host: '127.0.0.1', port, ca: CA, servername: 'localhost', rejectUnauthorized: true,
-    minVersion: 'TLSv1.3', ALPNProtocols: [ALPN_PROTOCOL], allowHalfOpen: true, ...extra,
+    minVersion: 'TLSv1.3', ALPNProtocols: [TCP_ALPN], allowHalfOpen: true, ...extra,
   };
 }
 

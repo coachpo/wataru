@@ -48,7 +48,7 @@ test('split DNS only assigns selected suffixes and recovers original names for b
   const a = await dns(dispatch, 'Admin.App.test');
   const aaaa = await dns(dispatch, 'admin.app.test', 28);
   assert.match(a, /^198\.1[89]\./);
-  assert.match(aaaa, /^fd7a:7477:696e:/);
+  assert.match(aaaa, /^fd7a:7761:7461:7275:/);
   assert.equal(await dns(dispatch, 'admin.app.test', 1, 200), a);
   assert.equal(await dns(dispatch, 'otherapp.test'), null);
   assert.equal(await dns(dispatch, 'app.test', 65), 'NODATA');
@@ -69,7 +69,7 @@ test('expired, unallocated, malformed and unselected requests are never ordinary
   const ip = await dns(dispatch, 'app.test');
   assert.equal((await dispatch(tcp(1, ip))).action, 'proxy');
   ms = 31000;
-  for (const host of [ip, '198.18.0.1', 'fd7a:7477:696e::2', '127.1.2.3', '::ffff:127.0.0.1',
+  for (const host of [ip, '198.18.0.1', 'fd7a:7761:7461:7275::2', '127.1.2.3', '::ffff:127.0.0.1',
     'fe80::1%1', '224.0.0.251', '203.0.113.1', '192.0.3.2', 'app.test']) {
     assert.equal((await dispatch(tcp(2, host))).action, 'reject');
   }
@@ -171,7 +171,7 @@ test('invalid selectors, foreign endpoints and conflicting network plans are rej
   for (const value of [
     { defaultEntry: 'missing' }, { entries: [{ id: 'a', host: '192.0.2.3', port: 80 }] },
     { networks: ['127.0.0.1'] }, { networks: ['192.0.2.0/24'], exclude: ['192.0.2.12'] },
-    { networks: ['198.18.0.0/15'] }, { networks: ['fd7a:7477:696e::/64'] },
+    { networks: ['198.18.0.0/15'] }, { networks: ['fd7a:7761:7461:7275::/64'] },
     { domains: ['localhost'] }, { domains: ['example.localhost'] }, { exclude: ['relay.app.test'] },
     ...[rule('port', '90-80'), rule('bundle', ''), rule('ip', '192.0.2.1', 'missing'),
       { ...rule('ip', '192.0.2.2'), routeID: 'other' }].map((r) => ({ profile: { rules: [r] } })),
@@ -216,7 +216,7 @@ test('JSONL adapter binds synthetic owner results to the right flows and emits o
   writeFileSync(path, JSON.stringify(cfg), { mode: 0o600 });
   const run = (args, lines) => {
     const p = spawnSync(process.execPath, [cmd, ...args], { encoding: 'utf8', timeout: 5000,
-      env: { TF_LOCAL_TUN_CONFIG_PATH: path },
+      env: { WATARU_LOCAL_TUN_CONFIG_PATH: path },
       input: lines.map((line) => JSON.stringify(line) + '\n').join('') });
     assert.equal(p.status, 0, p.stderr);
     assert.equal(p.stderr, '');

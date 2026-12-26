@@ -13,11 +13,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Match the Node image to the packaged runtime
-        run: docker build --target core -t twinferry-core -f .github/scripts/ci.Dockerfile .
+        run: docker build --target core -t wataru-core -f .github/scripts/ci.Dockerfile .
       - name: Check both wire protocols and the routing policy
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-core bash -ec '
+            -v "$PWD:/src:ro" -w /src wataru-core bash -ec '
               node --version
               bin/test-core
               bin/test-policy

@@ -13,16 +13,20 @@ bin/build-macos --loopback --dmg
 
 | 构建 | 应用路径 | 应用标识 | Application Support 下的目录 |
 |---|---|---|---|
-| 本地开发 | `apps/macos/.build/TwinFerry.app` | `local.twinferry.app` | `TwinFerry` |
-| Loopback | `apps/macos/.build/TwinFerry Loopback.app` | `local.twinferry.loopback` | `TwinFerry Loopback` |
+| 本地开发 | `apps/macos/.build/Wataru.app` | `local.wataru.app` | `Wataru` |
+| Loopback | `apps/macos/.build/Wataru Loopback.app` | `local.wataru.loopback` | `Wataru Loopback` |
 
 两者默认使用临时签名。Loopback 的 `uu-client` 仅使用合成回环应用，不能登录真实 UU；这不是对其他程序的网络隔离。不要给测试应用导入真实配置或账号。可选的 `--dmg` 生成带 `-local-` 或 `-Loopback-` 标记的本地测试镜像；已有同名镜像时先移走旧文件。临时签名包包含扩展以便检查，但不能据此启用系统扩展或分发。
 
-构建使用 [Cargo.lock](../../transports/uu/Cargo.lock) 和[运行时锁定清单](../../packaging/runtime/lock.json)。首次在线构建会获取依赖；可将 `TWINFERRY_RUNTIME_CACHE` 指向专用缓存目录。为兼容 macOS 14，Darwin 的 cloudflared 按[运行时构建说明](../../docs/runtime.md)由官方源码构建，不修改最低系统版本。准备好当前架构的缓存和 Cargo 依赖后，使用 `TWINFERRY_RUNTIME_OFFLINE=1 CARGO_NET_OFFLINE=true bin/build-macos --loopback` 离线组装。锁定产物缺失或校验失败会中止。
+构建使用 [Cargo.lock](../../transports/uu/Cargo.lock) 和[运行时锁定清单](../../packaging/runtime/lock.json)。首次在线构建会获取依赖；可将 `WATARU_RUNTIME_CACHE` 指向专用缓存目录。为兼容 macOS 14，Darwin 的 cloudflared 按[运行时构建说明](../../docs/runtime.md)由官方源码构建，不修改最低系统版本。准备好当前架构的缓存和 Cargo 依赖后，使用 `WATARU_RUNTIME_OFFLINE=1 CARGO_NET_OFFLINE=true bin/build-macos --loopback` 离线组装。锁定产物缺失或校验失败会中止。
 
 程序、扩展和七个辅助程序采用独立签名标识；[组装脚本](../../bin/build-macos)与[资源清单](../../packaging/macos/stage.py)决定包内容。编译和嵌入不激活扩展。可写配置留在应用包外，升级前先停止后台。只有 arm64 的内置 Node 使用 [JIT 例外](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.allow-jit)。
 
 原生 Intel 构建的 Node 用 [`--jitless`](https://github.com/nodejs/node/blob/v26.15.1/doc/api/cli.md#--jitless) 解释执行，不申请 JIT 或未签名可执行内存例外。该选项可能降低脚本性能；规则更新使用 [Node HTTPS](../../networking/policy/source.js)，不依赖 WebAssembly。桌面控制桥固定提供选项，不使用终端传入的 `NODE_OPTIONS`；独立 Node 守卫使用自身启动参数，不把选项传给外层组件。
+
+## 图标
+
+控制台和应用图标共用 [AppIcon.png](Sources/Wataru/Resources/AppIcon.png)（1024 × 1024 RGBA），打包时生成多尺寸 ICNS。菜单栏使用[单色轮廓](Artwork/Wataru.svg)，更新时将透明背景的 18 和 36 像素版本分别导出为 `WataruTemplate.png` 和 `WataruTemplate@2x.png`，由系统按外观着色。
 
 ## 验证边界
 
@@ -34,12 +38,12 @@ bin/build-macos --loopback --dmg
 # Swift 原生回环测试要求 PATH 首选本机架构、版本与运行时锁定清单一致的 Node。
 bin/test-macos
 bin/build-macos --loopback --dmg
-bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
+bash tests/packaging/macos.sh "apps/macos/.build/Wataru Loopback.app"
 
 # 含正式 UU 服务描述的本地临时签名版；不使用任何真实账号。
 bin/build-macos --dmg
 bin/test-macos --with-local-tun --filter LocalTunRuntimeTests
-bash tests/packaging/macos.sh --service apps/macos/.build/TwinFerry.app
+bash tests/packaging/macos.sh --service apps/macos/.build/Wataru.app
 ```
 
 [原生测试](../../bin/test-macos) 使用临时源码副本、独立用户目录、公开测试证书和隔离的 SwiftPM 缓存，可追加 `--filter`。为避免多个窗口同时争用同一个 NSApp，脚本让 [Swift Testing 串行调度用例](https://developer.apple.com/documentation/testing/parallelization)，不改变用例内部并发。默认 SDK 没有可用的 Swift 宏插件时，可用 `SDKROOT` 指向已安装的配套 SDK。
@@ -52,4 +56,4 @@ bash tests/packaging/macos.sh --service apps/macos/.build/TwinFerry.app
 
 ## 交付
 
-[分发与公证](docs/operations.md#developer-id-分发)与本地临时签名分开授权。整机验收和版本切换见[整体运维](../../docs/operations.md)。[跨包记录](../../docs/native-pair-e2e.md)单独检查不具备系统扩展权限的独立通道进程。
+[分发与公证](docs/operations.md#developer-id-分发)与本地临时签名分开授权。整机验收和版本切换见[整体运维](../../docs/operations.md)。[跨包检查](../../docs/native-pair-e2e.md)单独检查不具备系统扩展权限的独立通道进程。

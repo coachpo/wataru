@@ -9,6 +9,7 @@ const {
 const { log, fail, installProcessGuards } = require('../shared/log.js');
 const { startService } = require('../shared/service.js');
 const { SocketReader } = require('../shared/socket-reader.js');
+const { TCP_ALPN } = require('../tunnel/protocol.js');
 const { createHttpProxy } = require('./http-proxy.js');
 const { fixedForward } = require('./fixed-forward.js');
 const { SOCKS_VERSION, acceptSocks } = require('./socks5.js');
@@ -60,7 +61,7 @@ const HELP = [
   '也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CA_FILE / TUNNEL_TLS_SERVER_NAME，',
   '以及 TUNNEL_SERVER / TUNNEL_TARGET / TUNNEL_PORT / TUNNEL_HOST / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS。',
   '存活与无进展期限可用 TUNNEL_HEARTBEAT_TIMEOUT_MS / TUNNEL_STALL_TIMEOUT_MS。',
-  '仅接受 TLS 1.3 与 simple-tunnel/6，必须验证服务器身份并提供独立凭据。',
+  `仅接受 TLS 1.3 与 ${TCP_ALPN}，必须验证服务器身份并提供独立凭据。`,
   '',
 ].join('\n');
 
@@ -122,12 +123,12 @@ function manualNetwork(config) {
 
 async function main() {
   const orphaned = () => process.exit(1);
-  if (process.send && process.env.SIMPLE_TUNNEL_SUPERVISED === '1') process.once('disconnect', orphaned);
-  const desktop = process.connected && process.env.SIMPLE_TUNNEL_SUPERVISED === '1' &&
-    process.env.SIMPLE_TUNNEL_DESKTOP === '1' ? require('../control/client.js').createDesktopClient() : null;
+  if (process.send && process.env.WATARU_SUPERVISED === '1') process.once('disconnect', orphaned);
+  const desktop = process.connected && process.env.WATARU_SUPERVISED === '1' &&
+    process.env.WATARU_DESKTOP === '1' ? require('../control/client.js').createDesktopClient() : null;
   let config;
   try {
-    const managed = !!desktop && process.env.TWINFERRY_NETWORK === '1';
+    const managed = !!desktop && process.env.WATARU_NETWORK === '1';
     config = loadConfig(process.argv.slice(2), managed);
     if (desktop) config.metrics = desktop.metrics;
     if (managed || config.policyFile) {
@@ -180,7 +181,7 @@ async function main() {
           config.maxConnections || '不限'
         }）`,
       );
-      log(`传输: TLS 1.3 / simple-tunnel/6；建链 ${config.connectTimeoutMs}ms，存活 ${config.heartbeatTimeoutMs}ms，无进展 ${config.stallTimeoutMs}ms`);
+      log(`传输: TLS 1.3 / ${TCP_ALPN}；建链 ${config.connectTimeoutMs}ms，存活 ${config.heartbeatTimeoutMs}ms，无进展 ${config.stallTimeoutMs}ms`);
       if (!isLoopbackHost(config.host)) {
         log(`注意: ${mode}监听非回环地址，且未启用认证，请确认可信网络。`);
       }

@@ -2,26 +2,10 @@
 # 仅在无外网的一次性 Linux 容器内运行，详见 transports/uu/docs/testing.md。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-unset UU_SIGN_KEY UU_TRANSPORT_APPLICATION
+unset WATARU_UU_SIGN_KEY WATARU_UU_APPLICATION
 export CARGO_NET_OFFLINE=true
 
-usage="usage: bin/test-integration [--binaries DIR] [--tun-helper PATH] [--quic] | --archive-legacy-host"
-
-# 仅推送 main 的完整克隆包含原版提交，但未必有迁移标签。CI 和本地从同一基线取源码。
-archive_legacy_host() {
-  local commit=f0147e55583e8eca0d2e586cca447f2c0a88c9b1
-  if ! git merge-base --is-ancestor "$commit" HEAD; then
-    echo "Missing uu-host v0.1.0 in HEAD history ($commit); use a full TwinFerry checkout." >&2
-    return 1
-  fi
-  git archive --format=tar "$commit"
-}
-
-if [[ $# -eq 1 && $1 == --archive-legacy-host ]]; then
-  archive_legacy_host
-  exit
-fi
-
+usage="usage: bin/test-integration [--binaries DIR] [--tun-helper PATH] [--quic]"
 lab=
 packet_options=()
 while [[ $# -gt 0 ]]; do
@@ -36,30 +20,19 @@ done
 
 if [[ -z "$lab" ]]; then
   target=$(realpath -m "${CARGO_TARGET_DIR:-transports/uu/target}")
-  work=$(mktemp -d)
-  trap 'rm -r -- "$work"' EXIT
-  archive_legacy_host | tar -xf - -C "$work"
   cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
     --target-dir "$target" -p uu-client -p uu-host
   cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
     --target-dir "$target" -p uu-rtc --example relay-fixture
-  cargo build --locked --release --manifest-path "$work/Cargo.toml" \
-    --target-dir "$target/legacy" -p uu-host
-  client="$target/release/uu-client"
+  lab="$target/release"
   relay="$target/release/examples/relay-fixture"
-  hosts=("$target/legacy/release/uu-host" "$target/release/uu-host")
 else
   # CI 分开使用含 Rust 的构建容器和只带 Node.js 的离线运行容器。
-  client="$lab/uu-client"
   relay="$lab/relay-fixture"
-  hosts=("$lab/released/uu-host" "$lab/current/uu-host")
 fi
-
-if cmp -s "${hosts[@]}"; then
-  echo 'The released and current hosts must be independently built' >&2
-  exit 1
-fi
-sha256sum "$client" "$relay" "${hosts[@]}"
+client="$lab/uu-client"
+host="$lab/uu-host"
+sha256sum "$client" "$relay" "$host"
 tests=transports/uu/tests
 failures=()
 check() {
@@ -70,27 +43,20 @@ check() {
     failures+=("$host: $script $*")
   fi
 }
-for host in "${hosts[@]}"; do
-  echo "== $host =="
-  check client login
-  check client expiry
-  if [[ "$host" == "${hosts[0]}" ]]; then
-    check client legacy
-  else
-    check client credit
-  fi
-  for route in direct udp tcp tls; do
-    check client traffic --route "$route"
-  done
-  check client far --route udp
-  check client faults
-  check client frozen --route tcp
-  check four_process managed
-  for route in direct udp tls; do
-    check four_process proxy --route "$route"
-    check four_process recovery --route "$route"
-    check four_process packets --route "$route" "${packet_options[@]}"
-  done
+check client login
+check client expiry
+check client credit
+for route in direct udp tcp tls; do
+  check client traffic --route "$route"
+done
+check client far --route udp
+check client faults
+check client frozen --route tcp
+check four_process managed
+for route in direct udp tls; do
+  check four_process proxy --route "$route"
+  check four_process recovery --route "$route"
+  check four_process packets --route "$route" "${packet_options[@]}"
 done
 if ((${#failures[@]})); then
   printf 'FAILED %s\n' "${failures[@]}" >&2

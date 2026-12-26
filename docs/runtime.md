@@ -12,15 +12,15 @@
 从仓库根执行。下例用于一次性 ARM64 构建环境，缓存与输出目录分开。`python3 -IB packaging/runtime/fetch.py --native-arch` 输出 `arm64` 或 `x86_64`。获取脚本在读取缓存之前检查目标 CPU，拒绝跨架构获取以及 [macOS 转译进程](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment)。在 ARM64 上可预取 `linux arm64` 或 `darwin arm64` 供同架构目标使用；Intel 目标 `linux amd64` 和 `darwin x64` 分别由原生 Intel CI 构建、验收。
 
 ```bash
-export TWINFERRY_RUNTIME_CACHE=/tmp/twinferry-runtime
+export WATARU_RUNTIME_CACHE=/tmp/wataru-runtime
 python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/preflight
 ```
 
 后续组装可只读挂载同一缓存，在无外部网络的容器中执行：
 
 ```bash
-export TWINFERRY_RUNTIME_CACHE=/tmp/twinferry-runtime
-export TWINFERRY_RUNTIME_OFFLINE=1
+export WATARU_RUNTIME_CACHE=/tmp/wataru-runtime
+export WATARU_RUNTIME_OFFLINE=1
 python3 -IB tests/packaging/runtime.py linux arm64
 python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/helpers
 ```

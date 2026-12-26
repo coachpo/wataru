@@ -56,11 +56,11 @@ async function resolvers(t, hold, target = remote) {
   return requests;
 }
 
-async function startExit(t, target = remote, directory = 'core') {
+async function startExit(t, target = remote) {
   const host = net.isIPv6(target) ? '[' + target + ']' : target;
   const [entry, ...args] = serverArgs(0, ['--allow-target', host + ':53']);
-  const child = fork(path.resolve(directory, entry), args, {
-    env: childEnv({ SIMPLE_TUNNEL_SUPERVISED: '1' }),
+  const child = fork(path.resolve(__dirname, '../../core', entry), args, {
+    env: childEnv({ WATARU_SUPERVISED: '1' }),
     stdio: ['ignore', 'pipe', 'inherit', 'ipc'],
   });
   const log = text(child.stdout);

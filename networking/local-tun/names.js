@@ -8,7 +8,7 @@ const { parseQuery } = require('../dns/wire.js');
 const { V6, parseIP, formatIP, parseRange, contains, coalesce, overlaps } = require('../policy/address.js');
 const { domain, matchesSuffix } = require('../policy/domains.js');
 
-const pools = [parseRange('198.18.0.0/15'), parseRange('fd7a:7477:696e::/64')];
+const pools = [parseRange('198.18.0.0/15'), parseRange('fd7a:7761:7461:7275::/64')];
 const reserved = coalesce(['0.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16', '224.0.0.0/3',
   '::', '::1', 'fe80::/10', 'ff00::/8'].map(parseRange));
 const special = ['local', 'lan', 'internal', 'localhost', 'invalid', 'arpa'];

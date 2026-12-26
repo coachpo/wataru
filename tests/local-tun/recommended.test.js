@@ -19,7 +19,7 @@ const { createGroups } = require('../../networking/local-tun/groups.js');
 const { createRecommended, manage } = require('../../networking/local-tun/recommended.js');
 
 function storage(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tf-recommend-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wataru-recommend-'));
   t.after(() => fs.rmSync(dir, { recursive: true }));
   return path.join(dir, 'recommended.json');
 }

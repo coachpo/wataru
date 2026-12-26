@@ -21,11 +21,11 @@ const SYN: u64 = 0;
 const FIN: u64 = 1;
 const DATA: u64 = 2;
 const SYN_ACK: u64 = 3;
-// Only after the viewer offered and the host accepted twinferry_credit=1.
+// Only after the viewer offered and the host accepted wataru_credit=1.
 // The official DATA_ACK (4) is unrelated to target socket progress.
-const TF_WRITTEN: u64 = 0x5446_0001;
-const TF_END: u64 = 0x5446_0002;
-const TF_RESET: u64 = 0x5446_0003;
+const WATARU_WRITTEN: u64 = 0x5741_0001;
+const WATARU_END: u64 = 0x5741_0002;
+const WATARU_RESET: u64 = 0x5741_0003;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,7 +139,7 @@ fn target(payload: &[u8]) -> Result<(Target, bool), Reason> {
     #[derive(Deserialize)]
     struct Syn {
         version: Option<u32>,
-        twinferry_credit: Option<u32>,
+        wataru_credit: Option<u32>,
         #[serde(flatten)]
         target: Target,
     }
@@ -150,7 +150,7 @@ fn target(payload: &[u8]) -> Result<(Target, bool), Reason> {
     {
         return Err(Reason::InvalidTarget);
     }
-    Ok((target, syn.twinferry_credit == Some(1)))
+    Ok((target, syn.wataru_credit == Some(1)))
 }
 
 /// The host's answer to a SYN. A host may word a refusal in its own way.
@@ -159,13 +159,13 @@ fn acknowledgement(payload: &[u8]) -> Reply {
     struct Ack {
         ok: bool,
         version: Option<u32>,
-        twinferry_credit: Option<u32>,
-        twinferry_window: Option<u64>,
+        wataru_credit: Option<u32>,
+        wataru_window: Option<u64>,
         #[serde(default)]
         error: serde_json::Value,
     }
     match serde_json::from_slice::<Ack>(payload) {
-        Ok(ack) if ack.ok => match (ack.twinferry_credit, ack.twinferry_window) {
+        Ok(ack) if ack.ok => match (ack.wataru_credit, ack.wataru_window) {
             (None, None) => Reply::SynAck(Ok(())),
             (Some(1), Some(n)) if ack.version == Some(1) && n > 0 => Reply::Window(n),
             _ => Reply::Malformed,
@@ -261,12 +261,12 @@ impl Incoming for Reply {
     fn parse(kind: u64, payload: &[u8]) -> Option<Self> {
         match kind {
             SYN_ACK => Some(acknowledgement(payload)),
-            TF_WRITTEN | TF_END => Some(match payload.try_into().map(u64::from_be_bytes) {
-                Ok(n) if kind == TF_WRITTEN => Self::Written(n),
+            WATARU_WRITTEN | WATARU_END => Some(match payload.try_into().map(u64::from_be_bytes) {
+                Ok(n) if kind == WATARU_WRITTEN => Self::Written(n),
                 Ok(n) => Self::End(Ok(n)),
                 Err(_) => Self::Malformed,
             }),
-            TF_RESET => Some(match serde_json::from_slice(payload) {
+            WATARU_RESET => Some(match serde_json::from_slice(payload) {
                 Ok(reason) => Self::End(Err(reason)),
                 Err(_) => Self::Malformed,
             }),
@@ -299,7 +299,7 @@ impl Outgoing for Command {
                     "version":1, "target_host":target.host, "target_port":target.port
                 });
                 if matches!(self, Self::SynWithCredit(_)) {
-                    value["twinferry_credit"] = serde_json::json!(1);
+                    value["wataru_credit"] = serde_json::json!(1);
                 }
                 Some(value.to_string().into())
             }
@@ -326,9 +326,9 @@ impl Outgoing for Reply {
     fn kind(&self) -> u64 {
         match self {
             Self::SynAck(_) | Self::Window(_) => SYN_ACK,
-            Self::Written(_) => TF_WRITTEN,
-            Self::End(Ok(_)) => TF_END,
-            Self::End(Err(_)) | Self::Malformed => TF_RESET,
+            Self::Written(_) => WATARU_WRITTEN,
+            Self::End(Ok(_)) => WATARU_END,
+            Self::End(Err(_)) | Self::Malformed => WATARU_RESET,
             Self::Data(_) => DATA,
             Self::Fin => FIN,
         }
@@ -338,7 +338,7 @@ impl Outgoing for Reply {
         match self {
             Self::Window(window) => Some(
                 serde_json::json!({
-                    "version":1, "ok":true, "twinferry_credit":1, "twinferry_window":window
+                    "version":1, "ok":true, "wataru_credit":1, "wataru_window":window
                 })
                 .to_string()
                 .into(),
@@ -591,13 +591,13 @@ mod tests {
             assert_eq!(decoded.kind, frame.kind);
         }
         for payload in [
-            &br#"{"ok":true,"twinferry_credit":1}"#[..],
-            br#"{"ok":true,"twinferry_credit":1,"twinferry_window":0}"#,
-            br#"{"ok":true,"twinferry_credit":2,"twinferry_window":1024}"#,
+            &br#"{"ok":true,"wataru_credit":1}"#[..],
+            br#"{"ok":true,"wataru_credit":1,"wataru_window":0}"#,
+            br#"{"ok":true,"wataru_credit":2,"wataru_window":1024}"#,
         ] {
             assert_eq!(acknowledgement(payload), Reply::Malformed);
         }
-        for kind in [TF_WRITTEN, TF_END, TF_RESET] {
+        for kind in [WATARU_WRITTEN, WATARU_END, WATARU_RESET] {
             assert_eq!(Reply::parse(kind, b""), Some(Reply::Malformed));
         }
     }

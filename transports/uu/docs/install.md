@@ -2,7 +2,7 @@
 
 ## 独立主机包
 
-本文适用于单独运行 `uu-host`，不启动内层代理出口。使用 TwinFerry 统一包时，进入其 `bin/` 目录后从运行命令开始；使用独立包时，`uname -m` 为 `x86_64` 选 amd64，为 `aarch64` 选 arm64。
+本文适用于单独运行 `uu-host`，不启动内层代理出口。使用 Wataru 统一包时，进入其 `bin/` 目录后从运行命令开始；使用独立包时，`uname -m` 为 `x86_64` 选 amd64，为 `aarch64` 选 arm64。
 
 若拿到配套的 `SHA256SUMS`，先在只含该清单和目标包的目录中执行：
 
@@ -28,6 +28,6 @@ Mac 上可以用官方 UU 远程的端口映射面板，也可以用本仓库的
 - 在交互终端执行 `./uu-host login` 可单独登录或重新授权。通过 SSH 执行远程单命令时使用 `ssh -t`。
 - 用同一用户执行 `./uu-host run`，或由进程管理器以前台进程方式运行。该命令不主动扫码，未授权时等待登录。
 - `./uu-host status` 查看本地状态。看到 `signaling=online` 和 `session=waiting_peer` 后可以从 Mac 发起连接。
-- 授权保存在 `$XDG_STATE_HOME/uu-transport/`，默认 `~/.local/state/uu-transport/`。不要分发此目录。升级时停止旧进程、替换程序、保留状态目录并重新运行。
+- 授权保存在 `$XDG_STATE_HOME/wataru-uu/`，默认 `~/.local/state/wataru-uu/`。不要分发此目录。升级时停止旧进程、替换程序、保留状态目录并重新运行。
 
 仅适用 Linux GNU 目标。项目非网易官方客户端。面板和协议兼容性依赖具体客户端版本，需以实际联调结果为准。

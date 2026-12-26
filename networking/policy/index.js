@@ -178,7 +178,7 @@ function buildPolicy({ mode = 'smart', defaultAction = 'proxy', unknownAction = 
   }
 
   function decide(target) {
-    if (target.component === true) return { action: 'direct', reason: 'TwinFerry 组件自身通信' };
+    if (target.component === true) return { action: 'direct', reason: 'Wataru 组件自身通信' };
     const identity = identify(target);
     if (identity.name === '.') return { action: 'direct', reason: '根域查询' };
     const match = table.find((entry) => matches(entry, identity));

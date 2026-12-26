@@ -23,17 +23,17 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo}
 export MACOSX_DEPLOYMENT_TARGET=14.0
 # Apple's strip is used below; Rust's own needs an extra toolchain component.
 export CARGO_PROFILE_RELEASE_STRIP=none
-export UU_TRANSPORT_APPLICATION="$identity/netease.json"
+export WATARU_UU_APPLICATION="$identity/netease.json"
 other="$identity/loopback.json"
 if [ "$kind" = loopback ]; then
-  other=$UU_TRANSPORT_APPLICATION
-  export UU_TRANSPORT_APPLICATION="$identity/loopback.json"
+  other=$WATARU_UU_APPLICATION
+  export WATARU_UU_APPLICATION="$identity/loopback.json"
 fi
 # Panic messages and C assertions otherwise name the builder's directories. With
 # the rust-src component, that includes the local copy of the standard library.
 separator=$'\x1f'
 sysroot=$(rustc --print sysroot)
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=uu-transport${separator}--remap-path-prefix=$cargo_home=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=wataru-uu${separator}--remap-path-prefix=$cargo_home=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
 export CFLAGS="-ffile-prefix-map=$cargo_home=cargo"
 
 cargo build --locked --offline --release --target-dir "$build" --target "$target" -p uu-client
@@ -56,7 +56,7 @@ mkdir -p "$(dirname "$output")"
 cp "$binary" "$output"
 strip -S -x "$output"
 codesign --force --sign - --timestamp=none "$output"
-python3 - "$output" "$UU_TRANSPORT_APPLICATION" "$other" "$HOME" <<'PY'
+python3 - "$output" "$WATARU_UU_APPLICATION" "$other" "$HOME" <<'PY'
 from pathlib import Path
 import sys
 binary, wanted, other = (Path(p).read_bytes() for p in sys.argv[1:4])

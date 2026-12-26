@@ -14,12 +14,7 @@ async function check(selection, entry, timeoutMs) {
     selection.record(entry, generation, started, { stage: 'AUTH', capabilities });
   } catch (error) {
     const failure = signal.aborted ? signal.reason : error;
-    if (failure.code === 'ERR_TUNNEL_CAPABILITY' && generation === entry.generation) {
-      // v6 没有健康操作。协商确认版本后不再周期性向旧端提交残缺的 AUTH/OPEN，
-      // 也不把仅成功的 TLS 当作已通过认证。根据显式目标检查和真实业务更新结果。
-      entry.legacy = true;
-      entry.health = { udp: false, ip: false, checkedAt: new Date().toISOString(), stage: 'TCP/TLS' };
-    } else if (failure.name !== 'AbortError') {
+    if (failure.name !== 'AbortError') {
       selection.record(entry, generation, started, {
         stage: failure.code === 'ERR_TUNNEL_AUTH' ? 'AUTH' : 'TCP/TLS', error: failure,
       });
@@ -36,8 +31,7 @@ function createHealth(selection, config, enabled) {
   const inspect = async (entry) => {
     const { slot } = entry;
     while (slot.check) await slot.check;
-    if (slot.opening || entry.legacy || entry.pending || !selection.online(entry.state) ||
-        !selection.allowed(entry.id)) return;
+    if (slot.opening || entry.pending || !selection.online(entry.state) || !selection.allowed(entry.id)) return;
     slot.check = check(selection, entry, config.connectTimeoutMs).finally(() => { slot.check = undefined; });
     await slot.check;
   };

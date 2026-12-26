@@ -37,7 +37,7 @@ async function main() {
   assert.deepEqual(fs.readdirSync('/sys/class/net'), ['lo']);
   const sockets = new Set();
   const edge = https.createServer({
-    cert: fs.readFileSync('/etc/ssl/certs/twinferry-edge.pem'), key: fs.readFileSync('/tmp/edge.key'),
+    cert: fs.readFileSync('/etc/ssl/certs/wataru-edge.pem'), key: fs.readFileSync('/tmp/edge.key'),
   });
   let upgrades = 0;
   edge.on('upgrade', (request, socket, head) => {

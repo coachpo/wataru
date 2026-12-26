@@ -151,15 +151,17 @@ def main(path, application, team):
     arch = native_arch()
     bundle = Path(path).resolve()
     contents = bundle / "Contents"
-    identifier = "local.twinferry.loopback" if application == "loopback" else "local.twinferry.app"
+    identifier = "local.wataru.loopback" if application == "loopback" else "local.wataru.app"
     extension = contents / f"Library/SystemExtensions/{identifier}.network.systemextension"
-    app = inspect_bundle(bundle, identifier, "TwinFerry", arch, team)
-    require(app["TwinFerryDataDirectory"] == bundle.stem
-            and app["TwinFerryNetworkProvisioned"] == (team != "LOCALBUILD"), "应用数据目录或扩展构建类型不符")
+    app = inspect_bundle(bundle, identifier, "Wataru", arch, team)
+    require(app["WataruDataDirectory"] == bundle.stem
+            and app["WataruNetworkProvisioned"] == (team != "LOCALBUILD"), "应用数据目录或扩展构建类型不符")
     resources = contents / "Resources"
+    artwork = resources / "Wataru_Wataru.bundle"
     require((resources / app["CFBundleIconFile"]).is_file()
-            and (resources / "TwinFerry_TwinFerry.bundle/TunnelTemplate.png").is_file(), "应用缺少图标资源")
-    plugin = inspect_bundle(extension, identifier + ".network", "TwinFerryNetwork", arch, team)
+            and all((artwork / name).is_file() for name in
+                    ("AppIcon.png", "WataruTemplate.png", "WataruTemplate@2x.png")), "应用缺少图标资源")
+    plugin = inspect_bundle(extension, identifier + ".network", "WataruNetwork", arch, team)
     network = plugin["NetworkExtension"]
     require(plugin["CFBundlePackageType"] == "SYSX" and plugin.get("NSSystemExtensionUsageDescription"),
             "系统扩展类型或激活说明缺失")
@@ -168,7 +170,7 @@ def main(path, application, team):
                 f"com.apple.networkextension.{p}" for p in ("app-proxy", "packet-tunnel", "dns-proxy")
             }, "系统扩展未完整注册三类 Provider")
     # 系统按字符串找类；Swift 能成功链接并不保证 Info.plist 指向实际产物里的类。
-    objc = subprocess.check_output(["otool", "-ov", extension / "Contents/MacOS/TwinFerryNetwork"])
+    objc = subprocess.check_output(["otool", "-ov", extension / "Contents/MacOS/WataruNetwork"])
     decoded = subprocess.check_output(["xcrun", "swift-demangle"], input=objc).decode()
     names = set(re.findall(r"^\s*name\s+0x\w+\s+(\S+)", decoded, re.M))
     for provider in network["NEProviderClasses"].values():
