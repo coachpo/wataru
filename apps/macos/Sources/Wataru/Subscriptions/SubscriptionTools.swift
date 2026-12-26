@@ -85,9 +85,6 @@ struct SubscriptionTools: Sendable {
         process.currentDirectoryURL = executable.deletingLastPathComponent()
         process.arguments = args
         process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
-        #if arch(x86_64)
-        if executable.lastPathComponent == "node" { process.environment?["NODE_OPTIONS"] = "--jitless" }
-        #endif
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice

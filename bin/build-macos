@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在目标架构的 Mac 上组装完整应用。只有显式的 --distribution 会使用开发者签名。
+# 在 Apple 芯片 Mac 上组装完整应用。只有显式的 --distribution 会使用开发者签名。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 project="$PWD/apps/macos"
@@ -39,11 +39,8 @@ if (( distribution )); then
 fi
 
 arch=$(python3 -IB packaging/macos/verify.py --native-arch)
-case "$arch" in
-  arm64) cpu=arm64; target=aarch64-apple-darwin ;;
-  x86_64) cpu=x64; target=x86_64-apple-darwin ;;
-esac
-image="$PWD/dist/$label-v$version-macos-$cpu.dmg"
+target=aarch64-apple-darwin
+image="$PWD/dist/$label-v$version-macos-$arch.dmg"
 if (( dmg )) && [[ -e "$image" || -L "$image" ]]; then
   echo "请先移走已有镜像：$image" >&2
   exit 1
@@ -118,14 +115,11 @@ for pt in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
 
-# 只有 arm64 的 V8 使用 JIT。Intel 构建采用解释执行，不放宽可执行内存限制。
 for helper in uu-client cloudflared local-tun-stack rule-import LocalTunOwner; do
   codesign "${sign[@]}" --identifier "$identifier.$helper" "$contents/Helpers/$helper"
 done
 codesign "${sign[@]}" --identifier "$identifier.localtun" "$contents/Helpers/LocalTunService"
-node_sign=("${sign[@]}" --identifier "$identifier.node")
-if [ "$arch" = arm64 ]; then node_sign+=(--entitlements packaging/macos/Node.entitlements); fi
-codesign "${node_sign[@]}" "$contents/Helpers/node"
+codesign "${sign[@]}" --identifier "$identifier.node" --entitlements packaging/macos/Node.entitlements "$contents/Helpers/node"
 if (( distribution )); then
   render App.entitlements "$work/App.entitlements"
   render Network.entitlements "$work/Network.entitlements"

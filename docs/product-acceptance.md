@@ -1,6 +1,6 @@
 # Wataru v1 产品验收标准
 
-在全新的 Mac 上，只使用 Wataru.app、出口身份和可选的配置备份，完成配置、接入、排障与恢复。Linux 端只依赖对应架构的软件包和运行环境。外部映射由原工具维护。
+在全新的 Apple 芯片 Mac 上，只使用 Wataru.app、出口身份和可选的配置备份，完成配置、接入、排障与恢复。Linux 端只依赖对应架构的软件包和运行环境。外部映射由原工具维护。
 
 下表列出验收条件，不表示已经通过。按[验证索引](product-e2e.md)区分源码用例、隔离成品和[实机](live-e2e.md)结果。不同入口、不同线路及不同架构不能互相代验。
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | A1 从安装包启动 | [组装](../bin/build-macos)、[控制桥](../apps/macos/Sources/Wataru/Control/NodeControl.swift) | 仅拷 App，清空缓存、隔离 PATH 和用户目录，执行包内代理与检查；移走源码仍能运行 |
 | A2 首次配置、修复缺件 | [向导](../apps/macos/Sources/Wataru/Forms/SetupView.swift)、[文件预检](../apps/macos/Sources/Wataru/Forms/SetupValidation.swift) | 空配置从入口到目标响应；另用缺件副本，核对错误、重装及再次打开 |
-| A3 正式交付 | [分发入口](../apps/macos/docs/operations.md#developer-id-分发) | 分架构验证 Gatekeeper、安装、授权和升级；核对拒绝时的恢复说明 |
+| A3 正式交付 | [分发入口](../apps/macos/docs/operations.md#developer-id-分发) | 验证 Gatekeeper、安装、授权和升级；核对拒绝时的恢复说明 |
 | A4 Linux 独立出口 | [安装与身份](../packaging/linux/lib/cli.js)、[运维](linux.md) | 初始化身份，取服务器名、CA 和客户端凭据；分别以 UU、Cloudflare、已有 TCP 映射启停并诊断 |
 | A5 服务与权限恢复 | [用户单元](../packaging/linux/systemd/wataru.service)、[IP 出口](linux-tun.md) | 开机及注销后查询；轮换、升级、回退、卸载；检查旧身份仍在、独立转发器未停、专属规则和接口已收回 |
 

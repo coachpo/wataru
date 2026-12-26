@@ -2,7 +2,7 @@
 
 从仓库根执行构建和验收命令。构建机需要 macOS 14 或更高版本、Swift 6 / SwiftPM 和 macOS SDK、Rust 1.100.1（含 Cargo）、Python 3.9+、curl 和系统命令行工具。应用内置 [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1)、UU 组件和 cloudflared，运行时不需要开发工具、外部 Node.js 或项目目录。
 
-只构建和验证本机原生目标。Apple Silicon 本机只生成 arm64，Intel x64 交给[原生 Intel CI](../../.github/workflows/macos.yml)。脚本按 [Apple 的进程转译检测](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment) 拒绝 Rosetta，不提供跨架构选项。可用 `python3 -IB packaging/macos/verify.py --native-arch` 确认当前环境。
+仅支持在 Apple 芯片 Mac 上原生构建和验证 arm64。用 `python3 -IB packaging/macos/verify.py --native-arch` 确认当前环境。
 
 ## 开发与回环构建
 
@@ -20,9 +20,7 @@ bin/build-macos --loopback --dmg
 
 构建使用 [Cargo.lock](../../transports/uu/Cargo.lock) 和[运行时锁定清单](../../packaging/runtime/lock.json)。首次在线构建会获取依赖；可将 `WATARU_RUNTIME_CACHE` 指向专用缓存目录。为兼容 macOS 14，Darwin 的 cloudflared 按[运行时构建说明](../../docs/runtime.md)由官方源码构建，不修改最低系统版本。准备好当前架构的缓存和 Cargo 依赖后，使用 `WATARU_RUNTIME_OFFLINE=1 CARGO_NET_OFFLINE=true bin/build-macos --loopback` 离线组装。锁定产物缺失或校验失败会中止。
 
-程序、扩展和七个辅助程序采用独立签名标识；[组装脚本](../../bin/build-macos)与[资源清单](../../packaging/macos/stage.py)决定包内容。编译和嵌入不激活扩展。可写配置留在应用包外，升级前先停止后台。只有 arm64 的内置 Node 使用 [JIT 例外](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.allow-jit)。
-
-原生 Intel 构建的 Node 用 [`--jitless`](https://github.com/nodejs/node/blob/v26.15.1/doc/api/cli.md#--jitless) 解释执行，不申请 JIT 或未签名可执行内存例外。该选项可能降低脚本性能；规则更新使用 [Node HTTPS](../../networking/policy/source.js)，不依赖 WebAssembly。桌面控制桥固定提供选项，不使用终端传入的 `NODE_OPTIONS`；独立 Node 守卫使用自身启动参数，不把选项传给外层组件。
+程序、扩展和七个辅助程序采用独立签名标识；[组装脚本](../../bin/build-macos)与[资源清单](../../packaging/macos/stage.py)决定包内容。编译和嵌入不激活扩展。可写配置留在应用包外，升级前先停止后台。只有内置 Node 使用 [JIT 例外](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.allow-jit)。
 
 ## 图标
 

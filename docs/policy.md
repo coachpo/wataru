@@ -74,8 +74,4 @@
 
 在[一次性测试容器](../CONTRIBUTING.md)中执行 `bin/test-policy`，可检查离线分类、冲突、更新失败保留旧库，以及 TUN 投影是否与双栈地址规则一致。
 
-所有架构统一通过 `node:https` 更新，不要求 WebAssembly。使用回环 HTTPS 服务检查 TLS 信任、跨主机 HTTPS 重定向、Range、下载中断与取消。macOS x64 的内置 Node 采用 `--jitless`，不为运行时增加可执行内存权限；由[原生 Intel CI](ci.md)使用包内解释器执行：
-
-```bash
-NODE_OPTIONS=--jitless bin/test-policy
-```
+使用回环 HTTPS 服务检查 TLS 信任、跨主机 HTTPS 重定向、Range、下载中断与取消。

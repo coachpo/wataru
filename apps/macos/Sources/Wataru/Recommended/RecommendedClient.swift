@@ -38,9 +38,6 @@ enum RecommendedClient {
         worker.arguments = [script.path]
         worker.currentDirectoryURL = project
         worker.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
-        #if arch(x86_64)
-        worker.environment?["NODE_OPTIONS"] = "--jitless"
-        #endif
         worker.standardError = FileHandle.nullDevice
         let child = Task.detached(priority: .utility) { () throws -> RecommendedSnapshot in
             try Task.checkCancellation()

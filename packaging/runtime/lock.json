@@ -4,7 +4,6 @@
     "source": "https://nodejs.org/dist/{version}/{name}",
     "sha256": {
       "node-v26.15.1-darwin-arm64.tar.gz": "61736b6519adcc3142aba5a7cffe0763cd750f96b58a27ea4c95f109d9fe6515",
-      "node-v26.15.1-darwin-x64.tar.gz": "e03baed9ebdf74d98987bff133984d3546458ace517fe6669c6e995ff0c61a32",
       "node-v26.15.1-linux-arm64.tar.gz": "445cbe20f8dd106dabd470c81bcb0f7758684dac81dc2b68dffcb8af6de927b5",
       "node-v26.15.1-linux-x64.tar.gz": "1866b4e5a0116e006cdffd40c32980429760613406df18fa5e8900efd0a662cd"
     }
@@ -16,7 +15,6 @@
     "source_sha256": "27867a1032400efa3df42efdece0f86f1f46302066054501a1b4f7944e6e817a",
     "sha256": {
       "cloudflared-darwin-arm64": "b4eb090b3fc048b8cda3b1135c7be389b78ad0e3512cac3365cb062961eb96bc",
-      "cloudflared-darwin-amd64": "4861b347326b833c16e0f69c8d0f12af34049d4323511b473cacfffa04d8c13a",
       "cloudflared-linux-arm64": "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947",
       "cloudflared-linux-amd64": "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
     }
@@ -26,9 +24,7 @@
     "source": "https://go.dev/dl/{name}",
     "sha256": {
       "go1.27.5.darwin-arm64.tar.gz": "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0",
-      "go1.27.5.darwin-amd64.tar.gz": "830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597",
-      "go1.27.5.linux-arm64.tar.gz": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb",
-      "go1.27.5.linux-amd64.tar.gz": "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+      "go1.27.5.linux-arm64.tar.gz": "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
     }
   }
 }

@@ -75,7 +75,7 @@ struct NativeIntegrationTests {
         var wrapper = "#!/bin/sh\nexport NODE_EXTRA_CA_CERTS=\(quote(ca))\n"
         if let resolver {
             let preload = quote("--require=\"\(resolver.path)\"")
-            wrapper += "export NODE_OPTIONS=\"$NODE_OPTIONS \"\(preload)\n"
+            wrapper += "export NODE_OPTIONS=\(preload)\n"
         }
         wrapper += "exec \(quote(node)) \"$@\"\n"
         try #require(fs.createFile(atPath: path("node"), contents: Data(wrapper.utf8), attributes: [.posixPermissions: 0o700]))
@@ -109,16 +109,12 @@ struct NativeIntegrationTests {
         try await check(model, RuntimeConfig(nodePath: path("node"), projectPath: directory.path), path("desktop.js"))
     }
 
-    @Test func nodeLaunchOptionsMatchThePackagedArchitecture() async throws {
+    @Test func adapterLaunchesWithoutNodeOptions() async throws {
         try await withStubProject { model, runtime, entry in
             try Data().write(to: URL(fileURLWithPath: entry))
             #expect(try await model.checkRuntime(runtime) == "v26.15.1")
             let options = try String(contentsOfFile: runtime.nodePath + ".options", encoding: .utf8)
-            #if arch(x86_64)
-            #expect(options == "--jitless")
-            #else
             #expect(options.isEmpty)
-            #endif
         }
     }
 

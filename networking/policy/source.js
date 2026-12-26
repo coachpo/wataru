@@ -160,7 +160,6 @@ async function download(get, { id, size } = {}) {
   return Buffer.concat(chunks);
 }
 
-// 使用内置 HTTPS 解析器，规则下载不依赖无 JIT 运行时禁用的 WebAssembly。
 async function request(url, headers, signal, { agent, validateURL, readBody = buffer } = {}) {
   for (let redirects = 0;; redirects++) {
     validateURL?.(url);

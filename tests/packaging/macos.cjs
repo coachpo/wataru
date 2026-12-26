@@ -18,9 +18,9 @@ const host = '127.0.0.1';
 const policy = { mode: 'smart', defaultAction: 'proxy', unknownAction: 'auto', rules: [] };
 
 // 每个指令通过全新的控制管道发送，模拟仅退出界面后重新认领后台。
-async function call(action, extra = {}) {
+async function call(action, extra = {}, env = process.env) {
   const child = spawn(process.execPath, [path.join(core, 'desktop.js'), '--state-dir', state],
-    { stdio: ['pipe', 'pipe', 'inherit'], timeout: 20_000 });
+    { env, stdio: ['pipe', 'pipe', 'inherit'], timeout: 20_000 });
   const closed = once(child, 'close');
   const reader = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const requestID = randomUUID();
@@ -107,9 +107,8 @@ async function exercise(exitPort, targetPort, tokenFile, scenario) {
     if (scenario === 'bridge') {
       await probeBridge(current.bridge);
       // 真实的独立 Swift 进程必须能通过与扩展相同的 Network.framework 认证。
-      const { NODE_OPTIONS, ...nativeEnv } = process.env;
       const result = execFileSync('./peer', ['--probe'], {
-        input: JSON.stringify(current.bridge) + '\n', env: nativeEnv, encoding: 'utf8', timeout: 15_000,
+        input: JSON.stringify(current.bridge) + '\n', encoding: 'utf8', timeout: 15_000,
       });
       assert.equal(result, 'OK\n');
       return;
@@ -132,7 +131,8 @@ test('实际 Node 守卫能启动，外层 Access 替身不继承内核运行参
     '#!/bin/sh', 'set -eu', '[ "$1" = access ] && [ "$2" = login ] || exit 2',
     '[ -z "${NODE_OPTIONS+x}" ] || exit 3', ': > "$HOME/clean"', '',
   ].join('\n'), { mode: 0o700, flag: 'wx' });
-  await call('cloudflareLogin', { cloudflare: { hostname: 'offline.example.test', helper, stateDir } });
+  await call('cloudflareLogin', { cloudflare: { hostname: 'offline.example.test', helper, stateDir } },
+    { ...process.env, NODE_OPTIONS: '--trace-warnings' });
   assert(existsSync(path.join(stateDir, 'clean')));
 });
 

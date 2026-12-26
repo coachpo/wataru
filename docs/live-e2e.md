@@ -6,9 +6,9 @@
 
 ## 分发和干净安装
 
-- [ ] 经授权运行[原生 CI](ci.md)，在 Intel Mac 校验普通版、Loopback 和 `--jitless` 下的包内 Node 26，在 Linux x86_64 校验 GNU amd64 包。不用转译结果代替原生检查。
-- [ ] 验证两架构构建的应用、辅助程序和 System Extension 的正式签名、能力、描述文件、时间戳、公证票据及 Gatekeeper 结果。确认新的摘要对应最终文件。临时签名 DMG 不能用于这项验收。
-- [ ] 在没有 Node、Rust、源码、官方 UU 客户端或 cloudflared 的 Apple 芯片和 Intel Mac 分别安装。覆盖 macOS 14 最低版本与当前系统，检查首次打开、引导、菜单栏和辅助功能。对照 [Mac 构建和安装](../apps/macos/CONTRIBUTING.md)。
+- [ ] 经授权运行[原生 CI](ci.md)，在 Apple 芯片 Mac 上校验普通版和 Loopback，在 GNU Linux 上分别校验 amd64 和 arm64 包。不用转译结果代替原生检查。
+- [ ] 验证应用、辅助程序和 System Extension 的正式签名、能力、描述文件、时间戳、公证票据及 Gatekeeper 结果。确认新的摘要对应最终文件。临时签名 DMG 不能用于这项验收。
+- [ ] 在没有 Node、Rust、源码、官方 UU 客户端或 cloudflared 的 Apple 芯片 Mac 上安装。覆盖 macOS 14 最低版本与当前系统，检查首次打开、引导、菜单栏和辅助功能。对照 [Mac 构建和安装](../apps/macos/CONTRIBUTING.md)。
 - [ ] 用单个 GNU 包在 amd64、arm64 的实际 Linux 设备上安装。启用用户服务后检查重启、注销、系统启动、日志、升级与回退；检查独立账号、凭据和服务实例未被误接管。按 [Linux 指南](linux.md)单独验收出口权限、转发、地址转换和回收。
 
 ## 真实身份与线路

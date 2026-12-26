@@ -4,7 +4,7 @@ Wataru.app 可同时管理多个代理入口，内置 UU 远程和 Cloudflare �
 
 ## 安装和首次配置
 
-使用 macOS 14 或更高版本。选择与 Mac 架构匹配的安装包，核对校验值，将 **Wataru.app** 拖入「应用程序」，推出磁盘镜像后从应用程序目录打开。不要使用开发用的 Loopback 包登录真实 UU。系统扩展依赖匹配的签名、能力和系统批准，临时签名不能代替正式安装。见[正式分发](#developer-id-分发)。
+需要搭载 Apple 芯片（arm64）的 Mac，运行 macOS 14 或更高版本。核对安装包校验值，将 **Wataru.app** 拖入「应用程序」，推出磁盘镜像后从应用程序目录打开。不要使用开发用的 Loopback 包登录真实 UU。系统扩展依赖匹配的签名、能力和系统批准，临时签名不能代替正式安装。见[正式分发](#developer-id-分发)。
 
 1. 打开引导，确认内置组件可用。换机请先看[配置备份与恢复](backup.md)；从独立客户端切换请先看[逐路切换](migration.md#独立命令行客户端逐路切换)。
 2. **出口身份**：给出口命名，填写其证书里的服务器名称，例如 `exit.wataru.test`。选择出口提供的私有 CA 证书和客户端凭据文件；只有在内置 Node.js 默认信任该证书链时才可省略 CA。服务器私钥只留在出口服务器。证书名称、UU 设备和 Cloudflare 主机名是不同概念。
@@ -103,6 +103,6 @@ UU 的设备选择按设备 ID 保存，登录状态独立于线路。同一份�
 分发检查按 [Apple TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) 分别核对两个描述文件的有效期、设备范围、实际签名叶证书、团队与应用标识，以及签名和描述文件中三类网络扩展能力与 App 的安装权限。它使用可读的 plist 做构建诊断，不替代系统对 DER 描述文件的验证。可在隔离容器内运行 `python3 -IB tests/packaging/macos-profiles.py`，仅用合成描述文件和公开测试证书检查拒绝分支。
 
 1. 在获准的签名环境设置 `WATARU_SIGN_IDENTITY`（Developer ID Application 身份）、`WATARU_TEAM_ID`、`WATARU_APP_PROFILE` 和 `WATARU_NETWORK_PROFILE`（两个独立的 Developer ID 描述文件路径）。两个标识分别是 `local.wataru.app` 与 `local.wataru.app.network`。能力与 [App.entitlements](../Extensions/App.entitlements)、[Network.entitlements](../Extensions/Network.entitlements) 一致，`TEAMID` 在组装时替换。App 包含安装系统扩展的能力，两个签名都需要对应的 Network Extension 能力和应用组。
-2. 运行 `bin/build-macos --distribution --dmg`。脚本嵌入描述文件，按[从内到外的顺序](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac)签名并检查包和镜像。不要在签名后修改包内运行时或脚本。镜像名为 `dist/Wataru-v<版本>-macos-arm64.dmg` 或 `dist/Wataru-v<版本>-macos-x64.dmg`。
-3. 仅在明确获准上传对应镜像后，在目标原生架构的机器上执行 `bash packaging/macos/notarize.sh --submit arm64 <钥匙串配置名>` 或原生 Intel 环境对应的 `x64` 命令。脚本使用已有的 [notarytool 钥匙串配置](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)，等待 Apple 应答；通过后附加票据、检查 Gatekeeper 结果并输出最终 SHA-256。发布清单使用附加票据**之后**的摘要。
+2. 运行 `bin/build-macos --distribution --dmg`。脚本嵌入描述文件，按[从内到外的顺序](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac)签名并检查包和镜像。不要在签名后修改包内运行时或脚本。镜像名为 `dist/Wataru-v<版本>-macos-arm64.dmg`。
+3. 仅在明确获准上传对应镜像后，执行 `bash packaging/macos/notarize.sh --submit <钥匙串配置名>`。脚本使用已有的 [notarytool 钥匙串配置](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)，等待 Apple 应答；通过后附加票据、检查 Gatekeeper 结果并输出最终 SHA-256。发布清单使用附加票据**之后**的摘要。
 4. 在获准的干净机器上验证安装、应用启动、[扩展激活和替换](https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers)及实际网络路径。应用应先复制到“应用程序”，不要在镜像内启动服务。升级和卸载前先停止接管，检查系统代理、路由与 DNS 已恢复。

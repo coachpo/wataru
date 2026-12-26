@@ -17,23 +17,11 @@ LOCK = json.loads(Path(__file__).with_name("lock.json").read_text(encoding="utf-
 
 
 def native_arch():
-    if sys.platform == "darwin":
-        import ctypes
-        import errno
-
-        # uname 只反映当前进程看到的架构，必须在当前进程中查询转译标志。
-        translated = ctypes.c_int()
-        size = ctypes.c_size_t(ctypes.sizeof(translated))
-        query = ctypes.CDLL(None, use_errno=True).sysctlbyname
-        query.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
-                          ctypes.c_void_p, ctypes.c_size_t)
-        if query(b"sysctl.proc_translated", ctypes.byref(translated), ctypes.byref(size), None, 0) == -1:
-            code = ctypes.get_errno()
-            if code != errno.ENOENT:
-                raise OSError(code, os.strerror(code))
-        if translated.value:
-            raise ValueError("请使用原生架构的终端和 Python，不支持转译构建")
     machine = platform.machine()
+    if sys.platform == "darwin":
+        if machine != "arm64":
+            raise ValueError("macOS 仅支持原生 arm64，请使用 Apple 芯片 Mac 和原生 Python")
+        return machine
     if machine in ("arm64", "aarch64"):
         return "arm64"
     if machine == "x86_64":
@@ -81,7 +69,7 @@ def acquire(component, name, cache, offline):
     return cached(target, component["sha256"][name], offline, lambda out: download(url, out))
 
 
-def build_darwin(arch, output, cache):
+def build_darwin(output, cache):
     # Cloudflare 的预编译 Darwin 资产要求 15.0；用同版官方源和纯 Go 内部链接，
     # 保留工具链实际支持的最低系统版本，不修改 Mach-O 加载命令。
     spec = LOCK["cloudflared"]
@@ -91,7 +79,7 @@ def build_darwin(arch, output, cache):
         lambda out: download(f"https://codeload.github.com/cloudflare/cloudflared/tar.gz/{commit}", out),
     )
     go = LOCK["go"]
-    compiler = f"{go['version']}.{sys.platform}-{arch}.tar.gz"
+    compiler = f"{go['version']}.{sys.platform}-arm64.tar.gz"
     if compiler not in go["sha256"]:
         raise ValueError(f"不支持在 {sys.platform}/{platform.machine()} 上构建 macOS 运行时")
     toolchain = acquire(go, compiler, cache, False)
@@ -110,7 +98,7 @@ def build_darwin(arch, output, cache):
             "PATH": "/usr/bin:/bin", "GOTOOLCHAIN": "local", "GOENV": "off", "GOAUTH": "off",
             "GOWORK": "off", "GOPROXY": os.environ.get("GOPROXY") or "https://proxy.golang.org",
             "GOPATH": str(root / "modules"),
-            "GOCACHE": str(root / "cache"), "GOOS": "darwin", "GOARCH": arch, "CGO_ENABLED": "0",
+            "GOCACHE": str(root / "cache"), "GOOS": "darwin", "GOARCH": "arm64", "CGO_ENABLED": "0",
         })
 
 
@@ -135,7 +123,7 @@ def stage(platform, arch, directory, cache, offline):
     if platform == "darwin":
         connector = cached(
             cache / spec["version"] / cf_name, spec["sha256"][cf_name], offline,
-            lambda out: build_darwin(cf_arch, out, cache),
+            lambda out: build_darwin(out, cache),
         )
     else:
         connector = acquire(spec, cf_name, cache, offline)
@@ -155,6 +143,8 @@ def main():
     parser.add_argument("arch", choices=("arm64", "amd64", "x86_64", "x64"))
     parser.add_argument("output", type=Path, help="不存在或空的目标目录")
     args = parser.parse_args()
+    if args.platform == "darwin" and args.arch != "arm64":
+        parser.error("macOS 仅支持 arm64")
     native = native_arch()
     if ("arm64" if args.arch == "arm64" else "x86_64") != native:
         parser.error(f"只能获取本机原生架构 {native} 的运行时")

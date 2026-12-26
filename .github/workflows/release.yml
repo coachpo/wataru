@@ -35,13 +35,12 @@ jobs:
           pattern: candidate-*
           merge-multiple: true
           path: dist
-      - name: Verify all six test artifacts without publishing a release
+      - name: Verify test artifacts without publishing a release
         working-directory: dist
         run: |
           version=$(cat ../VERSION)
           packages=("wataru-v$version-linux-"{amd64,arm64}.tar.gz
-                    "Wataru-local-v$version-macos-"{arm64,x64}.dmg
-                    "Wataru-Loopback-v$version-macos-"{arm64,x64}.dmg)
+                    "Wataru-"{local,Loopback}"-v$version-macos-arm64.dmg")
           for package in "${packages[@]}"; do
             sha256sum "$package" | cmp - "$package.sha256"
           done

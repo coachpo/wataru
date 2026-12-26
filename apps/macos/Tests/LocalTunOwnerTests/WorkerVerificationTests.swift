@@ -96,9 +96,6 @@ struct WorkerVerificationTests {
               });
             });
             """, String(port)]
-        #if arch(x86_64)
-        process.arguments?.insert("--jitless", at: 0)
-        #endif
         try process.run()
         defer {
             if process.isRunning { process.terminate() }

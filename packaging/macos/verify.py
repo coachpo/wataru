@@ -30,8 +30,7 @@ def native_arch():
         text=True, stdout=subprocess.PIPE,
     )
     arch = result.stdout.strip()
-    require(result.returncode == 0 and arch in {"arm64", "x86_64"},
-            "无法确认本机原生目标；不支持 Rosetta 或交叉构建")
+    require(result.returncode == 0 and arch == "arm64", "请在 Apple 芯片 Mac 上原生构建或验证应用")
     return arch
 
 
@@ -113,14 +112,13 @@ def inspect_helpers(contents, identifier, arch, team, application):
         inspect_binary(helpers / helper, f"{identifier}.{helper}", arch, team)
     inspect_binary(helpers / "LocalTunService", f"{identifier}.localtun", arch, team)
     claims = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", helpers / "node"])
-    expected = {"com.apple.security.cs.allow-jit": True} if arch == "arm64" else {}
-    require((plistlib.loads(claims) if claims else {}) == expected, "Node 可执行内存权限与架构不符")
+    require(claims and plistlib.loads(claims) == {"com.apple.security.cs.allow-jit": True},
+            "内置 Node 应仅具有 JIT 权限")
     with tempfile.TemporaryDirectory() as work:
         def run(*args):
-            options = {"NODE_OPTIONS": "--jitless"} if arch == "x86_64" and args[0] == helpers / "node" else {}
             return subprocess.check_output(
                 args, text=True, cwd=work, timeout=20,
-                env={**options, "PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work,
+                env={"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work,
                      "XDG_STATE_HOME": work, "TUNNEL_STATE_DIR": work, "TUNNEL_ENV": f"{work}/unused"}
             ).strip()
 
@@ -143,8 +141,7 @@ def inspect_helpers(contents, identifier, arch, team, application):
         run(helpers / "cloudflared", "access", "tcp", "--help")
         uu = json.loads(run(helpers / "uu-client", "--state-dir", work, "version", "--json"))["data"]
         require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
-        mode = "--jitless" if arch == "x86_64" else "JIT"
-        print(f"Node.js {node} ({mode}) · {cf} · uu-client {uu['version']} ({application})")
+        print(f"Node.js {node} (JIT) · {cf} · uu-client {uu['version']} ({application})")
 
 
 def main(path, application, team):

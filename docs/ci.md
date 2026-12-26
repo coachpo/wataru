@@ -5,16 +5,16 @@
 | 工作流 | 可核对的结果 |
 | --- | --- |
 | [core](../.github/workflows/core.yml) | [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1) 上的 `bin/test-core`、`bin/test-policy`、`bin/test-dns`、`node --test "tests/local-tun/*.test.js"`，含本地分流、订阅、TCP、数据报和规则更新 |
-| [uu](../.github/workflows/uu.yml) | Rust 1.100.1、格式、Clippy、工作区测试、可执行文件依赖；非特权 Chromium 作为主控验证直连及 TURN UDP/TCP/TLS，作为应答端验证主动 DTLS、开流与指纹拒绝；两种 Mac 分别原生构建客户端并检查无登录状态 |
+| [uu](../.github/workflows/uu.yml) | Rust 1.100.1、格式、Clippy、工作区测试、可执行文件依赖；非特权 Chromium 作为主控验证直连及 TURN UDP/TCP/TLS，作为应答端验证主动 DTLS、开流与指纹拒绝；在 Apple 芯片 Mac 上原生构建客户端并检查无登录状态 |
 | [integration](../.github/workflows/integration.yml) | [四类入口并发收发](../tests/integration/transport.test.js)；UU 主控与主机运行真实四进程、断线恢复、UDP、QUIC 和 Linux TUN 实验。账号、信令、TURN 均为本地测试服务 |
 | [networking](../.github/workflows/networking.yml) | 专用容器内的弱网、双栈、Linux TUN 及 QUIC 行为，启用分流后的转发性能、规则库加载与查询、双栈路由投影；真实 cloudflared 客户端连接回环 WSS 模型，不使用 Cloudflare 账号或线上 Access 服务 |
 | [linux](../.github/workflows/linux.yml) | GNU amd64、arm64 原生构建，检查内置组件、独立 uu-host 包和身份工具，在未预装 Node.js 的容器中验证完整软件包。另在专用容器中仅给包内 TUN helper 授予网络管理能力，检查普通用户启动、双栈收发、MTU 协商及会话释放 |
-| [macos](../.github/workflows/macos.yml) | 在 [macOS 26 的 Apple 芯片和 Intel 运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)上用合成描述文件检查团队、证书、有效期和扩展能力匹配；检查本地栈和规则解析器的格式、Clippy 与测试，从普通包提取本地栈做模拟网卡集成；运行 Swift 测试、编译并嵌入系统扩展，分别构建和验证普通版及 Loopback 版应用与磁盘映像。仅在原生 Intel Mac 上使用包内 Node 执行 `NODE_OPTIONS=--jitless bin/test-policy` |
+| [macos](../.github/workflows/macos.yml) | 用合成描述文件检查团队、证书、有效期和扩展能力匹配；检查本地栈和规则解析器的格式、Clippy 与测试，从普通包提取本地栈做模拟网卡集成；运行 Swift 测试、编译并嵌入系统扩展，分别构建和验证普通版及 Loopback 版应用与磁盘映像 |
 
 ## 复现和环境
 
 - 内核、网络、UU 主机与集成测试使用 Linux arm64。内核和网络镜像共用 [Node.js 26.15.1 Bookworm](https://github.com/docker-library/official-images/blob/master/library/node) 构建阶段，版本必须匹配[内置运行时清单](../packaging/runtime/lock.json)。Mac 原生测试使用该清单解包的 Node，不依赖运行器预装版本。
-- 各包只在对应的[原生运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)构建和运行。Linux arm64、amd64 分别使用 `ubuntu-24.04-arm`、`ubuntu-24.04`；Mac arm64、x64 分别使用 `macos-26`、`macos-26-intel`。本地在 Apple 芯片上只验证 arm64，Intel 留给对应 CI，不使用转译或交叉编译。Intel Mac 内置 Node 用 `--jitless`，验包同时检查未授予 JIT 等额外权限。
+- 各包只在对应的[原生运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)构建和运行，不使用转译或交叉编译。Linux arm64、amd64 分别使用 `ubuntu-24.04-arm`、`ubuntu-24.04`；macOS 仅支持 arm64，使用 `macos-26`。
 - 命令入口及本机测试边界见[贡献指南](../CONTRIBUTING.md)。Linux CI 用[多阶段镜像](../.github/scripts/ci.Dockerfile)准备依赖；正式检查使用[独立状态目录](../.github/scripts/isolated.env)、只读源码挂载或源码副本，以及 `docker run --rm --init --network none`。网络相关作业只在各自容器内开启 `NET_ADMIN`、`/dev/net/tun` 和双栈转发；不要在宿主或共享命名空间复现。
 - [四进程检查](uu-e2e.md)使用同一份源码构建主控、主机和中继夹具，`bin/test-integration --binaries` 接受包含这三个文件的目录。
 - [双线路检查](../transports/uu/tests/dual.py)分别将UU 直连、TURN/TLS 与官方 `cloudflared access tcp` 放在同一监管进程下。两条线路使用相同出口身份，按实际目标连接核对故障切换、手动锁定和不重放；IP 会话经真实 Linux TUN 核对双栈回包。账号、信令、TURN、WSS 边缘和系统 `packetFlow` 为隔离夹具，不代表线上账号或 Apple 接管验收。
@@ -22,6 +22,6 @@
 
 ## 产物与正式交付
 
-手动运行增加三项长测：`bin/test-network soak 1800` 对两种 TCP 路径模型各施加 30 分钟负载，`soak-udp 1800` 和 `packet 1800` 分别采样双栈 UDP 及真实 IP 会话。各架构的软件包和摘要保留一天。所有作业通过后，`checksums` 再下载当次六个测试构件（两个 GNU Linux 包、两个 `Wataru-local` 镜像和两个 `Wataru-Loopback` 镜像），逐一比对原始摘要并生成 `SHA256SUMS`。将六个文件与清单放在同一目录，用 `sha256sum --strict --check SHA256SUMS` 或 `shasum -a 256 -c SHA256SUMS` 检查。
+手动运行增加三项长测：`bin/test-network soak 1800` 对两种 TCP 路径模型各施加 30 分钟负载，`soak-udp 1800` 和 `packet 1800` 分别采样双栈 UDP 及真实 IP 会话。各架构的软件包和摘要保留一天。所有作业通过后，`checksums` 再下载两个 GNU Linux 包及 macOS arm64 的 `Wataru-local` 和 `Wataru-Loopback` 镜像，逐一比对原始摘要并生成 `SHA256SUMS`。将四个文件与清单放在同一目录，用 `sha256sum --strict --check SHA256SUMS` 或 `shasum -a 256 -c SHA256SUMS` 检查。
 
-`Wataru-local` 和 `Wataru-Loopback` 都是临时签名测试镜像，不能改名后分发。正式交付需按[构建说明](../apps/macos/CONTRIBUTING.md)为两种架构单独准备签名和公证后的 DMG，验证安装、系统扩展及真实路径。与同版的两个 Linux 包一起重新计算正式摘要，不能沿用测试清单。正式签名、公证、远程写入及发布都需要单独授权。
+`Wataru-local` 和 `Wataru-Loopback` 都是临时签名测试镜像，不能改名后分发。正式交付需按[构建说明](../apps/macos/CONTRIBUTING.md)准备签名和公证后的 arm64 DMG，验证安装、系统扩展及真实路径。与同版的两个 Linux 包一起重新计算正式摘要，不能沿用测试清单。正式签名、公证、远程写入及发布都需要单独授权。

@@ -196,8 +196,7 @@ function start(config, command, onChange) {
     fs.mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
     guard = fork(__filename, [config.helper, config.hostname, command], {
       cwd: config.stateDir, env: environment(config.stateDir), detached: true,
-      // 这里已经清掉 NODE_OPTIONS。仅 Intel Mac 的 Node 守卫需要解释执行，不能传给 cloudflared。
-      execArgv: process.platform === 'darwin' && process.arch === 'x64' ? ['--jitless'] : [],
+      execArgv: [],
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     });
   } catch {

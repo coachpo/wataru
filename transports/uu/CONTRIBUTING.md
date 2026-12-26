@@ -16,13 +16,12 @@ bash transports/uu/scripts/package.sh "$target"
 [打包脚本](scripts/package.sh) 使用固定的正式应用描述，检查架构、依赖、内置应用描述和设备卡片。压缩包位于 `transports/uu/dist/`，不提交到 Git。这是独立 UU 主机包，不是 Wataru 统一出口包。
 
 ```sh
-# 在 Mac 上构建本机架构的 uu-client
-target=$(rustc -vV | sed -n 's/^host: //p')
-cargo fetch --locked --manifest-path transports/uu/Cargo.toml --target "$target"
+# 在 Apple 芯片 Mac 上构建原生 arm64 的 uu-client
+cargo fetch --locked --manifest-path transports/uu/Cargo.toml --target aarch64-apple-darwin
 bash transports/uu/scripts/package-macos.sh transports/uu/dist/uu-client
 ```
 
-[Mac 构建脚本](scripts/package-macos.sh) 需要 Command Line Tools 和 Python 3。脚本检查最低版本为 macOS 14、只链接系统库、应用描述正确、没有构建者主目录，并使用本机临时签名。`--loopback` 生成只能连接本机合成服务的测试版本，`uu-client version --json` 的 `application` 字段区分两者。Apple 芯片本机只构建和验证原生 arm64，Intel 构件由相应的原生 CI 运行器负责，不使用翻译层。
+[Mac 构建脚本](scripts/package-macos.sh) 需要 Command Line Tools 和 Python 3。脚本检查最低版本为 macOS 14、只链接系统库、应用描述正确、没有构建者主目录，并使用本机临时签名。`--loopback` 生成只能连接本机合成服务的测试版本，`uu-client version --json` 的 `application` 字段区分两者。
 
 [组件检查](../../bin/test-uu) 使用独立 Rust 工作区。[离线互通检查](../../bin/test-integration) 使用同一份源码构建的 `uu-client`、`uu-host` 和 `relay-fixture`。源码默认回环应用与正式包不可混用。
 

@@ -138,10 +138,6 @@ private final class ControlChannel {
         process.arguments = [script.path, "--state-dir", stateDirectory.path]
         // 不继承终端中的代理、Node 注入选项、信任覆盖或 TUNNEL_* 配置。
         process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
-        #if arch(x86_64)
-        // Intel 的内置 V8 需要解释执行。固定环境选项也覆盖后续不继承 execArgv 的 Node 监管进程。
-        process.environment?["NODE_OPTIONS"] = "--jitless"
-        #endif
         process.standardInput = outbound
         process.standardOutput = inbound
         process.standardError = FileHandle.nullDevice

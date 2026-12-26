@@ -5,7 +5,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import platform
 import select
 import subprocess
 import sys
@@ -55,8 +54,6 @@ def verify(bundle, root):
     env = {"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8", "HOME": str(root),
            "CFFIXED_USER_HOME": str(root), "TMPDIR": str(root), "XDG_STATE_HOME": str(root),
            "TUNNEL_STATE_DIR": str(root / "state"), "TUNNEL_ENV": str(root / "unused")}
-    if platform.machine() == "x86_64":
-        env["NODE_OPTIONS"] = "--jitless"
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", bundle], env=env, check=True)
     helpers = bundle / "Contents/Helpers"
     args = argparse.Namespace(node=helpers / "node", stack=helpers / "local-tun-stack")

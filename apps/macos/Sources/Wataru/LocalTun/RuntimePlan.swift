@@ -37,6 +37,7 @@ struct LocalTunPrograms: Sendable {
     let stack: URL
     let policy: URL
     let owner: URL
+    let environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
 
     init(_ runtime: RuntimeConfig) {
         node = URL(fileURLWithPath: runtime.nodePath)
@@ -45,14 +46,6 @@ struct LocalTunPrograms: Sendable {
         owner = helpers.appending(path: "LocalTunOwner")
         policy = URL(fileURLWithPath: runtime.projectPath, isDirectory: true)
             .deletingLastPathComponent().appending(path: "networking/local-tun/policy.js")
-    }
-
-    var environment: [String: String] {
-        var result = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
-        #if arch(x86_64)
-        result["NODE_OPTIONS"] = "--jitless"
-        #endif
-        return result
     }
 }
 

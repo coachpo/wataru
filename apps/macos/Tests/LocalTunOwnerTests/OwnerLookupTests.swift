@@ -164,9 +164,6 @@ struct OwnerLookupTests {
             Promise.all(Array.from({length: 6}, (_, i) => pair(i % 2 ? '127.0.0.1' : '::1', i < 2)))
                .then(flows => console.log(JSON.stringify({ pid: process.pid, flows })));
             """]
-        #if arch(x86_64)
-        child.arguments?.insert("--jitless", at: 0)
-        #endif
         if let parent, let executable, let arguments = child.arguments {
             child.executableURL = parent
             child.arguments = ["-e", """
@@ -175,9 +172,6 @@ struct OwnerLookupTests {
                 child.on('exit', () => process.exit());
                 process.on('SIGTERM', () => child.kill());
                 """, executable.path] + arguments
-            #if arch(x86_64)
-            child.arguments?.insert("--jitless", at: 0)
-            #endif
         }
         let output = Pipe()
         child.standardOutput = output
