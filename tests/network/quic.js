@@ -18,6 +18,11 @@ function isolated() {
   assert.deepEqual(readdirSync('/sys/class/net'), ['lo'], '需要 --network none');
 }
 
+// 出口进程关闭管道后，独立的 TUN 助手仍需退出，内核才会移除接口。
+function tunReleased() {
+  return !existsSync('/sys/class/net/wataru0');
+}
+
 async function exercise(config, kind, version, dnsCases = []) {
   isolated();
   const request = kind === 'ip' ? { kind, mtu: 1280 }
@@ -54,7 +59,7 @@ async function exercise(config, kind, version, dnsCases = []) {
     stream.destroy();
     if (kind === 'ip') {
       const deadline = performance.now() + 10000;
-      while (existsSync('/sys/class/net/wataru0')) {
+      while (!tunReleased()) {
         assert.ok(performance.now() < deadline, '旧 IP 会话未回收');
         await delay(10);
       }
@@ -79,4 +84,4 @@ async function main() {
 
 if (require.main === module) main().catch((error) => { console.error(error); process.exitCode = 1; });
 
-module.exports = { exercise, isolated };
+module.exports = { exercise, isolated, tunReleased };

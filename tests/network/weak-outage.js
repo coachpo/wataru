@@ -6,7 +6,7 @@ const test = require('node:test');
 const { openRemote } = require('../../core/src/client/open-tunnel.js');
 const { openPacket } = require('../../core/src/packet/client.js');
 const { listen, until } = require('../../core/test/fixtures/path.js');
-const { exercise, isolated } = require('./quic.js');
+const { exercise, isolated, tunReleased } = require('./quic.js');
 const { laboratory, install, echo, session, TARGET } = require('./weak-lab.js');
 
 test('持续断网：默认存活期限过后 TCP、UDP、TUN 释放，恢复后只用全新会话', { timeout: 210000 }, async (t) => {
@@ -38,7 +38,8 @@ test('持续断网：默认存活期限过后 TCP、UDP、TUN 释放，恢复后
     assert.equal(stream.errored?.code, 'ETIMEDOUT');
     return Math.round(performance.now() - started);
   }));
-  await until(() => !tcp.sockets.size && server().fd === baseline.fd, '持续断网后出口仍有未回收资源');
+  await until(() => !tcp.sockets.size && server().fd === baseline.fd && tunReleased(),
+    '持续断网后出口仍有未回收的连接、文件描述符或 TUN 接口');
   isolated();
   await assert.rejects(openPacket({ ...config, connectTimeoutMs: 2000 }, { kind: 'probe' }), { code: 'ETIMEDOUT' });
   assert.ok(stats().drops > 0);
