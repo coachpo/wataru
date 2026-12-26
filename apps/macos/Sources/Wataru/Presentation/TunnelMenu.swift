@@ -6,7 +6,8 @@ struct MenuLabel: View {
     private var badge: String? {
         if model.entries?.entries.contains(where: {
             $0.model !== model && ($0.model.confirmation != nil || $0.model.snapshot.restarting || $0.model.issue != nil ||
-                                   $0.model.capture.issue != nil || $0.model.selectedHealth?.healthy == false)
+                                   $0.model.capture.issue != nil || $0.model.selectedHealth?.healthy == false ||
+                                   $0.model.latestProbe.passed == false)
         }) == true { return "exclamationmark.circle.fill" }
         return switch model.visibleState {
         case .absent: nil
@@ -14,7 +15,7 @@ struct MenuLabel: View {
             model.uuSummary.status == .checking ? "circle.dotted" :
                 model.uuNeedsAttention || model.capture.issue != nil || model.selectedHealth?.healthy == false ? "exclamationmark.circle.fill" :
                 model.probe.isRetrying ? "arrow.triangle.2.circlepath" :
-                model.probe.passed == false ? "exclamationmark.circle.fill" : nil
+                model.latestProbe.passed == false ? "exclamationmark.circle.fill" : nil
         case .unknown: "questionmark.circle"
         default: "circle.dotted"
         }
@@ -25,7 +26,7 @@ struct MenuLabel: View {
         Image(nsImage: image)
             .renderingMode(.template)
             .accessibilityLabel(["Wataru", model.serviceTitle, model.uuStatus.map { _ in "UU \(model.uuSummary.text)" },
-                                 model.probe.summary].compactMap { $0 }.joined(separator: "，"))
+                                 model.latestProbeSummary].compactMap { $0 }.joined(separator: "，"))
     }
 
     // MenuBarExtra 需要可独立着色的模板位图；状态章占据独立的右侧槽。

@@ -419,6 +419,12 @@ struct NativeIntegrationTests {
             #expect(model.copyValue(.address) == "127.0.0.1:\(port)")
             #expect(model.copyValue(.http) == nil)
             model.finishWizard()
+            model.setPeriodicProbe(seconds: 60)
+            await model.periodicProbe.task?.value
+            let periodic = try #require(model.periodicProbe.result)
+            #expect(periodic.passed == true && periodic.selectedResult?.stage == .target)
+            #expect(periodic.request?.mode == .fixed && periodic.request?.probeID != model.probe.request?.probeID)
+            model.setPeriodicProbe(seconds: nil)
             await model.syncStatus()
             #expect(model.snapshot.metrics?.activeCount == 0)
             #expect(model.snapshot.metrics?.upBytes == 0)
@@ -1078,6 +1084,75 @@ struct NativeIntegrationTests {
                 if let owner = model.snapshot.instance { try? await model.stop(owner) }
             }
             throw error
+        }
+    }
+
+    @Test(.enabled(if: environment["WATARU_FIXTURE_ROOT"] != nil))
+    func periodicConnectDoesNotOverwriteFullDiagnosticsOrCountAsTraffic() async throws {
+        try await withFixture { store, runtime, endpoint, ports, _ in
+            let route = Route(name: "测试线路", endpointID: endpoint.id, dialPort: String(ports.exit))
+            let site = "https://127.0.0.1:\(ports.secure)"
+            let full = ProbeOptions(mode: .full,
+                                    connect: ProbeTarget(url: site + "/ok", expectedText: "local-fixture"),
+                                    socks: ProbeTarget(url: site + "/missing"),
+                                    http: ProbeTarget(url: "http://127.0.0.1:\(ports.plain)/ok"))
+            let config = Configuration(runtime: runtime, proxy: .init(listenPort: "0"), endpoints: [endpoint],
+                                       routes: [route], selectedRouteID: route.id, probes: full)
+            _ = try store.save(ConfigRecord(current: config))
+            var time = ContinuousClock.now
+            let monitor = PeriodicProbe(now: { time })
+            let collection = EntryCollection(store: store) { AppModel(store: $0, periodicProbe: monitor) }
+            let model = collection.primary
+            collection.startMonitoring()
+            defer { collection.endMonitoring() }
+            try await wait(for: "首次采样") { !model.initialRefresh }
+            try await withRunningEntries([model]) {
+                model.runCheck()
+                try await wait(for: "手动完整检查") { !model.probe.isRunning && !model.isRefreshing }
+                let manual = try #require(model.probe.request?.probeID)
+                try #require(model.probe.failure?.httpStatus == 404)
+                model.probe.selectedID = "http"
+                let ui = MountedConsole(model, content: DiagnosticsView())
+                defer { ui.unmount() }
+                try #require(ui.switches.count == 1)
+                let toggle = try #require(ui.switches.first)
+                #expect(toggle.state == .off && toggle.isEnabled)
+                toggle.state = .on
+                try #require(toggle.sendAction(toggle.action, to: toggle.target))
+                try await ui.waitUntil { model.record.periodicProbeSeconds == 60 }
+                await model.periodicProbe.task?.value
+                let automatic = try #require(model.periodicProbe.result)
+                let id = try #require(automatic.request?.probeID)
+                #expect(id != manual && automatic.request?.mode == .quick)
+                #expect(automatic.passed == true && automatic.selectedResult?.httpStatus == 200)
+                #expect(model.latestProbe === automatic)
+                #expect(model.probe.request?.probeID == manual && model.probe.selectedID == "http")
+                #expect(model.probe.failure?.httpStatus == 404 && model.config.probes == full)
+                try await ui.waitUntil { ui.selectedSegment(containing: "最近定时检查") == "最近手动检查" }
+                // 只推进时钟，不点检查也不主动刷新，让入口监控自行派发下一轮。
+                model.setPeriodicProbe(seconds: 30)
+                #expect(monitor.result === automatic && monitor.task == nil)
+                time += .seconds(30)
+                try await wait(for: "下一轮定时检查") {
+                    guard let next = monitor.result else { return false }
+                    return next.passed == true && next.request?.probeID != id
+                }
+                #expect(model.probe.request?.probeID == manual && model.probe.selectedID == "http")
+                await model.syncStatus()
+                model.showLogs(probeID: id, caseID: nil)
+                let rows = model.activity.logRows.filter { $0.kind == "probe.succeeded" }
+                #expect(rows.map(\.caseID) == ["connect"])
+                #expect(model.snapshot.metrics?.activeCount == 0)
+                #expect(model.snapshot.metrics?.upBytes == 0 && model.snapshot.metrics?.downBytes == 0)
+
+                var invalidBody = full
+                invalidBody.connect.expectedText = "not-in-the-fixture"
+                try #require(model.saveProbes(invalidBody))
+                await model.syncStatus()
+                await model.periodicProbe.task?.value
+                #expect(model.latestProbe.failure?.code == "ERR_BODY_MISMATCH")
+                #expect(!model.diagnosticReport.contains("not-in-the-fixture"))
+            }
         }
     }
 

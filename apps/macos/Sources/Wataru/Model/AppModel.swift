@@ -56,10 +56,16 @@ final class AppModel {
     // 确认仅适用于本次打开的入口和具体拨号点，不随备份、复制入口或工作区恢复而转移。
     var confirmedDirectTCP: Set<TCPDialPoint> = []
     let probe = ProbeController()
+    let periodicProbe: PeriodicProbe
     let activity = ActivityStore()
 
     var record = ConfigRecord() {
         didSet {
+            if (oldValue.periodicProbeSeconds == nil) != (record.periodicProbeSeconds == nil) ||
+                oldValue.current.proxy.fixedTarget != record.current.proxy.fixedTarget ||
+                oldValue.current.probes.connect != record.current.probes.connect {
+                periodicProbe.reset()
+            }
             if !confirmedDirectTCP.isEmpty,
                oldValue.current.routes != record.current.routes || oldValue.current.endpoints != record.current.endpoints {
                 let current = record.current
@@ -165,8 +171,10 @@ final class AppModel {
     @ObservationIgnored var quitApplication: () -> Void = {}
     @ObservationIgnored var unexpectedExit: (String) -> Void = { _ in }
 
-    init(store: ConfigStore, control: (any DesktopControlling)? = nil, capture: CaptureController? = nil) {
+    init(store: ConfigStore, control: (any DesktopControlling)? = nil, capture: CaptureController? = nil,
+         periodicProbe: PeriodicProbe = PeriodicProbe()) {
         self.store = store
+        self.periodicProbe = periodicProbe
         self.capture = capture ?? CaptureController(directory: store.directory)
         let control = control ?? NodeControl(store: store)
         self.control = control
@@ -253,6 +261,10 @@ final class AppModel {
     func persist(_ next: ConfigRecord, from source: SaveSource = .record) -> Bool {
         do {
             var updated = next
+            if record.current.proxy.isFixed != next.current.proxy.isFixed ||
+                !record.current.probeAddress.utf8.elementsEqual(next.current.probeAddress.utf8) {
+                updated.periodicProbeSeconds = nil
+            }
             if !showWizard, record.current != next.current, let draft = next.wizard {
                 updated.wizard = draft.mergingChanges(from: record.current, to: next.current)
             }
@@ -272,7 +284,10 @@ final class AppModel {
     func reportSaveFailure(_ error: Error, from source: SaveSource = .record) {
         failedSave = source
         // 后续 I/O 失败不能证明本机已取得新版本。只有载入或锁内合并后才解除冲突。
-        if (error as? ConfigStoreError) == .conflict { needsReload = true }
+        if (error as? ConfigStoreError) == .conflict {
+            needsReload = true
+            periodicProbe.reset()
+        }
         issue = needsReload ? ConfigStoreError.conflict.localizedDescription : error.localizedDescription
         showingSaveError = true
     }

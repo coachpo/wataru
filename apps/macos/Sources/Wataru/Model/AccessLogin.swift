@@ -58,6 +58,7 @@ extension AppModel {
 
     private func beginAccessLogin(_ host: String, pausing lease: CaptureLease?) {
         guard canEdit, !probe.isRunning else { return }
+        periodicProbe.reset()
         pendingAutoStartVersion = nil
         // 暂停到恢复之间租约已移除，但仍须为主入口保留恢复意向，不能让另一入口在此时开始登录。
         if lease != nil { reservedConfiguration = config }

@@ -300,6 +300,31 @@ struct UURouteTests {
         }
     }
 
+    @Test func periodicCheckFollowsTheSessionAndNotTheCarrierPath() async throws {
+        try await withFixture { model, control in
+            model.setPeriodicProbe(seconds: 60)
+            control.onStart = { [weak control] in control?.current.transport = status(.connecting, generation: 0) }
+            model.start()
+            await model.operation?.value
+            #expect(!control.actions.contains(.probe))
+            @MainActor func sample(_ value: UUStatus) async {
+                control.current.transport = value
+                await model.syncStatus()
+                await model.periodicProbe.task?.value
+            }
+            await sample(status(.connected))
+            try #require(model.latestProbe.passed == true)
+            await sample(status(.connected, route: .relay))
+            #expect(control.calls.compactMap(\.probe).count == 1)
+            await sample(status(.reconnecting, problem: .sessionLost))
+            #expect(model.latestProbe.passed == nil)
+            await sample(status(.connected, generation: 2))
+            #expect(model.latestProbe.passed == true)
+            await sample(status(.connected, generation: 3))
+            #expect(control.calls.compactMap(\.probe).count == 3 && model.probe.idle)
+        }
+    }
+
     @Test func aCheckBelongsToTheSessionItFinishedIn() async throws {
         try await withFixture { model, control in
             model.start()

@@ -25,6 +25,8 @@ struct ConfigRecord: Codable, Equatable, Sendable {
     var configRevision: String?
     var entryName: String?
     var restoreReview: RestoreReview?
+    // 周期访问只属于本机这个入口，不随线路复制或完整配置备份转移。
+    var periodicProbeSeconds: Int?
 }
 
 enum ConfigStoreError: LocalizedError {

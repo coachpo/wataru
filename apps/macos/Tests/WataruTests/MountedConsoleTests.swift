@@ -63,6 +63,16 @@ struct MountedConsole {
 
     func enabled(_ name: String) -> Bool { button(name)?.isAccessibilityEnabled?() == true }
 
+    // 离屏滚动区不暴露 SwiftUI 生成的开关标签，直接操作挂载的原生控件。
+    var switches: [NSSwitch] {
+        @MainActor func collect(_ node: NSView) -> [NSSwitch] {
+            if let control = node as? NSSwitch { return [control] }
+            return node.subviews.flatMap { collect($0) }
+        }
+        view.layoutSubtreeIfNeeded()
+        return collect(view)
+    }
+
     func selectedSegment(containing title: String) -> String? {
         @MainActor func search(_ root: NSView) -> String? {
             if let picker = root as? NSSegmentedControl, picker.selectedSegment >= 0,

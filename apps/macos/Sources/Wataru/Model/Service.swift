@@ -114,6 +114,7 @@ extension AppModel {
         guard snapshot.instance == expected else { throw DesktopError.conflict }
         try entries?.localTun.withdraw(self)
         probe.reset()
+        periodicProbe.reset()
         phase = .stopping
         try await capture.stop(expected: expected)
         let stopped: ServiceSnapshot = try await control.send(

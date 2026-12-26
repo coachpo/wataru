@@ -33,8 +33,12 @@ extension AppModel {
 struct DiagnosticsView: View {
     @Environment(AppModel.self) private var model
     @State private var expandedStage: ProbeStage?
+    @State private var showingManual = false
 
-    private var probe: ProbeController { model.probe }
+    private var probe: ProbeController {
+        if model.probe.isRunning || (showingManual && model.probe.request != nil) { return model.probe }
+        return model.periodicProbe.result ?? model.probe
+    }
 
     var body: some View {
         ConsolePage("诊断") {
@@ -67,8 +71,17 @@ struct DiagnosticsView: View {
                 VStack(spacing: 12) {
                     ScrollView {
                         VStack(alignment: .leading, spacing: compact ? 8 : 16) {
+                            if model.periodicProbe.result != nil && model.probe.request != nil && !model.probe.isRunning {
+                                Picker("检查记录", selection: $showingManual) {
+                                    Text("最近定时检查").tag(false)
+                                    Text("最近手动检查").tag(true)
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                            }
                             statusPanel(compact: compact)
                             routeBar(compact: compact)
+                            periodicControls
                             if let route = model.serviceConfig.selectedRoute, model.visibleState == .listening {
                                 transportStatus(route)
                             }
@@ -91,8 +104,53 @@ struct DiagnosticsView: View {
                     actions
                 }
             }
+            .onChange(of: model.probe.request?.probeID, initial: true) { _, id in
+                // 开始手动诊断后保持用户正在阅读的结果，不让后台回执切走分项。
+                showingManual = id != nil && model.latestProbe === model.probe
+            }
             .onChange(of: probe.selectedID) { expandedStage = nil }
         }
+    }
+
+    private var periodicControls: some View {
+        let config = model.serviceConfig
+        let enabled = model.record.periodicProbeSeconds != nil
+        return HStack(spacing: 12) {
+            Toggle("定时检查链路", isOn: Binding(
+                get: { model.record.periodicProbeSeconds != nil },
+                set: { model.setPeriodicProbe(seconds: $0 ? PeriodicProbe.defaultSeconds : nil) }
+            ))
+            .toggleStyle(.switch)
+            .disabled(!enabled && !config.hasPeriodicTarget)
+            if enabled {
+                Picker("检查间隔", selection: Binding(
+                    get: { model.record.periodicProbeSeconds ?? PeriodicProbe.defaultSeconds },
+                    set: { model.setPeriodicProbe(seconds: $0) }
+                )) {
+                    ForEach(PeriodicProbe.intervals, id: \.self) { seconds in
+                        Text("\(seconds) 秒").tag(seconds)
+                    }
+                }
+                .fixedSize()
+            }
+            Spacer(minLength: 0)
+            Group {
+                if config.proxy.isFixed {
+                    Text("只连接固定 TCP 目标")
+                } else if !config.hasPeriodicTarget {
+                    Text("先在检查选项中设置 HTTPS 目标")
+                } else if probe.request?.mode == .full && probe.selectedItem?.protocol != .connect {
+                    Text("CONNECT · \(config.probeAddress)").lineLimit(1).truncationMode(.middle)
+                        .help(config.probeAddress)
+                } else {
+                    Text("仅通过 CONNECT 检查 HTTPS 目标")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(Palette.secondary)
+        }
+        .padding(.horizontal, 16)
+        .disabled(!model.canEdit || model.record.pending != nil)
     }
 
     private func statusPanel(compact: Bool) -> some View {
@@ -248,7 +306,7 @@ struct DiagnosticsView: View {
     private func steps(compact: Bool) -> some View {
         VStack(spacing: 0) {
             HStack {
-                FormCaption("检查详情")
+                FormCaption(probe === model.probe ? "检查详情" : "定时检查详情")
                 Spacer()
                 let result = probe.selectedResult
                 let method = probe.selectedItem?.protocol.title
@@ -282,7 +340,7 @@ struct DiagnosticsView: View {
                 model.showLogs(probeID: probe.request?.probeID, caseID: probe.selectedID)
             }
             .disabled(!model.canNavigate || probe.selectedResult == nil)
-            Button("复制诊断报告", systemImage: "doc.on.doc") { model.copy(model.diagnosticReport) }
+            Button("复制诊断报告", systemImage: "doc.on.doc") { model.copy(model.diagnosticReport(for: probe)) }
                 .help("复制所有分项的脱敏摘要，不包括地址、设备和文件路径。")
                 .disabled(probe.isRunning || (probe.request == nil && model.uuStatus == nil))
         }

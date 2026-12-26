@@ -81,6 +81,31 @@ struct EntryCollectionTests {
         await model.operation?.value
     }
 
+    @Test func periodicChecksBelongToTheEntryNotTheSelectedTabOrACopy() async throws {
+        try await withCollection { collection in
+            let first = collection.primary
+            try #require(first.saveProbes(ProbeOptions(connect: .init(url: "https://check.test/"))))
+            first.setPeriodicProbe(seconds: 60)
+            let second = try await addSecond(collection)
+            #expect(collection.selected.id == second.id)
+            #expect(second.model.record.periodicProbeSeconds == nil)
+            let copy = try collection.exportBackup()
+            #expect(!String(decoding: copy, as: UTF8.self).contains("periodicProbeSeconds"))
+            collection.startMonitoring()
+            let owner = try await start(first)
+            _ = try await start(second.model)
+            await first.periodicProbe.task?.value
+            let primary = try #require(first.control as? SimulatedControl)
+            let other = try #require(second.model.control as? SimulatedControl)
+            #expect(primary.calls.filter { $0.action == .probe }.map(\.expected) == [owner])
+            #expect(!other.actions.contains(.probe))
+            #expect(collection.selected.id == second.id && first.latestProbe.passed == true)
+            collection.endMonitoring()
+            await first.syncStatus()
+            #expect(first.periodicProbe.result == nil && first.periodicProbe.task == nil)
+        }
+    }
+
     @Test func duplicateHasIndependentConfigurationAndOnlyOptedInEntryStartsOnReopen() async throws {
         try await withCollection { collection in
             collection.rename("  Cloudflare  ")

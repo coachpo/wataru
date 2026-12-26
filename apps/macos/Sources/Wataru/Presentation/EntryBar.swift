@@ -99,7 +99,7 @@ private struct EntryTab: View {
         }
         if let message = model.capture.issue { return message }
         if model.uuNeedsAttention { return model.uuTargetProblem?.title ?? model.uuSummary.text }
-        if model.probe.passed == false { return model.probe.summary }
+        if model.latestProbe.passed == false { return model.latestProbeSummary }
         if let route = model.selectedHealth, route.healthy == false { return route.summary }
         return nil
     }

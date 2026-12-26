@@ -22,6 +22,7 @@ final class ProbeController {
     private var pinnedID: String?
 
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var pendingCalls = 0
     private let tick: @Sendable () async throws -> Void
     private var usedOptions: ProbeOptions?
 
@@ -31,6 +32,8 @@ final class ProbeController {
 
     var idle: Bool { state == .idle }
     var isRunning: Bool { state == .checking }
+    // 点击取消会立即结束前台进度，但后台派单要等控制通道完成撤销。
+    var awaitingCompletion: Bool { isRunning || pendingCalls > 0 }
     var resultUnavailable: Bool { state == .unavailable }
     var isRetrying: Bool { isRunning && retryAttempt != nil }
     var cancelled: Bool { state == .cancelled }
@@ -48,11 +51,11 @@ final class ProbeController {
     }
 
     var canReview: Bool {
-        request?.mode == .quick && retryAttempt == nil && canRetry
+        usedOptions != nil && request?.mode == .quick && retryAttempt == nil && canRetry
     }
 
     /// 只有到达出口之前的临时故障会自行恢复，之后的失败重试也不会改变结果。
-    private var canRetry: Bool {
+    var canRetry: Bool {
         failure?.retryable == true && (failure?.stage == .uu || failure?.stage == .transport)
     }
 
@@ -217,45 +220,64 @@ final class ProbeController {
         state = .stale
     }
 
-    private static let delays = [2, 5, 10]
+    static let retryDelays = [2, 5, 10]
 
-    private func begin(_ request: ProbeRequest, retry: Int?, run: @escaping ProbeRunner) {
+    /// 后台只发布已结束的一轮，不改变手动检查的进度、分项选择或复检次数。
+    static func measure(_ request: ProbeRequest, run: ProbeRunner) async -> ProbeController {
+        let check = ProbeController()
+        check.prepare(request, retry: nil)
+        await check.execute(request, run: run)
+        return check
+    }
+
+    private func prepare(_ request: ProbeRequest, retry: Int?) {
         self.request = request
         state = .checking
         selectedID = nil
         results.removeAll()
         retryAttempt = retry
-        remainingSeconds = retry.map { Self.delays[$0 - 1] } ?? 0
+        remainingSeconds = retry.map { Self.retryDelays[$0 - 1] } ?? 0
+    }
+
+    private func begin(_ request: ProbeRequest, retry: Int?, run: @escaping ProbeRunner) {
+        prepare(request, retry: retry)
         task = Task {
-            do {
-                while remainingSeconds > 0 {
-                    try await tick()
-                    try Task.checkCancellation()
-                    remainingSeconds -= 1
-                }
-                try Task.checkCancellation()
-                let response = try await run(request) { [weak self] update in
-                    self?.receive(update)
-                }
-                try Task.checkCancellation()
-                finish(response, for: request)
-                if let retry, retry < Self.delays.count, canRetry, let usedOptions, let next = ProbeRequest(usedOptions) {
-                    begin(next, retry: retry + 1, run: run)
-                    return
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                if error is CancellationError {
-                    state = .cancelled
-                } else if (error as? DesktopError)?.code == "ERR_PROBE_CONFIG" {
-                    // 整轮请求在本地校验时已被拒绝，既没有丢回执，也没有执行任何分项。
-                    results.removeAll()
-                    state = .rejected
-                } else {
-                    unavailable()
-                }
+            await execute(request, run: run)
+            guard !Task.isCancelled else { return }
+            if let retry, retry < Self.retryDelays.count, canRetry, let usedOptions, let next = ProbeRequest(usedOptions) {
+                begin(next, retry: retry + 1, run: run)
+            } else {
+                task = nil
             }
-            task = nil
+        }
+    }
+
+    private func execute(_ request: ProbeRequest, run: ProbeRunner) async {
+        do {
+            while remainingSeconds > 0 {
+                try await tick()
+                try Task.checkCancellation()
+                remainingSeconds -= 1
+            }
+            try Task.checkCancellation()
+            pendingCalls += 1
+            defer { pendingCalls -= 1 }
+            let response = try await run(request) { [weak self] update in
+                self?.receive(update)
+            }
+            try Task.checkCancellation()
+            finish(response, for: request)
+        } catch {
+            guard !Task.isCancelled else { return }
+            if error is CancellationError {
+                state = .cancelled
+            } else if (error as? DesktopError)?.code == "ERR_PROBE_CONFIG" {
+                // 整轮请求在本地校验时已被拒绝，既没有丢回执，也没有执行任何分项。
+                results.removeAll()
+                state = .rejected
+            } else {
+                unavailable()
+            }
         }
     }
 
@@ -280,9 +302,11 @@ final class ProbeController {
             state = .cancelled
         } else if response.results.count != request.cases.count ||
             !zip(response.results, request.cases).allSatisfy({ result, item in
-                result.probeID == request.probeID && result.caseID == item.caseID &&
-                result.protocol == item.protocol && result.outcome != nil &&
-                (request.mode != .fixed || result.outcome != .succeeded || result.stage == .target)
+                guard result.probeID == request.probeID, result.caseID == item.caseID,
+                      result.protocol == item.protocol, let outcome = result.outcome else { return false }
+                guard outcome == .succeeded else { return true }
+                if request.mode == .fixed { return result.stage == .target }
+                return result.stage == .response && result.httpStatus == item.expectedStatus
             }) {
             unavailable()
         } else {

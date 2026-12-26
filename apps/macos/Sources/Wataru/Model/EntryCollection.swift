@@ -149,6 +149,7 @@ final class EntryCollection {
 
     private func detach(_ entry: ProxyEntry) {
         let model = entry.model
+        model.periodicProbe.reset()
         model.pendingAutoStartVersion = nil
         model.generation += 1
         model.draftSave?.cancel()
@@ -320,6 +321,7 @@ final class EntryCollection {
         for entry in entries { monitor(entry) }
     }
 
+    var isMonitoring: Bool { !monitors.isEmpty }
     var awaitingInitialStatus: Bool { entries.contains { $0.model.initialRefresh } }
 
     /// 首次采样并发执行。等最后一个入口完成状态核对及旧租约恢复，再处理同批启动意向。
@@ -393,6 +395,7 @@ final class EntryCollection {
         for entry in entries {
             entry.model.pendingAutoStartVersion = nil
             entry.model.probe.cancel()
+            entry.model.periodicProbe.reset()
         }
     }
 
