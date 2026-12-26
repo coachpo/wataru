@@ -183,11 +183,13 @@ impl Desktop {
         });
     }
 
-    async fn run_probe(&self, id: &Value, plan: &Plan, signal: &Abort, entry: SocketAddr) {
+    async fn run_probe(self: &Arc<Self>, id: &Value, plan: &Plan, signal: &Abort, entry: SocketAddr) {
         let runner = Runner { checks: self.checks.clone(), entry, web: WebTls::new(&site_trust()) };
         // 确定性的分项进度随应答通道交付，监管者按同一份外层状态归因进度与日志。
-        let progress = |report: &Report| {
-            self.send(&json!({"type": "probeProgress", "id": id, "data": report, "event": probe_event(report)}));
+        let (desktop, request) = (self.clone(), id.clone());
+        let progress = move |report: &Report| {
+            let event = probe_event(report);
+            desktop.send(&json!({"type": "probeProgress", "id": request, "data": report, "event": event}));
         };
         let results = runner.run(plan, signal, progress).await;
         // 结论与检查应答一起交付，不因普通事件拥塞而丢失。

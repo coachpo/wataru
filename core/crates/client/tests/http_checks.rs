@@ -9,7 +9,7 @@ use lab::*;
 use serde_json::json;
 use std::{
     net::SocketAddr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use support::*;
@@ -62,14 +62,16 @@ fn plan(url: &str, refused: u16, status: u16) -> Plan {
 /// 运行一轮检查，返回结论和 HTTP 一项经过的阶段。
 async fn run(lab: &TestEntry, entry: SocketAddr, plan: &Plan, signal: &Abort) -> (Vec<Report>, Vec<String>) {
     let runner = Runner { checks: lab.checks.clone(), entry, web: WebTls::new(&Trust::bundled()) };
-    let stages = Mutex::new(Vec::new());
-    let report = |report: &Report| {
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let seen = stages.clone();
+    let report = move |report: &Report| {
         if report.case_id == "http" && report.outcome.is_none() {
-            stages.lock().unwrap().push(report.stage.to_string());
+            seen.lock().unwrap().push(report.stage.to_string());
         }
     };
     let results = soon(runner.run(plan, signal, report)).await;
-    (results, stages.into_inner().unwrap())
+    let stages = stages.lock().unwrap().clone();
+    (results, stages)
 }
 
 /// 出口只有一个名额。前一项必须正常结束隧道，下一项才能建链，无论目标的应答是否完整。

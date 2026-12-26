@@ -261,7 +261,7 @@ pub(crate) struct State {
     /// Unix 毫秒。
     retry_at: Option<u64>,
     streams: Streams,
-    /// 本次协商的通道统计。旧组件没有。
+    /// 本次协商的通道统计，可以没有。
     #[serde(default)]
     channels: Value,
     version: Option<String>,
@@ -280,7 +280,7 @@ struct Streams {
     active: f64,
     connecting: f64,
     draining: f64,
-    /// 建流结果和流量。发出过映射请求之后还有 `mapping`，旧组件没有。
+    /// 建流结果和流量。发出过映射请求之后还有 `mapping`。
     #[serde(flatten)]
     totals: Value,
 }

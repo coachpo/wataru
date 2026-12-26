@@ -11,11 +11,13 @@ use std::{
     collections::HashSet,
     net::SocketAddr,
     pin::pin,
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpSocket, TcpStream},
+    sync::watch,
 };
 use url::{Position, Url};
 use wataru_base::{
@@ -177,6 +179,9 @@ fn site_url(text: &str) -> Option<Url> {
     valid.then_some(url)
 }
 
+/// 接收进度和结论。
+type Reporter = Arc<dyn Fn(&Report) + Send + Sync>;
+
 /// 执行检查所需的环境。
 pub struct Runner {
     pub checks: Checks,
@@ -186,8 +191,14 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// 依次执行，取消后不再启动剩余检查。每一步进度和结论都交给 `report`。
-    pub async fn run(&self, plan: &Plan, signal: &Abort, report: impl Fn(&Report)) -> Vec<Report> {
+    /// 依次执行，取消后不再启动剩余检查。每一步进度和结论都交给 `report`，它可能在入口侧的任务里执行，不能阻塞。
+    pub async fn run(
+        &self,
+        plan: &Plan,
+        signal: &Abort,
+        report: impl Fn(&Report) + Send + Sync + 'static,
+    ) -> Vec<Report> {
+        let report: Reporter = Arc::new(report);
         let mut results = Vec::new();
         for case in &plan.cases {
             if signal.is_aborted() {
@@ -200,13 +211,12 @@ impl Runner {
         results
     }
 
-    async fn run_case(&self, plan: &Plan, case: &Case, signal: &Abort, report: &impl Fn(&Report)) -> Report {
+    async fn run_case(&self, plan: &Plan, case: &Case, signal: &Abort, report: &Reporter) -> Report {
         let started = Tick::now();
-        let mut steps = Steps::new(&plan.id, case);
-        report(&steps.report);
         let bounded = signal.child();
+        let steps = Steps::start(&plan.id, case, &bounded, report);
         let (outcome, session) = {
-            let mut attempt = pin!(self.attempt(case, &mut steps, &bounded, report));
+            let mut attempt = pin!(self.attempt(case, &steps, &bounded));
             tokio::select! {
                 biased;
                 done = &mut attempt => done,
@@ -233,27 +243,29 @@ impl Runner {
     async fn attempt(
         &self,
         case: &Case,
-        steps: &mut Steps,
+        steps: &Arc<Steps>,
         signal: &Abort,
-        report: &impl Fn(&Report),
     ) -> (Result<Option<bool>>, Option<Session>) {
-        let mut session = match self.connect(signal).await {
+        let mut session = match self.connect(steps, signal).await {
             Ok(session) => session,
             Err(fault) => return (Err(fault), None),
         };
-        let outcome = signal.attempt(self.exercise(case, steps, &mut session, report)).await;
+        let outcome = signal.attempt(self.exercise(case, steps, &mut session)).await;
+        steps.close();
         (outcome, Some(session))
     }
 
     /// 连接本地入口并等它认出这项检查。
-    async fn connect(&self, signal: &Abort) -> Result<Session> {
+    async fn connect(&self, steps: &Arc<Steps>, signal: &Abort) -> Result<Session> {
         let entry = self.entry;
         // 先绑定再连接，入口接入的第一刻就能按四元组认出检查。
         let socket = if entry.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
         let mut own = entry;
         own.set_port(0);
         socket.bind(own)?;
-        let mut registration = self.checks.register(socket.local_addr()?, entry);
+        let steps = steps.clone();
+        let observer = move |progress| steps.advance(progress);
+        let mut registration = self.checks.register(socket.local_addr()?, entry, observer);
         let mut arriving = Box::pin(async move {
             let stream = socket.connect(entry).await.map_err(Fault::from);
             let refused = async {
@@ -284,38 +296,17 @@ impl Runner {
         }
     }
 
-    async fn exercise(
-        &self,
-        case: &Case,
-        steps: &mut Steps,
-        session: &mut Session,
-        report: &impl Fn(&Report),
-    ) -> Result<Option<bool>> {
-        let Session { registration, stream, status } = session;
-        let mut work = pin!(async {
-            let stream = stream.as_mut().map_err(|fault| fault.clone())?;
-            match &case.site {
-                Some(site) => exchange(stream, status, case.kind, site, &self.web).await.map(Some),
-                None => std::future::pending().await,
+    async fn exercise(&self, case: &Case, steps: &Steps, session: &mut Session) -> Result<Option<bool>> {
+        let Session { stream, status, .. } = session;
+        match (&case.site, stream) {
+            // 固定检查不收发应用数据，只等入口报告目标是否接通。
+            (None, _) if steps.is_settled() => Ok(None),
+            (_, Err(fault)) => Err(fault.clone()),
+            (None, Ok(_)) => {
+                steps.settled().await;
+                Ok(None)
             }
-        });
-        loop {
-            tokio::select! {
-                biased;
-                Some(progress) = registration.progress.recv() => {
-                    steps.advance(progress, report);
-                    if case.site.is_none() && (steps.connected || steps.refusal.is_some()) {
-                        return Ok(None);
-                    }
-                }
-                outcome = &mut work => {
-                    // 入口在转发响应之前已经报告进度，结论要以这些进度为准。
-                    while let Ok(progress) = registration.progress.try_recv() {
-                        steps.advance(progress, report);
-                    }
-                    return outcome;
-                }
-            }
+            (Some(site), Ok(stream)) => exchange(stream, status, case.kind, site, &self.web).await.map(Some),
         }
     }
 }
@@ -351,16 +342,26 @@ impl Session {
     }
 }
 
-/// 收集进度并得出结论。
+/// 收集进度并得出结论。入口每走一步就在自己的任务里推进，不必等检查侧被唤醒。
 struct Steps {
+    state: Mutex<State>,
+    /// 固定检查已有结局：目标接通，或入口报告了失败。
+    settled: watch::Sender<bool>,
+    signal: Abort,
+    observer: Reporter,
+}
+
+struct State {
     report: Report,
     /// 入口报告的失败，它比检查侧观察到的断开更接近原因。
     refusal: Option<Progress>,
-    connected: bool,
+    /// 应答已经读完，收尾期间的动静不再影响结论。
+    closed: bool,
 }
 
 impl Steps {
-    fn new(probe_id: &str, case: &Case) -> Self {
+    /// 报告第一步，之后由入口推进。
+    fn start(probe_id: &str, case: &Case, signal: &Abort, observer: &Reporter) -> Arc<Self> {
         let report = Report {
             probe_id: probe_id.to_owned(),
             case_id: case.id.clone(),
@@ -374,33 +375,56 @@ impl Steps {
             finished_at: None,
             retryable: None,
         };
-        Self { report, refusal: None, connected: false }
+        observer(&report);
+        Arc::new(Self {
+            state: Mutex::new(State { report, refusal: None, closed: false }),
+            settled: watch::channel(false).0,
+            signal: signal.clone(),
+            observer: observer.clone(),
+        })
     }
 
-    fn advance(&mut self, progress: Progress, report: &impl Fn(&Report)) {
-        if self.refusal.is_some() {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("检查进度锁")
+    }
+
+    fn advance(&self, progress: Progress) {
+        let mut state = self.state();
+        if state.closed || state.refusal.is_some() || self.signal.is_aborted() {
             return;
         }
-        self.report.stage = progress.stage.clone();
+        state.report.stage = progress.stage.clone();
         if progress.code.is_some() || progress.result.is_some() {
-            self.refusal = Some(progress);
-        } else if progress.connected {
-            self.connected = true;
-        } else {
-            report(&self.report);
+            state.refusal = Some(progress);
+        } else if !progress.connected {
+            return (self.observer)(&state.report);
         }
+        self.settled.send_replace(true);
+    }
+
+    fn is_settled(&self) -> bool {
+        *self.settled.borrow()
+    }
+
+    async fn settled(&self) {
+        let _ = self.settled.subscribe().wait_for(|settled| *settled).await;
+    }
+
+    fn close(&self) {
+        self.state().closed = true;
     }
 
     /// `outcome` 是正文是否包含期望的内容，固定 TCP 检查没有正文。
     fn conclude(
-        self,
+        &self,
         outcome: Result<Option<bool>>,
         interrupted: Option<Fault>,
         status: Option<u16>,
         case: &Case,
         started: Tick,
     ) -> Report {
-        let Self { mut report, refusal, .. } = self;
+        let State { report, refusal, .. } = &*self.state();
+        let mut report = report.clone();
         let failed = |fault: Fault| if fault.code().is_empty() { "ERR_PROBE".into() } else { fault.code().to_owned() };
         report.http_status = status;
         let mut code = match (outcome, &case.site) {
@@ -413,8 +437,8 @@ impl Steps {
         };
         if let Some(Progress { code: reason, result, .. }) = refusal {
             report.http_status = None;
-            report.result_byte = result;
-            code = if result.is_some() { Some("ERR_TARGET".to_owned()) } else { reason };
+            report.result_byte = *result;
+            code = if result.is_some() { Some("ERR_TARGET".to_owned()) } else { reason.clone() };
         }
         if let Some(reason) = &interrupted {
             code = Some(if reason.is(TIMED_OUT) { TIMED_OUT } else { ABORTED }.to_owned());
@@ -536,4 +560,38 @@ async fn negotiate(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), kind: Kin
         }
     }
     if reply.starts_with(b"HTTP/1.1 200 ") { Ok(()) } else { Err(failure("ERR_PROXY_CONNECT")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use wataru_tls::Trust;
+
+    /// 入口走到哪一步，紧接着的取消就从哪一步算起，不等检查侧的任务被唤醒。
+    #[tokio::test]
+    async fn a_step_is_reported_before_whatever_follows_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (checks, entry) = (Checks::default(), listener.local_addr().unwrap());
+        let runner = Runner { checks: checks.clone(), entry, web: WebTls::new(&Trust::bundled()) };
+        let case = json!({"caseID": "c", "protocol": "CONNECT", "url": "https://a.test/"});
+        let plan = Plan::parse(&json!({"probeID": "p", "mode": "quick", "cases": [case]}), false).unwrap();
+        let (seen, signal) = (Arc::new(Mutex::new(Vec::new())), Abort::new());
+        let (log, own) = (seen.clone(), signal.clone());
+        let running = tokio::spawn(async move {
+            runner.run(&plan, &own, move |step| log.lock().unwrap().push(step.stage.to_string())).await
+        });
+        let (_stream, peer) = listener.accept().await.unwrap();
+        let check = checks.claim(peer, entry).unwrap();
+        check.report(Progress::at(stage::CONNECT));
+        assert_eq!(*seen.lock().unwrap(), ["LOCAL", stage::CONNECT]);
+        signal.abort(Fault::aborted("取消"));
+        // 取消之后的动静不再算进度。
+        check.report(Progress::at(stage::AUTH));
+        check.supervise(async {}).await;
+        let results = running.await.unwrap();
+        assert_eq!((results[0].stage.as_ref(), results[0].outcome), (stage::CONNECT, Some(Outcome::Cancelled)));
+        assert_eq!(*seen.lock().unwrap(), ["LOCAL", stage::CONNECT, stage::CONNECT]);
+    }
 }

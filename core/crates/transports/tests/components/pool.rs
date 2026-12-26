@@ -157,7 +157,7 @@ async fn session_diagnostics_keep_only_what_is_known() {
     let counted = json!({"active": 2});
     let huge = 1_u64 << 53;
     for (generation, (changes, expected, problem)) in (1..).zip([
-        // 旧组件只有流的计数。
+        // 还没有发出过映射请求，只有流的计数。
         (json!({}), json!({"targetState": "accepted"}), None),
         (
             json!({

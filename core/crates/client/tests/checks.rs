@@ -76,14 +76,16 @@ fn fixed_plan() -> Value {
 }
 
 async fn run(runner: &Runner, plan: &Plan, signal: &Abort) -> (Vec<Report>, Vec<String>) {
-    let stages = Mutex::new(Vec::new());
-    let report = |report: &Report| {
+    let stages = Arc::new(Mutex::new(Vec::new()));
+    let seen = stages.clone();
+    let report = move |report: &Report| {
         if report.outcome.is_none() {
-            stages.lock().unwrap().push(report.stage.to_string());
+            seen.lock().unwrap().push(report.stage.to_string());
         }
     };
     let results = soon(runner.run(plan, signal, report)).await;
-    (results, stages.into_inner().unwrap())
+    let stages = stages.lock().unwrap().clone();
+    (results, stages)
 }
 
 #[tokio::test]

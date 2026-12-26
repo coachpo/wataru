@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use wataru_base::{Abort, Fault, fault::Text};
 
 /// 接入侧报告的一步进度。带 `code` 或 `result` 的是失败。
@@ -31,9 +31,12 @@ impl Progress {
     }
 }
 
+/// 检查侧接收进度的方式。
+type Observer = Box<dyn Fn(Progress) + Send + Sync>;
+
 /// 一项进行中的检查，由检查侧和接入侧共同持有。
 pub struct Check {
-    progress: mpsc::UnboundedSender<Progress>,
+    observer: Observer,
     /// 检查结束时中止仍未收尾的接入侧会话。
     signal: Abort,
     handed_over: AtomicBool,
@@ -41,8 +44,9 @@ pub struct Check {
 }
 
 impl Check {
+    /// 同步交给检查侧。返回之后发生的断开、取消和采样，都晚于这一步。
     pub(crate) fn report(&self, progress: Progress) {
-        let _ = self.progress.send(progress);
+        (self.observer)(progress);
     }
 
     /// 隧道已交给本项检查，结束后需要等它释放出口名额。
@@ -71,7 +75,6 @@ pub struct Registration {
     key: Key,
     check: Arc<Check>,
     claimed: watch::Receiver<bool>,
-    pub progress: mpsc::UnboundedReceiver<Progress>,
 }
 
 fn canonical(address: SocketAddr) -> SocketAddr {
@@ -79,11 +82,15 @@ fn canonical(address: SocketAddr) -> SocketAddr {
 }
 
 impl Checks {
-    /// 登记一条即将发起的连接。`local` 必须已经绑定。
-    pub fn register(&self, local: SocketAddr, entry: SocketAddr) -> Registration {
-        let (sender, progress) = mpsc::unbounded_channel();
+    /// 登记一条即将发起的连接。`local` 必须已经绑定。`observer` 在接入侧的任务里执行，不能阻塞。
+    pub fn register(
+        &self,
+        local: SocketAddr,
+        entry: SocketAddr,
+        observer: impl Fn(Progress) + Send + Sync + 'static,
+    ) -> Registration {
         let check = Arc::new(Check {
-            progress: sender,
+            observer: Box::new(observer),
             signal: Abort::new(),
             handed_over: AtomicBool::new(false),
             finished: watch::channel(false).0,
@@ -91,7 +98,7 @@ impl Checks {
         let key = (canonical(local), canonical(entry));
         let (claim, claimed) = watch::channel(false);
         self.0.lock().expect("检查登记锁").insert(key, (check.clone(), claim));
-        Registration { checks: self.clone(), key, check, claimed, progress }
+        Registration { checks: self.clone(), key, check, claimed }
     }
 
     /// 接入侧按四元组认领检查。普通业务返回 `None`。
@@ -147,14 +154,16 @@ mod tests {
     async fn only_the_registered_connection_is_claimed_once() {
         let checks = Checks::default();
         let (local, entry) = (address("127.0.0.1:50000"), address("127.0.0.1:57724"));
-        let mut registration = checks.register(local, entry);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut registration = checks.register(local, entry, move |progress| log.lock().unwrap().push(progress));
         assert!(checks.claim(address("127.0.0.1:50001"), entry).is_none());
         // 双栈监听看到的是映射地址。
         let check = checks.claim(address("[::ffff:127.0.0.1]:50000"), address("[::ffff:127.0.0.1]:57724")).unwrap();
         registration.claimed().await;
         assert!(checks.claim(local, entry).is_none());
         check.report(Progress::at("AUTH"));
-        assert_eq!(registration.progress.recv().await.unwrap(), Progress::at("AUTH"));
+        assert_eq!(*seen.lock().unwrap(), [Progress::at("AUTH")]);
         assert!(!registration.handed_over());
         drop(registration);
         assert!(check.signal.is_aborted());
@@ -164,7 +173,7 @@ mod tests {
     async fn an_unclaimed_registration_leaves_nothing_behind() {
         let checks = Checks::default();
         let (local, entry) = (address("127.0.0.1:50000"), address("127.0.0.1:57724"));
-        drop(checks.register(local, entry));
+        drop(checks.register(local, entry, |_| {}));
         assert!(checks.claim(local, entry).is_none());
     }
 }
