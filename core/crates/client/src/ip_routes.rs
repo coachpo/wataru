@@ -85,7 +85,7 @@ impl IpRoutes {
                 names.insert(host);
             }
         }
-        outside.extend(self.addresses(names).await);
+        outside.extend(addresses(&Resolver::new(Duration::ZERO), names, self.budget).await);
         let projection = self.network.routes(&outside.into_iter().collect::<Vec<_>>())?;
         if !projection.unsupported.is_empty() {
             return Err(Fault::new("ERR_POLICY", "当前策略无法投影为 IP 路由"));
@@ -96,23 +96,6 @@ impl IpRoutes {
             excluded_routes: projection.excluded,
             dns_servers: self.network.resolvers().to_vec(),
         })
-    }
-
-    /// 并行解析名称。解析失败和超时的忽略，迟到的结果随任务一起丢弃。
-    async fn addresses(&self, names: BTreeSet<String>) -> Vec<String> {
-        let resolver = Resolver::new(Duration::ZERO);
-        let mut lookups = JoinSet::new();
-        for name in names {
-            let resolver = resolver.clone();
-            lookups.spawn(async move { resolver.lookup(&name, false, &Abort::new()).await });
-        }
-        let mut found = Vec::new();
-        let deadline = Tick::now() + self.budget;
-        while let Some(Some(result)) = within(deadline.saturating_since(Tick::now()), lookups.join_next()).await {
-            let addresses = result.ok().and_then(Result::ok).unwrap_or_default();
-            found.extend(addresses.into_iter().map(|address| ip_text(address.ip())));
-        }
-        found
     }
 
     /// 持续推送路由更新，直到会话、订阅或扩展的连接结束。来不及推送的中间结果合并为最新一份。
@@ -146,8 +129,56 @@ impl IpRoutes {
     }
 }
 
+/// 并行解析名称，最多等 `budget`。解析失败和超时的忽略，迟到的结果随任务一起丢弃。
+async fn addresses(resolver: &Resolver, names: BTreeSet<String>, budget: Duration) -> Vec<String> {
+    let mut lookups = JoinSet::new();
+    for name in names {
+        let resolver = resolver.clone();
+        lookups.spawn(async move { resolver.lookup(&name, false, &Abort::new()).await });
+    }
+    let mut found = Vec::new();
+    let deadline = Tick::now() + budget;
+    while let Some(Some(result)) = within(deadline.saturating_since(Tick::now()), lookups.join_next()).await {
+        let addresses = result.ok().and_then(Result::ok).unwrap_or_default();
+        found.extend(addresses.into_iter().map(|address| ip_text(address.ip())));
+    }
+    found
+}
+
 pub fn with_ok(plan: &Plan) -> serde_json::Value {
     let mut value = json!(plan);
     value["ok"] = true.into();
     value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::SocketAddr, sync::mpsc};
+
+    /// 离线的备选线路一直解析不出来，不能拖住其他线路的排除项，迟到的结果也不再采用。
+    #[tokio::test]
+    async fn a_name_that_never_resolves_holds_nothing_back() {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let resolver = Resolver::with_lookup(Duration::ZERO, move |host, _| {
+            let last = match host {
+                "first.test" => 7,
+                "second.test" => 8,
+                "missing.test" => return Err(Fault::new("ENOTFOUND", "x")),
+                _ => {
+                    let _ = gate.lock().unwrap().recv();
+                    44
+                }
+            };
+            Ok(vec![SocketAddr::from(([192, 0, 2, last], 0))])
+        });
+        let names = ["first.test", "missing.test", "second.test", "stuck.test"].map(str::to_owned).into();
+        let (started, budget) = (Tick::now(), Duration::from_millis(500));
+        let mut found = addresses(&resolver, names, budget).await;
+        assert!((budget..budget * 10).contains(&started.elapsed()), "{:?}", started.elapsed());
+        found.sort();
+        assert_eq!(found, ["192.0.2.7", "192.0.2.8"]);
+        drop(release);
+    }
 }

@@ -2,7 +2,7 @@
 
 use crate::kernel;
 use serde_json::{Map, Value, json};
-use std::{env, fs::OpenOptions, io::Write, path::Path, pin::pin, process::exit, time::Duration};
+use std::{env, fs::OpenOptions, io::Write, path::Path, pin::pin, process::exit, sync::mpsc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     select,
@@ -10,6 +10,22 @@ use tokio::{
 };
 use wataru_base::{Abort, instance, ipc, log, service};
 use wataru_supervisor::{Command, Launch, command, launch};
+
+/// 替身无人理会时最多停留这么久，用例中途失败也不会留下进程。
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// 没有人读取标准输出时连续写日志。恢复读取后报告跳过的条数，再写最后一行。
+pub fn flood_log(args: &[String]) -> ! {
+    let [lines, width] = [0, 1].map(|index| args[index].parse::<usize>().unwrap());
+    let (skipped, gap) = mpsc::channel();
+    log::on_skipped(move |count| skipped.send(count).unwrap());
+    let line = "a".repeat(width);
+    (0..lines).for_each(|_| log::log(&line));
+    eprintln!("写完");
+    eprintln!("{}", gap.recv_timeout(PATIENCE).expect("没有报告跳过的条数"));
+    log::log("恢复之后");
+    log::exit(0)
+}
 
 fn block_on(work: impl Future<Output = ()>) -> ! {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work);
@@ -167,7 +183,7 @@ pub fn uu_helper(args: &[String]) -> ! {
                     line = input.next_line() => match line {
                         Ok(Some(_)) if silent => {}
                         Ok(Some(_)) => { asked += 1; break }
-                        _ if stubborn => std::future::pending().await,
+                        _ if stubborn => tokio::time::sleep(PATIENCE).await,
                         _ => exit(0),
                     },
                     _ = terminate.recv(), if !stubborn => exit(0),
@@ -190,7 +206,8 @@ pub fn hold_cleanup(args: &[String]) -> ! {
     block_on(async {
         let query = || async {
             println!("paused");
-            std::future::pending().await
+            tokio::time::sleep(PATIENCE).await;
+            exit(1)
         };
         instance::clear_stale(Path::new(&args[0]), args[1].parse().unwrap(), query).await.unwrap();
     })

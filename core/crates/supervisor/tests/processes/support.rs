@@ -6,6 +6,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Mutex,
+    thread,
     time::Duration,
 };
 use tokio::{process::Command, time::Instant};
@@ -51,6 +53,45 @@ impl Output {
     }
 }
 
+/// 各用例使用过的目录，用例名就是线程名。
+static ROOTS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+/// 收回超时用例派生的进程，返回它的目录。已脱离的监管者不会随测试程序退出。
+pub fn reclaim(test: &str) -> Vec<PathBuf> {
+    let roots = ROOTS.lock().unwrap();
+    let own = roots.iter().filter(|(name, _)| name == test).map(|(_, root)| root.clone());
+    own.inspect(|root| reap(root)).collect()
+}
+
+/// 入口替身的记录，按先后顺序。
+fn records(root: &Path, kind: &str) -> Vec<Value> {
+    let text = fs::read_to_string(root.join("trace")).unwrap_or_default();
+    // 末行可能还没有写完。
+    text.split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()[kind].take())
+        .filter(|entry| !entry.is_null())
+        .collect()
+}
+
+/// 派生过的入口和监管者。
+fn processes(root: &Path) -> Vec<u32> {
+    let mut found: Vec<_> = records(root, "started")
+        .iter()
+        .flat_map(|worker| [&worker["pid"], &worker["supervisor"]].map(|pid| pid.as_u64().unwrap() as u32))
+        .filter(|pid| *pid != 1)
+        .collect();
+    found.dedup();
+    found
+}
+
+/// 结束派生过的进程。监管者先于入口，避免它再次拉起。
+fn reap(root: &Path) {
+    for pid in processes(root).into_iter().rev().filter(|pid| alive(*pid)) {
+        kill(pid.into());
+    }
+}
+
 /// 状态目录默认超过套接字地址的长度上限，并含有空格。
 pub struct Fixture {
     pub root: PathBuf,
@@ -62,15 +103,12 @@ impl Fixture {
         let root = std::env::temp_dir().join(format!("supervisor-{}", uuid::Uuid::new_v4()));
         let state = root.join("isolated state ".repeat(8).trim());
         fs::create_dir_all(&state).unwrap();
+        ROOTS.lock().unwrap().push((thread::current().name().unwrap_or_default().to_owned(), root.clone()));
         Self { root, state }
     }
 
     pub fn file(&self, name: &str) -> PathBuf {
         self.state.join(name)
-    }
-
-    fn trace(&self) -> PathBuf {
-        self.root.join("trace")
     }
 
     /// 状态目录中的文件名。
@@ -92,29 +130,18 @@ impl Fixture {
 
     /// 入口替身的参数。
     pub fn worker(&self, port: u16, behave: Value) -> Vec<String> {
-        let trace = self.trace().into_os_string().into_string().unwrap();
+        let trace = self.root.join("trace").into_os_string().into_string().unwrap();
         ["--port".into(), port.to_string(), "--trace".into(), trace, "--behave".into(), behave.to_string()].into()
-    }
-
-    /// 入口替身留下的记录，按先后顺序。
-    fn records(&self, kind: &str) -> Vec<Value> {
-        let text = fs::read_to_string(self.trace()).unwrap_or_default();
-        // 末行可能还没有写完。
-        text.split_inclusive('\n')
-            .filter(|line| line.ends_with('\n'))
-            .map(|line| serde_json::from_str::<Value>(line).unwrap()[kind].take())
-            .filter(|entry| !entry.is_null())
-            .collect()
     }
 
     /// 每一代入口的进程、参数和环境。
     pub fn workers(&self) -> Vec<Value> {
-        self.records("started")
+        records(&self.root, "started")
     }
 
     /// 入口收到的全部消息，按先后顺序。
     pub fn messages(&self) -> Vec<Value> {
-        self.records("received")
+        records(&self.root, "received")
     }
 
     /// 入口收到的某类消息。
@@ -193,21 +220,9 @@ impl Fixture {
         eventually(what, async || Some(self.snapshot().await).filter(&ready)).await
     }
 
-    /// 本用例派生过的入口和监管者。
-    fn processes(&self) -> Vec<u32> {
-        let mut found: Vec<_> = self
-            .workers()
-            .iter()
-            .flat_map(|worker| [&worker["pid"], &worker["supervisor"]].map(|pid| pid.as_u64().unwrap() as u32))
-            .filter(|pid| *pid != 1)
-            .collect();
-        found.dedup();
-        found
-    }
-
     /// 确认没有遗留进程和归属记录。
     pub async fn finish(self) {
-        eventually("全部进程退出", async || (!self.processes().iter().any(|pid| alive(*pid))).then_some(())).await;
+        eventually("全部进程退出", async || (!processes(&self.root).iter().any(|pid| alive(*pid))).then_some(())).await;
         let left: Vec<_> =
             self.files().into_iter().filter(|name| name.ends_with(".pid") || name.ends_with(".sock")).collect();
         assert!(left.is_empty(), "遗留 {left:?}");
@@ -216,10 +231,8 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // 用例中途失败时收回自己派生的进程，监管者先于入口，避免它再次拉起。
-        for pid in self.processes().into_iter().rev().filter(|pid| alive(*pid)) {
-            kill(pid.into());
-        }
+        // 用例中途失败时也不留下进程。
+        reap(&self.root);
         let _ = fs::remove_dir_all(&self.root);
     }
 }

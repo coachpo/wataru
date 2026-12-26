@@ -55,7 +55,8 @@ tests! {
         a_start_that_never_listens_is_given_up
         signals_are_forwarded_and_the_exit_code_is_kept
         invalid_commands_fail_before_touching_an_instance
-        idle_control_connections_block_nobody;
+        idle_control_connections_block_nobody
+        a_stalled_log_reader_is_told_what_it_missed;
     desktop:
         a_long_state_path_can_be_taken_over
         a_cleaner_excludes_new_instances_until_it_ends
@@ -136,6 +137,7 @@ fn main() {
         "uu-helper" => fake::uu_helper(&rest),
         "hold-cleanup" => fake::hold_cleanup(&rest),
         "console" => fake::console(&rest),
+        "flood-log" => fake::flood_log(&rest),
         role => panic!("未知角色 {role}"),
     }
 }
@@ -179,7 +181,7 @@ fn perform(name: &str, test: fn() -> Pin<Box<dyn Future<Output = ()>>>) -> bool 
     let thread = thread::Builder::new().name(name.to_owned()).spawn(body).unwrap();
     // 线程结束时发送端随之丢弃，无论成功还是 panic。
     if finished.recv_timeout(LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
-        println!("用例超时，遗留现场供检查");
+        println!("用例超时，文件留在 {:?} 供检查", support::reclaim(name));
         return false;
     }
     thread.join().is_ok()

@@ -112,6 +112,30 @@ async fn a_fixed_check_sends_nothing_to_the_target() {
     assert_eq!((&sample["activeCount"], &sample["recentClosed"]), (&json!(0), &json!([])));
 }
 
+/// 目标接通后既不发言也不结束，例如等待客户端先开口的服务。结论不等它，后台收尾也只用到这项检查的期限。
+#[tokio::test]
+async fn a_silent_target_holds_neither_the_verdict_nor_the_slot() {
+    let exit = TestExit::start(&[]).await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", site.local_addr().unwrap().port());
+    let (long, limit) = (Duration::from_secs(60), Duration::from_secs(3));
+    let lab = TestEntry::with(exit.address, TOKEN, Some(target), long, long);
+    let (entry, _task) = serve_entry(&lab).await;
+    let mut request = fixed_plan();
+    request["deadlineMs"] = json!(limit.as_millis() as u64);
+    let plan = Plan::parse(&request, true).unwrap();
+    let started = Tick::now();
+    let (results, _) = run(&runner(&lab, entry), &plan, &Abort::new()).await;
+    assert_eq!((results[0].outcome, results[0].code.as_deref()), (Some(Outcome::Succeeded), None));
+    assert!(started.elapsed() < limit);
+    let mut upstream = soon(site.accept()).await.unwrap().0;
+    assert_eq!(soon(upstream.read(&mut [0; 1])).await.unwrap(), 0);
+    exit.drained().await;
+    // 期限之前一直礼貌等待，到期才放弃。
+    assert!((limit..limit * 3).contains(&started.elapsed()), "{:?}", started.elapsed());
+    assert_eq!(lab.entry.metrics.as_ref().unwrap().sample()["activeCount"], 0);
+}
+
 #[tokio::test]
 async fn failures_are_attributed_to_the_entrys_own_report() {
     let exit = TestExit::start(&[]).await;

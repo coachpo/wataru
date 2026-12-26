@@ -24,7 +24,7 @@ from edge import Edge
 from tunnel import address
 
 FIXTURES = ROOT / "core/test/fixtures"
-LO = "127.0.0.1"
+LO, EDGE = "127.0.0.1", "edge.wataru.test"
 # 都指向本机，但不是回环名称，分流规则会把它们交给出口。
 NAMES = {4: "only-at-exit.test", 6: "ip6-localhost"}
 
@@ -40,6 +40,7 @@ def wait_until(what, ready, limit=20):
 class Lab:
     def __init__(self, args, work, console):
         self.args, self.console, self.revision = args, console, 0
+        self.state = work / "state"
         self.token = work / "client.token"
         self.token.write_text(secrets.token_urlsafe(32))
         self.wrong = work / "wrong.token"
@@ -49,7 +50,7 @@ class Lab:
     def start(self, capture, token=None):
         identity = {"serverName": "localhost", "caFile": str(FIXTURES / "tls-ca.pem"),
                     "tokenFile": str(token or self.token)}
-        cloudflare = {"hostname": "edge.wataru.test", "helper": str(self.args.cloudflared),
+        cloudflare = {"hostname": EDGE, "helper": str(self.args.cloudflared),
                       "stateDir": str(self.access)}
         config = {
             **identity, "listenHost": LO, "listenPort": 0, "endpointID": "exit", "selectedRouteID": "cf",
@@ -118,6 +119,25 @@ def streams(lab):
     lab.stop()
 
 
+def avoided(lab):
+    """IP 隧道绕开的地址里始终有正在使用的 WebSocket 对端，切网期间也不临时放掉。"""
+    seen, done = [], threading.Event()
+
+    def watch():
+        with Console(lab.args.core, lab.state) as console:
+            while not done.is_set():
+                seen.append(console.call("snapshot").get("outside"))
+    watching = threading.Thread(target=watch)
+    watching.start()
+    for network in ("ethernet/c", "wifi/d"):
+        lab.console.call("networkChanged", networkID=network, expected=lab.console.call("snapshot"))
+        taken = len(seen)
+        wait_until("切网后的快照", lambda: len(seen) > taken + 5)
+    done.set()
+    watching.join()
+    assert all(outside == [EDGE, LO] for outside in seen), seen
+
+
 def quic(lab):
     """QUIC 双端分别经过 UDP 会话和真实 TUN 上的 IP 会话。"""
     for kind, capture in (("udp", {"mode": "transparent"}), ("ip", {"mode": "tun", "mtu": 1280, "dnsProxy": True})):
@@ -126,6 +146,8 @@ def quic(lab):
         for version in (4, 6):
             fields = {"host": NAMES[version], "port": 38443} if kind == "udp" else {}
             session = Channel(running["bridge"], kind, **fields)
+            if kind == "ip":
+                avoided(lab)
             # 标准输入输出只传送数据报，报告写入第三个描述符。
             with tempfile.TemporaryFile() as report, subprocess.Popen(
                     ["bash", "-c", f'exec python3 -IBu "$@" 3>&{report.fileno()}', "--",

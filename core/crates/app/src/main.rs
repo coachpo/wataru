@@ -73,10 +73,15 @@ fn main() {
 /// 软件包装错架构时，系统可能悄悄经转译层运行它。内核记录的机型不受转译影响，Linux 6.1 起可读。
 #[cfg(target_os = "linux")]
 fn require_native() {
-    let expected = env::consts::ARCH;
-    if fs::read_to_string("/proc/sys/kernel/arch").is_ok_and(|actual| actual.trim() != expected) {
-        fail(format_args!("此 Wataru 软件包仅支持原生 {expected}，请使用对应架构的软件包。"));
+    if !is_native(fs::read_to_string("/proc/sys/kernel/arch").ok().as_deref()) {
+        fail(format_args!("此 Wataru 软件包仅支持原生 {}，请使用对应架构的软件包。", env::consts::ARCH));
     }
+}
+
+/// `actual` 是内核记录的机型。较早的内核没有这项记录，不作判断。
+#[cfg(any(target_os = "linux", test))]
+fn is_native(actual: Option<&str>) -> bool {
+    actual.is_none_or(|arch| arch.trim() == env::consts::ARCH)
 }
 
 /// 解析符号链接后的自身位置。入口标识由它组成，经不同的链接启动仍要认出同一个实例。
@@ -126,4 +131,18 @@ fn build_rules(args: Vec<String>) -> Result<()> {
     let database = install_database(Path::new(output), &release.to_json())?;
     println!("{} {output}", database.version());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_translated_program_is_recognised() {
+        assert!(is_native(Some(&format!("{}\n", env::consts::ARCH))));
+        assert!(is_native(None));
+        for other in ["s390x\n", ""] {
+            assert!(!is_native(Some(other)), "{other:?}");
+        }
+    }
 }

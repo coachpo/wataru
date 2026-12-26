@@ -371,3 +371,30 @@ pub async fn idle_control_connections_block_nobody() {
     drop(idle);
     fixture.finish().await;
 }
+
+/// 没有人读取日志时，内核不等待也不无限排队：放不下的行只计数，恢复后补记，之后的日志照常写出。
+pub async fn a_stalled_log_reader_is_told_what_it_missed() {
+    const LINES: usize = 4096;
+    let line = "a".repeat(4096);
+    let mut child = Command::new(kernel().program)
+        .args(["flood-log", &LINES.to_string(), &line.len().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut notes = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut note = async || within(Duration::from_secs(20), notes.next_line()).await.unwrap().unwrap().unwrap();
+    assert_eq!(note().await, "写完");
+    let mut output = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut output).await.unwrap();
+    assert!(child.wait().await.unwrap().success());
+    let kept = output.lines().filter(|text| text.ends_with(&line)).count();
+    let skipped: usize = note().await.parse().unwrap();
+    assert_eq!(kept + skipped, LINES);
+    // 64 KiB 的队列，加上系统管道自己的缓冲。
+    assert!((1..=64).contains(&kept), "{kept}");
+    assert!(output.contains(&format!("日志输出恢复，背压期间跳过 {skipped} 条\n")));
+    assert!(output.contains(" 恢复之后\n"));
+}
