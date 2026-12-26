@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
-# 在目标架构的 Mac 上构建随包内核。依赖须已按锁文件取得，不联网；签名由调用方完成。
+# 在 Apple 芯片 Mac 上构建随包内核。依赖须已按锁文件取得，不联网；签名由调用方完成。
 set -euo pipefail
 [ "$#" -eq 1 ] || { echo "用法：bash packaging/macos/build-core.sh <输出文件>" >&2; exit 2; }
 output=$1
 [[ "$output" == /* ]] || output="$PWD/$output"
 cd "$(dirname "$0")/../.."
-arch=$(python3 -IB packaging/macos/verify.py --native-arch)
-case "$arch" in
-  arm64) target=aarch64-apple-darwin ;;
-  x86_64) target=x86_64-apple-darwin ;;
-esac
+python3 -IB packaging/macos/verify.py --native-arch >/dev/null
+target=aarch64-apple-darwin
 build="${CARGO_TARGET_DIR:-$PWD/core/target}/macos"
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 export MACOSX_DEPLOYMENT_TARGET=14.0

@@ -2,7 +2,7 @@
 
 从仓库根执行构建和验收命令。构建机需要 macOS 14 或更高版本、Swift 6 / SwiftPM 和 macOS SDK、Rust 1.100.1（含 Cargo）、Python 3.9+、curl 和系统命令行工具。应用内置内核、UU 组件和 cloudflared，运行时不需要开发工具、语言运行时或项目目录。
 
-只构建和验证本机原生目标。Apple Silicon 本机只生成 arm64，Intel x64 交给[原生 Intel CI](../../.github/workflows/macos.yml)。脚本按 [Apple 的进程转译检测](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment) 拒绝 Rosetta，不提供跨架构选项。可用 `python3 -IB packaging/macos/verify.py --native-arch` 确认当前环境。
+仅支持在 Apple 芯片 Mac 上原生构建和验证 arm64。用 `python3 -IB packaging/macos/verify.py --native-arch` 确认当前环境。
 
 ## 开发与回环构建
 

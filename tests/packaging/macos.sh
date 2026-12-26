@@ -14,11 +14,8 @@ if [ "$#" -ne 1 ]; then
 fi
 bundle=$1
 root=$(cd "$(dirname "$0")/../.." && pwd)
-arch=$(python3 -IB "$root/packaging/macos/verify.py" --native-arch)
-case "$arch" in
-  arm64) target=aarch64-apple-darwin ;;
-  x86_64) target=x86_64-apple-darwin ;;
-esac
+python3 -IB "$root/packaging/macos/verify.py" --native-arch >/dev/null
+target=aarch64-apple-darwin
 # 应用包检查只需要从源码构建充当出口的测试工具，内核一律取自应用包。
 build="${CARGO_TARGET_DIR:-$root/core/target}/macos-test"
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \

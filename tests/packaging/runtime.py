@@ -37,7 +37,7 @@ def check_architecture(path, system, arm):
             return
         magic, cpu, _, kind, commands = struct.unpack_from("<5I", header)
         assert magic == 0xFEEDFACF and kind == 2
-        assert cpu == (0x0100000C if arm else 0x01000007)
+        assert cpu == 0x0100000C  # CPU_TYPE_ARM64
         for _ in range(commands):
             cmd, size = struct.unpack("<II", binary.read(8))
             payload = binary.read(size - 8)
@@ -57,6 +57,7 @@ def check(system, arch, cache, work):
     output = work / "empty directory"
     output.mkdir()
 
+    fetch("darwin", "amd64", invalid, output, "macOS 仅支持 arm64")
     fetch(system, arch, invalid, output, "离线缓存缺失")
     damaged = invalid / version / name
     damaged.parent.mkdir(parents=True)

@@ -11,10 +11,7 @@ output=${1:?$usage}
 [[ "$output" == /* ]] || output="$PWD/$output"
 cd "$(dirname "$0")/.."
 arch=$(python3 -IB ../../packaging/macos/verify.py --native-arch)
-case "$arch" in
-  arm64) target=aarch64-apple-darwin ;;
-  x86_64) target=x86_64-apple-darwin ;;
-esac
+target=aarch64-apple-darwin
 
 identity="$PWD/crates/uu-identity/src"
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml)

@@ -36,8 +36,7 @@ def native_arch():
         text=True, stdout=subprocess.PIPE,
     )
     arch = result.stdout.strip()
-    require(result.returncode == 0 and arch in {"arm64", "x86_64"},
-            "无法确认本机原生目标；不支持 Rosetta 或交叉构建")
+    require(result.returncode == 0 and arch == "arm64", "请在 Apple 芯片 Mac 上原生构建或验证应用")
     return arch
 
 

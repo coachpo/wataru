@@ -8,7 +8,7 @@
 
 使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 和各模块 `tests/fixtures/` 里的公开测试材料，以及测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
 
-随包的 cloudflared 由 [lock.json](packaging/runtime/lock.json) 锁定版本和摘要。只构建和验证本机架构，Apple 芯片本机只用 arm64，macOS x64 与 GNU amd64 分别由原生 CI 验证。不能用转译或交叉编译代验。产品和自有组件统一以 [VERSION](VERSION) 为准，改动时同步 [core/Cargo.toml](core/Cargo.toml)、[transports/uu/Cargo.toml](transports/uu/Cargo.toml) 和锁文件，打包会核对。协议与线路能力分别协商。
+随包的 cloudflared 由 [lock.json](packaging/runtime/lock.json) 锁定版本和摘要。只构建和验证本机架构：macOS 仅限 arm64，GNU Linux 支持 arm64 和 amd64。不能用转译或交叉编译代验。产品和自有组件统一以 [VERSION](VERSION) 为准，改动时同步 [core/Cargo.toml](core/Cargo.toml)、[transports/uu/Cargo.toml](transports/uu/Cargo.toml) 和锁文件，打包会核对。协议与线路能力分别协商。
 
 ## 设计与实现
 
@@ -171,7 +171,7 @@ bin/build-linux arm64
 
 ## 原生控制台
 
-仅在明确获准的 Mac 上运行。Linux 容器不能验证 Apple SDK、SwiftUI、签名或系统服务。使用临时用户目录、源码副本和公开测试材料。Apple 芯片上只构建和验证 arm64，x64 由[原生 Intel CI](.github/workflows/macos.yml)负责，不使用 Rosetta。
+仅在明确获准的 Apple 芯片 Mac 上运行。Linux 容器不能验证 Apple SDK、SwiftUI、签名或系统服务。使用临时用户目录、源码副本和公开测试材料。
 
 在获准环境按锁文件取得内核依赖后，从根运行 `bin/test-macos`，可用 `--filter CaptureTests` 窄测。按 [Mac 贡献指南](apps/macos/CONTRIBUTING.md#验证边界)分别构建普通及 Loopback 版本，覆盖独立 Swift 进程的握手。构建普通包后用 `bin/test-macos --with-local-tun --filter LocalTunRuntimeTests` 验证应用与实栈交接；不要将伪接口、离屏视图或匿名 XPC 结果标为真实特权接管。再按[跨包检查](docs/native-pair-e2e.md)验证包内 Mac 后台与真实 Linux TUN 的互通。系统接管、正式签名、公证与远程发布不属于离线包测。
 

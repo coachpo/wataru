@@ -7,15 +7,7 @@ permissions:
 
 jobs:
   app:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-26
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x64
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-26
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
@@ -29,7 +21,7 @@ jobs:
             cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path "$manifest/Cargo.toml"
           done
           export WATARU_RUNTIME_CACHE="$RUNNER_TEMP/runtime"
-          python3 -IB packaging/runtime/fetch.py darwin ${{ matrix.arch }} "$RUNNER_TEMP/helpers"
+          python3 -IB packaging/runtime/fetch.py darwin arm64 "$RUNNER_TEMP/helpers"
           {
             echo "WATARU_RUNTIME_CACHE=$WATARU_RUNTIME_CACHE"
             echo "WATARU_RUNTIME_OFFLINE=1"
@@ -47,7 +39,7 @@ jobs:
       - name: Run Swift and extension tests with isolated state
         run: |
           python3 -IB tests/packaging/macos-profiles.py
-          python3 -IB tests/packaging/runtime.py darwin ${{ matrix.arch }}
+          python3 -IB tests/packaging/runtime.py darwin arm64
           bin/test-macos
       - name: Build and verify the ad hoc service app without signing in
         run: |
@@ -63,16 +55,16 @@ jobs:
         run: |
           version=$(cat ../VERSION)
           for variant in local Loopback; do
-            file="Wataru-$variant-v$version-macos-${{ matrix.arch }}.dmg"
+            file="Wataru-$variant-v$version-macos-arm64.dmg"
             hdiutil verify "$file"
             shasum -a 256 "$file" > "$file.sha256"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'workflow_dispatch'
         with:
-          name: candidate-macos-${{ matrix.arch }}
+          name: candidate-macos-arm64
           path: |
-            dist/Wataru-local-v*-macos-${{ matrix.arch }}.dmg*
-            dist/Wataru-Loopback-v*-macos-${{ matrix.arch }}.dmg*
+            dist/Wataru-local-v*-macos-arm64.dmg*
+            dist/Wataru-Loopback-v*-macos-arm64.dmg*
           if-no-files-found: error
           retention-days: 1

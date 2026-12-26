@@ -2,6 +2,10 @@ import SwiftUI
 import Network
 import UserNotifications
 
+#if !arch(arm64)
+#error("Wataru 仅支持搭载 Apple 芯片的 Mac（arm64）。")
+#endif
+
 @main
 struct WataruApp: App {
     @NSApplicationDelegateAdaptor(ConsoleDelegate.self) private var delegate

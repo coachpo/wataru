@@ -15,10 +15,7 @@ for option in "$@"; do
       echo "原生测试不能指定其他目标架构或平台" >&2; exit 2 ;;
   esac
 done
-case "$arch" in
-  arm64) target=aarch64-apple-darwin ;;
-  x86_64) target=x86_64-apple-darwin ;;
-esac
+target=aarch64-apple-darwin
 # 链路检查只信任公开证书的内核不能与发行构建共用产物目录。
 build="${CARGO_TARGET_DIR:-$PWD/core/target}/macos-test"
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \
