@@ -905,16 +905,24 @@ async fn a_host_slow_to_free_a_slot_costs_only_one_waiting_stream() {
     // Both wait for an answer, quietly for so long that they may give way.
     one.shutdown().await.unwrap();
     two.shutdown().await.unwrap();
-    sleep(Duration::from_millis(5100)).await;
+    viewer
+        .until("both local writes must have ended", |s| s.draining == 2)
+        .await;
     let _next = viewer.connect().await;
     let refused = script.syn().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
     script.reply(&refused, busy()).await;
     let released = script.fin().await;
     assert!(released == first || released == second);
     let refused = script.syn().await;
+    // Separate the FIN grace deadline from the retry deadline. The host
+    // needs time to process even the first request after the FIN.
+    tokio::time::advance(Duration::from_millis(250)).await;
     script.reply(&refused, busy()).await;
     // Not the other one as well, before the host was asked again.
     let retried = script.syn().await;
+    tokio::time::resume();
     script.reply(&retried, Reply::SynAck(Ok(()))).await;
     assert!(script.silent().await);
     let (kept, mut local) = if released == first {
