@@ -1,5 +1,8 @@
 # 规则订阅、策略映射与推荐方案
 
+> **读取时机**：改动本地 TUN 的规则订阅、Clash / Mihomo 导入、下载与更新授权、策略映射、推荐方案或规则匹配顺序之前
+> **适用路径**：`networking/rule-import/**`、`networking/local-tun/subscription*.js`、`networking/local-tun/recommended*.js`、`networking/local-tun/policy.js`、`networking/policy/source.js`、`apps/macos/Sources/TwinFerry/Subscriptions/**`、`apps/macos/Sources/TwinFerry/Recommended/**`、`apps/macos/Sources/TwinFerry/Model/EntryCollection.swift`、`apps/macos/Sources/TwinFerry/LocalTun/LocalTunSettings.swift`、`apps/macos/Sources/TwinFerry/LocalTun/RuntimePlan.swift`、`apps/macos/Sources/TwinFerry/LocalTun/Runtime.swift`、`tests/local-tun/subscription*.test.js`、`tests/local-tun/recommended.test.js`、`apps/macos/Tests/TwinFerryTests/SubscriptionStoreTests.swift`、`apps/macos/Tests/TwinFerryTests/RecommendedTests.swift`
+
 [本地 TUN](local-tun.md)在普通用户进程中处理规则，不是第三方代理内核。来源只决定规则，不能开启接管、替换入口、修改线路锁定、配置 DNS、安装服务或执行脚本。原入口的 JSON 规则仍由[入口分流编辑器](policy.md)管理。
 
 ## 启用推荐方案

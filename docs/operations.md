@@ -1,6 +1,11 @@
 # 部署与恢复
 
-双渡按“先准备出口，后接入 Mac，最后扩大接管范围”的顺序开通。替换在用版本时，先解除受影响的接管，再按开通顺序恢复。下线时先确认 Mac 不再把流量送进即将停用的入口。[Linux 管理手册](linux.md)与 [IP 出口手册](linux-tun.md)也随 GNU 包交付。
+> **读取时机**：改动 GNU Linux 随包手册的内容、包内文件名、相对位置或对应的成品检查之前
+> **适用路径**：`docs/linux.md`、`docs/linux-tun.md`、`bin/build-linux`、`tests/packaging/linux.py`
+
+双渡按“先准备出口，后接入 Mac，最后扩大接管范围”的顺序开通。替换在用版本时，先解除受影响的接管，再按开通顺序恢复。下线时先确认 Mac 不再把流量送进即将停用的入口。
+
+[GNU Linux 打包脚本](../bin/build-linux)将[管理手册](linux.md)和 [IP 出口手册](linux-tun.md)作为同级的 `README.md` 和 `linux-tun.md` 交付。按解压后的文件名核对相对链接，确保脱离仓库也能查到安装、回程配置和恢复步骤。
 
 ## 环境与交付条件
 

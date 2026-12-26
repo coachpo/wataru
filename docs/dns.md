@@ -1,7 +1,7 @@
 # DNS 解析位置与双栈
 
-> **读取时机**：改动本地或出口解析、DNS 代理、缓存或切网失效之前
-> **适用路径**：`networking/dns/**`、`core/src/shared/dns.js`、`apps/macos/Extensions/DNSExchange.swift`
+> **读取时机**：改动本地或出口解析、DNS 代理、本地 TUN 分域解析与 Fake-IP、地址匹配的解析许可、缓存或切网失效之前
+> **适用路径**：`networking/dns/**`、`core/src/shared/dns.js`、`apps/macos/Extensions/DNSExchange.swift`、`networking/local-tun/names.js`、`networking/local-tun/dns-cache.js`、`networking/local-tun/policy.js`、`networking/local-tun/rules.js`、`networking/local-tun/subscriptions*.js`、`networking/local-tun/stack/src/flows.rs`、`networking/local-tun/stack/src/packet.rs`、`networking/local-tun/stack/src/policy.rs`、`apps/macos/Sources/TwinFerry/LocalTun/DNS*.swift`、`apps/macos/Sources/TwinFerry/LocalTun/LocalTunSettings.swift`、`apps/macos/Sources/TwinFerry/LocalTun/Runtime*.swift`、`apps/macos/Sources/LocalTunService/NetworkPlan.swift`、`apps/macos/Sources/LocalTunService/NetworkLease.swift`、`apps/macos/Sources/LocalTunService/NetworkSystem.swift`、`tests/local-tun/dns.test.js`、`apps/macos/Tests/TwinFerryTests/LocalTunDNSTests.swift`
 
 分流规则先判断应用和目标，再决定在哪里解析名称。解析服务器的地址不是业务目标，不能用解析服务器的地理位置代替域名规则。A 和 AAAA 使用同一套规则；返回的地址不反向绑定到业务域名，同一个 CDN 地址可以对应不同策略。
 
