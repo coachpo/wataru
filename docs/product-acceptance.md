@@ -8,7 +8,7 @@
 - **完整**：一个应用管理多个入口；用户能保存、重开、换机、升级、停用和恢复。允许应用监管子进程，不用两份手工启动的客户端替代。
 - **可控**：用户能查到业务的实际去向，故障时不会错误直连、串线或重放。停止只影响所选服务及其拥有的资源；系统恢复不能覆盖后续外部修改。
 
-**已有实机证据限于当时的构件，不代表三种线路的现行操作流程已通过。** 双内置场景中，UU 连接官方 macOS 被控端、原端口恢复、并发和故障隔离见[专项实测](../transports/uu/docs/official-macos.md)。官方 UU 映射配合内置 Cloudflare、托管身份及第二个主控加入失败见[身份迁移与实机切换](entry-switch-e2e.md)。干净系统安装、其他网络条件、系统接管、升级与系统重启仍需现场证据；临时签名成品不等于正式分发件。本地 TUN 另按 [H](#h--本地-tun-与连接管理) 核对；这些实机代理验收没有启用它。
+**已有实机证据限于当时的构件，不代表三种线路的现行操作流程已通过。** 双内置场景中，UU 连接官方 macOS 被控端、原端口恢复、并发和故障隔离见[专项实测](../transports/uu/docs/official-macos.md)。官方 UU 映射配合内置 Cloudflare、托管身份及第二个主控加入失败见[身份迁移与实机切换](entry-switch-e2e.md)。[同机升级](entry-switch-e2e.md#同机升级)已分别验证双入口恢复和官方映射迁入通用 TCP。干净系统安装、其他网络条件、系统接管、跨版本重装与系统重启仍需现场证据；临时签名成品不等于正式分发件。本地 TUN 另按 [H](#h--本地-tun-与连接管理) 核对；这些实机代理验收没有启用它。
 
 ## 如何判定
 
@@ -58,9 +58,9 @@ C3–C5 是同一种线路的独立场景。锁定通用 TCP 后只拨填写的�
 
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
-| C1 UU 远程（5.3） | [UU 授权与设备](../apps/macos/Sources/TwinFerry/Forms/UUFields.swift) | 是 | [合成控制面与真实传输](uu-e2e.md)、[隔离记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 映射端口不是远端服务；主机有单主控约束 | 扫码选设备和设备上的出口；按实际会话显示直连或中继 | 无官方客户端配置；再在已有会话占用时检查提示、主动释放后重试，不抢占 | 已验：原授权连接官方 macOS 被控端，本机官方应用退出后重新建立 TURN 与真实业务；待验：新机首次授权及实网 P2P |
+| C1 UU 远程（5.3） | [UU 授权与设备](../apps/macos/Sources/TwinFerry/Forms/UUFields.swift) | 是 | [合成控制面与真实传输](uu-e2e.md)、[隔离记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 映射端口不是远端服务；自建 uu-host 仅接受一个主控，官方被控端也可能被占用 | 扫码选设备和设备上的出口；按实际会话显示直连或中继 | 无官方客户端配置；再在已有会话占用时检查提示、主动释放后重试，不抢占 | 已验：原授权连接官方 macOS 被控端，本机官方应用退出后重新建立 TURN 与真实业务；待验：新机首次授权及实网 P2P |
 | C2 Cloudflare（5.3） | [Access](../apps/macos/Sources/TwinFerry/Model/AccessLogin.swift) | 是 | [真实组件离线 WSS](network-e2e.md#cloudflare-离线互通)、[隔离记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 发布主机名与出口证书名不同 | 单独授权与恢复接管 | 不另装 cloudflared，测试登录、拒绝、过期再登录，核对浏览器和连接器，最终目标响应正确 | 已验：离线 WSS、本机内置组件公网业务和运行连续性；待验：实机 Access 拒绝、过期与重新登录 |
-| C3 通用 TCP：官方 UU Remote 映射（5.3） | [线路表单](../apps/macos/Sources/TwinFerry/Forms/TransportFields.swift) | 需已有映射 | [配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)、[隔离记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md)、[双向切换](entry-switch-e2e.md#同一窗口双向实操) | 用户可能误填被控端地址 | 拨号至官方程序的映射端口 | 关闭映射后核对拨号错误，恢复后重试；停入口不关闭官方客户端或映射 | 旧构件已验：保存、重载、官方映射承载三种代理、GUI 双向切换；待验：现行向导、实机切换及映射失效提示 |
+| C3 通用 TCP：官方 UU Remote 映射（5.3） | [线路表单](../apps/macos/Sources/TwinFerry/Forms/TransportFields.swift) | 需已有映射 | [配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)、[隔离记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md)、[双向切换](entry-switch-e2e.md#同一窗口双向实操)、[升级实测](entry-switch-e2e.md#官方映射升级为通用-tcp) | 用户可能误填被控端地址 | 拨号至官方程序的映射端口 | 关闭映射后核对拨号错误，恢复后重试；停入口不关闭官方客户端或映射 | 旧构件已验：保存、重载、官方映射承载三种代理、GUI 双向切换；升级后已验：原映射承载 HTTPS CONNECT 和 SOCKS5h；待验：现行向导、普通 HTTP、实机双向切换及映射失效与恢复 |
 | C4 通用 TCP：独立 cloudflared 映射（5.3） | [TCP 预检](../core/src/control/preflight.js) | 需已有映射 | [表单用例](../apps/macos/Tests/TwinFerryTests/MountedConsoleTests.swift)、[隔离记录](entries-e2e.md) | 独立会话不归应用 | 拨号至独立 cloudflared 的转发端口 | 在原工具恢复失效映射后重试；停入口后转发器仍可用 | 旧构件已验：界面与回环；受阻：真实转发 |
 | C5 通用 TCP：直连出口（5.3、5.11） | [拨号参数](../apps/macos/Sources/TwinFerry/Configuration/Validation.swift) | 是 | [旧版兼容](protocol-e2e.md)、[集成用例](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift) | 代理端口、出口地址与业务目标易混淆 | 直接连接可达的 `twinferry-server` | 不运行映射工具，核对出口实际接入、TLS 与认证；固定目标另按出口视角验证 | 待验：新机直连业务 |
 | C6 同一出口内置双线的离线切换（5.3、5.7） | [受管线路](../core/src/control/transports.js) | 自动选路 | [两组件离线记录](uu-e2e.md#真实双组件离线双线路) | 不能因另一条线能用就突破锁定 | 断开其中一侧的外层通路，不终止本地监听 | 对照真实出口套接字及目标接收次数，核对仅新请求改线、锁定失败拒绝 | 已验：仅所列 Linux arm64 组件与合成边缘，非 GUI 或实网 |
@@ -72,7 +72,7 @@ C3–C5 是同一种线路的独立场景。锁定通用 TCP 后只拨填写的�
 | D1 保存与轮换身份（5.4） | [身份表单](../apps/macos/Sources/TwinFerry/Forms/FileFields.swift)、[材料库](../apps/macos/Sources/TwinFerry/Configuration/IdentityLibrary.swift) | 按出口 | [身份与移动用例](../apps/macos/Tests/TwinFerryTests/IdentityLibraryTests.swift)、[隔离记录](entries-e2e.md)、[身份迁移与实机切换](entry-switch-e2e.md) | 仅保存路径会依赖原件 | 区分导入托管与文件引用；明确保留要求 | 用两组测试身份，导入后移走原件，重开并重新建立连接；引用缺失须可重选；替换一份不能改变其他出口 | 已验：公开材料独立复制与轮换、实机双入口迁移后不依赖原件；待验：实际换机 |
 | D2 完整配置备份（5.5） | [备份格式](../apps/macos/Sources/TwinFerry/Configuration/ConfigurationBackup.swift) | 产品配置，不是规则导出 | [换机检查](entries-e2e.md) | 规则文件没有完整入口关系 | 版本化导出，剥离文件路径、账号授权及运行状态 | 检查备份没有身份材料、旧绝对路径、PID、套接字、动态端口和登录数据；对照入口、出口、线路、规则引用及偏好 | 已验：版本 1 与非法文件拒绝；待验：未来跨版本 |
 | D3 在空用户目录恢复（5.4、5.5） | [备份界面](../apps/macos/Sources/TwinFerry/Forms/BackupControls.swift)、[配置存储](../apps/macos/Sources/TwinFerry/Configuration/ConfigStore.swift) | 需重新关联材料 | [换机检查](entries-e2e.md) | 有效配置不等于已获授权 | 校验再导入；保留缺件配置；重新授权而非继承会话 | 导入未知版本、断裂引用和损坏文件不得改变旧配置；正常导入后补材料，复验 B；登录、服务选择及系统权限分别确认 | 已验：空目录重建双入口业务；待验：新设备真实恢复 |
-| D4 线路升级和回退（5.3、5.5） | [旧应用导入](../apps/macos/Sources/TwinFerry/Configuration/LegacyImport.swift)、[迁移规则](../apps/macos/docs/migration.md) | 是 | [配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)、[备份用例](../apps/macos/Tests/TwinFerryTests/ConfigurationBackupTests.swift) | 两种格式的 `cloudflare` 含义不同 | 用旧格式原始 JSON 分别验证 TwinFerry 和 Simple Tunnel | 各入口旧映射归通用 TCP；核对当前、回退、待处理、草稿、备份恢复及切回后的选线、身份关联、端口、规则和超时，不误启组件 | 待验：跨版升级后的真实映射 |
+| D4 线路升级和回退（5.3、5.5） | [旧应用导入](../apps/macos/Sources/TwinFerry/Configuration/LegacyImport.swift)、[迁移规则](../apps/macos/docs/migration.md) | 是 | [配置用例](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)、[备份用例](../apps/macos/Tests/TwinFerryTests/ConfigurationBackupTests.swift)、[隔离回归](entries-e2e.md#线路简化后的隔离回归)、[官方映射升级](entry-switch-e2e.md#官方映射升级为通用-tcp) | 两种格式的 `cloudflare` 含义不同 | 用旧格式原始 JSON 分别验证 TwinFerry 和 Simple Tunnel | 各入口旧映射归通用 TCP；核对当前、回退、待处理、草稿、备份恢复及切回后的选线、身份关联、端口、规则和超时，不误启组件 | 已验：旧格式隔离回归、同机升级后原官方 UU 映射继续承载业务；待验：独立 cloudflared 真实映射升级、跨版本恢复和实机降级 |
 
 **最小恢复材料**：安装包、各出口的服务器名、使用私有信任时的 CA、独立客户端凭据、线路信息及所需的重新授权途径。要恢复原有全部配置，另存产品备份；外部映射须由用户单独恢复。仅保留旧路径或已登录设备不够。不要把服务器私钥交给 Mac，也不要把应用内的唯一身份副本当作异机备份。
 
@@ -102,7 +102,7 @@ C3–C5 是同一种线路的独立场景。锁定通用 TCP 后只拨填写的�
 | 任务 | 实现位置 | GUI | 现有证据 | 问题 | 处置 | 验收方法 | 状态与阻塞 |
 |---|---|---|---|---|---|---|---|
 | G1 登录、关窗、退出（5.6） | [偏好](../apps/macos/Sources/TwinFerry/Platform/Preferences.swift)、[菜单](../apps/macos/Sources/TwinFerry/Presentation/TunnelMenu.swift) | 是 | [原生用例](../apps/macos/Tests/TwinFerryTests/LifecycleTests.swift)、[隔离记录](entries-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 关窗不是停用，自动启动可能抢端口 | 分开应用登录项和逐入口自动启动 | 仅勾一路自动启动；关窗、菜单切换、停止指定入口、保留后台、全部停止并退出；核对另一入口与外部映射 | 已验：模拟启停、实机按入口打开时启动与重开；待验：登录、系统重启与完整退出生命周期 |
-| G2 升级或回退（5.5、5.6、5.11） | [迁移](../apps/macos/docs/migration.md)、[恢复](operations.md) | 配置用 GUI，版本由用户安装 | [旧配置](macos-e2e.md)、[历史兼容](history-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md) | 旧受管配置、独立 CLI 和备份不是同一种输入 | 保留原安装、身份及已验证的回退方式 | 导入旧配置；停止后移动、覆盖和重装，核对原数据与实例；配置失败恢复上次可用版本，必要时逐路退回原客户端 | 已验：原官方映射与独立客户端的实机回退；待验：跨版重装与配置恢复 |
+| G2 升级或回退（5.5、5.6、5.11） | [迁移](../apps/macos/docs/migration.md)、[恢复](operations.md) | 配置用 GUI，版本由用户安装 | [旧配置](macos-e2e.md)、[历史兼容](history-e2e.md)、[官方 macOS 实测](../transports/uu/docs/official-macos.md)、[同机升级](entry-switch-e2e.md#同机升级) | 旧受管配置、独立 CLI 和备份不是同一种输入 | 保留原安装、身份及已验证的回退方式 | 导入旧配置；停止后移动、覆盖和重装，核对原数据与实例；配置失败恢复上次可用版本，必要时逐路退回原客户端 | 已验：原官方映射与独立客户端的实机回退、同机替换应用后双入口逐路恢复；待验：跨版重装、配置恢复与整包降级 |
 | G3 卸载与独立资源（5.6、5.7） | [接管与恢复](../apps/macos/docs/capture.md)、[退役边界](retirement.md) | 停服务后用 Finder | [恢复事务](extensions-e2e.md) | 误删身份、误停外部进程或遗留系统配置 | 先恢复所属网络设置，再移除应用 | 检查监听、扩展、登录项、DNS、代理、虚拟接口、日志与用户数据；独立 UU、cloudflared、后续他改保持不变 | 受阻：真实卸载与系统权限 |
 
 产品验收与一次切换授权分离：正式接管之前逐路核对当前占用、材料与可回退点。先验证新入口再迁移使用者；固定端口不能同时绑定，也不能继承现有 TCP 连接。任一路失败只回退该路；不因隔离通过而移除原服务或材料。

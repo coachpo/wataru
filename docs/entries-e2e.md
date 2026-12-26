@@ -1,6 +1,6 @@
-# 双入口、换机与本地成品验收 · 2026-12-25
+# 双入口、换机与本地成品验收
 
-后续的[官方 macOS 被控端验收](../transports/uu/docs/official-macos.md)使用另一份 DMG，已覆盖本页未做的真实双入口与 UU 接管。以下摘要和测试数只适用于当时的隔离构件。 入口共用身份文件、选用外部 UU 及释放原依赖的后续结果见[身份迁移与实机切换](entry-switch-e2e.md)。
+2026-12-25 的成品和原生测试与[线路简化后的隔离回归](#线路简化后的隔离回归)使用不同工作树。后续的[官方 macOS 被控端验收](../transports/uu/docs/official-macos.md)使用另一份 DMG，已覆盖本页未做的真实双入口与 UU 接管。入口共用身份文件、选用外部 UU 及释放原依赖的后续结果见[身份迁移与实机切换](entry-switch-e2e.md)。
 
 对应[最终产品验收矩阵](product-acceptance.md)。版本 1.0.0，基线 `717dc80a7fdb16f4ffc6fa8860d84b704dc95ede` **加本轮未提交工作树**，不是该提交或此前同版本包的结论。结果限于 macOS 原生 arm64 与 OrbStack GNU Linux arm64 隔离环境，不覆盖[真实系统](live-e2e.md)。
 
@@ -48,3 +48,24 @@ python3 -IB tests/packaging/linux-ip.py /packages/twinferry-v1.0.0-linux-arm64.t
 新用户目录、旧身份路径失效、显式重关联、指纹与 Mac 参数一致、v6 TCP 业务收发通过；另覆盖 v7 UDP、认证、启停归属、同版本双目录升级回退、前台、卸载、真实 Linux TUN 双栈和回收。未重编未变的 Linux 运行时代码。systemd 开机、跨版本升级、真实远端、正式签名、原生 Intel CI、真实全机接管和长期业务需分别验证。
 
 **切换条件**：先核实原 Cloudflare 发布的 TCP 主机名与源站，另核实兼容的被控端（自建 Linux 使用 uu-host）、设备、实际目标与是否被占用。原有本地映射不是内置客户端连接目标。本轮没有操作远端、账号或运行中的代理；请按[迁移与逐路回退](../apps/macos/docs/migration.md)另行验收。
+
+## 线路简化后的隔离回归
+
+2026-12-26，基线 `bf02a2f5b34351d1d5a5cb2f38f32c242310cfd8` 加线路简化的**未提交工作树**。在原生 arm64 Mac 上按[验证边界](../apps/macos/CONTRIBUTING.md#验证边界)使用隔离副本、临时用户目录、公开夹具和 Node.js 26.15.1。不把基线或后续提交记作通过提交或“已评估至”。
+
+| 命令 | 结果 | 退出码 |
+|---|---|---|
+| `bin/test-macos --filter ConfigurationTests` | 26 项通过 | 0 |
+| `bin/test-macos --filter EntryCollectionTests` | 29 项通过 | 0 |
+| `bin/test-macos --filter LifecycleTests` | 94 项通过 | 0 |
+| `bin/test-macos --filter LocalTunSettingsTests` | 12 项通过 | 0 |
+| `CARGO_NET_OFFLINE=true TWINFERRY_RUNTIME_OFFLINE=1 bin/build-macos` | 普通包构建通过 | 0 |
+| `bash tests/packaging/macos.sh --service apps/macos/.build/TwinFerry.app` | 独立进程、本机桥和匿名 XPC 检查通过 | 0 |
+| `bin/test-macos --with-local-tun --filter LocalTunRuntimeTests` | 9 项通过 | 0 |
+| `bin/test-macos --with-local-tun` | 35 组、458 项通过，不另加定向测试数 | 0 |
+
+- **迁移与回退**：[配置](../apps/macos/Tests/TwinFerryTests/ConfigurationTests.swift)和[备份](../apps/macos/Tests/TwinFerryTests/ConfigurationBackupTests.swift)使用旧格式原始 JSON，区分 Simple Tunnel 的映射与 TwinFerry 的受管 Cloudflare。核对主、附加入口的当前、回退、待处理配置、向导草稿和备份恢复，保留线路引用、选线、端口与超时。
+- **接管互斥**：[跨入口用例](../apps/macos/Tests/TwinFerryTests/EntryCollectionTests.swift)覆盖并发启动、未撤销的扩展接管和运行状态未知。入口、工作区或拨号身份变化后，旧确认不能授权新线路。附加入口登录 Access 与主入口启用系统接管相互阻止，主入口临时暂停期间也不能插入另一路登录。
+- **业务落点与恢复**：[双入口集成](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)在备份恢复前后分别通过直连出口和独立模拟映射发送请求，核对只有指定出口解析了目标。映射故障时该路返回 502，另一路仍为 200；恢复后原路再返回 200。停止入口后映射进程仍在。健康检查也会连接映射端口，单看连接数不能证明业务路径。
+
+本地 TUN 使用真实用户态栈和模拟接口，未启用系统接管或登录真实服务。后续安装构件的[官方映射升级实测](entry-switch-e2e.md#官方映射升级为通用-tcp)单独判定。

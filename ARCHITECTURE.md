@@ -44,6 +44,7 @@
 - [保留 v6，独立协商 v7](docs/adr/0002-packet-transport.md)
 - [本机桥为何使用逐代证书与独立令牌](docs/adr/0003-local-bridge.md)
 - [独立本地 TUN 与特权租约](docs/adr/0005-local-tun.md)
+- [为什么直连出口和已有映射共用通用 TCP](docs/adr/0006-transport-ownership.md)
 
 ## 开发、部署与验收
 
