@@ -7,7 +7,7 @@ Linux GNU 软件包内含出口与管理命令、`uu-host`、`cloudflared`、身
 - glibc 2.34 或更高版本，用 `ldd --version` 查看。Debian 12、Ubuntu 22.04 和 RHEL 9 起满足，不支持 musl 系统。
 - `libgcc_s.so.1`。通常已经安装，缺少时安装 Debian 的 `libgcc-s1` 或 RHEL 的 `libgcc`。
 - tar、gzip、sha256sum、tail 等常用 shell 工具。
-- 证书信任库，例如 `ca-certificates`，供 `cloudflared` 使用。出口和 `uu-host` 使用随程序提供的公共根证书，不读取它。
+- 证书信任库，例如 `ca-certificates`，供 `cloudflared` 使用。出口只使用随程序提供的公共根证书，不读取它。`uu-host` 也自带公共根证书，但系统信任库存在时会一并信任其中的证书。
 
 ## 解压与安装
 
@@ -126,7 +126,9 @@ systemctl --user status wataru.service
 
 ### 从携带 Node.js 的候选包升级与退回
 
-这里的旧版指根目录带有 `runtime/` 和 `core/` 的 1.0.0 候选包。两版的配置、身份、UU 授权和连接器令牌通用，不需要重新初始化，也不要复制运行状态目录。
+这里的旧版指根目录名为 `wataru/`、其中带有 `runtime/` 和 `core/` 的 1.0.0 候选包。两版的配置、身份、UU 授权和连接器令牌通用，不需要重新初始化，也不要复制运行状态目录。
+
+根目录名为 `twinferry/` 的更早候选包不适用本节：命令、服务名、配置与状态目录和隧道协议都不同。先用它自己的命令停止并卸载，再按[初始化与连接](#初始化与连接)设置本版，两端一起更换。
 
 升级：
 

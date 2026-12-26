@@ -42,4 +42,4 @@ tun=(--cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw
 
 ## Cloudflare 离线互通
 
-使用 `connector` 镜像和上述 TUN 参数，另加 `--add-host edge.wataru.test:127.0.0.1`。按[网络工作流](../.github/workflows/networking.yml)仅在该容器生成并信任一次性证书，再运行[合成 WSS 边缘检查](transports.md#离线验证)。核对 cloudflared 的真实 TCP 通路、认证失败、UDP 及 IP 回程。这不涉及线上 Access、连接器注册或跨网认证。
+使用 `connector` 镜像和上述 TUN 参数，另加 `--add-host edge.wataru.test:127.0.0.1` 和 `--add-host only-at-exit.test:127.0.0.1`。按[网络工作流](../.github/workflows/networking.yml)仅在该容器生成并信任一次性证书，再运行[合成 WSS 边缘检查](transports.md#离线验证)。核对 cloudflared 的真实 TCP 通路、认证失败、UDP 及 IP 回程。这不涉及线上 Access、连接器注册或跨网认证。

@@ -2,7 +2,7 @@
 
 [文档导航](../ARCHITECTURE.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
 
-入口是 Mac、出口是运行 `uu-host` 的 Linux 时，[内置 UU 远程](../../docs/transports.md#uu-远程)会自动建立这条通路，不需要按本文手动建立映射。本文用于命令行入口，以及由 UU 官方客户端或其他工具建立映射的情况。Mac 控制台连接已有映射时，UU 官方客户端建立的选「UU 远程 → 外部客户端」，其他工具建立的选「通用 TCP」。
+入口是 Mac、出口是运行 `uu-host` 的 Linux 时，[内置 UU 远程](../../docs/transports.md#uu-远程)会自动建立这条通路，不需要按本文手动建立映射。本文用于命令行入口，以及由 UU 官方客户端或其他工具建立映射的情况。Mac 控制台连接已有映射时选「通用 TCP」。
 
 使用能把远端 TCP 服务映射到入口电脑的工具即可。两台电脑均无需 Cloudflare 账户、Tunnel 或 cloudflared。选择无需给出口配置公网入站端口的转发方式。
 

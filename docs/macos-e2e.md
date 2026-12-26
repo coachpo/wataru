@@ -4,7 +4,7 @@
 
 ## 构建和移包
 
-按[原生构建指南](../apps/macos/CONTRIBUTING.md#验证边界)准备锁定的 cloudflared 和三个锁文件的 Rust 依赖。离线运行：
+按[原生构建指南](../apps/macos/CONTRIBUTING.md#验证边界)准备锁定的 cloudflared，以及内核和 UU 两份锁文件的 Rust 依赖。离线运行：
 
 ```bash
 bin/test-macos

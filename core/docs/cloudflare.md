@@ -2,7 +2,7 @@
 
 [文档导航](../ARCHITECTURE.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
 
-使用 [Wataru 内置 Cloudflare](../../docs/transports.md#cloudflare-与-access) 时，Mac 填写 Tunnel 主机名，Linux 按[出口管理](../../docs/linux.md#cloudflare)配置专属连接器，**不需要**手动启动下列转发器。若已有由其他程序维护的本机转发端口，请在 Mac 选择「Cloudflare → 外部客户端」，不要重复启动它。
+使用 [Wataru 内置 Cloudflare](../../docs/transports.md#cloudflare-与-access) 时，Mac 填写 Tunnel 主机名，Linux 按[出口管理](../../docs/linux.md#cloudflare)配置专属连接器，**不需要**手动启动下列转发器。若已有由其他程序维护的本机转发端口，请在 Mac 选择「通用 TCP」，不要重复启动它。
 
 下文仅用于运行源码及自行维护 `cloudflared` 的场景。出口连接器主动向 Cloudflare 建立连接，入口电脑上的 `cloudflared access tcp` 提供本地 TCP 端口。Wataru 的 TLS 从入口客户端一直延伸至出口服务端。
 
