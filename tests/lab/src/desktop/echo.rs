@@ -6,7 +6,7 @@
 use super::named_exit;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, sink, stdin};
-use twinferry_lab::target::Tcp;
+use wataru_lab::target::Tcp;
 
 /// 应答的前缀，区分回传服务的应答与被原样退回的正文。
 const PREFIX: &[u8] = b"OK:";

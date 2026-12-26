@@ -4,7 +4,7 @@
 
 ## 背景
 
-已有出口能承载 TCP，但不一定提供 v7 的 IP 能力。用户希望在 Mac 上按应用、域名与目标选择已有代理入口，不改远端，也不让代理内核以管理员身份运行。外部 UU 和 Cloudflare 映射不由双渡启动，无法可靠枚举其所有未来端点。
+已有出口能承载 TCP，但不一定提供 v7 的 IP 能力。用户希望在 Mac 上按应用、域名与目标选择已有代理入口，不改远端，也不让代理内核以管理员身份运行。外部 UU 和 Cloudflare 映射不由Wataru启动，无法可靠枚举其所有未来端点。
 
 [接管与业务策略分离](0001-capture-boundary.md)及[远端 UDP/IP 协商](0002-packet-transport.md)继续适用。[Apple TN3120](https://developer.apple.com/documentation/technotes/tn3120-expected-use-cases-for-network-extension-packet-tunnel-providers)中的 Packet Tunnel 面向远端网络，不用它在本机终止流并二次代理。系统代理和透明代理也不是本地虚拟网卡。
 

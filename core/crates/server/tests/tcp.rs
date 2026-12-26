@@ -7,8 +7,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
-use twinferry_base::{Fault, Target, config::Token};
-use twinferry_tunnel::{
+use wataru_base::{Fault, Target, config::Token};
+use wataru_tunnel::{
     Protocol, Tunnel,
     handshake::login,
     open::{Exit, open_tcp, stage},

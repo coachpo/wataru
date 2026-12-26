@@ -22,7 +22,7 @@ def frame(payload, opcode=2):
 class Edge:
     """在自己的线程中运行，方法可以从测试线程直接调用。"""
 
-    def __init__(self, certificate, key, exit_port, hostname="edge.twinferry.test"):
+    def __init__(self, certificate, key, exit_port, hostname="edge.wataru.test"):
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(certificate, key)
         self.exit_port, self.hostname = exit_port, hostname.encode()

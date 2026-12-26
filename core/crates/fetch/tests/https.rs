@@ -20,11 +20,11 @@ use tokio::{
     sync::{Notify, Semaphore},
 };
 use tokio_rustls::TlsAcceptor;
-use twinferry_base::{Abort, Fault, Result, Target, clock::Tick};
-use twinferry_fetch::{Https, Route};
-use twinferry_policy::{Fetch, Reply};
-use twinferry_tls::Trust;
 use url::Url;
+use wataru_base::{Abort, Fault, Result, Target, clock::Tick};
+use wataru_fetch::{Https, Route};
+use wataru_policy::{Fetch, Reply};
+use wataru_tls::Trust;
 
 /// 按路径给出固定应答的站点，记录每条连接上的请求。
 ///
@@ -128,7 +128,7 @@ async fn ranges_reuse_one_connection() {
     assert_eq!(site.paths(), [["/file?x=1", "/file?x=1", "/file?x=1"]]);
     let request = site.connections.lock().unwrap()[0][0].clone();
     assert!(request.contains(&format!("\r\nHost: localhost:{}\r\n", site.port)));
-    assert!(request.contains("\r\nUser-Agent: TwinFerry\r\n") && request.contains("\r\nRange: bytes=0-3\r\n"));
+    assert!(request.contains("\r\nUser-Agent: Wataru\r\n") && request.contains("\r\nRange: bytes=0-3\r\n"));
 }
 
 #[tokio::test]

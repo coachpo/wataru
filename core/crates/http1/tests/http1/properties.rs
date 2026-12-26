@@ -4,8 +4,8 @@ use crate::support::{LIMIT, Random, every_split, read_requests, read_response, t
 use bytes::BytesMut;
 use serde_json::{Value, json};
 use std::time::Duration;
-use twinferry_base::clock::Tick;
-use twinferry_http1::{
+use wataru_base::clock::Tick;
+use wataru_http1::{
     Body, BodyReader, BodyWriter, Framing, HeadReader, Headers, RequestHead, Version, request_out, response_out,
 };
 

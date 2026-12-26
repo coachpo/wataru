@@ -1,8 +1,8 @@
 //! 智能模式的加载时间、常驻内存与判定耗时。只在需要数字时手动运行：
-//! `cargo test --release -p twinferry-policy --test measure -- --ignored --nocapture`
+//! `cargo test --release -p wataru-policy --test measure -- --ignored --nocapture`
 
 use std::{fs, time::Instant};
-use twinferry_policy::{Action, Database, Policy, PolicyProfile, Request};
+use wataru_policy::{Action, Database, Policy, PolicyProfile, Request};
 
 /// 每个目标迫使一个分组首次解压，次序与决策表一致。
 const TARGETS: [(&str, Action); 7] = [

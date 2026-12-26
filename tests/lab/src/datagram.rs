@@ -2,8 +2,8 @@
 
 use crate::{fixture, pattern, soon};
 use std::time::Duration;
-use twinferry_base::{Abort, Result, Target};
-use twinferry_tunnel::{
+use wataru_base::{Abort, Result, Target};
+use wataru_tunnel::{
     Tunnel,
     open::{Exit, open_packet, open_tcp},
     packet::{Capabilities, Grant, Request},

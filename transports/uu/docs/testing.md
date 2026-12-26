@@ -4,7 +4,7 @@
 
 在一次性 Linux 容器的源码副本中执行。安装有 OrbStack 时使用 `docker --context orbstack`。准备 Rust 1.100.1（含 rustfmt 和 Clippy）、系统 C 工具链、Python 3.10+、OpenSSL 和 `readelf`。只将容器内的临时卷用于依赖和构建产物；隔离 `HOME`、`XDG_STATE_HOME`、`TUNNEL_ENV` 和 `TUNNEL_STATE_DIR`，不要挂载用户状态目录。
 
-从 TwinFerry 仓库根执行。准备依赖之后在无外网容器（`--network none`）内检查：
+从 Wataru 仓库根执行。准备依赖之后在无外网容器（`--network none`）内检查：
 
 ```sh
 target=$(rustc -vV | sed -n 's/^host: //p')

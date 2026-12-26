@@ -11,7 +11,7 @@ case "$arch:$2" in
   arm64:arm64|x86_64:x64) ;;
   *) echo "只允许处理本机原生架构的镜像" >&2; exit 2 ;;
 esac
-image="dist/TwinFerry-v$(<VERSION)-macos-$2.dmg"
+image="dist/Wataru-v$(<VERSION)-macos-$2.dmg"
 [ -f "$image" ] && [ ! -L "$image" ] || { echo "未找到分发镜像：$image" >&2; exit 1; }
 hdiutil verify -quiet "$image"
 codesign --verify --strict "$image"

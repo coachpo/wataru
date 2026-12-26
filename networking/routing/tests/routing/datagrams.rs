@@ -4,9 +4,9 @@ use crate::support::*;
 use bytes::Bytes;
 use serde_json::json;
 use tokio::net::UdpSocket;
-use twinferry_base::{Abort, Result};
-use twinferry_routing::{Datagrams, Destination, Network, Purpose};
-use twinferry_tunnel::{
+use wataru_base::{Abort, Result};
+use wataru_routing::{Datagrams, Destination, Network, Purpose};
+use wataru_tunnel::{
     Tunnel,
     packet::{Capabilities, Framer, Request, payloads},
 };

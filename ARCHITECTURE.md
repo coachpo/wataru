@@ -1,6 +1,6 @@
-# TwinFerry 架构
+# Wataru 架构
 
-双渡把系统接管、目标识别、业务分流、线路选择、传输和出口拆开。一次请求可以被系统接管但仍走直连；也可以只在一个应用里配置手动代理，所有请求却都从出口发出。术语见[名词表](docs/glossary.md)。
+Wataru把系统接管、目标识别、业务分流、线路选择、传输和出口拆开。一次请求可以被系统接管但仍走直连；也可以只在一个应用里配置手动代理，所有请求却都从出口发出。术语见[名词表](docs/glossary.md)。
 
 ## 部署单元与职责
 
@@ -15,7 +15,7 @@
 | [规则解析器](networking/rule-import/Cargo.toml) | 把经确认的输入解析为规则及待映射名称 | 不访问 URL、加载外部路径、注册节点或决定本机入口 |
 | [规则来源](networking/rule-sources/Cargo.toml) | 下载用户确认过的订阅，管理随包和更新后的推荐规则 | 不解析订阅内容、改变接管范围，也不在代理失败后改为直连 |
 
-内核、[分流](networking/policy/)、[解析](networking/dns/)、[选路](networking/routing/)、本地 TUN、规则的解析与来源，以及 [Linux 管理命令](packaging/linux/manager/)编译为同一个可执行文件，按启动名称或第一个参数区分角色：应用内名为 `twinferry-core`，Linux 包内是 `twinferry` 和指向它的 `twinferry-server`。UU 组件与 cloudflared 始终是独立进程。
+内核、[分流](networking/policy/)、[解析](networking/dns/)、[选路](networking/routing/)、本地 TUN、规则的解析与来源，以及 [Linux 管理命令](packaging/linux/manager/)编译为同一个可执行文件，按启动名称或第一个参数区分角色：应用内名为 `wataru-core`，Linux 包内是 `wataru` 和指向它的 `wataru-server`。UU 组件与 cloudflared 始终是独立进程。
 
 ## 数据路径
 

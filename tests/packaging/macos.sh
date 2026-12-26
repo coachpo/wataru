@@ -2,10 +2,10 @@
 # 仅在明确获准的 Mac 上运行；不注册扩展、不启用代理、不启动真实外层线路。
 set -euo pipefail
 application=loopback
-name="TwinFerry Loopback"
+name="Wataru Loopback"
 if [ "${1:-}" = --service ]; then
   application=service
-  name=TwinFerry
+  name=Wataru
   shift
 fi
 if [ "$#" -ne 1 ]; then
@@ -22,8 +22,8 @@ esac
 # 应用包检查只需要从源码构建充当出口的测试工具，内核一律取自应用包。
 build="${CARGO_TARGET_DIR:-$root/core/target}/macos-test"
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \
-  --manifest-path "$root/core/Cargo.toml" -p twinferry-lab
-lab="$build/$target/debug/twinferry-lab"
+  --manifest-path "$root/core/Cargo.toml" -p wataru-lab
+lab="$build/$target/debug/wataru-lab"
 work=$(mktemp -d /private/tmp/tf-package.XXXXXXXX)
 trap 'rm -r -- "$work"' EXIT
 app="$work/$name.app"
@@ -50,7 +50,7 @@ check() {
     CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
     python3 -B "$root/$1" "${@:2}"
 }
-core="$contents/Helpers/twinferry-core"
+core="$contents/Helpers/wataru-core"
 check tests/packaging/macos.py "$core"
 check tests/packaging/local-tun.py "$contents/Helpers"
 check networking/local-tun/tests/utun.py "$core"

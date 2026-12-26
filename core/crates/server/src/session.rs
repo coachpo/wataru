@@ -6,7 +6,7 @@ use crate::{config::Config, failures::Failures, tun};
 use bytes::Bytes;
 use std::time::Duration;
 use tokio::net::TcpStream;
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Target,
     clock::sleep,
     config::HANDSHAKE,
@@ -15,7 +15,7 @@ use twinferry_base::{
     resolve::Resolver,
     sock::{LINGER, tune},
 };
-use twinferry_tunnel::{
+use wataru_tunnel::{
     Channel, Protocol, Tcp, Tunnel,
     handshake::admit,
     meter::Meter,

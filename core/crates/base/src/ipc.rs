@@ -26,7 +26,7 @@ use tokio::{
 };
 
 /// 子进程用标准输入承接通道时设置的变量。
-pub const ENV: &str = "TWINFERRY_CHANNEL";
+pub const ENV: &str = "WATARU_CHANNEL";
 /// 待写字节超过此值视为拥塞。只用于可丢弃的事件，应答不受限制。
 const CONGESTED: usize = 128 * 1024;
 

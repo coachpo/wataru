@@ -1,4 +1,4 @@
-//! 真实回环 TLS 连接。只用公开夹具，证书校验由 twinferry-tls 单独测试。
+//! 真实回环 TLS 连接。只用公开夹具，证书校验由 wataru-tls 单独测试。
 
 #![allow(dead_code, reason = "各测试文件只用到其中一部分")]
 
@@ -17,8 +17,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use twinferry_base::config::Token;
-use twinferry_tunnel::{
+use wataru_base::config::Token;
+use wataru_tunnel::{
     Protocol, TlsStream, Tunnel,
     handshake::{admit, login},
     link::{Framing, Lifetime},
@@ -97,7 +97,7 @@ pub async fn read_all(tls: &mut TlsStream) -> (Vec<u8>, bool) {
     (bytes, clean)
 }
 
-pub async fn collect(tunnel: &Tunnel) -> twinferry_base::Result<Vec<u8>> {
+pub async fn collect(tunnel: &Tunnel) -> wataru_base::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while let Some(chunk) = tunnel.read().await? {
         bytes.extend_from_slice(&chunk);

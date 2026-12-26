@@ -18,7 +18,7 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout},
     sync::watch,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result,
     clock::{Timer, iso, within},
     profile::{UuRoute, UuStatus},
@@ -127,7 +127,7 @@ pub async fn check(helper: &str, state_dir: &str) -> Result<()> {
         .await
         .map_err(|_| Fault::new(HELPER, "内置 UU 组件无法运行，请重新安装应用。"))?;
     if version["name"] != "uu-client" || version["control"] != CONTROL {
-        return Err(Fault::new("ERR_PROJECT", "内置 UU 组件与 TwinFerry 不配套，请重新安装应用。")
+        return Err(Fault::new("ERR_PROJECT", "内置 UU 组件与 Wataru 不配套，请重新安装应用。")
             .with_field("corePath")
             .with_capability("uu"));
     }

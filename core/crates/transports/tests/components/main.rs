@@ -13,7 +13,7 @@ fn role() {
     let mut args = std::env::args().skip_while(|arg| arg != "--").skip(1);
     match args.next().as_deref() {
         None => {}
-        Some("guard") => twinferry_transports::cloudflare::guard(args),
+        Some("guard") => wataru_transports::cloudflare::guard(args),
         Some("puppet") => stage::puppet(args),
         Some("owner") => stage::owner(args),
         Some(role) => panic!("未知角色 {role}"),

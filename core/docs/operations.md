@@ -2,9 +2,9 @@
 
 [文档导航](../ARCHITECTURE.md) · [身份与凭据](identity.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
 
-先按[源码入口](../README.md#从源码运行-tcp-代理)构建 `twinferry-core`，各终端再从 TwinFerry 仓库根执行 `cd core`，然后执行本文命令。示例使用 Bash 语法。分机部署时，入口电脑只运行 client，出口电脑只运行 server。使用外部转发器时由其原管理程序维持。
+先按[源码入口](../README.md#从源码运行-tcp-代理)构建 `wataru-core`，各终端再从 Wataru 仓库根执行 `cd core`，然后执行本文命令。示例使用 Bash 语法。分机部署时，入口电脑只运行 client，出口电脑只运行 server。使用外部转发器时由其原管理程序维持。
 
-使用 [TwinFerry.app](../../apps/macos/docs/operations.md) 或 [Linux 软件包](../../docs/linux.md)时，无需另启相同角色。两者各自维护配置和状态，不执行本文快捷脚本的环境文件。不要让不同的管理器占用同一端口。`bin/tunnel up` 仅用于同机启动双端，不是 Linux 出口管理命令。
+使用 [Wataru.app](../../apps/macos/docs/operations.md) 或 [Linux 软件包](../../docs/linux.md)时，无需另启相同角色。两者各自维护配置和状态，不执行本文快捷脚本的环境文件。不要让不同的管理器占用同一端口。`bin/tunnel up` 仅用于同机启动双端，不是 Linux 出口管理命令。
 
 ## 直接运行
 
@@ -12,15 +12,15 @@
 
 ```bash
 # 出口电脑
-D="$HOME/.simple-tunnel/identity"
-target/release/twinferry-core server --host 127.0.0.1 --port 57723 --token-file "$D/client.token" \
+D="$HOME/.wataru/identity"
+target/release/wataru-core server --host 127.0.0.1 --port 57723 --token-file "$D/client.token" \
   --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem"
 ```
 
 ```bash
 # 入口电脑
-D="$HOME/.simple-tunnel/identity"
-target/release/twinferry-core client --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
+D="$HOME/.wataru/identity"
+target/release/wataru-core client --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
   --server-name exit.tunnel.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
 ```
 
@@ -28,7 +28,7 @@ target/release/twinferry-core client --host 127.0.0.1 --port 57724 --server 127.
 
 ### 手动代理分流
 
-命令行客户端默认把所有代理目标交给出口。要启用智能分流，可把以下内容保存为 `$HOME/.simple-tunnel/policy.json`：
+命令行客户端默认把所有代理目标交给出口。要启用智能分流，可把以下内容保存为 `$HOME/.wataru/policy.json`：
 
 ```json
 {
@@ -40,13 +40,13 @@ target/release/twinferry-core client --host 127.0.0.1 --port 57724 --server 127.
 }
 ```
 
-在上面的 `client` 命令末尾追加 `--policy-file "$HOME/.simple-tunnel/policy.json"` 后启动。此例强制 `example.com` 经出口，其他目标使用[智能分流](../../docs/policy.md)，未知目标按允许的建链失败条件决定是否转代理。策略文件在启动时读取，修改后重启。离线规则库编译在内核里，更换 `rules/database.json` 后须重新构建。文件不提供其他线路或凭据，桌面导出的策略若引用特定出口、线路或来源应用，不能直接假设在此入口也能匹配。
+在上面的 `client` 命令末尾追加 `--policy-file "$HOME/.wataru/policy.json"` 后启动。此例强制 `example.com` 经出口，其他目标使用[智能分流](../../docs/policy.md)，未知目标按允许的建链失败条件决定是否转代理。策略文件在启动时读取，修改后重启。离线规则库编译在内核里，更换 `rules/database.json` 后须重新构建。文件不提供其他线路或凭据，桌面导出的策略若引用特定出口、线路或来源应用，不能直接假设在此入口也能匹配。
 
 命令行入口只有 `--server` 这一条外层线路。即使走直连，也须为客户端配置有效格式的出口身份和凭据。固定 TCP 目标始终交给出口，不受业务分流影响。需要同一出口多线路、网络类型策略和自动换线时使用[桌面端](../../docs/routing.md)。
 
 ## 参数与默认值
 
-`target/release/twinferry-core server --help` 和 `target/release/twinferry-core client --help` 可查看入口说明。值参数可写作 `--flag value` 或 `--flag=value`。优先级依次为命令行、环境变量、默认值。直接运行角色不加载 Bash 配置文件。
+`target/release/wataru-core server --help` 和 `target/release/wataru-core client --help` 可查看入口说明。值参数可写作 `--flag value` 或 `--flag=value`。优先级依次为命令行、环境变量、默认值。直接运行角色不加载 Bash 配置文件。
 
 可用参数、环境变量和默认值分别以[入口参数](../crates/client/src/config.rs)、[出口参数](../crates/server/src/config.rs)和[共享配置](../crates/base/src/config.rs)为准。服务端需要证书链和匹配私钥；客户端经转发器拨号时，需明确指定出口证书身份。省略 CA 时只信任内置的公共根证书，不读取系统信任库。独立凭据优先使用指定文件；没有指定文件才使用环境值。监听端口 `0` 表示由系统分配，连接上限 `0` 表示取消该限制，出口 DNS TTL `0` 同时禁用正负缓存和在途合并。
 
@@ -54,7 +54,7 @@ target/release/twinferry-core client --host 127.0.0.1 --port 57724 --server 127.
 
 `--target` 和 `--allow-target` 均要求显式端口：`主机:端口` 或 `[IPv6]:端口`。IPv6 只接受十六进制分组及 `::`，不带区域标识或点分十进制尾段。空字符串会报错；要取消设置，删除选项并取消相应环境变量。客户端固定目标不是出口权限控制，详见[身份与授权](../../docs/security.md#身份与授权)。
 
-`--udp 1` 并不会为本地 SOCKS5 监听增加 UDP ASSOCIATE。`--tun-helper` 启用的是出口 IP 数据面，须先按 [Linux IP 出口](../../docs/linux-tun.md)准备接口权限、双栈转发和回程。IP 隧道可以承载 UDP 和 QUIC，不要求同时开启单目标 UDP。不要把内核参数 `--udp 1`、`--tun-helper` 与管理命令 `twinferry setup --udp --tun` 的参数形式混用。见[新旧协议及能力协商](../../docs/packet.md)。
+`--udp 1` 并不会为本地 SOCKS5 监听增加 UDP ASSOCIATE。`--tun-helper` 启用的是出口 IP 数据面，须先按 [Linux IP 出口](../../docs/linux-tun.md)准备接口权限、双栈转发和回程。IP 隧道可以承载 UDP 和 QUIC，不要求同时开启单目标 UDP。不要把内核参数 `--udp 1`、`--tun-helper` 与管理命令 `wataru setup --udp --tun` 的参数形式混用。见[新旧协议及能力协商](../../docs/packet.md)。
 
 ## 期限与恢复
 
@@ -76,14 +76,14 @@ TCP keepalive 首探延迟为 30 秒，只作用于当前一跳。出口对不�
 
 ## 快捷脚本
 
-`bin/tunnel` 需要 Bash、常用命令行工具和内核可执行文件，默认使用 `core/target/release/twinferry-core`，可用环境变量 `TWINFERRY_CORE` 指定其他位置。它通过环境变量启动基本 TCP 角色，不接收 `--policy-file`、`--udp`、`--tun-helper` 或 `--mtu`；这些参数可直接传给角色，或用 [daemon 角色](#长期运行)转交。先根据 [tunnel.env.example](../tunnel.env.example) 在两台电脑分别写好角色配置。只为出口配置服务器私钥。下面假设两台电脑各自使用 `$HOME/.simple-tunnel/role.env`。
+`bin/tunnel` 需要 Bash、常用命令行工具和内核可执行文件，默认使用 `core/target/release/wataru-core`，可用环境变量 `WATARU_CORE` 指定其他位置。它通过环境变量启动基本 TCP 角色，不接收 `--policy-file`、`--udp`、`--tun-helper` 或 `--mtu`；这些参数可直接传给角色，或用 [daemon 角色](#长期运行)转交。先根据 [tunnel.env.example](../tunnel.env.example) 在两台电脑分别写好角色配置。只为出口配置服务器私钥。下面假设两台电脑各自使用 `$HOME/.wataru/role.env`。
 
 ```bash
-export TUNNEL_ENV="$HOME/.simple-tunnel/role.env"
-export TUNNEL_STATE_DIR="$HOME/.simple-tunnel/state"
+export TUNNEL_ENV="$HOME/.wataru/role.env"
+export TUNNEL_STATE_DIR="$HOME/.wataru/state"
 ```
 
-在执行各命令的终端保持这两个路径一致。脚本首先按调用方环境确定状态目录、配置路径和内核位置，写进配置文件不起作用。状态目录默认 `$HOME/.simple-tunnel`，配置文件默认仓库下的 `core/tunnel.env`。脚本依次用 Bash 加载存在的 `$TUNNEL_STATE_DIR/env` 和 `$TUNNEL_ENV`，自动导出赋值。后加载的赋值可以覆盖调用方环境。不要加载不受信任的文件。
+在执行各命令的终端保持这两个路径一致。脚本首先按调用方环境确定状态目录、配置路径和内核位置，写进配置文件不起作用。状态目录默认 `$HOME/.wataru`，配置文件默认仓库下的 `core/tunnel.env`。脚本依次用 Bash 加载存在的 `$TUNNEL_STATE_DIR/env` 和 `$TUNNEL_ENV`，自动导出赋值。后加载的赋值可以覆盖调用方环境。不要加载不受信任的文件。
 
 | 脚本设置 | 用途和默认值 |
 | --- | --- |
@@ -126,18 +126,18 @@ bin/tunnel status client
 也可使用快捷脚本所用的 `daemon` 角色。它监管角色进程，自身随主机退出时需要外部启动机制。下面展示在出口单独使用 daemon 的方式，状态目录必须存在。
 
 ```bash
-D="$HOME/.simple-tunnel/identity"
-S="$HOME/.simple-tunnel/state"
+D="$HOME/.wataru/identity"
+S="$HOME/.wataru/state"
 mkdir -p "$S"
-target/release/twinferry-core daemon --entry server --detach \
+target/release/wataru-core daemon --entry server --detach \
   --pid-file "$S/server.pid" --log "$S/server.log" -- \
   --token-file "$D/client.token" --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem"
-target/release/twinferry-core daemon --entry server --pid-file "$S/server.pid" --status
+target/release/wataru-core daemon --entry server --pid-file "$S/server.pid" --status
 ```
 
-停止该实例时，在同一终端执行 `target/release/twinferry-core daemon --entry server --pid-file "$S/server.pid" --stop`。
+停止该实例时，在同一终端执行 `target/release/wataru-core daemon --entry server --pid-file "$S/server.pid" --stop`。
 
-- `--` 后原样传角色。监管参数 `--entry` 只接受 `server`（默认）、`client`，或以 `server.js`、`client.js` 结尾的路径，`--pid-file` 默认 `/tmp/simple-tunnel-daemon.pid`，`--log` 默认 `/tmp/simple-tunnel.log`，只用于后台输出。多实例使用不同路径。`--status`、`--stop` 和 `--detach` 互斥。
+- `--` 后原样传角色。监管参数 `--entry` 只接受 `server`（默认）、`client`，或以 `server.js`、`client.js` 结尾的路径，`--pid-file` 默认 `/tmp/wataru-daemon.pid`，`--log` 默认 `/tmp/wataru.log`，只用于后台输出。多实例使用不同路径。`--status`、`--stop` 和 `--detach` 互斥。
 - 控制命令需使用相同入口和 PID 文件。入口按路径字符串核对，文件不必存在：角色名等同于可执行文件所在目录下的 `server.js` 或 `client.js`，`bin/tunnel` 则使用 `core/` 下的同名路径，两者启动的实例不能互相查询或停止。移动过可执行文件时，用 `--entry` 写明原来的路径。
 - 不加 `--detach` 时前台监管，初次子进程退出也会重试。后台模式等角色第一次监听，此前子进程退出或等待超过 15 秒都算启动失败，不留下监管者。就绪后子进程退出均重启，包括退出码 0。快速退出按[监管退避策略](../crates/supervisor/src/supervisor.rs)延后重试；`--max-delay` 不得小于 `--restart-delay`。
 - 停止监管使用 `--stop` 或向监管进程发送 SIGINT / SIGTERM。监管者停止重启并转发信号，5 秒未退出则结束子进程。角色与监管者的 IPC 断开时退出。
@@ -156,7 +156,7 @@ curl --noproxy "" -fsS --max-time 75 -x "http://$P" http://example.com/
 curl --noproxy "" -fsS --max-time 75 -x "http://$P" https://example.com/
 ```
 
-在应用内选择 SOCKS5 并启用代理端域名解析，或设 HTTP 和 HTTPS 代理为同一个本地地址。支持环境变量的命令行程序可在单条命令前使用 `https_proxy="socks5h://$P"` 或 `http_proxy="http://$P"`。SOCKS5h 将名称交给双渡，不强制目标走出口。开启分流时，检查出口路径应使用明确的代理规则，同时核对出口目标日志与应用的预期响应。确认直连时可用可控的目标查看其收到的实际连接来源。仅凭入口监听或响应状态码不能区分两条路径。
+在应用内选择 SOCKS5 并启用代理端域名解析，或设 HTTP 和 HTTPS 代理为同一个本地地址。支持环境变量的命令行程序可在单条命令前使用 `https_proxy="socks5h://$P"` 或 `http_proxy="http://$P"`。SOCKS5h 将名称交给Wataru，不强制目标走出口。开启分流时，检查出口路径应使用明确的代理规则，同时核对出口目标日志与应用的预期响应。确认直连时可用可控的目标查看其收到的实际连接来源。仅凭入口监听或响应状态码不能区分两条路径。
 
 ## 切换转发方式
 

@@ -4,9 +4,9 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
-use twinferry_lab::{HOST, role::Core, soon};
+use wataru_lab::{HOST, role::Core, soon};
 
-pub const CORE: &str = env!("CARGO_BIN_EXE_twinferry-core");
+pub const CORE: &str = env!("CARGO_BIN_EXE_wataru-core");
 
 pub fn core() -> Core {
     Core::new(CORE)

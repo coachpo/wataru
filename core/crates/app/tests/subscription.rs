@@ -8,7 +8,7 @@ use std::{
 
 /// 退出码和标准输出的原文。标准错误必须为空。
 fn validate(request: &str) -> (Option<i32>, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_twinferry-core"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wataru-core"))
         .args(["subscription", "validate"])
         .env_clear()
         .stdin(Stdio::piped())

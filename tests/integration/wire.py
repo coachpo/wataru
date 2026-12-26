@@ -1,6 +1,6 @@
 """内核与独立实现的隧道协议互通，两个方向都逐字节核对。只使用回环地址和公开夹具。
 
-用法: python3 -IB tests/integration/wire.py --core twinferry-core --lab twinferry-lab
+用法: python3 -IB tests/integration/wire.py --core wataru-core --lab wataru-lab
 """
 
 import argparse
@@ -134,7 +134,7 @@ def client_reports_refusals(lab):
         # 握手本身可以完成，但没有协商出隧道协议。
         assert session.version is None and await session.reader.read() == b"", "协议不符时仍收到数据"
 
-    for script, protocols in ((reject, ("simple-tunnel/6",)), (silent, ("simple-tunnel/5",))):
+    for script, protocols in ((reject, ("wataru/tcp-1",)), (silent, ("wataru/5",))):
         with Exit(CERTIFICATE, KEY, script, protocols) as exit, lab.client(exit.port) as port:
             app, reply = socks(port, "exit.test", 80)
             app.close()
@@ -216,7 +216,7 @@ def packets_speak_v7(lab):
     async def closes(session):
         assert session.version == 6 and await session.reader.read() == b"", "能力不足时不得发送凭据"
 
-    with Exit(CERTIFICATE, KEY, closes, ("simple-tunnel/6",)) as exit:
+    with Exit(CERTIFICATE, KEY, closes, ("wataru/tcp-1",)) as exit:
         result = run(exit.port, request)
         assert result.returncode != 0 and b"ERR_TUNNEL_CAPABILITY" in result.stderr, result.stderr.decode()
 

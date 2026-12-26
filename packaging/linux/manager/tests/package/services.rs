@@ -10,11 +10,11 @@ use tokio::{
     process::Command,
     select,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Target,
     config::{Env, HEARTBEAT, load_token},
 };
-use twinferry_tunnel::open::{Exit, Identity, open_tcp};
+use wataru_tunnel::open::{Exit, Identity, open_tcp};
 
 /// 用 `setup` 交给客户端的材料经出口往返一次，核对半关闭之后仍能收到应答。
 async fn traffic(profile: &Value) {
@@ -69,7 +69,7 @@ async fn components_run_until_they_are_stopped() {
     let single = user.manage(&["server", "status"], 0).await;
     assert_eq!(single, json!({ "manager": manager, "components": { "server": server }, "errors": [] }));
     let refused = user.manage(&["cloudflare", "start"], 1).await;
-    assert_eq!(refused["errors"], json!(["cloudflare 未启用，请先运行 twinferry setup"]));
+    assert_eq!(refused["errors"], json!(["cloudflare 未启用，请先运行 wataru setup"]));
     assert_eq!(user.manage(&["cloudflare", "stop"], 0).await["errors"], json!([]));
 
     let doctor = user.manage(&["doctor"], 0).await;
@@ -82,7 +82,7 @@ async fn components_run_until_they_are_stopped() {
 
     for args in [&["setup", "--no-uu"][..], &["install"], &["uninstall"]] {
         let reason = if args[0] == "setup" {
-            "配置前请先用 twinferry stop 停止服务"
+            "配置前请先用 wataru stop 停止服务"
         } else {
             "切换安装目录前请先停止服务"
         };
@@ -104,11 +104,8 @@ async fn components_run_until_they_are_stopped() {
     assert_eq!(user.log("manager"), "");
     let log = user.log("server");
     let pid = pid(&server["pid"]);
-    assert!(log.contains(&format!("Z [twinferry] 启动 pid={pid}\n")), "{log}");
-    assert!(
-        log.contains("收到 SIGTERM，正在关闭…\n") && log.contains("Z [twinferry] 退出 code=0 signal=null\n"),
-        "{log}"
-    );
+    assert!(log.contains(&format!("Z [wataru] 启动 pid={pid}\n")), "{log}");
+    assert!(log.contains("收到 SIGTERM，正在关闭…\n") && log.contains("Z [wataru] 退出 code=0 signal=null\n"), "{log}");
     assert_eq!(
         user.manage(&["status"], 3).await["components"]["server"],
         json!({ "enabled": true, "state": "stopped", "restarts": 0 })
@@ -155,14 +152,14 @@ async fn processes_receive_only_what_their_role_needs() {
     let component = |role: &str| pid(&report["components"][role]["pid"]);
     let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
     let shell = ["HOME", "LANG", "PATH", "TERM", "XDG_CONFIG_HOME", "XDG_STATE_HOME"];
-    assert_eq!(environment(manager), names(&[&shell[..], &["TWINFERRY_CHANNEL"]].concat()));
-    let server = names(&["LANG", "PATH", "SIMPLE_TUNNEL_SUPERVISED", "TWINFERRY_CHANNEL"]);
+    assert_eq!(environment(manager), names(&[&shell[..], &["WATARU_CHANNEL"]].concat()));
+    let server = names(&["LANG", "PATH", "WATARU_SUPERVISED", "WATARU_CHANNEL"]);
     assert_eq!(environment(component("server")), server);
     let uu = names(&["HOME", "LANG", "PATH", "TERM", "XDG_STATE_HOME"]);
     assert_eq!(environment(component("uu")), uu);
     assert_eq!(environment(component("cloudflare")), names(&["HOME", "LANG", "PATH"]));
 
-    let program = fs::canonicalize(user.root.join("bin/twinferry")).unwrap();
+    let program = fs::canonicalize(user.root.join("bin/wataru")).unwrap();
     for pid in [manager, component("server")] {
         assert_eq!(fs::read_link(format!("/proc/{pid}/exe")).unwrap(), program);
     }
@@ -179,7 +176,7 @@ async fn processes_receive_only_what_their_role_needs() {
     // 会话首领就是监管者自己，启动命令所在的终端关闭不影响它。
     let stat = fs::read_to_string(format!("/proc/{manager}/stat")).unwrap();
     assert_eq!(stat.rsplit(") ").next().unwrap().split(' ').nth(3), Some(&*manager.to_string()));
-    let socket = user.state().join(format!(".simple-tunnel-{manager}.sock"));
+    let socket = user.state().join(format!(".wataru-{manager}.sock"));
     for (path, expected) in [
         (user.state(), 0o700),
         (user.state().join("cloudflare"), 0o700),

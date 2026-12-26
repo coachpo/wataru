@@ -31,8 +31,8 @@ use tokio::{
     sync::watch,
     time::interval,
 };
-use twinferry_base::sock::reset;
-use twinferry_lab::HOST;
+use wataru_base::sock::reset;
+use wataru_lab::HOST;
 
 const POLL: Duration = Duration::from_millis(10);
 

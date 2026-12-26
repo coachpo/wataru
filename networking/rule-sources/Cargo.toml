@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-rule-sources"
+name = "wataru-rule-sources"
 description = "规则订阅的下载与推荐规则的更新"
 workspace = "../../core"
 version.workspace = true
@@ -18,11 +18,11 @@ serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-fetch.workspace = true
-twinferry-http1.workspace = true
-twinferry-policy.workspace = true
-twinferry-tls.workspace = true
+wataru-base.workspace = true
+wataru-fetch.workspace = true
+wataru-http1.workspace = true
+wataru-policy.workspace = true
+wataru-tls.workspace = true
 url.workspace = true
 
 [dev-dependencies]

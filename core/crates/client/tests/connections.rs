@@ -22,13 +22,11 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use twinferry_base::{Target, config::Common, ipc, resolve::Resolver, service::listen};
-use twinferry_client::{
-    bridge, connection::Local, desktop::Desktop, fixed, http, metrics::Metrics, open::Egress, socks5,
-};
-use twinferry_routing::{Network, Options};
-use twinferry_tls::BridgeIdentity;
-use twinferry_tunnel::Tcp;
+use wataru_base::{Target, config::Common, ipc, resolve::Resolver, service::listen};
+use wataru_client::{bridge, connection::Local, desktop::Desktop, fixed, http, metrics::Metrics, open::Egress, socks5};
+use wataru_routing::{Network, Options};
+use wataru_tls::BridgeIdentity;
+use wataru_tunnel::Tcp;
 
 const HOST: &str = "127.0.0.1";
 /// 只有连接列表才有的地址字段。
@@ -267,7 +265,7 @@ impl Extension {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
-        config.alpn_protocols = vec![b"twinferry/local-2".to_vec()];
+        config.alpn_protocols = vec![b"wataru/local-1".to_vec()];
         let port = self.bridge["bridgePort"].as_u64().unwrap() as u16;
         let stream = TcpStream::connect((HOST, port)).await.unwrap();
         let connecting = TlsConnector::from(Arc::new(config)).connect(HOST.try_into().unwrap(), stream);

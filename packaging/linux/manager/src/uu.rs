@@ -10,7 +10,7 @@ use crate::{
 use serde_json::Value;
 use std::time::Duration;
 use tokio::process::Command;
-use twinferry_base::{Fault, Result, clock::within};
+use wataru_base::{Fault, Result, clock::within};
 
 const STATUS_LIMIT: Duration = Duration::from_secs(5);
 const NAME: &str = "uu-host";
@@ -55,7 +55,7 @@ mod tests {
     use super::*;
     use crate::testing::Sandbox;
     use std::{fs, path::Path};
-    use twinferry_base::clock::sleep;
+    use wataru_base::clock::sleep;
 
     #[tokio::test]
     async fn a_query_that_hangs_is_given_up_and_not_left_running() {

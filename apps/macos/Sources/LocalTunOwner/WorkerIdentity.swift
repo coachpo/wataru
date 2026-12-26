@@ -11,19 +11,19 @@ struct WorkerIdentity {
               let tool = ProcessStamp.read(getpid()),
               tool.executable.lastPathComponent == "LocalTunOwner", tool.parent > 1,
               let signed = SignedIdentity.read(getpid(), executable: tool.executable),
-              let app = ["local.twinferry.app", "local.twinferry.loopback"].first(where: {
+              let app = ["local.wataru.app", "local.wataru.loopback"].first(where: {
                   signed.signingID == $0 + ".LocalTunOwner"
               }) else { return nil }
         let helpers = tool.executable.deletingLastPathComponent()
         let contents = helpers.deletingLastPathComponent()
-        let core = helpers.appending(path: "twinferry-core")
+        let core = helpers.appending(path: "wataru-core")
         guard helpers.lastPathComponent == "Helpers", contents.lastPathComponent == "Contents",
               contents.deletingLastPathComponent().pathExtension == "app",
               let stack = ProcessStamp.read(tool.parent), stack.executable == core, stack.parent > 1,
               ProcessRole.read(tool.parent) == .localTun,
-              SignedIdentity.read(tool.parent, executable: core)?.signingID == app + ".twinferry-core",
+              SignedIdentity.read(tool.parent, executable: core)?.signingID == app + ".wataru-core",
               ProcessStamp.read(tool.parent) == stack,
               getppid() == tool.parent else { return nil }
-        return Self(core: core, identifier: app + ".twinferry-core")
+        return Self(core: core, identifier: app + ".wataru-core")
     }
 }

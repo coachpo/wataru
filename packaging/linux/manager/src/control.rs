@@ -19,7 +19,7 @@ use tokio::{
     process::Command,
     select,
 };
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     clock::{Timer, within},
     instance::{connect, is_absent, read_pid},
@@ -157,7 +157,7 @@ async fn detach(package: &Package, role: Option<Role>) -> Result<Value> {
     let log = open_log(&log_file)?;
     // 发送端要一直持有：它一关闭，监管者就会认为启动命令已经离开。
     let ((_sender, mut receiver), channel) = ipc::pair()?;
-    let mut command = Command::new(package.bin("twinferry"));
+    let mut command = Command::new(package.bin("wataru"));
     command.arg(MANAGER).args(role.map(Role::name)).env(ipc::ENV, "stdin");
     let mut child =
         command.stdin(channel).stdout(log.try_clone()?).stderr(log).spawn().map_err(spawn_failed(&command))?;
@@ -187,7 +187,7 @@ async fn detach(package: &Package, role: Option<Role>) -> Result<Value> {
 /// 后台监管进程的主体，经父子通道向启动命令报告一次结果。
 pub async fn hosted(args: Vec<String>) -> Result<i32> {
     let (starter, _receiver) =
-        ipc::inherited().transpose()?.ok_or_else(|| Fault::plain("后台监管者只能由 twinferry start 启动"))?;
+        ipc::inherited().transpose()?.ok_or_else(|| Fault::plain("后台监管者只能由 wataru start 启动"))?;
     // 脱离启动命令的会话，终端关闭后继续运行。
     setsid().map_err(io::Error::from)?;
     let role = args.first().and_then(|name| Role::parse(name));
@@ -211,7 +211,7 @@ mod tests {
     use super::*;
     use crate::testing::Sandbox;
     use std::{fs, future::pending};
-    use twinferry_base::instance::Channel;
+    use wataru_base::instance::Channel;
 
     /// 由用例扮演监管者。没有应答时一直保持连接。
     async fn answered(sandbox: &Sandbox, answer: Option<&str>) -> Result<Option<Value>> {
@@ -266,7 +266,7 @@ mod tests {
     async fn the_first_message_decides_a_background_start() {
         let sandbox = Sandbox::new();
         let start = async |script: &str| {
-            sandbox.component("twinferry", script);
+            sandbox.component("wataru", script);
             detach(&sandbox.package, Some(Role::Uu)).await
         };
         let script = "[ \"$*\" = 'manager uu' ] && echo '{\"manager\":7,\"errors\":[]}' >&0";
@@ -283,8 +283,8 @@ mod tests {
         let sandbox = Sandbox::new();
         let script =
             "trap 'echo 已退出 > \"$0.mark\"; exit 0' TERM\necho 已启动 > \"$0.mark\"\nwhile :; do sleep 0.02; done";
-        sandbox.component("twinferry", script);
-        let mark = sandbox.package.bin("twinferry.mark");
+        sandbox.component("wataru", script);
+        let mark = sandbox.package.bin("wataru.mark");
         let began = tokio::time::Instant::now();
         let expire = async {
             while !mark.exists() {

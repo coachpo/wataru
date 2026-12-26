@@ -2,8 +2,8 @@
 
 use bytes::BytesMut;
 use serde_json::{Value, json};
-use twinferry_base::Fault;
-use twinferry_http1::{Body, BodyReader, Expect, HeadReader, Headers, RequestHead, Version};
+use wataru_base::Fault;
+use wataru_http1::{Body, BodyReader, Expect, HeadReader, Headers, RequestHead, Version};
 
 pub const LIMIT: Option<usize> = Some(16 * 1024);
 

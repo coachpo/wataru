@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-app"
+name = "wataru-app"
 description = "按角色启动的内核可执行文件"
 version.workspace = true
 edition.workspace = true
@@ -10,30 +10,30 @@ publish.workspace = true
 workspace = true
 
 [features]
-fixture-site = ["twinferry-client/fixture-site"]
+fixture-site = ["wataru-client/fixture-site"]
 
 [dependencies]
 serde_json.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-client.workspace = true
-twinferry-control.workspace = true
-twinferry-fetch.workspace = true
-twinferry-local-tun.workspace = true
-twinferry-policy.workspace = true
-twinferry-rule-import.workspace = true
-twinferry-rule-sources.workspace = true
-twinferry-server.workspace = true
-twinferry-supervisor.workspace = true
-twinferry-tls.workspace = true
-twinferry-transports.workspace = true
+wataru-base.workspace = true
+wataru-client.workspace = true
+wataru-control.workspace = true
+wataru-fetch.workspace = true
+wataru-local-tun.workspace = true
+wataru-policy.workspace = true
+wataru-rule-import.workspace = true
+wataru-rule-sources.workspace = true
+wataru-server.workspace = true
+wataru-supervisor.workspace = true
+wataru-tls.workspace = true
+wataru-transports.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-twinferry-manager.workspace = true
+wataru-manager.workspace = true
 
 [dev-dependencies]
-twinferry-lab.workspace = true
+wataru-lab.workspace = true
 
 [[bin]]
-name = "twinferry-core"
+name = "wataru-core"
 path = "src/main.rs"

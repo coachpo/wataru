@@ -74,7 +74,7 @@ extension NetworkPlan {
             let ip = route.destination
             let mine = active && route.index == owner
             if ip.synthetic {
-                if active && (ip.text == "198.18.0.2" || ip.text == "fd7a:7477:696e::2") &&
+                if active && (ip.text == "198.18.0.2" || ip.text == "fd7a:7761:7461:7275::2") &&
                     route.bits == ip.bytes.count * 8 { continue }
                 guard mine else { throw NetworkFault.conflict }
                 if route.bits == 15 && ip.v4 { v4 = true }

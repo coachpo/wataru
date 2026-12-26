@@ -5,4 +5,4 @@ cd "$(dirname "$0")/.."
 export CARGO_NET_OFFLINE=true
 CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
 export CARGO_TARGET_DIR
-exec cargo test --locked --manifest-path core/Cargo.toml -p twinferry-policy --all-targets "$@"
+exec cargo test --locked --manifest-path core/Cargo.toml -p wataru-policy --all-targets "$@"

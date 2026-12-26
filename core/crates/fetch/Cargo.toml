@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-fetch"
+name = "wataru-fetch"
 description = "规则更新和订阅下载使用的 HTTPS GET"
 version.workspace = true
 edition.workspace = true
@@ -13,10 +13,10 @@ workspace = true
 bytes.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
-twinferry-base.workspace = true
-twinferry-http1.workspace = true
-twinferry-policy.workspace = true
-twinferry-tls.workspace = true
+wataru-base.workspace = true
+wataru-http1.workspace = true
+wataru-policy.workspace = true
+wataru-tls.workspace = true
 url.workspace = true
 
 [dev-dependencies]

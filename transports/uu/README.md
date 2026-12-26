@@ -1,9 +1,9 @@
-# TwinFerry 的 UU 传输组件
+# Wataru 的 UU 传输组件
 
 借助网易 UU 远程的设备连接，从 Mac 访问被控设备可达的 TCP 服务。包含两个独立程序：
 
 - `uu-host`：无头 Linux 端口映射被控端。不需要桌面、音视频设备或额外的映射配置。
-- `uu-client`：Mac 主控端。登录后连接选定的设备，在本机回环端口提供一个固定目标的 TCP 入口。可在终端单独使用，也可由 [TwinFerry](../../README.md) 内置并管理。
+- `uu-client`：Mac 主控端。登录后连接选定的设备，在本机回环端口提供一个固定目标的 TCP 入口。可在终端单独使用，也可由 [Wataru](../../README.md) 内置并管理。
 
 官方 Mac 客户端的端口映射面板与 `uu-client` 使用同一套线上协议，可以任选其一连接同一个 `uu-host`，Linux 端没有区别。一台主机一次只接待一个主控端。
 
@@ -11,7 +11,7 @@
 
 ## 使用
 
-1. 在 Linux 使用 TwinFerry 统一包的 `bin/uu-host`，或按[单元构建说明](CONTRIBUTING.md)构建[独立包](docs/install.md)。已有的 v0.1.0 主机可以继续使用。
+1. 在 Linux 使用 Wataru 统一包的 `bin/uu-host`，或按[单元构建说明](CONTRIBUTING.md)构建[独立包](docs/install.md)。已有的 v0.1.0 主机可以继续使用。
 2. 进入二进制所在目录，在 Linux 终端运行 `./uu-host`，首次使用手机 UU 远程扫码并确认，保持进程运行。如需交给进程管理器，先用 `./uu-host login`，再由同一系统用户运行 `./uu-host run`。
 3. 在 Mac 上选择一种主控端。下面都以 Mac 的 `127.0.0.1:18080` 访问 Linux 的 `127.0.0.1:8080` 为例。若目标是另一台机器，填写 **Linux 侧**可达的 IP 或主机名。
 

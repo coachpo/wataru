@@ -18,7 +18,7 @@ use std::{
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result,
     clock::within,
     resolve::{Addresses, Lookup, Resolver},

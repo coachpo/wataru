@@ -15,13 +15,13 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, select};
-use twinferry_base::{Fault, Result, cli::parse_timeout, clock::Timer, config::file_fault, instance::read_pid, ipc};
+use wataru_base::{Fault, Result, cli::parse_timeout, clock::Timer, config::file_fault, instance::read_pid, ipc};
 
 /// 等待后台实例完成首次监听的期限。
 pub const STARTUP_LIMIT: Duration = Duration::from_secs(15);
 
 const HELP: &str = "\
-用法: twinferry-core daemon [守护参数] [-- 隧道程序参数]
+用法: wataru-core daemon [守护参数] [-- 隧道程序参数]
 
   --entry <角色>           要守护的角色：server（默认）或 client，也接受以 server.js、client.js 结尾的路径
   --restart-delay <毫秒>   重启延迟基值（默认 1000，快速失败时加倍）
@@ -29,16 +29,16 @@ const HELP: &str = "\
   --detach                 转入后台运行，等待首次监听
   --status                 查询该 pid 文件与入口对应的监管状态
   --stop                   请求对应的守护进程停止并等待子进程退出
-  --log <路径>             后台模式的日志文件（默认 /tmp/simple-tunnel.log）
-  --pid-file <路径>        pid 文件（默认 /tmp/simple-tunnel-daemon.pid）
+  --log <路径>             后台模式的日志文件（默认 /tmp/wataru.log）
+  --pid-file <路径>        pid 文件（默认 /tmp/wataru-daemon.pid）
   --help                   显示本帮助
 
 示例:
-  twinferry-core daemon                                     # 前台守护服务器，环境提供凭据和证书
-  twinferry-core daemon -- --port 57723 --token-file /path/to/token --cert-file /path/to/cert --key-file /path/to/key
-  twinferry-core daemon --entry client -- --server proxy.example.com:57723 --token-file /path/to/token
-  twinferry-core daemon --detach                            # 后台守护
-  twinferry-core daemon --stop                              # 停止同一入口及 pid 文件对应的守护进程
+  wataru-core daemon                                     # 前台守护服务器，环境提供凭据和证书
+  wataru-core daemon -- --port 57723 --token-file /path/to/token --cert-file /path/to/cert --key-file /path/to/key
+  wataru-core daemon --entry client -- --server proxy.example.com:57723 --token-file /path/to/token
+  wataru-core daemon --detach                            # 后台守护
+  wataru-core daemon --stop                              # 停止同一入口及 pid 文件对应的守护进程
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,8 +58,8 @@ struct Options {
 impl Options {
     fn parse(kernel: &Kernel, args: &[String]) -> Result<Self> {
         let mut entry = (Role::Server, kernel.entry(Role::Server));
-        let mut pid_file = PathBuf::from("/tmp/simple-tunnel-daemon.pid");
-        let mut log_file = "/tmp/simple-tunnel.log".to_owned();
+        let mut pid_file = PathBuf::from("/tmp/wataru-daemon.pid");
+        let mut log_file = "/tmp/wataru.log".to_owned();
         let (mut restart_delay, mut max_delay) = (1_000, 30_000);
         let (mut action, mut help) = (None, false);
         let mut rest = args.iter();
@@ -222,9 +222,9 @@ mod tests {
         let Options { config, action, log_file, help } = parse(&[]).unwrap();
         let Identity { role, entry, pid_file } = config.identity;
         assert_eq!((role, entry.as_str()), (Role::Server, "/core/server.js"));
-        assert_eq!(pid_file, Path::new("/tmp/simple-tunnel-daemon.pid"));
+        assert_eq!(pid_file, Path::new("/tmp/wataru-daemon.pid"));
         assert_eq!((config.restart_delay, config.max_delay), (Duration::from_secs(1), Duration::from_secs(30)));
-        assert_eq!((action, log_file.as_str(), help), (None, "/tmp/simple-tunnel.log", false));
+        assert_eq!((action, log_file.as_str(), help), (None, "/tmp/wataru.log", false));
 
         let args =
             ["--entry=client", "--max-delay", "2000", "--log=a=b", "--pid-file=/a/../b", "--stop", "--", "--stop"];

@@ -17,4 +17,4 @@
 
 ## 复现
 
-`bin/test-dns` 和 `bin/test-core -p twinferry-routing` 按[验证命令](../CONTRIBUTING.md#验证命令)运行。经原版出口查询的双栈检查属于 `twinferry-lab interop`，按[协议复现](protocol-e2e.md#复现)运行。
+`bin/test-dns` 和 `bin/test-core -p wataru-routing` 按[验证命令](../CONTRIBUTING.md#验证命令)运行。经原版出口查询的双栈检查属于 `wataru-lab interop`，按[协议复现](protocol-e2e.md#复现)运行。

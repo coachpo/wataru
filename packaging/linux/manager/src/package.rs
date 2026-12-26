@@ -6,7 +6,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use tokio::process::Command;
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 /// 只使用系统目录中的程序，不沿用用户 shell 的查找路径。
 const PATH: &str = "/usr/bin:/bin";
@@ -105,14 +105,14 @@ impl Package {
         let inside = |home: &str, name: &str| normalize(&Path::new(home).join(name));
         Self {
             root,
-            config_dir: inside(&environment.config_home, "twinferry"),
-            state: inside(&environment.state_home, "twinferry"),
+            config_dir: inside(&environment.config_home, "wataru"),
+            state: inside(&environment.state_home, "wataru"),
             local: inside(&environment.home, ".local"),
             environment,
         }
     }
 
-    /// 由正在运行的 `bin/twinferry` 确定。
+    /// 由正在运行的 `bin/wataru` 确定。
     pub fn current(environment: Environment) -> Result<Self> {
         let program = env::current_exe()?;
         let root = program.ancestors().nth(2).filter(|root| root.to_str().is_some());
@@ -146,7 +146,7 @@ impl Package {
         let mut command = Command::new(self.bin(program));
         command.env_clear().envs([("PATH", PATH), ("LANG", lang)]);
         match role {
-            Role::Server => command.env("SIMPLE_TUNNEL_SUPERVISED", "1"),
+            Role::Server => command.env("WATARU_SUPERVISED", "1"),
             Role::Uu => command.envs([("TERM", term), ("HOME", home), ("XDG_STATE_HOME", state_home)]),
             Role::Cloudflare => command.env("HOME", self.connector_home()),
         };
@@ -195,7 +195,7 @@ mod tests {
             state_home: format!("{home}/x/../.local/state"),
         };
         let [plain, untidy] = ["/home/u", "/home/u/"].map(|home| Package::new("/opt/t".into(), environment(home)));
-        assert_eq!(plain.pid_file().to_str(), Some("/home/u/.local/state/twinferry/manager.pid"));
+        assert_eq!(plain.pid_file().to_str(), Some("/home/u/.local/state/wataru/manager.pid"));
         for path in [Package::pid_file, Package::config_file, |package: &Package| package.local.clone()] {
             assert_eq!(path(&plain).to_str(), path(&untidy).to_str());
         }

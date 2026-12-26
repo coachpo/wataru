@@ -1,6 +1,6 @@
 //! 命令链接与当前版本的切换。
 //!
-//! 两个命令共用一个版本指针 `twinferry-current`，升级或回退只切换这一个链接，不复制程序，也不改动用户的
+//! 两个命令共用一个版本指针 `wataru-current`，升级或回退只切换这一个链接，不复制程序，也不改动用户的
 //! 配置、身份和旧软件包。链接的位置和目标在各版本之间保持不变。
 
 use crate::{
@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process,
 };
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 /// 本产品使用的链接。
 struct Links {
@@ -30,9 +30,9 @@ impl Links {
     /// 任何一处被其他程序占用都不继续。
     fn read(package: &Package) -> Result<Self> {
         let bin = package.local.join("bin");
-        let active = package.local.join("opt/twinferry-current");
+        let active = package.local.join("opt/wataru-current");
         let current = target(&active)?;
-        let commands = ["twinferry", "twinferry-server"].map(|name| (bin.join(name), active.join("bin").join(name)));
+        let commands = ["wataru", "wataru-server"].map(|name| (bin.join(name), active.join("bin").join(name)));
         for (link, to) in &commands {
             if target(link)?.is_some_and(|found| found != *to) {
                 return Err(Fault::plain(format!("命令位置已被其他程序占用：{}", link.display())));
@@ -48,7 +48,7 @@ fn target(link: &Path) -> Result<Option<PathBuf>> {
         Ok(target) => Ok(Some(target)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
-            Err(Fault::plain(format!("不是 TwinFerry 管理的链接：{}", link.display())))
+            Err(Fault::plain(format!("不是 Wataru 管理的链接：{}", link.display())))
         }
         Err(error) => Err(failed("readlink", link)(error)),
     }
@@ -58,7 +58,7 @@ fn target(link: &Path) -> Result<Option<PathBuf>> {
 pub fn install(package: &Package) -> Result<Value> {
     let Links { bin, active, commands, current } = Links::read(package)?;
     // 每个版本都有管理命令。指针悬空或指向别处时，不能确定会替换掉什么。
-    if current.as_ref().is_some_and(|root| !root.join("bin/twinferry").exists()) {
+    if current.as_ref().is_some_and(|root| !root.join("bin/wataru").exists()) {
         return Err(Fault::plain(format!("无法核对原安装，请检查 {}", active.display())));
     }
     create_dir(&bin)?;

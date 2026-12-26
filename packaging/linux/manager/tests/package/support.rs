@@ -1,6 +1,6 @@
 //! 一次性的软件包目录与用户目录。
 //!
-//! 软件包布局与正式成品相同。`bin/twinferry` 是 `program.rs`，因此出口是真实的；UU 与 cloudflared
+//! 软件包布局与正式成品相同。`bin/wataru` 是 `program.rs`，因此出口是真实的；UU 与 cloudflared
 //! 是 sh 脚本，只实现管理器用到的接口。命令都在带有敌意变量的环境中执行。
 
 use rustix::process::{Pid, Signal, kill_process};
@@ -80,7 +80,7 @@ impl Output {
     /// 失败时标准错误上的说明，不含固定的前缀。
     pub fn reason(&self) -> &str {
         assert_eq!((self.code, &*self.stdout), (1, ""), "{self:?}");
-        self.stderr.strip_prefix("twinferry: ").unwrap_or_else(|| panic!("需要错误说明：{self:?}")).trim_end()
+        self.stderr.strip_prefix("wataru: ").unwrap_or_else(|| panic!("需要错误说明：{self:?}")).trim_end()
     }
 }
 
@@ -125,11 +125,11 @@ impl User {
     }
 
     pub fn state(&self) -> PathBuf {
-        self.home.join("state/twinferry")
+        self.home.join("state/wataru")
     }
 
     pub fn config_file(&self) -> PathBuf {
-        self.home.join("config/twinferry/config.json")
+        self.home.join("config/wataru/config.json")
     }
 
     pub fn pid_file(&self) -> PathBuf {
@@ -139,7 +139,7 @@ impl User {
     /// 直接连接监管者。状态目录较深，经描述符目录引用。
     pub fn connect(&self, manager: u32) -> UnixStream {
         let directory = fs::File::open(self.state()).unwrap();
-        let path = format!("/proc/self/fd/{}/.simple-tunnel-{manager}.sock", directory.as_raw_fd());
+        let path = format!("/proc/self/fd/{}/.wataru-{manager}.sock", directory.as_raw_fd());
         let stream = std::os::unix::net::UnixStream::connect(path).unwrap();
         stream.set_nonblocking(true).unwrap();
         UnixStream::from_std(stream).unwrap()
@@ -182,7 +182,7 @@ impl User {
     }
 
     pub fn command_from(&self, root: &Path, args: &[&str]) -> Command {
-        let mut command = Command::new(root.join("bin/twinferry"));
+        let mut command = Command::new(root.join("bin/wataru"));
         command.args(args).current_dir(&self.home).stdin(Stdio::null()).kill_on_drop(true).env_clear().envs([
             ("HOME", self.home.as_os_str()),
             ("XDG_STATE_HOME", self.home.join("state").as_os_str()),
@@ -230,7 +230,7 @@ impl User {
 
     fn assert_no_secret(&self, text: &str) {
         assert!(!text.contains(MARKER) && !text.contains("PRIVATE KEY"), "{text}");
-        if let Ok(token) = fs::read_to_string(self.home.join("config/twinferry/identity/client.token")) {
+        if let Ok(token) = fs::read_to_string(self.home.join("config/wataru/identity/client.token")) {
             assert!(!text.contains(token.trim()), "{text}");
         }
     }
@@ -280,13 +280,13 @@ impl Drop for User {
 
 /// 组装软件包目录。
 pub fn assemble(root: &Path) {
-    let program = env!("CARGO_BIN_EXE_twinferry-fixture");
+    let program = env!("CARGO_BIN_EXE_wataru-fixture");
     for directory in ["bin", "lib", "examples"] {
         fs::create_dir_all(root.join(directory)).unwrap();
     }
-    fs::hard_link(program, root.join("bin/twinferry")).unwrap();
-    symlink("twinferry", root.join("bin/twinferry-server")).unwrap();
-    fs::hard_link(program, root.join("lib/twinferry-identity")).unwrap();
+    fs::hard_link(program, root.join("bin/wataru")).unwrap();
+    symlink("wataru", root.join("bin/wataru-server")).unwrap();
+    fs::hard_link(program, root.join("lib/wataru-identity")).unwrap();
     script(&root.join("bin/uu-host"), UU_HOST);
     script(&root.join("bin/cloudflared"), CLOUDFLARED);
     fs::write(root.join("examples/cloudflared.yml"), "{}\n").unwrap();

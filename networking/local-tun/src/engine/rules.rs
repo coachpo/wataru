@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
 };
-use twinferry_policy::{Database, Policy, PolicyProfile, Request, address::format_ip};
+use wataru_policy::{Database, Policy, PolicyProfile, Request, address::format_ip};
 
 const INVALID: Refusal = Refusal("invalid");
 

@@ -24,7 +24,7 @@ RUN cargo fetch --locked --manifest-path /legacy/Cargo.toml \
     --target "$(rustc -vV | sed -n 's/^host: //p')"
 
 FROM core AS linux
-ENV TWINFERRY_RUNTIME_CACHE=/runtime
+ENV WATARU_RUNTIME_CACHE=/runtime
 COPY packaging/linux/identity/ packaging/linux/identity/
 COPY packaging/runtime/ packaging/runtime/
 RUN cargo fetch --locked --manifest-path packaging/linux/identity/Cargo.toml \

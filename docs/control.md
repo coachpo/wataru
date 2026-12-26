@@ -1,11 +1,11 @@
 # 桌面监管与系统扩展接口
 
 > **读取时机**：改动桌面控制、实例归属、采样或本机桥之前
-> **适用路径**：`core/crates/control/**`、`core/crates/supervisor/**`、`core/crates/transports/**`、`core/crates/base/src/instance.rs`、`core/crates/base/src/ipc.rs`、`core/crates/base/src/profile.rs`、`core/crates/client/src/bridge.rs`、`core/crates/client/src/checks.rs`、`core/crates/client/src/desktop.rs`、`core/crates/client/src/events.rs`、`core/crates/client/src/ip_routes.rs`、`core/crates/client/src/metrics.rs`、`core/crates/client/src/probe.rs`、`core/crates/tls/src/bridge.rs`、`apps/macos/Sources/TwinFerry/Control/**`、`apps/macos/Extensions/Bridge*.swift`、`apps/macos/Extensions/Channel.swift`
+> **适用路径**：`core/crates/control/**`、`core/crates/supervisor/**`、`core/crates/transports/**`、`core/crates/base/src/instance.rs`、`core/crates/base/src/ipc.rs`、`core/crates/base/src/profile.rs`、`core/crates/client/src/bridge.rs`、`core/crates/client/src/checks.rs`、`core/crates/client/src/desktop.rs`、`core/crates/client/src/events.rs`、`core/crates/client/src/ip_routes.rs`、`core/crates/client/src/metrics.rs`、`core/crates/client/src/probe.rs`、`core/crates/tls/src/bridge.rs`、`apps/macos/Sources/Wataru/Control/**`、`apps/macos/Extensions/Bridge*.swift`、`apps/macos/Extensions/Channel.swift`
 
-控制台和菜单栏共用一个[入口集合](../apps/macos/Sources/TwinFerry/Model/EntryCollection.swift)，每个入口独占一个 [AppModel](../apps/macos/Sources/TwinFerry/Model/AppModel.swift)、控制通道、配置事务、监管状态和事件游标。选中项只决定展示和操作对象；其他入口继续采样并接收网络变化。只有主入口能管理[原有系统接管](../apps/macos/docs/capture.md)；[本地 TUN](local-tun.md)由工作区单独持有，不能与之同时接管。SwiftUI 不搬运业务字节，也不为内置组件另开重连循环。
+控制台和菜单栏共用一个[入口集合](../apps/macos/Sources/Wataru/Model/EntryCollection.swift)，每个入口独占一个 [AppModel](../apps/macos/Sources/Wataru/Model/AppModel.swift)、控制通道、配置事务、监管状态和事件游标。选中项只决定展示和操作对象；其他入口继续采样并接收网络变化。只有主入口能管理[原有系统接管](../apps/macos/docs/capture.md)；[本地 TUN](local-tun.md)由工作区单独持有，不能与之同时接管。SwiftUI 不搬运业务字节，也不为内置组件另开重连循环。
 
-[CoreControl.swift](../apps/macos/Sources/TwinFerry/Control/CoreControl.swift) 以 `twinferry-core desktop --state-dir <绝对路径>` 启动包内[适配器](../core/crates/control/src/adapter.rs)，不拼 shell 字符串，不继承终端的代理、动态库注入、信任覆盖或 `TUNNEL_*`。监管者、入口和 cloudflared 守卫是同一可执行文件的其他角色，父子进程之间经私有通道通信。查询、停止和检查可以复用已接通的适配器。环境校验、预检和启动从当前应用包执行，预检失败不替换旧通道。输出背压只延后普通任务，不阻塞撤销、停机或标准输入关闭。标准输入关闭会撤销未交接的启动和未完成的检查，不终止已经独立运行的客户端。
+[CoreControl.swift](../apps/macos/Sources/Wataru/Control/CoreControl.swift) 以 `wataru-core desktop --state-dir <绝对路径>` 启动包内[适配器](../core/crates/control/src/adapter.rs)，不拼 shell 字符串，不继承终端的代理、动态库注入、信任覆盖或 `TUNNEL_*`。监管者、入口和 cloudflared 守卫是同一可执行文件的其他角色，父子进程之间经私有通道通信。查询、停止和检查可以复用已接通的适配器。环境校验、预检和启动从当前应用包执行，预检失败不替换旧通道。输出背压只延后普通任务，不阻塞撤销、停机或标准输入关闭。标准输入关闭会撤销未交接的启动和未完成的检查，不终止已经独立运行的客户端。
 
 管理接口不向网络提供 HTTP 服务。可选的[本机扩展桥](../core/crates/client/src/bridge.rs)是独立的回环数据通道，使用同代会话密钥，不接收桌面管理命令。普通 CLI 不创建此桥，也不启用桌面采样。
 
@@ -15,16 +15,16 @@
 
 [配置恢复](../apps/macos/docs/backup.md)在应用数据目录的 `Workspaces/<UUID>/` 中创建新的工作区。所有入口都写入并核对后才原子发布 `workspace.json`，记录当前和上一个工作区。读取时只有新包能决定运行位置；恢复不加载旧绝对路径、设备绑定和进程状态。所有工作区的托管材料位于应用数据目录的 `Identities/`，由用户逐次选择导入，版本目录相互独立，不自动轮换其他出口。
 
-[Swift 配置与启动参数](../apps/macos/Sources/TwinFerry/Configuration/Configuration.swift)和[内核预检](../core/crates/control/src/preflight.rs)必须来自同一版本。配置读写以磁盘版本解决并发冲突，进程归属使用运行配置版本。两端须共同遵守以下约束：
+[Swift 配置与启动参数](../apps/macos/Sources/Wataru/Configuration/Configuration.swift)和[内核预检](../core/crates/control/src/preflight.rs)必须来自同一版本。配置读写以磁盘版本解决并发冲突，进程归属使用运行配置版本。两端须共同遵守以下约束：
 
-- 入口方式、业务分流、出口身份和线路策略独立。`config.routes` 提供已选线路及必要的候选；每条线路使用自己的 `uu`、`cloudflare` 或一组 `dialHost`、`dialPort`。[CoreControl](../apps/macos/Sources/TwinFerry/Control/CoreControl.swift) 只在发送时补入本次安装的 `helper` 和 `stateDir`，它们不属于导入配置。所选线路与备用线路的拨号端点可以不同；预检失败时，按具体 `routeID` 定位。
+- 入口方式、业务分流、出口身份和线路策略独立。`config.routes` 提供已选线路及必要的候选；每条线路使用自己的 `uu`、`cloudflare` 或一组 `dialHost`、`dialPort`。[CoreControl](../apps/macos/Sources/Wataru/Control/CoreControl.swift) 只在发送时补入本次安装的 `helper` 和 `stateDir`，它们不属于导入配置。所选线路与备用线路的拨号端点可以不同；预检失败时，按具体 `routeID` 定位。
 - [外部 UU 和 Cloudflare](transports.md)与通用 TCP 使用相同的 `tcp` 拨号契约。`externalProvider` 只保存用户明确选择的提供方，不会使内核创建内置组件；无提供方的通用 TCP 不按端口推断来源。
 - 省略 `fixedTarget` 表示 SOCKS5 / HTTP 代理；非空目标映射为客户端 `--target`，空字符串无效。更改模式或目标会改变运行参数版本。预检未确认相同目标、设备或线路时不启动，避免固定入口变成普通代理。出口的 `--allow-target` 由服务端单独配置，控制台不改变它。
 - 主锁定优先于按网络设置的线路偏好。外层地址排除、DNS、业务策略和线路身份独立；换网即使回到同一类别也不能沿用旧代学习。规则预览、导出与实时结果见[规则管理](policy.md)。
 
 ## 状态和请求
 
-Swift 与[适配器](../core/crates/control/src/adapter.rs)通过匿名管道逐行交换 JSON。跨进程字段以[协议类型](../apps/macos/Sources/TwinFerry/Control/Protocol.swift)、[活动模型](../apps/macos/Sources/TwinFerry/Activity/ActivityData.swift)及[策略消息](../apps/macos/Sources/TwinFerry/Policy/PolicyWire.swift)为准。每个请求有独立标识，进度和终态都归原请求。取消不额外产生第二个回执；没有确认的操作先核对实例，不自动重发。查询快照不会探测链路，`ready` 也不证明目标可达。
+Swift 与[适配器](../core/crates/control/src/adapter.rs)通过匿名管道逐行交换 JSON。跨进程字段以[协议类型](../apps/macos/Sources/Wataru/Control/Protocol.swift)、[活动模型](../apps/macos/Sources/Wataru/Activity/ActivityData.swift)及[策略消息](../apps/macos/Sources/Wataru/Policy/PolicyWire.swift)为准。每个请求有独立标识，进度和终态都归原请求。取消不额外产生第二个回执；没有确认的操作先核对实例，不自动重发。查询快照不会探测链路，`ready` 也不证明目标可达。
 
 - 运行环境检查、身份检查和启动预检的范围不同。身份检查不拨号或回传文件内容。预检不绑定端口，成功后仍须实际监听。启动的最终应答必须来自本次认领的实例。
 - 预览不拨号，也不表示草稿已生效。更新数据库和重载运行实例是两个结果；清除学习、切网与主动检查都要核对实例。Access 登录与 UU 扫码各自独立，不能当作内层认证。
@@ -36,9 +36,9 @@ Swift 与[适配器](../core/crates/control/src/adapter.rs)通过匿名管道逐
 
 **配置事务。** 记录的 version 保护并发编辑；configRevision 是运行参数版本，不因重命名或偏好变更而变。确认存在版本冲突后，后续写入故障和还原输入都不能替代重新载入或锁内合并。切换或应用有效配置时，先校验、让用户确认中断、再次预检、原子记录候选与旧配置，再停止旧实例。新实例确认监听前不替换当前运行版本。已提交启动且仍待核对的编辑不再作为未提交草稿询问放弃；关闭窗口或导航不撤销它。不属于该请求的未保存输入仍须确认。重开时通过应用包内的适配器核对私有监管通道；未确认的变更不自动执行。取消时在配置锁内核对待完成的 requestID 和 configRevision，只更新该请求的阶段，保留并发保存的其他字段。取消标记写入失败时保留内存中的取消意图，显式刷新、重载或退出时重新核对并补写；同一请求仍不能写入时不丢弃内存状态，也不自动重发结果未知的停机请求。合并后的引导草稿也要同步；两边都改了草稿时保留本机输入并提示版本冲突。处于 `cancelling` 的请求只用于核对和清理，不会在重开或自动重启后提交。上次可用只证明曾监听过，恢复不回滚无关线路和偏好。
 
-[字段错误](../apps/macos/Sources/TwinFerry/Model/FieldValidation.swift) 按被拒绝的输入定位：运行环境使用包内组件，身份字段使用出口和对应值，转发冲突使用线路、转发地址和监听地址。相同出口的不同线路可共同验证同一身份文件，另一出口或另一份文件不行。预检通过不能证明端口可绑定；环境校验不能证明预检、监听、扩展启动或链路检查已经成功。内置内核无法运行，或磁盘上的内核与适配器版本不同时为 `ERR_CORE`，字段为 `corePath`。组件接口不配套时，`ERR_PROJECT` 附带 `capability: "uu"`，普通 TCP 预检不能清除此错误。UU 设备和出口端点的错误按线路与对应字段定位。新一代监听会触发已打开表单按自己的输入复核，但监管者重拉客户端不等于控制台已重新校验应用包。重连同一代、重试写盘、修改无关字段都不能代替校验。
+[字段错误](../apps/macos/Sources/Wataru/Model/FieldValidation.swift) 按被拒绝的输入定位：运行环境使用包内组件，身份字段使用出口和对应值，转发冲突使用线路、转发地址和监听地址。相同出口的不同线路可共同验证同一身份文件，另一出口或另一份文件不行。预检通过不能证明端口可绑定；环境校验不能证明预检、监听、扩展启动或链路检查已经成功。内置内核无法运行，或磁盘上的内核与适配器版本不同时为 `ERR_CORE`，字段为 `corePath`。组件接口不配套时，`ERR_PROJECT` 附带 `capability: "uu"`，普通 TCP 预检不能清除此错误。UU 设备和出口端点的错误按线路与对应字段定位。新一代监听会触发已打开表单按自己的输入复核，但监管者重拉客户端不等于控制台已重新校验应用包。重连同一代、重试写盘、修改无关字段都不能代替校验。
 
-预检和停旧时保留原服务的展示，启动和取消期间进度使用候选。实际监听、业务计量和检查结果分别取自归属匹配的实例及请求。若命令已结束但仍有待停止或待写回的监听，引导验证页显示对应实例而非另一份草稿。候选可能覆盖的编辑须等待处置，启动已保存参数不锁定无关输入。见 [配置存储](../apps/macos/Sources/TwinFerry/Configuration/ConfigStore.swift)、[应用](../apps/macos/Sources/TwinFerry/Model/Changes.swift)、[恢复](../apps/macos/Sources/TwinFerry/Model/Monitoring.swift)。
+预检和停旧时保留原服务的展示，启动和取消期间进度使用候选。实际监听、业务计量和检查结果分别取自归属匹配的实例及请求。若命令已结束但仍有待停止或待写回的监听，引导验证页显示对应实例而非另一份草稿。候选可能覆盖的编辑须等待处置，启动已保存参数不锁定无关输入。见 [配置存储](../apps/macos/Sources/Wataru/Configuration/ConfigStore.swift)、[应用](../apps/macos/Sources/Wataru/Model/Changes.swift)、[恢复](../apps/macos/Sources/Wataru/Model/Monitoring.swift)。
 
 **系统接管另有归属。** 监听回执无法证明系统设置成功；控制台在启动后核对实际监听和扩展通道，撤销接管后再停止后台。接管状态、配置冲突和异常恢复见[接管与恢复](../apps/macos/docs/capture.md#停止异常与升级)。
 
@@ -57,7 +57,7 @@ UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudf
 
 检查配置由客户端在整轮拨号前校验。代理检查按 URL 的主机部分校验，百分号解码和国际化域名转换后受 OPEN 的 255 字节域名上限约束；任一项超限时整轮不发起。`ERR_PROBE_CONFIG` 是明确的参数拒绝，诊断指向检查选项或入口设置；不把分项标成执行过，也不当作回执丢失。每项默认 75 秒；已开始的任务可取消，未开始的项不发送。普通 HTTP 检查的请求头受本地入口限制，响应头累计不超过 16 KiB。代理检查已交接隧道时，即使目标 TLS 或响应检查失败，也会在该项剩余期限内等待专属连接正常关闭，最多 2 秒，再进入下一项。排空超时不改变已取得的检查结论。快速检查的临时传输故障可由用户主动选择自动复检，每次用新 probeID，不重放业务。
 
-切线、重启、取消和检查目标变化使历史检查失效。检查与日志使用 probeID + caseID 关联，整轮汇总仅带 probeID；关联标识不进入线上字节。应用层收到 502 不能单独证明哪一阶段失败；出口字节 0x04 不能区分域名解析与主机不可达。见[探测](../core/crates/client/src/probe.rs)、[连接登记](../core/crates/client/src/checks.rs)、[结果归因](../apps/macos/Sources/TwinFerry/Diagnostics/ProbeFinding.swift)。
+切线、重启、取消和检查目标变化使历史检查失效。检查与日志使用 probeID + caseID 关联，整轮汇总仅带 probeID；关联标识不进入线上字节。应用层收到 502 不能单独证明哪一阶段失败；出口字节 0x04 不能区分域名解析与主机不可达。见[探测](../core/crates/client/src/probe.rs)、[连接登记](../core/crates/client/src/checks.rs)、[结果归因](../apps/macos/Sources/Wataru/Diagnostics/ProbeFinding.swift)。
 
 ## 连接与事件
 
@@ -66,14 +66,14 @@ UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudf
 **工作区连接中心。** 私有控制快照提供本代实际监听、外层排除提示及[普通 TCP 的活动与短连接回执](../core/crates/client/src/metrics.rs)。它们不是应用身份凭据。用入口、监管者、运行代次、回环套接字和握手证据核对 [TUN 连接](local-tun.md)，不能凭目标名称或连接编号合并。只对已证实的来源开放相应快捷规则；明细、速率和聚合口径见[连接中心](../apps/macos/docs/connections.md#统计边界)。
 
 - TCP 隧道上传统计已交给本端 TLS 的 DATA 载荷字节，下载统计已从分帧层取走的 DATA 字节。TCP 直连统计上游 socket 实际读写的字节。两者计入应用层头和应用自带加密开销，不计外层 TLS、隧道帧头、握手、OPEN/RESULT、END、心跳和诊断。
-- UDP 按载荷、IP 按完整包计，不含报文长度前缀。直连与代理分别累计；未进入双渡的系统流量无法采样。计数不证明远端持久化或成功完成。短连接在两次采样之间结束也保留总量。见[计量](../core/crates/client/src/metrics.rs)、[TCP 分帧](../core/crates/tunnel/src/link.rs)和[数据报](packet.md#业务报文)。
+- UDP 按载荷、IP 按完整包计，不含报文长度前缀。直连与代理分别累计；未进入Wataru的系统流量无法采样。计数不证明远端持久化或成功完成。短连接在两次采样之间结束也保留总量。见[计量](../core/crates/client/src/metrics.rs)、[TCP 分帧](../core/crates/tunnel/src/link.rs)和[数据报](packet.md#业务报文)。
 - 业务行按实际信息附加 `capture`、`app`、`action`、`reason`、`ruleID`、`endpointID`、`routeID`。快照顶层 `routeID` 用于所选线路与运行归属，不代表自动选路后的每条业务路径；`metrics.routes` 分别描述本地组件、健康检测和已确认的 UDP/IP 能力。
 
 同一 runID 内对累计量按单调时间差分，约一秒采样，保留最近 60 秒曲线。KB/MB 为十进制。恢复暂停、唤醒、网络路径变更、失去快照或跨实例时不跨断档计算。客户端重启才重置进程累计值，关掉窗口不清零。选中项由 runID 与 tunnelID 共同标识。
 
-**事件。** 按监管者、事件序号及请求标识关联 UTC 时间和本地事件，不抓取远端日志。事件游标落后要报告缺口，入口通道背压跳过的事件有汇总。磁盘回放不能倒退游标或覆盖新事件，突发中断可能丢失最后一批。结构化文件不能替代原始文本日志。见[事件记录](../core/crates/supervisor/src/journal.rs)和[活动状态](../apps/macos/Sources/TwinFerry/Activity/ActivityStore.swift)。
+**事件。** 按监管者、事件序号及请求标识关联 UTC 时间和本地事件，不抓取远端日志。事件游标落后要报告缺口，入口通道背压跳过的事件有汇总。磁盘回放不能倒退游标或覆盖新事件，突发中断可能丢失最后一批。结构化文件不能替代原始文本日志。见[事件记录](../core/crates/supervisor/src/journal.rs)和[活动状态](../apps/macos/Sources/Wataru/Activity/ActivityStore.swift)。
 
-[偏好](../apps/macos/Sources/TwinFerry/Platform/Preferences.swift) 使用本机登录项和通知能力，仅主动开启时申请；菜单栏和窗口共用动作。复制配置区分固定配置、动态分配和实际绑定，通配地址转本机回环，IPv6 带方括号。固定映射只复制本地地址，不生成代理 URL、环境变量或命令。代理命令仅复制、不执行。脱敏报告和事件摘要只组合允许的字段，不直接复制目标、文件路径、完整错误或正文。
+[偏好](../apps/macos/Sources/Wataru/Platform/Preferences.swift) 使用本机登录项和通知能力，仅主动开启时申请；菜单栏和窗口共用动作。复制配置区分固定配置、动态分配和实际绑定，通配地址转本机回环，IPv6 带方括号。固定映射只复制本地地址，不生成代理 URL、环境变量或命令。代理命令仅复制、不执行。脱敏报告和事件摘要只组合允许的字段，不直接复制目标、文件路径、完整错误或正文。
 
 ## 内置 UU 连接
 
@@ -84,14 +84,14 @@ UU 会话不可用时可报告 `UU` 阶段和组件给出的 `ERR_UU_*`；Cloudf
 - **停止**：监管者要求入口与本次拥有的传输组件退出，清理 PID 文件后再应答。UU 组件凭标准输入、cloudflared 守卫凭私有通道识别监管进程退出。外部转发器或共享连接器始终由原程序管理。
 - **状态**：仅描述所选 UU 的实际会话。会话正常时仍可能有最近一次目标失败，流数已满也会报告繁忙。不得把它套到其他候选上。另见[线路状态](transports.md#状态和恢复)。
 
-失败类别以[组件错误](../transports/uu/crates/uu-client/src/error.rs)和[内核映射](../core/crates/transports/src/uu.rs)为准。界面对它们的说明集中在 [UUProblem.swift](../apps/macos/Sources/TwinFerry/Diagnostics/UUProblem.swift)。二维码只在内存中从组件传到界面，不写入事件、日志或配置。取消登录要等组件退出并释放登录锁后才应答。账号命令的期限由 `uu.rs` 执行，计入 Mac 睡眠的时间：登录超过期限返回 `ERR_UU_LOGIN_TIMEOUT`，读取设备超过期限返回 `ERR_UU_SERVICE_UNREACHABLE`。Swift 端的期限更长且不计睡眠，只用于适配器没有应答的情况。
+失败类别以[组件错误](../transports/uu/crates/uu-client/src/error.rs)和[内核映射](../core/crates/transports/src/uu.rs)为准。界面对它们的说明集中在 [UUProblem.swift](../apps/macos/Sources/Wataru/Diagnostics/UUProblem.swift)。二维码只在内存中从组件传到界面，不写入事件、日志或配置。取消登录要等组件退出并释放登录锁后才应答。账号命令的期限由 `uu.rs` 执行，计入 Mac 睡眠的时间：登录超过期限返回 `ERR_UU_LOGIN_TIMEOUT`，读取设备超过期限返回 `ERR_UU_SERVICE_UNREACHABLE`。Swift 端的期限更长且不计睡眠，只用于适配器没有应答的情况。
 
 ## 系统扩展
 
 [三个 Provider](../apps/macos/docs/extensions.md) 只主动连接监管者发布的 `127.0.0.1:bridgePort`。本机握手与 Linux 出口分别认证，不共用身份或协议：
 
 1. [监管者](../core/crates/supervisor/src/session.rs)仅为需要扩展的会话生成[独立临时身份](../core/crates/tls/src/bridge.rs)。`certificate` 是完整叶证书 DER、`token` 是另行随机生成的 32 字节，均用标准 Base64 写入私有快照与 Provider 配置。P-256 私钥只在监管者与受管入口的内存中，经父子通道交接；不在用户配置、恢复记录、控制快照或线路助手中。
-2. 连接只允许 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、ALPN `twinferry/local-2`。扩展[禁用会话恢复并核对本代证书](../apps/macos/Extensions/BridgeTLS.swift)，只在这次验证中指定信任锚，验证服务器身份 `127.0.0.1`，不得从网络获取证书或改动系统信任。有效期从生成前一天至生成后 365 天；长期连续运行到期须停止并重新启动服务以建立新身份。
+2. 连接只允许 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、ALPN `wataru/local-1`。扩展[禁用会话恢复并核对本代证书](../apps/macos/Extensions/BridgeTLS.swift)，只在这次验证中指定信任锚，验证服务器身份 `127.0.0.1`，不得从网络获取证书或改动系统信任。有效期从生成前一天至生成后 365 天；长期连续运行到期须停止并重新启动服务以建立新身份。
 3. TLS 校验通过后，扩展单独发送 32 个原始令牌字节。入口只在令牌正确且未夹带请求时应答单字节 `00`。无效令牌或同批提前请求得到 `01` 后关闭，令牌截断则直接关闭。只允许在收到单独的 `00` 后发送目标、应用标识或 DNS 查询。不要把令牌放进业务 JSON、日志或连接事件。
 
 认证后每条连接以一行 UTF-8 JSON + LF 开始。请求为 `{kind,host?,port?,domain?,app?,protocol?,query?}`，其中 host 是目标端点，domain 是该流可靠的目标名称。应答为 `{ok:true,...}` 或 `{ok:false,code}` 加 LF。扩展在成功前不发送后续数据，撤销则关闭通道。

@@ -27,10 +27,10 @@ def connect(settings, timeout=10):
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     context.load_verify_locations(cadata=certificate)
-    context.set_alpn_protocols(["twinferry/local-2"])
+    context.set_alpn_protocols(["wataru/local-1"])
     raw = socket.create_connection(("127.0.0.1", settings["bridgePort"]), timeout)
     channel = context.wrap_socket(raw, server_hostname="127.0.0.1")
-    assert channel.selected_alpn_protocol() == "twinferry/local-2"
+    assert channel.selected_alpn_protocol() == "wataru/local-1"
     assert channel.cipher()[0] == "TLS_CHACHA20_POLY1305_SHA256"
     assert channel.getpeercert(True) == certificate
     return channel

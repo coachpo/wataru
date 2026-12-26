@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-http1"
+name = "wataru-http1"
 description = "HTTP/1 报文头、分帧与正文编解码"
 version.workspace = true
 edition.workspace = true
@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 bytes.workspace = true
 time.workspace = true
-twinferry-base.workspace = true
+wataru-base.workspace = true
 
 [dev-dependencies]
 httparse.workspace = true

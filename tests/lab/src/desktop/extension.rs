@@ -24,15 +24,15 @@ use tokio::{
     time::{Instant, sleep},
 };
 use tokio_rustls::server::TlsStream;
-use twinferry_lab::{
+use wataru_lab::{
     HOST,
     console::{Console, Scratch},
     target::{Tcp, Udp},
     until,
 };
-use twinferry_tls::BridgeIdentity;
+use wataru_tls::BridgeIdentity;
 
-const ALPN: &[u8] = b"twinferry/local-2";
+const ALPN: &[u8] = b"wataru/local-1";
 const TOKEN_LENGTH: usize = 32;
 /// 没有程序监听的端口，指向它的线路总是被拒绝。
 const CLOSED: u16 = 1;
@@ -135,7 +135,7 @@ pub async fn run() -> ! {
 }
 
 fn core() -> String {
-    env::var("TWINFERRY_CORE").expect("需要 TWINFERRY_CORE")
+    env::var("WATARU_CORE").expect("需要 WATARU_CORE")
 }
 
 async fn exercise(scratches: Arc<[Scratch; 2]>) {

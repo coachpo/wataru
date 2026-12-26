@@ -5,7 +5,7 @@ use crate::{
     metrics::Protocol,
     open::{Entry, Opened, open},
 };
-use twinferry_base::{Target, log::log};
+use wataru_base::{Target, log::log};
 
 pub async fn serve(entry: &Entry, local: Local, target: &Target) {
     let origin = local.origin(Protocol::Tcp);

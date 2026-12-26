@@ -18,8 +18,8 @@ use tokio::{
     net::{TcpListener, UnixStream},
     process::{Child, Command},
 };
-use twinferry_base::{Abort, Fault, instance, ipc};
-use twinferry_supervisor::{Command as Control, Launch, command, launch};
+use wataru_base::{Abort, Fault, instance, ipc};
+use wataru_supervisor::{Command as Control, Launch, command, launch};
 
 fn kinds(snapshot: &Value) -> Vec<&str> {
     snapshot["events"].as_array().unwrap().iter().map(|event| event["kind"].as_str().unwrap()).collect()
@@ -178,7 +178,7 @@ fn leave_socket(fixture: &Fixture, pid: u32) -> PathBuf {
     let short = std::env::temp_dir().join(format!("{pid}.sock"));
     let _ = fs::remove_file(&short);
     drop(UnixListener::bind(&short).unwrap());
-    let socket = fixture.file(&format!(".simple-tunnel-{pid}.sock"));
+    let socket = fixture.file(&format!(".wataru-{pid}.sock"));
     fs::rename(&short, &socket).unwrap();
     assert!(fs::symlink_metadata(&socket).unwrap().file_type().is_socket());
     socket
@@ -277,7 +277,7 @@ pub async fn losing_the_launcher_during_the_first_query_cancels_the_start() {
     let short = std::env::temp_dir().join(format!("busy-{own}.sock"));
     let _ = fs::remove_file(&short);
     let silent = tokio::net::UnixListener::bind(&short).unwrap();
-    fs::rename(&short, fixture.file(&format!(".simple-tunnel-{own}.sock"))).unwrap();
+    fs::rename(&short, fixture.file(&format!(".wataru-{own}.sock"))).unwrap();
     let mut starter = Starter::spawn(&fixture);
     starter.submit(&fixture.start(json!({})));
     let (query, _) = silent.accept().await.unwrap();
@@ -695,7 +695,7 @@ pub async fn an_unrecognized_reply_is_not_an_absent_instance() {
     let short = std::env::temp_dir().join(format!("odd-{own}.sock"));
     let _ = fs::remove_file(&short);
     let listener = tokio::net::UnixListener::bind(&short).unwrap();
-    fs::rename(&short, fixture.file(&format!(".simple-tunnel-{own}.sock"))).unwrap();
+    fs::rename(&short, fixture.file(&format!(".wataru-{own}.sock"))).unwrap();
     for (reply, message) in [
         ("null\n", "监管应答无法识别"),
         ("not json\n", "监管应答无法识别"),

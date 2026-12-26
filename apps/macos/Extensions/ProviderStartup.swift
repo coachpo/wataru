@@ -3,7 +3,7 @@ import NetworkExtension
 import os
 
 enum ProviderDiagnostics {
-    private static let log = Logger(subsystem: "local.twinferry.network", category: "provider")
+    private static let log = Logger(subsystem: "local.wataru.network", category: "provider")
 
     static func failure(_ stage: String, _ error: Error) {
         let native = error as NSError

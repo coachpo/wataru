@@ -3,10 +3,10 @@
 use crate::support::*;
 use serde_json::json;
 use std::time::Duration;
-use twinferry_base::{Abort, clock::Tick};
-use twinferry_dns::{Context, Transport};
-use twinferry_routing::{Destination, Purpose};
-use twinferry_tunnel::{packet::Request, proto::status};
+use wataru_base::{Abort, clock::Tick};
+use wataru_dns::{Context, Transport};
+use wataru_routing::{Destination, Purpose};
+use wataru_tunnel::{packet::Request, proto::status};
 
 fn rule(host: &str, action: &str, extra: serde_json::Value) -> serde_json::Value {
     let mut rule = json!({"id": host, "type": "domain", "value": host, "action": action});
@@ -159,7 +159,7 @@ async fn refusals_lookups_and_loops_are_not_retried_through_the_exit() {
     let lines = [line("plain", "tcp", exit.port)];
     let start = |ms| network(&lines, &names, json!({"policy": {"mode": "auto"}, "connectMs": ms}));
     let network = start(20_000);
-    network.bind(twinferry_base::Target::new(LOCAL, site.port)).unwrap();
+    network.bind(wataru_base::Target::new(LOCAL, site.port)).unwrap();
     let closed = Closed::new();
     let looped = Destination { ip: Some(LOCAL.into()), ..target("loop.test", site.port) };
     for (destination, code, stage) in [

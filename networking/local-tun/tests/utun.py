@@ -124,7 +124,7 @@ def worker_env(settings):
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as file:
         json.dump(settings, file)
         file.flush()
-        yield {**os.environ, "TF_LOCAL_TUN_CONFIG_PATH": str(Path(file.name).resolve())}
+        yield {**os.environ, "WATARU_LOCAL_TUN_CONFIG_PATH": str(Path(file.name).resolve())}
 
 
 def decode_event(line, settings):
@@ -190,7 +190,7 @@ def worker(args, settings, events=None, expected_events=2):
 
 
 def query(dev, v6):
-    src, dst = (("fd00::2", "fd7a:7477:696e::1") if v6 else ("10.0.0.2", "198.18.0.1"))
+    src, dst = (("fd00::2", "fd7a:7761:7461:7275::1") if v6 else ("10.0.0.2", "198.18.0.1"))
     q = struct.pack("!6H", 77, 256, 1, 0, 0, 0) + b"\x03app\x04test\0" + struct.pack("!HH", 28 if v6 else 1, 1)
     udp = struct.pack("!4H", 55100, 53, 8 + len(q), 0) + q
     dev.send(packet(src, dst, 17, udp))
@@ -199,7 +199,7 @@ def query(dev, v6):
     assert struct.unpack_from("!HH", reply) == (53, 55100)
     assert reply[8:10] == q[:2] and reply[14:16] == b"\0\1"
     result = ipaddress.ip_address(reply[-16:] if v6 else reply[-4:])
-    assert result in ipaddress.ip_network("fd7a:7477:696e::/64" if v6 else "198.18.0.0/15")
+    assert result in ipaddress.ip_network("fd7a:7761:7461:7275::/64" if v6 else "198.18.0.0/15")
     tcp = Flow(55101 if v6 else 55100, dst, 53)
     exercise(dev, [(tcp, struct.pack("!H", len(q)) + q)])
     assert tcp.received == struct.pack("!H", len(reply) - 8) + reply[8:]
@@ -322,9 +322,9 @@ def refusals(args):
             "lease readable by others": write(
                 "leased", dict(settings, leasePath=str(write("lease", "one", 0o644)))),
         }.items():
-            env = {k: v for k, v in os.environ.items() if k != "TF_LOCAL_TUN_CONFIG_PATH"}
+            env = {k: v for k, v in os.environ.items() if k != "WATARU_LOCAL_TUN_CONFIG_PATH"}
             if path:
-                env["TF_LOCAL_TUN_CONFIG_PATH"] = str(path)
+                env["WATARU_LOCAL_TUN_CONFIG_PATH"] = str(path)
             dev, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
             with dev, client:
                 done = subprocess.run([args.core, "local-tun"], stdin=client, stdout=subprocess.PIPE,

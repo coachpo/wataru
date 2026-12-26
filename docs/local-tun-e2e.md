@@ -8,8 +8,8 @@
 
 | 构件 | SHA-256 |
 |---|---|
-| `TwinFerry-local-v1.0.0-macos-arm64.dmg` | `0cc873e84a097ad9a4198375f8cc80043d814907539b97f438f3b206cfd1dfc7` |
-| `TwinFerry-Loopback-v1.0.0-macos-arm64.dmg` | `ec5f0f76c6a0ead5bc7a064f5996a7b1d43b0d027d084237978f23cc6c49e4b9` |
+| `Wataru-local-v1.0.0-macos-arm64.dmg` | `0cc873e84a097ad9a4198375f8cc80043d814907539b97f438f3b206cfd1dfc7` |
+| `Wataru-Loopback-v1.0.0-macos-arm64.dmg` | `ec5f0f76c6a0ead5bc7a064f5996a7b1d43b0d027d084237978f23cc6c49e4b9` |
 | [应用内离线库](../rules/database.json) | `83b7cadf4d7cac2fd6578fc6b5e86ed629516d518de4177a5d41d2744a10f2ad` |
 
 离线库版本 `202612232203`，规范化后 135,058 个域名条目和 90,777 个合并地址区间，共 225,835 项。与[内置推荐](rule-sources.md#启用推荐方案)的 42 个初始分域后缀是不同口径。前者提供分类，不向系统写入 22 万条路由。普通与 Loopback 成品均从空缓存取得该版，未访问真实订阅。
@@ -35,16 +35,16 @@ python3 -IB networking/local-tun/stack/tests/utun.py "$stack" "$(command -v node
 python3 -IB networking/local-tun/stack/tests/streams.py "$stack" "$(command -v node)"
 ```
 
-[直连对照](../tests/local-tun/isolated-direct.py)仅用于另一个只有回环网卡的一次性 Linux 容器。明确使用 `--network none --cap-add NET_ADMIN -e TWINFERRY_ISOLATED_TUN=1`，绝不共享宿主网络；带入上面构建的独立程序，运行 `python3 -IB tests/local-tun/isolated-direct.py "$stack" "$(command -v node)"`。脚本只在该空间增加测试地址，容器退出即释放。
+[直连对照](../tests/local-tun/isolated-direct.py)仅用于另一个只有回环网卡的一次性 Linux 容器。明确使用 `--network none --cap-add NET_ADMIN -e WATARU_ISOLATED_TUN=1`，绝不共享宿主网络；带入上面构建的独立程序，运行 `python3 -IB tests/local-tun/isolated-direct.py "$stack" "$(command -v node)"`。脚本只在该空间增加测试地址，容器退出即释放。
 
 原生 Mac 仅在明确授权的隔离源码、临时用户态、公开测试证书和合成配置下执行。监控及归属测试只用自建进程或测试替身。以[原生流程](../apps/macos/CONTRIBUTING.md#验证边界)准备运行时；下列普通包测试中的栈来自本次构建，不取已经安装的应用。
 
 ```bash
 bin/build-macos --dmg
 bin/test-macos --with-local-tun -j 8
-bash tests/packaging/macos.sh --service apps/macos/.build/TwinFerry.app
+bash tests/packaging/macos.sh --service apps/macos/.build/Wataru.app
 bin/build-macos --loopback --dmg
-bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
+bash tests/packaging/macos.sh "apps/macos/.build/Wataru Loopback.app"
 ```
 
 ## 验证结果
@@ -64,7 +64,7 @@ bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
 
 ## 交接和异常判据
 
-- [工作区与真实协议栈](../apps/macos/Tests/TwinFerryTests/LocalTunRuntimeTests.swift)：Swift 用测试租约向真实 Rust 进程交付 socketpair，动态代理只接收自己的流；热切换 A → B → 拒绝，YAML 重新排序后新流落点变化，无效更新保留上版，本地规则覆盖不更改订阅。测试还覆盖未确认服务、接管冲突、网络切换、租约故障、睡眠与退出。测试数据包的应用身份为替身。
+- [工作区与真实协议栈](../apps/macos/Tests/WataruTests/LocalTunRuntimeTests.swift)：Swift 用测试租约向真实 Rust 进程交付 socketpair，动态代理只接收自己的流；热切换 A → B → 拒绝，YAML 重新排序后新流落点变化，无效更新保留上版，本地规则覆盖不更改订阅。测试还覆盖未确认服务、接管冲突、网络切换、租约故障、睡眠与退出。测试数据包的应用身份为替身。
 - [来源归属](../apps/macos/Tests/LocalTunOwnerTests/)使用临时签名嵌套应用、限定测试 PID 的双栈并发套接字及退出和复用场景。[成品核验](../tests/packaging/local-tun-proof.py)经真实包内签名栈、Node 和身份工具验证指定模拟 worker；旧 PID 或错误启动时间只收到 SOCKS 问候，目标和正文均未交付。不等于系统浏览器或受保护应用已验证。
 - [独立 XPC 检查](../tests/packaging/local-tun-ipc.sh)验证双向签名、错误 UID 拒绝、描述符传递、断连回收、安装记录与受限管理命令的语法；只使用匿名 XPC 和假资源，没有执行管理员命令。真实系统授权、跨权限进程和 DNS 生效均待核。
 - MRS 采用上游 Mihomo v1.19.36 转换器在断网容器中生成的合成 domain 和 ipcidr 样本，8 个域名和 9 条双栈 CIDR 与反向导出一致；不依赖该程序运行产品。HTTPS 订阅与 DoH 通过隔离代理和服务器替身检查，不代表公网上游长期有效。

@@ -9,7 +9,7 @@ use super::{
 };
 use serde_json::json;
 use std::{collections::HashMap, iter, net::IpAddr, ops::RangeInclusive, rc::Rc, sync::LazyLock};
-use twinferry_policy::{
+use wataru_policy::{
     Policy,
     address::{Range, coalesce, contains, format_ip, parse_range},
     domains::{domain, normalize_host},

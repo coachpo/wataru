@@ -5,7 +5,7 @@
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
-use twinferry_base::ipc::Sender;
+use wataru_base::ipc::Sender;
 
 pub type Event = Map<String, Value>;
 
@@ -65,7 +65,7 @@ mod tests {
         os::unix::net::UnixStream,
         thread,
     };
-    use twinferry_base::ipc::pair;
+    use wataru_base::ipc::pair;
 
     /// 日志恢复的事件由日志线程发布，此时通道可能正好拥塞。
     #[tokio::test]

@@ -21,9 +21,9 @@ use tokio::{
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use twinferry_lab::{HOST, soon};
+use wataru_lab::{HOST, soon};
 
-pub const LAB: &str = env!("CARGO_BIN_EXE_twinferry-lab");
+pub const LAB: &str = env!("CARGO_BIN_EXE_wataru-lab");
 
 /// 一个用例的临时目录，丢弃时删除。
 pub struct Stage(PathBuf);
@@ -126,7 +126,7 @@ pub async fn dial(settings: &Value) -> io::Result<TlsStream<TcpStream>> {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"twinferry/local-2".to_vec()];
+    config.alpn_protocols = vec![b"wataru/local-1".to_vec()];
     let port = u16::try_from(settings["bridgePort"].as_u64().unwrap()).unwrap();
     let stream = TcpStream::connect((HOST, port)).await?;
     soon(TlsConnector::from(Arc::new(config)).connect(HOST.try_into().unwrap(), stream)).await

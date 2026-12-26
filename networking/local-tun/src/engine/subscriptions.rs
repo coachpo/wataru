@@ -356,7 +356,7 @@ pub(super) fn respond(input: impl Read) -> (String, i32) {
     (report.to_string(), result.is_err().into())
 }
 
-/// `twinferry-core subscription validate`：校验标准输入里的候选快照。
+/// `wataru-core subscription validate`：校验标准输入里的候选快照。
 pub fn main() -> ! {
     let (report, code) = respond(io::stdin().lock());
     // 控制台不再等待结果时，写出失败也无从报告。

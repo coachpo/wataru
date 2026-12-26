@@ -10,7 +10,7 @@ use tokio::{
     net::TcpStream,
     process::Command,
 };
-use twinferry_lab::{HOST, soon, target::Tcp, until};
+use wataru_lab::{HOST, soon, target::Tcp, until};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -143,7 +143,7 @@ async fn cloudflared_logins_print_hints_that_must_stay_private() {
     assert_eq!((&calls[0]["args"][1], &calls[0]["login"]), (&json!("login"), &Value::Null));
     assert_eq!((&calls[2]["parent"], &calls[2]["login"]), (&json!(std::process::id()), &json!("denied")));
 
-    for (name, value) in [("TUNNEL_TOKEN", "x"), ("cf_access", "x"), ("TWINFERRY_CHANNEL", "stdin")] {
+    for (name, value) in [("TUNNEL_TOKEN", "x"), ("cf_access", "x"), ("WATARU_CHANNEL", "stdin")] {
         let output = soon(access(&stage, &["--version"]).env(name, value).output()).await.unwrap();
         assert_eq!(output.status.code(), Some(2), "{name}");
     }

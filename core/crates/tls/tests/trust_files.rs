@@ -5,7 +5,7 @@ mod support;
 use rcgen::CertificateParams;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use support::*;
-use twinferry_tls::{Trust, check_pem};
+use wataru_tls::{Trust, check_pem};
 
 fn text(pem: &[u8]) -> String {
     std::str::from_utf8(pem).unwrap().trim().to_owned()

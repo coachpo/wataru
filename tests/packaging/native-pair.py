@@ -23,8 +23,8 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 from console import Console
 
 VERSION = (ROOT / "VERSION").read_text().strip()
-APP = ROOT / "apps/macos/.build/TwinFerry Loopback.app"
-PACKAGE = f"twinferry-v{VERSION}-linux-arm64.tar.gz"
+APP = ROOT / "apps/macos/.build/Wataru Loopback.app"
+PACKAGE = f"wataru-v{VERSION}-linux-arm64.tar.gz"
 DOCKER = ["docker"]
 if Path("/Applications/OrbStack.app").is_dir() or shutil.which("orb"):
     DOCKER.extend(["--context", "orbstack"])
@@ -72,7 +72,7 @@ class Exit:
         assert re.fullmatch("[0-9a-f]{64}", container)
         info = subprocess.check_output([
             *DOCKER, "inspect", "-f",
-            '{{index .Config.Labels "local.twinferry.pair"}} {{.HostConfig.NetworkMode}} {{.Config.WorkingDir}}',
+            '{{index .Config.Labels "local.wataru.pair"}} {{.HostConfig.NetworkMode}} {{.Config.WorkingDir}}',
             container], text=True)
         assert info.strip() == "1 none /tmp/pair", info
         self.command = [*DOCKER, "exec", "-i", container]
@@ -83,7 +83,7 @@ class Exit:
         return subprocess.check_output([*self.command, *args], timeout=60, **options)
 
     def cli(self, *args):
-        return json.loads(self.run("twinferry/bin/twinferry", *args))
+        return json.loads(self.run("wataru/bin/wataru", *args))
 
     def prepare(self):
         files = [f"dist/{PACKAGE}", f"dist/{PACKAGE}.sha256", "tests/network/quic.py",
@@ -96,7 +96,7 @@ class Exit:
         self.run("bash", "-ec", 'cd dist; sha256sum --strict -c "$1.sha256"; tar -xzf "$1" -C ..',
                  "--", PACKAGE)
         versions = self.cli("version")
-        assert (versions["twinferry"], versions["arch"]) == (VERSION, "arm64")
+        assert (versions["wataru"], versions["arch"]) == (VERSION, "arm64")
         return self.cli("setup", "--udp", "--tun", "--mtu", "1280")
 
     def exercise(self, peer, kind, version, dns):
@@ -207,7 +207,7 @@ def test(work, linux):
 
     def call(action, **fields):
         # 每次使用全新的适配器，模拟界面退出后重新认领后台。
-        with Console(app / "Contents/Helpers/twinferry-core", env["TUNNEL_STATE_DIR"], timeout=60, **isolated) as console:
+        with Console(app / "Contents/Helpers/wataru-core", env["TUNNEL_STATE_DIR"], timeout=60, **isolated) as console:
             return console.call(action, **fields)
 
     info = linux.prepare()
@@ -224,7 +224,7 @@ def test(work, linux):
             config = dict(**route, listenHost="127.0.0.1", listenPort=0, selectedRouteID="pipe",
                           routePolicy="locked", routes=[route], policy={"mode": "smart", "rules": []},
                           networkID="other/pair", capture={"mode": "tun", "mtu": 1500}, bypass=[],
-                          dnsServers=["10.77.0.1", "fd77:7477:696e::1"], maxConnections=16,
+                          dnsServers=["10.77.0.1", "fd77:7761:7461:7275::1"], maxConnections=16,
                           connectTimeoutMs=10000, heartbeatTimeoutMs=30000, stallTimeoutMs=30000)
             questions = check_flows(linux, config, call, isolated)
             with client(call, config) as runtime:

@@ -3,14 +3,14 @@
 use crate::support::{LIMIT, every_split, read_requests, read_response, text};
 use bytes::BytesMut;
 use serde_json::json;
-use twinferry_http1::{
+use wataru_http1::{
     Body, BodyReader, CONTINUE, ESTABLISHED, Framing, HeadReader, Headers, Version, error_response, request_out,
     response_out,
 };
 
 const GET: &[u8] = b"GET http://h.test/ HTTP/1.1\r\nHost: h.test\r\n\r\n";
 
-fn head(reader: &mut HeadReader, input: &mut BytesMut) -> twinferry_http1::RequestHead {
+fn head(reader: &mut HeadReader, input: &mut BytesMut) -> wataru_http1::RequestHead {
     reader.request(input).unwrap().expect("请求头已收全")
 }
 

@@ -3,7 +3,7 @@
 use crate::{headers::Headers, invalid};
 use bytes::{Buf, Bytes, BytesMut};
 use std::ops::Range;
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 /// 有上限时，原始字节也不能超过此值。`limit` 不计空白、分隔符和换行，单靠它挡不住一直发送空白的对端。
 const RAW_LIMIT: usize = 64 * 1024;

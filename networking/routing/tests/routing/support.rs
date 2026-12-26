@@ -19,7 +19,7 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     sync::watch,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::Tick,
     config::{Common, HANDSHAKE, Token},
@@ -28,9 +28,9 @@ use twinferry_base::{
     service::{Slots, listen, serve},
     sock,
 };
-use twinferry_routing::{Destination, Network, Notify, Options, Path, Purpose, Ready, Watch};
-use twinferry_tls::{ClientTls, Protocol, ServerTls, Trust};
-use twinferry_tunnel::{
+use wataru_routing::{Destination, Network, Notify, Options, Path, Purpose, Ready, Watch};
+use wataru_tls::{ClientTls, Protocol, ServerTls, Trust};
+use wataru_tunnel::{
     Channel, Tunnel,
     handshake::admit,
     open::Identity,

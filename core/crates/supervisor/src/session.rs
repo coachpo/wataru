@@ -19,14 +19,14 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::sync::mpsc;
-use twinferry_base::{
+use uuid::Uuid;
+use wataru_base::{
     Fault,
     clock::{Tick, Timer, iso, iso_now},
     ipc,
     profile::{Network, RouteStatus},
 };
-use twinferry_transports::{Pool, Program};
-use uuid::Uuid;
+use wataru_transports::{Pool, Program};
 
 /// 等入口交出一份采样。到期仍返回快照，只是不带计量：没有采样不等于计数为零。
 const SAMPLE_LIMIT: Duration = Duration::from_secs(3);
@@ -638,7 +638,7 @@ mod tests {
         io::{AsyncBufReadExt, BufReader, Lines},
         net::UnixStream,
     };
-    use twinferry_base::clock::within;
+    use wataru_base::clock::within;
 
     /// 入口一侧收到的消息。
     struct Inbox(Lines<BufReader<UnixStream>>);

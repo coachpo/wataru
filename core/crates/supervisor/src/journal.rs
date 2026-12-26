@@ -14,7 +14,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use twinferry_base::clock::Timer;
+use wataru_base::clock::Timer;
 
 /// 内存里保留的条数，也是当前文件的轮换阈值。
 const WINDOW: usize = 1024;

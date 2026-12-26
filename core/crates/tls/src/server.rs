@@ -19,7 +19,7 @@ use std::{sync::Arc, time::SystemTime};
 use time::OffsetDateTime;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     clock::within,
     config::HANDSHAKE,

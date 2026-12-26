@@ -7,8 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::time::sleep;
-use twinferry_base::Target;
-use twinferry_lab::{
+use wataru_base::Target;
+use wataru_lab::{
     datagram::{Session, exit, probe},
     netem::{Band, Netem, TARGET, TRANSIT, counter, tc},
     role::{Core, Role},
@@ -16,7 +16,7 @@ use twinferry_lab::{
     target::Udp,
     until,
 };
-use twinferry_tunnel::open::Exit;
+use wataru_tunnel::open::Exit;
 
 const PACKET: u16 = 1200;
 /// 等待对端发现断线并释放资源。

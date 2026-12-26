@@ -13,8 +13,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
-use twinferry_base::clock::{Tick, sleep};
-use twinferry_policy::{Action, Policy, Request};
+use wataru_base::clock::{Tick, sleep};
+use wataru_policy::{Action, Policy, Request};
 
 /// 由 Node 版写出的快照，内容与 [`Published::new`] 相同。
 const EARLIER: &str = include_str!("../../tests/fixtures/recommended.json");
@@ -27,7 +27,7 @@ struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("twinferry-recommended-{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = format!("wataru-recommended-{}-{}", process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let folder = std::env::temp_dir().join(name);
         fs::create_dir(&folder).unwrap();
         Self(folder)
@@ -78,7 +78,7 @@ impl Published {
 
     /// 发行信息直接应答，发行件先重定向到 `redirect` 下的地址。
     fn answer(&self, request: &str, redirect: Option<&str>) -> Step {
-        assert_eq!(field(request, "User-Agent"), Some("TwinFerry"));
+        assert_eq!(field(request, "User-Agent"), Some("Wataru"));
         let id = path(request).rsplit('/').next().unwrap();
         if id == "latest" {
             return reply(200, &[], self.metadata.to_string());
@@ -143,7 +143,7 @@ async fn the_bundled_rules_work_offline_and_asking_creates_nothing() {
     assert_eq!(folder.names(), [""; 0]);
     let bundled: Value = serde_json::from_str(BUNDLED_FILE).unwrap();
     assert_eq!(status["version"], bundled["version"]);
-    assert_eq!(status["digest"], "83b7cadf4d7cac2fd6578fc6b5e86ed629516d518de4177a5d41d2744a10f2ad");
+    assert_eq!(status["digest"], "3d88734314b8d229a0e344be0bda5bb196b3acf9333989979e240046c6423d96");
     assert_eq!((&status["count"], &status["bundled"]), (&json!(225_835), &json!(true)));
     let expected = [
         "github.com github.io githubusercontent.com githubassets.com ghcr.io docker.com docker.io",
@@ -187,7 +187,7 @@ fn snapshots_from_the_previous_release_are_read_and_written_byte_for_byte() {
     fs::write(folder.file(), EARLIER).unwrap();
     let snapshot = load(&folder.file()).unwrap();
     assert_eq!((snapshot.database.version(), snapshot.bundled), (VERSION, false));
-    assert_eq!(snapshot.digest, "cd55bea9b861f62f4ff5d4b86d719aa217d0be94c10e73b1a859bffe978479a4");
+    assert_eq!(snapshot.digest, "e3c214c8f3f045008c0867b9fb32dababf88daacf1451e2e334fce84b2970fd5");
     for (host, expected) in [
         ("new.fixture.test", Action::Direct),
         ("a.new.fixture.test", Action::Direct),
@@ -422,7 +422,7 @@ async fn damaged_snapshots_are_reported_and_can_always_be_restored() {
     let altered = EARLIER.replace(VERSION, "209912312359");
     let foreign = EARLIER.replace("Loyalsoldier/", "someone/");
     let unsigned = EARLIER.replace("snapshotDigest", "digest");
-    let other_format = EARLIER.replace("twinferry.geo/1", "twinferry.geo/2");
+    let other_format = EARLIER.replace("wataru.geo/1", "wataru.geo/2");
     let mismatch = "推荐规则摘要或版本无效";
     for (content, reason) in [
         (&*altered, mismatch),

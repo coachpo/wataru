@@ -4,7 +4,7 @@
 //! 查询回到隧道形成循环。换网后列表会变，每次都重新读取。
 
 use std::net::IpAddr;
-use twinferry_base::addr::split_zone;
+use wataru_base::addr::split_zone;
 
 /// 去重后的服务器地址，不含 zone。使用非标准端口的服务器不受系统 DNS 代理接管，不在此列。
 pub fn system_resolvers() -> Vec<IpAddr> {

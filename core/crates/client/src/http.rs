@@ -30,7 +30,7 @@ use tokio::{
     sync::{Notify, Semaphore, mpsc, watch},
     task::coop::consume_budget,
 };
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     addr::parse_authority,
     clock::sleep,
@@ -39,8 +39,8 @@ use twinferry_base::{
     log::log,
     sock::{self, LINGER},
 };
-use twinferry_http1::{Body, BodyReader, ESTABLISHED, HeadReader, RequestHead, error_response};
-use twinferry_tunnel::{Channel, Tcp, proto::status};
+use wataru_http1::{Body, BodyReader, ESTABLISHED, HeadReader, RequestHead, error_response};
+use wataru_tunnel::{Channel, Tcp, proto::status};
 
 /// 一条连接上同时处理的请求数。
 const MAX_ACTIVE: u32 = 4;
@@ -403,7 +403,7 @@ mod tests {
         io::AsyncWriteExt,
         net::{TcpListener, TcpStream},
     };
-    use twinferry_base::clock::within;
+    use wataru_base::clock::within;
 
     /// 系统只报告一次复位。读取先遇到它时如果不算离开，连接和上游要到期限才会释放。
     #[tokio::test]

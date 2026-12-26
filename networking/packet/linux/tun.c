@@ -18,7 +18,7 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#define DEVICE "twinferry0"
+#define DEVICE "wataru0"
 #define MIN_MTU 1280
 #define MAX_MTU 9000
 
@@ -82,7 +82,7 @@ static void add_address(unsigned index, int family, const char *address, unsigne
 // 即使指定 NODAD，IPv6 local 路由也可能晚于 RTM_NEWADDR ACK。
 // 先订阅再配置，避免就绪后的第一个包被误转发回隧道。
 static void add_ipv6(unsigned index) {
-    const char *address = "fd77:7477:696e::1";
+    const char *address = "fd77:7761:7461:7275::1";
     struct in6_addr local;
     inet_pton(AF_INET6, address, &local);
     int watch = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
@@ -270,12 +270,12 @@ int main(int argc, char **argv) {
         check_device();
         return 0;
     }
-    if (argc != 3 || strcmp(argv[1], "--mtu")) errx(2, "usage: twinferry-tun --check | --mtu 1280..9000");
+    if (argc != 3 || strcmp(argv[1], "--mtu")) errx(2, "usage: wataru-tun --check | --mtu 1280..9000");
     char *end;
     long mtu = strtol(argv[2], &end, 10);
     if (*end || mtu < MIN_MTU || mtu > MAX_MTU) errx(2, "invalid MTU");
     inet_pton(AF_INET, "10.77.0.2", &peer4);
-    inet_pton(AF_INET6, "fd77:7477:696e::2", &peer6);
+    inet_pton(AF_INET6, "fd77:7761:7461:7275::2", &peer6);
     int fd = open_tun((int)mtu);
     pump(fd, (unsigned)mtu);
     close(fd);

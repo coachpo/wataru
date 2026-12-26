@@ -12,4 +12,4 @@ pub mod relay;
 
 pub use channel::{Channel, Tcp};
 pub use link::Tunnel;
-pub use twinferry_tls::{Protocol, TlsStream};
+pub use wataru_tls::{Protocol, TlsStream};

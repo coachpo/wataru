@@ -12,7 +12,7 @@ import ssl
 import struct
 import threading
 
-ALPN = {6: "simple-tunnel/6", 7: "twinferry/7"}
+ALPN = {6: "wataru/tcp-1", 7: "wataru/packet-1"}
 CIPHER = "TLS_CHACHA20_POLY1305_SHA256"
 DATA, END, HEARTBEAT, CANCEL = range(4)
 

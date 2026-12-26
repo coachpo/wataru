@@ -5,13 +5,13 @@
 //! 左闭右开的止端无处表示。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     addr::{is_ipv6, split_zone},
 };
 
 /// 地址的唯一文本写法，IPv6 按 RFC 5952 压缩。
-pub use twinferry_base::addr::ip_text as format_ip;
+pub use wataru_base::addr::ip_text as format_ip;
 
 /// 同一地址族内的一段连续地址，包含两端。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

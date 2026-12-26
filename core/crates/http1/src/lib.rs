@@ -19,7 +19,7 @@ pub use forward::{CONTINUE, ESTABLISHED, error_response, request_out, response_o
 pub use head::{Expect, Framing, HeadReader, RequestHead, ResponseHead, Version};
 pub use headers::Headers;
 
-use twinferry_base::Fault;
+use wataru_base::Fault;
 
 /// 错误码和原因沿用 llhttp 的名称，界面、事件和日志按它们识别。
 fn invalid(code: &'static str, reason: &str) -> Fault {

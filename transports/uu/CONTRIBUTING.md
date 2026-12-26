@@ -2,7 +2,7 @@
 
 [全仓贡献规则](../../CONTRIBUTING.md)适用于本单元。这里的区别是主控和主机能分别打包，测试描述与正式描述不能互换。按[依赖与验证](docs/testing.md)准备锁定的离线依赖和独立输出目录。
 
-## 从 TwinFerry 仓库根构建独立组件
+## 从 Wataru 仓库根构建独立组件
 
 使用 Rust 1.100.1、系统 C 编译器和链接器。Linux 打包还需要 Bash、Python 3、`readelf`、`tar` 和 `gzip`。源码默认绑定[仅回环的测试应用](crates/uu-identity/src/loopback.json)，**不能连接 UU 服务**。测试、正式构建使用独立输出目录。
 
@@ -13,7 +13,7 @@ cargo fetch --locked --manifest-path transports/uu/Cargo.toml --target "$target"
 bash transports/uu/scripts/package.sh "$target"
 ```
 
-[打包脚本](scripts/package.sh) 使用固定的正式应用描述，检查架构、依赖、内置应用描述和设备卡片。压缩包位于 `transports/uu/dist/`，不提交到 Git。这是独立 UU 主机包，不是 TwinFerry 统一出口包。
+[打包脚本](scripts/package.sh) 使用固定的正式应用描述，检查架构、依赖、内置应用描述和设备卡片。压缩包位于 `transports/uu/dist/`，不提交到 Git。这是独立 UU 主机包，不是 Wataru 统一出口包。
 
 ```sh
 # 在 Mac 上构建本机架构的 uu-client

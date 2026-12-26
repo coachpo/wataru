@@ -9,7 +9,7 @@ async fn usage_errors_show_the_help_and_exit_with_one() {
     let user = User::new();
     let help = user.run(&["help"]).await;
     assert_eq!((help.code, &*help.stderr), (0, ""));
-    assert!(help.stdout.starts_with("用法：twinferry <命令>"));
+    assert!(help.stdout.starts_with("用法：wataru <命令>"));
     for alias in ["--help", "-h"] {
         assert_eq!(user.run(&[alias]).await.stdout, help.stdout);
     }
@@ -46,7 +46,7 @@ async fn queries_work_before_anything_is_configured() {
     let uu = user.manage(&["uu"], 3).await;
     assert_eq!(uu["unmanagedUU"], json!({ "role": "host", "session": "stopped" }));
     for args in [&["doctor"][..], &["ip", "status"], &["uu", "login"], &["start"], &["restart"], &["run"]] {
-        assert_eq!(user.run(args).await.reason(), "请先运行 twinferry setup", "{args:?}");
+        assert_eq!(user.run(args).await.reason(), "请先运行 wataru setup", "{args:?}");
     }
     assert!(!user.pid_file().exists());
 }
@@ -57,7 +57,7 @@ async fn the_version_covers_every_component() {
     let output = user.run(&["version"]).await;
     let arch = if cfg!(target_arch = "x86_64") { "x64" } else { "arm64" };
     let expected = format!(
-        "{{\n  \"twinferry\": \"1.2.3\",\n  \"arch\": \"{arch}\",\n  \"uu\": \"uu-host 0.0.0\",\n  \
+        "{{\n  \"wataru\": \"1.2.3\",\n  \"arch\": \"{arch}\",\n  \"uu\": \"uu-host 0.0.0\",\n  \
          \"cloudflared\": \"cloudflared version 0.0.0 (test)\"\n}}\n"
     );
     assert_eq!(output.stdout, expected);
@@ -121,7 +121,7 @@ async fn the_ip_status_reports_what_the_exit_would_need() {
         (&json!(false), &json!(1280), &Value::Null)
     );
 
-    let helper = user.root.join("bin/twinferry-tun");
+    let helper = user.root.join("bin/wataru-tun");
     let refused = user.run(&["setup", "--tun", "--mtu", "1400"]).await;
     assert!(refused.reason().starts_with("ENOENT: no such file or directory"), "{refused:?}");
     script(&helper, "[ \"$*\" = --check ] || exit 9\necho ' missing effective CAP_NET_ADMIN ' >&2\nexit 1\n");

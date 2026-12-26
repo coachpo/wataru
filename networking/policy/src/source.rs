@@ -20,7 +20,7 @@ use std::{
     task::Poll,
     time::Duration,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result,
     abort::AbortOnDrop,
     clock::within,

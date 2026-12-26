@@ -7,13 +7,13 @@
 
 ## 线上协议
 
-本节只定义 TCP 的 `simple-tunnel/6`（v6）。同一出口监听点接收的 [`twinferry/7`](../../docs/packet.md) 使用独立 ALPN、AUTH 版本、OPEN 与 RESULT；不能用 v6 解释 v7 的业务数据。旧 TCP 出口可继续用于 v6，不能通过它提供 UDP 或 IP 隧道。本机扩展的 [`twinferry/local-2`](../../docs/control.md#系统扩展) 不属于出口协议。
+本节只定义 TCP 的 `wataru/tcp-1`（v6）。同一出口监听点接收的 [`wataru/packet-1`](../../docs/packet.md) 使用独立 ALPN、AUTH 版本、OPEN 与 RESULT；不能用 v6 解释 v7 的业务数据。旧 TCP 出口可继续用于 v6，不能通过它提供 UDP 或 IP 隧道。本机扩展的 [`wataru/local-1`](../../docs/control.md#系统扩展) 不属于出口协议。
 
 多字节整数均为网络字节序。TCP、TLS 记录、应用帧和应用写入的分界彼此独立。握手、地址和结果都按字节数读取，解析器必须保留同批后续字节。
 
 ### 传输与认证
 
-1. 客户端连接配置的 TCP 地址。双方只交接 TLS 1.3、密钥交换 `X25519MLKEM768` 或 `X25519`、套件 `TLS_CHACHA20_POLY1305_SHA256`、ALPN `simple-tunnel/6` 的连接。TLS 握手完成前收到 FIN，服务端即结束该连接。通过校验后交付的 TLS 通道才允许独立关闭读写方向。
+1. 客户端连接配置的 TCP 地址。双方只交接 TLS 1.3、密钥交换 `X25519MLKEM768` 或 `X25519`、套件 `TLS_CHACHA20_POLY1305_SHA256`、ALPN `wataru/tcp-1` 的连接。TLS 握手完成前收到 FIN，服务端即结束该连接。通过校验后交付的 TLS 通道才允许独立关闭读写方向。
 2. 客户端验证证书链与预期 DNS 或 IP 身份，确认 ALPN 后才发 AUTH。服务器按版本和固定长度凭据进行校验，不使用 mTLS。
 3. 两端在 TLS 内交换下表字节。认证成功后进入帧流，服务器只在完整读到 OPEN 且目标获准后解析域名和拨号。
 

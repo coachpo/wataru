@@ -12,7 +12,7 @@ use rustls::version::{TLS12, TLS13};
 use support::*;
 use time::OffsetDateTime;
 use tokio::{io::AsyncReadExt, net::TcpListener};
-use twinferry_tls::{ServerTls, TlsStream, Trust, WebTls};
+use wataru_tls::{ServerTls, TlsStream, Trust, WebTls};
 
 const OK: &str = "OK";
 const NAME: &str = "ERR_TLS_CERT_ALTNAME_INVALID";
@@ -239,21 +239,20 @@ async fn intermediates_come_from_the_peer_until_a_local_one_is_used() {
 async fn issuers_sharing_a_name_are_told_apart_by_identifier_then_by_order() {
     let mut matrix = Matrix::default();
     // 重新生成出口身份后，新旧 CA 同名。
-    let old = Identity::issue(None, authority("TwinFerry Exit CA"));
-    let new = Identity::issue(None, authority("TwinFerry Exit CA"));
+    let old = Identity::issue(None, authority("Wataru Exit CA"));
+    let new = Identity::issue(None, authority("Wataru Exit CA"));
     let leaf = Identity::issue(Some(&new), server());
     matrix.check("仍使用旧 CA", &[&old], &[&leaf], "exit.test", LEAF).await;
     matrix.check("新旧 CA 并存", &[&old, &new], &[&leaf], "exit.test", OK).await;
     let leaf = Identity::issue(Some(&new), anonymous());
     matrix.check("没有标识，旧 CA 在前", &[&old, &new], &[&leaf], "exit.test", SIGNATURE).await;
     matrix.check("没有标识，新 CA 在前", &[&new, &old], &[&leaf], "exit.test", OK).await;
-    let similar = Identity::issue(None, authority(" twinferry  EXIT ca"));
+    let similar = Identity::issue(None, authority(" wataru  EXIT ca"));
     matrix.check("名称只差大小写和空白", &[&similar, &new], &[&leaf], "exit.test", SIGNATURE).await;
-    let modern =
-        Identity::with_key(None, authority("TwinFerry Exit CA"), KeyPair::generate_for(&PKCS_ED25519).unwrap());
+    let modern = Identity::with_key(None, authority("Wataru Exit CA"), KeyPair::generate_for(&PKCS_ED25519).unwrap());
     matrix.check("算法不同的同名 CA 在前", &[&modern, &new], &[&leaf], "exit.test", OK).await;
     // 同名的下级在前时，即使根证书能直接核对叶证书的签名，也不能绕开已经选定的路径。
-    let subordinate = Identity::issue(Some(&new), authority("TwinFerry Exit CA"));
+    let subordinate = Identity::issue(Some(&new), authority("Wataru Exit CA"));
     matrix.check("同名下级在前", &[&subordinate, &new], &[&leaf], "exit.test", SIGNATURE).await;
     matrix.finish();
 }

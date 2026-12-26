@@ -1,4 +1,4 @@
-# TwinFerry 开发和验证
+# Wataru 开发和验证
 
 [仓库操作规则](AGENTS.md) · [架构与专题](ARCHITECTURE.md) · [验收索引](docs/product-e2e.md)
 
@@ -34,8 +34,8 @@
 ### 跨单元约束
 
 - 接管、目标识别、分流、线路和出口身份分别维护。入口策略由 [networking/policy](networking/policy/) 解释；[本地 TUN 适配](networking/local-tun/)复用已有匹配、分类和 DNS 组件，规则预览须走相同的决策逻辑，不能在 Swift 再实现一套。固定 TCP 目标始终由 Linux 出口解析和拨号，线路端点和诊断不走普通业务分流。
-- [TCP 协议](core/docs/tcp.md#线上协议)固定 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、`simple-tunnel/6` 和 AUTH `0x06`。UDP/IP 用独立 `twinferry/7` 协商，不能无提示回退。变更套件时核对记录用量和 KeyUpdate 支持。协议字段变化必须保证端点准确识别协商结果。
-- 校验证书链、预期服务器身份和 ALPN 后才能发送独立客户端凭据。服务器仅在认证成功且完整解析 OPEN 后访问目标。服务端不用 mTLS，TLS 握手完成不代表客户端已通过应用认证。本机桥使用独立 `twinferry/local-2`；核对本代证书后再提交令牌，收到单字节确认前不发目标信息。变更本机桥要验证独立 Swift 进程，不能只依赖 SwiftPM 测试宿主。
+- [TCP 协议](core/docs/tcp.md#线上协议)固定 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256`、`wataru/tcp-1` 和 AUTH `0x06`。UDP/IP 用独立 `wataru/packet-1` 协商，不能无提示回退。变更套件时核对记录用量和 KeyUpdate 支持。协议字段变化必须保证端点准确识别协商结果。
+- 校验证书链、预期服务器身份和 ALPN 后才能发送独立客户端凭据。服务器仅在认证成功且完整解析 OPEN 后访问目标。服务端不用 mTLS，TLS 握手完成不代表客户端已通过应用认证。本机桥使用独立 `wataru/local-1`；核对本代证书后再提交令牌，收到单字节确认前不发目标信息。变更本机桥要验证独立 Swift 进程，不能只依赖 SwiftPM 测试宿主。
 - 内置 UU 只提供本机回环上的 TCP 字节流。组件不得获得隧道凭据或私钥，断线由组件自己恢复，进程退出由监管者恢复，不另建重连循环。UU 会话、路径和本地端口的变化不改变配置版本。
 - 远端 IP 隧道在接管之前配置系统路由，接管后的包只送往真实出口；不能用 Packet Tunnel 做本地代理、内容过滤或 DNS 拦截器。透明代理和 DNS 是独立 Provider。禁止在未授权的主机上启用扩展或改动系统网络。
 - [本地 TUN](docs/local-tun.md)与现行系统接管互斥。系统服务只管理已核验的临时接口、限域路由与 DNS；传输、订阅、规则执行和应用识别不提权。不得向服务开放命令或用户自选路径。只在已确认的同代代理监听上交付业务，缺少身份、归属或权限时不能猜测、直连或借用其他入口。
@@ -48,7 +48,7 @@
 - 默认不保留向后兼容性。仅在用户明确要求或经验证仍需支持的调用方、升级、恢复或其他契约确实依赖时，保留兼容层、别名、回退、双路径或格式转换。
 - 获准替换实现时，同步更新受影响的调用方、配置、派生契约、测试和文档，在授权范围内移除过时实现，只保留一个当前实现。
 
-TwinFerry 明确要求继续支持 v6 客户端与旧 TCP 出口双向互通、v0.1.0 UU 主机及旧配置的单次导入和回退。版本更新不代表对端已支持 v7 或上传额度；能力按实际协商判断。升级不会停止仍在运行的旧后台，新版要能查询和停止它：控制协议保持不变，入口标识 `client.js` / `server.js` 和[系统扩展放行名单](apps/macos/Extensions/FlowTransfer.swift)中的 `.node` 沿用旧值，不对应包内的实际文件。兼容入口仅用于这些已确认的边界，不能回退到不安全的传输或重放请求。
+Wataru 明确要求继续支持 v6 客户端与旧 TCP 出口双向互通、v0.1.0 UU 主机及旧配置的单次导入和回退。版本更新不代表对端已支持 v7 或上传额度；能力按实际协商判断。升级不会停止仍在运行的旧后台，新版要能查询和停止它：控制协议保持不变，入口标识 `client.js` / `server.js` 和[系统扩展放行名单](apps/macos/Extensions/FlowTransfer.swift)中的 `.node` 沿用旧值，不对应包内的实际文件。兼容入口仅用于这些已确认的边界，不能回退到不安全的传输或重放请求。
 
 ### 数据迁移
 
@@ -94,30 +94,30 @@ set -eo pipefail
 engine=(docker)
 if [[ -d /Applications/OrbStack.app ]]; then engine+=(--context orbstack); fi
 unset DOCKER_DEFAULT_PLATFORM
-bin/source-tar | "${engine[@]}" build --target core -t twinferry-core -f .github/scripts/ci.Dockerfile -
+bin/source-tar | "${engine[@]}" build --target core -t wataru-core -f .github/scripts/ci.Dockerfile -
 run_core() {
   bin/source-tar | "${engine[@]}" run -i --rm --init --network none --env-file .github/scripts/isolated.env \
-    -w /work twinferry-core bash -ec 'tar -xf -; exec "$@"' -- "$@"
+    -w /work wataru-core bash -ec 'tar -xf -; exec "$@"' -- "$@"
 }
 run_core bin/test-core
 run_core bin/test-policy
 run_core bin/test-dns
 ```
 
-内核跨模块回归为 `bin/test-core`：检查格式、Clippy 和除分流规则、DNS 外的全部测试，再用[独立的 Python 协议实现](tests/integration/wire.py)双向核对线上字节。给出参数时只运行 `cargo test`，例如 `bin/test-core -p twinferry-tunnel`。窄范围命令见[内核回归表](core/CONTRIBUTING.md#按改动选择检查)。
+内核跨模块回归为 `bin/test-core`：检查格式、Clippy 和除分流规则、DNS 外的全部测试，再用[独立的 Python 协议实现](tests/integration/wire.py)双向核对线上字节。给出参数时只运行 `cargo test`，例如 `bin/test-core -p wataru-tunnel`。窄范围命令见[内核回归表](core/CONTRIBUTING.md#按改动选择检查)。
 
 `bin/test-policy` 验证规则、双栈投影、数据库和在线更新；`bin/test-dns` 验证 DNS 报文、应答缓存和直连解析。按策略选择解析位置和在出口侧查询属于选路，由 `bin/test-core` 覆盖。旧端的 TCP 兼容和解析分别见[协议复现](docs/protocol-e2e.md#复现)、[DNS 复现](docs/dns-e2e.md#复现)。Git 工作区另查 `git diff --check`、`git diff --cached --check`。
 
 ### 本地 TUN 与订阅
 
-选路引擎、订阅、推荐规则和规则解析的用例属于 `bin/test-core`，单独运行时用 `bin/test-core -p twinferry-local-tun -p twinferry-rule-sources -p twinferry-rule-import`。用例会执行合成的归属助手，临时目录须允许执行。
+选路引擎、订阅、推荐规则和规则解析的用例属于 `bin/test-core`，单独运行时用 `bin/test-core -p wataru-local-tun -p wataru-rule-sources -p wataru-rule-import`。用例会执行合成的归属助手，临时目录须允许执行。
 
 协议栈另用真实 IP 帧检查：测试经私有数据报套接字充当虚拟网卡，不创建设备，也不改网络设置。在同一断网容器内执行：
 
 ```bash
-cargo build --locked --manifest-path core/Cargo.toml -p twinferry-app
-python3 -IB networking/local-tun/tests/utun.py "$CARGO_TARGET_DIR/debug/twinferry-core"
-python3 -IB networking/local-tun/tests/streams.py "$CARGO_TARGET_DIR/debug/twinferry-core"
+cargo build --locked --manifest-path core/Cargo.toml -p wataru-app
+python3 -IB networking/local-tun/tests/utun.py "$CARGO_TARGET_DIR/debug/wataru-core"
+python3 -IB networking/local-tun/tests/streams.py "$CARGO_TARGET_DIR/debug/wataru-core"
 ```
 
 [直连落点](tests/local-tun/isolated-direct.py)需要给网络空间增加地址，只在独立容器里运行，准备及隔离限制见[专项验收](docs/local-tun-e2e.md)。不要借用在用代理、系统网卡或登录状态。
@@ -157,17 +157,17 @@ target=aarch64-unknown-linux-gnu
 cargo fetch --locked --target "$target" --manifest-path core/Cargo.toml
 cargo fetch --locked --target "$target" --manifest-path transports/uu/Cargo.toml
 cargo fetch --locked --target "$target" --manifest-path packaging/linux/identity/Cargo.toml
-TWINFERRY_RUNTIME_CACHE=/cache python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/preflight
+WATARU_RUNTIME_CACHE=/cache python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/preflight
 ```
 
 保留临时缓存，在离线源码副本中：
 
 ```bash
-export CARGO_NET_OFFLINE=true TWINFERRY_RUNTIME_CACHE=/cache TWINFERRY_RUNTIME_OFFLINE=1
+export CARGO_NET_OFFLINE=true WATARU_RUNTIME_CACHE=/cache WATARU_RUNTIME_OFFLINE=1
 bin/build-linux arm64
 ```
 
-将成品和同名的 `.sha256` 只读挂载到不含 Rust 工具链的临时验证容器，在仓库副本运行 `python3 -IB tests/packaging/linux.py /packages/twinferry-v1.0.0-linux-arm64.tar.gz`。另在有 TUN 和 NET_ADMIN 的专用空间运行 `tests/packaging/linux-ip.py`。具体参数见 [linux.yml](.github/workflows/linux.yml)。不要以测试权限配置真实出口。
+将成品和同名的 `.sha256` 只读挂载到不含 Rust 工具链的临时验证容器，在仓库副本运行 `python3 -IB tests/packaging/linux.py /packages/wataru-v1.0.0-linux-arm64.tar.gz`。另在有 TUN 和 NET_ADMIN 的专用空间运行 `tests/packaging/linux-ip.py`。具体参数见 [linux.yml](.github/workflows/linux.yml)。不要以测试权限配置真实出口。
 
 ## 原生控制台
 

@@ -1,4 +1,4 @@
-"""TwinFerry core over uu-client and uu-host: four real processes and their supervisor.
+"""Wataru core over uu-client and uu-host: four real processes and their supervisor.
 
 application -> core client -> uu-client <-> uu-host -> core server -> target
 
@@ -40,7 +40,7 @@ SITE = "only-at-exit.test"
 def copy_core(source, directory):
     """A private copy, so that this test's processes can be told apart by their path."""
     directory.mkdir()
-    return Path(shutil.copy2(source, directory / "twinferry-core"))
+    return Path(shutil.copy2(source, directory / "wataru-core"))
 
 
 class Site(http.server.ThreadingHTTPServer):
@@ -620,7 +620,7 @@ def cancel_packet(joint, client, port, **request):
         client.idle()
         wait_until(lambda: not joint.lab.host_status()["streams"]["active"], "host streams to close")
         if request["kind"] == "ip":
-            wait_until(lambda: not Path("/sys/class/net/twinferry0").exists(), "cancelled TUN to close")
+            wait_until(lambda: not Path("/sys/class/net/wataru0").exists(), "cancelled TUN to close")
 
 
 def quic(joint, client, port):
@@ -683,8 +683,8 @@ def packets(joint, stack):
                 require(len(packet) == 1280, "not at the negotiated MTU")
                 app.sendall(frame(packet))
                 echo.verify(receive(app), version, data)
-                require(Path("/sys/class/net/twinferry0").exists(), "no Linux TUN")
-        wait_until(lambda: not Path("/sys/class/net/twinferry0").exists(), "the tunnel device to close")
+                require(Path("/sys/class/net/wataru0").exists(), "no Linux TUN")
+        wait_until(lambda: not Path("/sys/class/net/wataru0").exists(), "the tunnel device to close")
         cancel_packet(joint, client, port, kind="ip", mtu=1280)
     client.idle()
     stats = client.current()["streams"]
@@ -703,8 +703,8 @@ def main():
     parser.add_argument("group", choices=groups)
     parser.add_argument("--host", type=Path, required=True)
     parser.add_argument("--client", type=Path, required=True)
-    parser.add_argument("--core", type=Path, required=True, help="twinferry-core under test")
-    parser.add_argument("--peer", type=Path, help="twinferry-lab, required by the packets group")
+    parser.add_argument("--core", type=Path, required=True, help="wataru-core under test")
+    parser.add_argument("--peer", type=Path, help="wataru-lab, required by the packets group")
     parser.add_argument("--relay", type=Path)
     parser.add_argument("--tun-helper", type=Path, help="real Linux TUN helper for the packets group")
     parser.add_argument("--quic", action="store_true", help="run aioquic through the mapping as well")

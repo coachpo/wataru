@@ -7,7 +7,7 @@
 
 ## 双栈、数据面和恢复
 
-[bin/test-network](../bin/test-network) 依次运行 `tcp`、`bridge`、`packet`、`weak`、`outage`、`performance`，全部退出 0。入口和出口是发行构建的内核，对端与故障由 [twinferry-lab](../tests/lab/) 提供。
+[bin/test-network](../bin/test-network) 依次运行 `tcp`、`bridge`、`packet`、`weak`、`outage`、`performance`，全部退出 0。入口和出口是发行构建的内核，对端与故障由 [wataru-lab](../tests/lab/) 提供。
 
 - **v6 TCP**：[netem](../tests/lab/src/tcp.rs) 分别经过两个独立 TCP 转发点（A）或一个映射端口（B）。单程延迟 120 ± 25 ms、随机丢包 2%、8 → 2 → 8 Mbit/s，期间全丢包 1.2 秒。两种模型期间分别丢弃 8、13 个包，重传 24、23 次。SOCKS5 和 CONNECT 恢复后逐字节回传，HTTP 目标只收到预定的请求次数。
 - **v7 UDP**：[四会话双栈](../tests/lab/src/weak.rs)同时传输 8,192 个 1,200 字节数据报，核对每包序号和随机正文。未损伤时单向 9,830,400 字节，36 ms，折合 2,168 Mbit/s；64 字节回显 p50 / p95 为 112 / 122 µs，出口活动期 RSS 7,552 KiB。只阻断 IPv4 目标 UDP 时 IPv6 仍可用，解除后没有重发已丢失的数据报。全丢包中断 500 ms、带宽下降、连续三次超过短存活期的断线及重连均通过，出口 FD 回到初值。
@@ -81,7 +81,7 @@ UDP 数据报批量回显各 3 轮：现行内核 2,144–2,158 Mbit/s，旧内�
 
 ## Cloudflare 离线互通
 
-[cloudflare.py](../tests/integration/cloudflare.py) 使用锁定的官方 cloudflared 2026.12.2 连接回环域名 `edge.twinferry.test` 上的[合成 HTTPS/WSS 对端](../tests/support/edge.py)，经真实内核出口验证：外层接通不等于通过出口认证，错误凭据被拒绝；能力探测；TCP 半关闭后仍收回全部数据；双栈 UDP 保持报文边界；切网期间连接不受影响；QUIC 分别经过 UDP 会话和真实 TUN 上的 IP 会话。每组 262,150 字节，IPv4 / IPv6 单次耗时：QUIC 经 UDP 会话 220 / 217 ms，经 IP 会话 258 / 234 ms，IP 内层 TCP 7 / 10 ms。共经过 13 条 WSS 连接，结束时全部回收。
+[cloudflare.py](../tests/integration/cloudflare.py) 使用锁定的官方 cloudflared 2026.12.2 连接回环域名 `edge.wataru.test` 上的[合成 HTTPS/WSS 对端](../tests/support/edge.py)，经真实内核出口验证：外层接通不等于通过出口认证，错误凭据被拒绝；能力探测；TCP 半关闭后仍收回全部数据；双栈 UDP 保持报文边界；切网期间连接不受影响；QUIC 分别经过 UDP 会话和真实 TUN 上的 IP 会话。每组 262,150 字节，IPv4 / IPv6 单次耗时：QUIC 经 UDP 会话 220 / 217 ms，经 IP 会话 258 / 234 ms，IP 内层 TCP 7 / 10 ms。共经过 13 条 WSS 连接，结束时全部回收。
 
 不是线上 Connector、Access 账号或包管理器启停的验收。
 
@@ -93,26 +93,26 @@ UDP 数据报批量回显各 3 轮：现行内核 2,144–2,158 Mbit/s，旧内�
 set -euo pipefail
 engine=(docker)
 if [[ -d /Applications/OrbStack.app ]]; then engine+=(--context orbstack); fi
-bin/source-tar | "${engine[@]}" build --target connector -t twinferry-network -f .github/scripts/ci.Dockerfile -
-"${engine[@]}" volume create twinferry-lab
+bin/source-tar | "${engine[@]}" build --target connector -t wataru-network -f .github/scripts/ci.Dockerfile -
+"${engine[@]}" volume create wataru-lab
 # 源码放在同一位置：测试工具按编译时的路径读取公开夹具。
 isolated=(-i --rm --init --network none --env-file .github/scripts/isolated.env -w /work)
-bin/source-tar | "${engine[@]}" run "${isolated[@]}" -v twinferry-lab:/out twinferry-network bash -ec '
+bin/source-tar | "${engine[@]}" run "${isolated[@]}" -v wataru-lab:/out wataru-network bash -ec '
   tar -xf -
-  cargo build --locked --release --manifest-path core/Cargo.toml -p twinferry-app -p twinferry-lab
-  install /build/release/twinferry-{core,lab} /out/'
-bin/source-tar | "${engine[@]}" run "${isolated[@]}" -v twinferry-lab:/bin-test:ro --cap-add NET_ADMIN \
+  cargo build --locked --release --manifest-path core/Cargo.toml -p wataru-app -p wataru-lab
+  install /build/release/wataru-{core,lab} /out/'
+bin/source-tar | "${engine[@]}" run "${isolated[@]}" -v wataru-lab:/bin-test:ro --cap-add NET_ADMIN \
   --device /dev/net/tun:/dev/net/tun:rw --sysctl net.ipv4.ip_forward=1 \
-  --sysctl net.ipv6.conf.all.forwarding=1 twinferry-network bash -ec '
+  --sysctl net.ipv6.conf.all.forwarding=1 wataru-network bash -ec '
   tar -xf -
   bin/test-network --binaries /bin-test'
 ```
 
-把最后一条命令改为 `bin/test-network --binaries /bin-test packet 1800`、`soak 1800` 或 `soak-udp 1800` 进行长测。每项长测都可在独立容器运行，TCP 和 UDP 长测不需要管理网络的权限。Cloudflare 步骤的完整参数见 [networking.yml](../.github/workflows/networking.yml)。结束后删除 `twinferry-lab` 卷。
+把最后一条命令改为 `bin/test-network --binaries /bin-test packet 1800`、`soak 1800` 或 `soak-udp 1800` 进行长测。每项长测都可在独立容器运行，TCP 和 UDP 长测不需要管理网络的权限。Cloudflare 步骤的完整参数见 [networking.yml](../.github/workflows/networking.yml)。结束后删除 `wataru-lab` 卷。
 
 对照旧内核时，在带 Node.js 26.15.1 的一次性容器里取出提交 `a2967b0` 的 `core` 与 `networking`，用环境变量替换两端的启动命令，其余工具、工作集和断言完全相同：
 
 ```bash
-TWINFERRY_LAB_CLIENT="$node /old/core/client.js" TWINFERRY_LAB_SERVER="$node /old/core/server.js" \
+WATARU_LAB_CLIENT="$node /old/core/client.js" WATARU_LAB_SERVER="$node /old/core/server.js" \
   bin/test-network --binaries /bin-test performance
 ```

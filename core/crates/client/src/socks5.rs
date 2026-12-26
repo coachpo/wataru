@@ -5,8 +5,8 @@ use crate::{
     metrics::{Protocol, reject},
     open::{Entry, Opened, open},
 };
-use twinferry_base::{Fault, Target, config::HANDSHAKE, fault::TIMED_OUT, log::log};
-use twinferry_tunnel::proto::{Exact, Patient, read_host, read_port, status};
+use wataru_base::{Fault, Target, config::HANDSHAKE, fault::TIMED_OUT, log::log};
+use wataru_tunnel::proto::{Exact, Patient, read_host, read_port, status};
 
 pub const VERSION: u8 = 5;
 const NO_AUTH: u8 = 0;

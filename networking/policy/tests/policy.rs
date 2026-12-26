@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use twinferry_policy::{Action, Database, Decision, Policy, PolicyProfile, Projection, Request};
+use wataru_policy::{Action, Database, Decision, Policy, PolicyProfile, Projection, Request};
 
 fn database(data: Value) -> Database {
     Database::parse(data.to_string().as_bytes()).unwrap()
@@ -97,7 +97,7 @@ fn modes_and_defaults_stay_separate_and_system_traffic_is_always_direct() {
         assert_eq!(action(&policy, "overseas.test"), abroad, "{mode}");
         assert_eq!(action(&policy, "other.test"), unknown, "{mode}");
         let component = Request { component: true, ..host("component.test") };
-        assert_eq!(policy.decide(&component).unwrap(), Decision::new(Direct, "TwinFerry 组件自身通信"));
+        assert_eq!(policy.decide(&component).unwrap(), Decision::new(Direct, "Wataru 组件自身通信"));
         assert_eq!(policy.decide(&host(".")).unwrap(), Decision::new(Direct, "根域查询"));
         for (host, reason) in [
             ("127.1", "本机回环或系统保留地址"),

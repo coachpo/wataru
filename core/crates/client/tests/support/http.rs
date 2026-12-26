@@ -21,11 +21,11 @@ use tokio::{
     sync::mpsc,
     task::JoinHandle,
 };
-use twinferry_base::{Fault, Target, config::Token, service::listen, sock};
-use twinferry_client::{connection::Local, http, open::Egress};
-use twinferry_routing::{Network, Options};
-use twinferry_tls::ServerTls;
-use twinferry_tunnel::{Tcp, Tunnel, handshake::admit, proto::read_target, proto::status};
+use wataru_base::{Fault, Target, config::Token, service::listen, sock};
+use wataru_client::{connection::Local, http, open::Egress};
+use wataru_routing::{Network, Options};
+use wataru_tls::ServerTls;
+use wataru_tunnel::{Tcp, Tunnel, handshake::admit, proto::read_target, proto::status};
 
 pub const LONG: Duration = Duration::from_secs(10);
 /// 确认“什么都没有发生”时等待的时间。

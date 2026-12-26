@@ -2,8 +2,8 @@
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("download") => twinferry_rule_sources::subscription::main(),
-        Some("recommended") => twinferry_rule_sources::recommended::main(),
+        Some("download") => wataru_rule_sources::subscription::main(),
+        Some("recommended") => wataru_rule_sources::recommended::main(),
         other => panic!("未知角色 {other:?}"),
     }
 }

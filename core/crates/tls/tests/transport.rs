@@ -19,8 +19,8 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
-use twinferry_base::{Abort, Fault, Target, dial::Dial, resolve::Resolver};
-use twinferry_tls::{
+use wataru_base::{Abort, Fault, Target, dial::Dial, resolve::Resolver};
+use wataru_tls::{
     ClientTls, HANDSHAKE_TIMED_OUT, Protocol, ServerTls, TlsDial, TlsStream, Trust, WebTls, finish, received,
 };
 
@@ -93,7 +93,7 @@ async fn delivers_tls13_with_the_fixed_algorithms_and_independent_half_closes() 
 /// 旧系统只给出 X25519 的公钥，同时声明支持 P-384。按强度选组会让它每次握手都多一次往返。
 #[tokio::test]
 async fn peers_without_the_hybrid_group_need_no_extra_round_trip() {
-    const SAME: &[&str] = &["simple-tunnel/6"];
+    const SAME: &[&str] = &["wataru/tcp-1"];
     let (listener, port) = listen().await;
     let groups = |kx_groups| CryptoProvider { kx_groups, ..default_provider() };
     let old_client = groups(vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1]);
@@ -120,7 +120,7 @@ async fn peers_without_the_hybrid_group_need_no_extra_round_trip() {
 /// 恢复的会话不核对证书：证书过期或被替换后仍能连上，所以任何一端都不能恢复。
 #[tokio::test]
 async fn no_session_is_resumed_from_either_end() {
-    const SAME: &[&str] = &["simple-tunnel/6"];
+    const SAME: &[&str] = &["wataru/tcp-1"];
     let (listener, port) = listen().await;
     let (strict_client, strict_server) = (ClientTls::new(&Trust::from_pem(CA)), exit());
     // 对端愿意发放票据，也愿意恢复。
@@ -195,10 +195,10 @@ async fn an_untrusted_server_gets_no_application_data() {
 async fn a_server_without_the_protocol_is_refused_after_one_attempt() {
     for (versions, protocols, code) in [
         (&[&TLS13][..], &[][..], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["not-simple-tunnel"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["simple-tunnel/4"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["simple-tunnel/5"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS12], &["simple-tunnel/6"], "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION"),
+        (&[&TLS13], &["not-wataru"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/4"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/5"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS12], &["wataru/tcp-1"], "ERR_SSL_TLSV1_ALERT_PROTOCOL_VERSION"),
     ] {
         let (listener, port) = listen().await;
         let acceptor = acceptor(versions, protocols);
@@ -224,7 +224,7 @@ async fn an_exit_without_packets_is_named_and_released_inside_tls() {
     let (listener, port) = listen().await;
     let serve = async {
         let mut stream =
-            acceptor(&[&TLS13], &["simple-tunnel/6"]).accept(listener.accept().await.unwrap().0).await.unwrap();
+            acceptor(&[&TLS13], &["wataru/tcp-1"]).accept(listener.accept().await.unwrap().0).await.unwrap();
         // 收到 close_notify 才会正常读到结尾；只有 FIN 时返回错误。
         let mut bytes = Vec::new();
         stream.read_to_end(&mut bytes).await.map(|_| bytes)
@@ -262,7 +262,7 @@ async fn peers_that_break_off_or_do_not_speak_tls() {
             }
             stream.write_all(reply).await.unwrap();
             if reset {
-                twinferry_base::sock::reset(stream, false);
+                wataru_base::sock::reset(stream, false);
             }
         };
         let attempt = Attempt::to(port);
@@ -379,7 +379,7 @@ async fn reads_after_the_handshake_tell_endings_from_damage() {
         let mut tcp = server.into_inner().0;
         tcp.write_all(sent).await.unwrap();
         if reset {
-            twinferry_base::sock::reset(tcp, false);
+            wataru_base::sock::reset(tcp, false);
         } else {
             drop(tcp);
         }
@@ -408,10 +408,10 @@ async fn an_entrance_refuses_clients_without_the_protocol() {
     let tls = exit();
     for (versions, protocols, code) in [
         (&[&TLS13][..], &[][..], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["simple-tunnel/4"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["simple-tunnel/5"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS13], &["twinferry/local-2"], "ERR_TUNNEL_ALPN"),
-        (&[&TLS12], &["simple-tunnel/6"], "ERR_SSL_UNSUPPORTED_PROTOCOL"),
+        (&[&TLS13], &["wataru/4"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/5"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS13], &["wataru/local-1"], "ERR_TUNNEL_ALPN"),
+        (&[&TLS12], &["wataru/tcp-1"], "ERR_SSL_UNSUPPORTED_PROTOCOL"),
     ] {
         let connector = connector(CA, versions, protocols);
         let client = async {

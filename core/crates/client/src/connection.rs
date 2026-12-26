@@ -6,8 +6,8 @@ use crate::{
     open::{Entry, Origin},
 };
 use std::{net::SocketAddr, sync::Arc};
-use twinferry_base::{Fault, Target, log::log, sock};
-use twinferry_tunnel::{
+use wataru_base::{Fault, Target, log::log, sock};
+use wataru_tunnel::{
     Channel, Tcp,
     relay::{Stall, relay},
 };

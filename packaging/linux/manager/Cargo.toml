@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-manager"
+name = "wataru-manager"
 description = "GNU Linux 出口的安装、配置与服务管理"
 version.workspace = true
 edition.workspace = true
@@ -18,15 +18,15 @@ rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-server.workspace = true
-twinferry-tls.workspace = true
-twinferry-tunnel.workspace = true
+wataru-base.workspace = true
+wataru-server.workspace = true
+wataru-tls.workspace = true
+wataru-tunnel.workspace = true
 uuid.workspace = true
 
-# 整链测试用软件包里的 `bin/twinferry`，不进入成品。由 Cargo 保证它与测试同时构建。
+# 整链测试用软件包里的 `bin/wataru`，不进入成品。由 Cargo 保证它与测试同时构建。
 [[bin]]
-name = "twinferry-fixture"
+name = "wataru-fixture"
 path = "tests/package/program.rs"
 test = false
 doc = false

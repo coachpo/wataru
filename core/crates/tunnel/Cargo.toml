@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-tunnel"
+name = "wataru-tunnel"
 description = "TLS 通道、认证、分帧与数据报协议"
 version.workspace = true
 edition.workspace = true
@@ -16,8 +16,8 @@ libc.workspace = true
 serde.workspace = true
 socket2.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-tls.workspace = true
+wataru-base.workspace = true
+wataru-tls.workspace = true
 
 [dev-dependencies]
 rustls.workspace = true

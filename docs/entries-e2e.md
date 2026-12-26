@@ -10,17 +10,17 @@
 
 | 场景 | 需要观察到的结果 | 通过后仍不能推断 |
 |---|---|---|
-| B、C、E | [原生集成](../apps/macos/Tests/TwinFerryTests/NativeIntegrationTests.swift)的 `managedCloudflareAndUUShareOneConsoleButNotTheirTraffic`：同一入口集合、两个监听、锁定和全局代理，Access 与 UU 由本地助手模拟。SOCKS5h、HTTP、CONNECT 经实际内核到达各自的出口和解析器；拒绝 Access 后该入口返回 502，UU 仍成功；停 Cloudflare 后 UU 代次和端口不变，没有本机直连。 | 实际扫码、P2P 或中继、公网 Tunnel 和真实业务线路。真实组件经合成控制面的结果见[双线路](uu-e2e.md)。 |
-| B、E、G | 同文件的 `independentEntriesKeepTheirRoutesAndOwnership`：外部映射、交叉归属拒停、重开、单路错误凭据、停止一路时另一路的长连接不断。[集合测试](../apps/macos/Tests/TwinFerryTests/EntryCollectionTests.swift)涵盖切换、复制、选择性自动启动、移除保护、全部停止、过期确认和接管冲突。 | 用户实际监听端口上的表现，以及注销、切网和重启系统。 |
-| D | `portableBackupNeedsFreshIdentityBeforeBothEntriesCanServeTraffic`：两路配置导入空目录，缺身份时拒绝启动，重新关联并导入副本，移走原材料后重开仍能传送业务。[备份测试](../apps/macos/Tests/TwinFerryTests/ConfigurationBackupTests.swift)核对损坏文件、版本、材料路径、私有 CA、旧进程记录、并发新增和回退；[身份库](../apps/macos/Tests/TwinFerryTests/IdentityLibraryTests.swift)覆盖轮换与失败清理。 | 两台物理设备之间迁移真实材料和账号。 |
-| A、C、D、G | 离屏挂载[表单](../apps/macos/Tests/TwinFerryTests/MountedConsoleTests.swift)与[恢复预览](../apps/macos/Tests/TwinFerryTests/BackupControlsTests.swift)，核对选项、重新关联和上下游参数；[包级检查](../tests/packaging/macos.sh)核对独立 Swift 进程、本机桥、移包、HTTP、固定 TCP、后台重接和停止回收。 | 在没有开发环境的全新 Mac 上从 Finder 完整走通，以及系统设置和真实授权。 |
+| B、C、E | [原生集成](../apps/macos/Tests/WataruTests/NativeIntegrationTests.swift)的 `managedCloudflareAndUUShareOneConsoleButNotTheirTraffic`：同一入口集合、两个监听、锁定和全局代理，Access 与 UU 由本地助手模拟。SOCKS5h、HTTP、CONNECT 经实际内核到达各自的出口和解析器；拒绝 Access 后该入口返回 502，UU 仍成功；停 Cloudflare 后 UU 代次和端口不变，没有本机直连。 | 实际扫码、P2P 或中继、公网 Tunnel 和真实业务线路。真实组件经合成控制面的结果见[双线路](uu-e2e.md)。 |
+| B、E、G | 同文件的 `independentEntriesKeepTheirRoutesAndOwnership`：外部映射、交叉归属拒停、重开、单路错误凭据、停止一路时另一路的长连接不断。[集合测试](../apps/macos/Tests/WataruTests/EntryCollectionTests.swift)涵盖切换、复制、选择性自动启动、移除保护、全部停止、过期确认和接管冲突。 | 用户实际监听端口上的表现，以及注销、切网和重启系统。 |
+| D | `portableBackupNeedsFreshIdentityBeforeBothEntriesCanServeTraffic`：两路配置导入空目录，缺身份时拒绝启动，重新关联并导入副本，移走原材料后重开仍能传送业务。[备份测试](../apps/macos/Tests/WataruTests/ConfigurationBackupTests.swift)核对损坏文件、版本、材料路径、私有 CA、旧进程记录、并发新增和回退；[身份库](../apps/macos/Tests/WataruTests/IdentityLibraryTests.swift)覆盖轮换与失败清理。 | 两台物理设备之间迁移真实材料和账号。 |
+| A、C、D、G | 离屏挂载[表单](../apps/macos/Tests/WataruTests/MountedConsoleTests.swift)与[恢复预览](../apps/macos/Tests/WataruTests/BackupControlsTests.swift)，核对选项、重新关联和上下游参数；[包级检查](../tests/packaging/macos.sh)核对独立 Swift 进程、本机桥、移包、HTTP、固定 TCP、后台重接和停止回收。 | 在没有开发环境的全新 Mac 上从 Finder 完整走通，以及系统设置和真实授权。 |
 
 ```bash
 bin/test-macos
 bin/build-macos --dmg
-bash tests/packaging/macos.sh --service apps/macos/.build/TwinFerry.app
+bash tests/packaging/macos.sh --service apps/macos/.build/Wataru.app
 bin/build-macos --loopback --dmg
-bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
+bash tests/packaging/macos.sh "apps/macos/.build/Wataru Loopback.app"
 ```
 
 普通版含正式 UU 服务描述，构建它需要单独授权；只检查实现时可以只构建 Loopback。

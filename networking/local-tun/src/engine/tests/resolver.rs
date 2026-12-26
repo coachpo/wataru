@@ -8,7 +8,7 @@ use tokio::{
     net::{TcpListener, UdpSocket},
     task::spawn_local,
 };
-use twinferry_base::clock::Tick;
+use wataru_base::clock::Tick;
 
 /// 收到查询后依次发出的报文。
 type React = fn(&[u8]) -> Vec<Vec<u8>>;

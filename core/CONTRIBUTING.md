@@ -22,24 +22,24 @@
 
 | 验证范围 | 命令 |
 | --- | --- |
-| 地址、选项、配置、解析、拨号、自指与名额 | `bin/test-core -p twinferry-base` |
-| 证书、主机身份、ALPN、握手期限与授权前副作用 | `bin/test-core -p twinferry-tls` |
-| AUTH、控制帧、截断、取消、心跳与双向关闭 | `bin/test-core -p twinferry-tunnel --test session` |
-| 双向转发的背压、半关闭、复位与无进展期限 | `bin/test-core -p twinferry-tunnel --test relay` |
-| 出口目标限制、解析、取消、名额与排空 | `bin/test-core -p twinferry-server --test tcp` |
-| UDP、IP、能力协商与主动取消 | `bin/test-core -p twinferry-tunnel -p twinferry-server` |
-| 固定 TCP 与 SOCKS5 入口、目标先发数据、建链期限与取消 | `bin/test-core -p twinferry-client --test streams` |
-| HTTP 报文解析、定界与重新生成 | `bin/test-core -p twinferry-http1` |
-| HTTP 逐请求路由、并发顺序、停顿、提前响应和 CONNECT | `bin/test-core -p twinferry-client --test http --test http_pipeline --test http_failures` |
-| 代理及固定建链检查、事件与流量 | `bin/test-core -p twinferry-client --test checks --test http_checks --test http_events` |
-| 多线路选择、学习、切网、DNS 与直连落点 | `bin/test-core -p twinferry-routing` |
-| 后台启动、状态、退避、重启、控制通道与实例交接 | `bin/test-core -p twinferry-supervisor` |
-| 内置组件的预检、登录、崩溃恢复、停止与失败归因 | `bin/test-core -p twinferry-transports` |
-| 控制台适配器、启动预检和 `bin/tunnel`，使用完整可执行文件 | `bin/test-core -p twinferry-app` |
-| 规则下载的 TLS 信任、重定向与中断 | `bin/test-core -p twinferry-fetch` |
-| 本地 TUN 的规则、策略组、订阅匹配、名称还原、直连解析与来源核验 | `bin/test-core -p twinferry-local-tun` |
-| 订阅下载、推荐规则的快照与更新 | `bin/test-core -p twinferry-rule-sources` |
-| 规则文件的解析与上限 | `bin/test-core -p twinferry-rule-import` |
+| 地址、选项、配置、解析、拨号、自指与名额 | `bin/test-core -p wataru-base` |
+| 证书、主机身份、ALPN、握手期限与授权前副作用 | `bin/test-core -p wataru-tls` |
+| AUTH、控制帧、截断、取消、心跳与双向关闭 | `bin/test-core -p wataru-tunnel --test session` |
+| 双向转发的背压、半关闭、复位与无进展期限 | `bin/test-core -p wataru-tunnel --test relay` |
+| 出口目标限制、解析、取消、名额与排空 | `bin/test-core -p wataru-server --test tcp` |
+| UDP、IP、能力协商与主动取消 | `bin/test-core -p wataru-tunnel -p wataru-server` |
+| 固定 TCP 与 SOCKS5 入口、目标先发数据、建链期限与取消 | `bin/test-core -p wataru-client --test streams` |
+| HTTP 报文解析、定界与重新生成 | `bin/test-core -p wataru-http1` |
+| HTTP 逐请求路由、并发顺序、停顿、提前响应和 CONNECT | `bin/test-core -p wataru-client --test http --test http_pipeline --test http_failures` |
+| 代理及固定建链检查、事件与流量 | `bin/test-core -p wataru-client --test checks --test http_checks --test http_events` |
+| 多线路选择、学习、切网、DNS 与直连落点 | `bin/test-core -p wataru-routing` |
+| 后台启动、状态、退避、重启、控制通道与实例交接 | `bin/test-core -p wataru-supervisor` |
+| 内置组件的预检、登录、崩溃恢复、停止与失败归因 | `bin/test-core -p wataru-transports` |
+| 控制台适配器、启动预检和 `bin/tunnel`，使用完整可执行文件 | `bin/test-core -p wataru-app` |
+| 规则下载的 TLS 信任、重定向与中断 | `bin/test-core -p wataru-fetch` |
+| 本地 TUN 的规则、策略组、订阅匹配、名称还原、直连解析与来源核验 | `bin/test-core -p wataru-local-tun` |
+| 订阅下载、推荐规则的快照与更新 | `bin/test-core -p wataru-rule-sources` |
+| 规则文件的解析与上限 | `bin/test-core -p wataru-rule-import` |
 | 用户态协议栈的双栈、背压、复位、健康切换与会话结束，使用完整可执行文件 | [本地 TUN 与订阅](../CONTRIBUTING.md#本地-tun-与订阅) |
 | 本机桥的认证、按应用落点、撤销、换代与 DNS | `bin/test-network bridge`，先满足[隔离要求](../CONTRIBUTING.md#网络恢复和资源) |
 | 两种 TCP 通路在延迟、丢包和中断下的恢复 | `bin/test-network tcp`，先满足[隔离要求](../CONTRIBUTING.md#网络恢复和资源) |

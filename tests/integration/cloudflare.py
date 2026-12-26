@@ -49,7 +49,7 @@ class Lab:
     def start(self, capture, token=None):
         identity = {"serverName": "localhost", "caFile": str(FIXTURES / "tls-ca.pem"),
                     "tokenFile": str(token or self.token)}
-        cloudflare = {"hostname": "edge.twinferry.test", "helper": str(self.args.cloudflared),
+        cloudflare = {"hostname": "edge.wataru.test", "helper": str(self.args.cloudflared),
                       "stateDir": str(self.access)}
         config = {
             **identity, "listenHost": LO, "listenPort": 0, "endpointID": "exit", "selectedRouteID": "cf",
@@ -141,7 +141,7 @@ def quic(lab):
                 assert peer.wait(30) == 0
                 report.seek(0)
                 print(json.dumps(json.load(report)), flush=True)
-            wait_until("IP 会话回收", lambda: not Path("/sys/class/net/twinferry0").exists())
+            wait_until("IP 会话回收", lambda: not Path("/sys/class/net/wataru0").exists())
         lab.stop()
 
 

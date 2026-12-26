@@ -3,8 +3,8 @@
 
 use crate::stage::{Fake, Frozen, Puppet, Run, Stage, cloudflare_route, settle, state, uu_route};
 use serde_json::json;
-use twinferry_base::profile::{RouteState, RouteStatus};
-use twinferry_transports::Report;
+use wataru_base::profile::{RouteState, RouteStatus};
+use wataru_transports::Report;
 
 fn outside(states: &[RouteStatus]) -> Vec<Vec<&str>> {
     states.iter().map(|status| status.outside.iter().map(String::as_str).collect()).collect()

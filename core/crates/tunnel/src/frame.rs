@@ -3,7 +3,7 @@
 //! DATA 承载应用字节，END 单向结束，心跳双向独立。取消帧只属于数据报协议：外层端口映射
 //! 不一定传播 FIN，出口要靠它及时释放 UDP 与 TUN。
 
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 pub const HEADER: usize = 3;
 /// 接收时允许的最大载荷。

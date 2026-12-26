@@ -6,8 +6,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use std::io::Read;
-use twinferry_base::Result;
-use twinferry_policy::{
+use wataru_base::Result;
+use wataru_policy::{
     Database, Policy, PolicyProfile, Request,
     address::{Range, cidrs, coalesce, contains, overlaps, parse_ip, parse_range, subtract},
     domains::{domain, normalize_host},

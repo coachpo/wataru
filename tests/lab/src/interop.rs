@@ -1,6 +1,6 @@
 //! 与另一版本的内核双向互通。
 //!
-//! `TWINFERRY_LAB_CLIENT` 或 `TWINFERRY_LAB_SERVER` 把一端换成另一版本，另一端仍是当前内核。换成的出口须是只支持 TCP
+//! `WATARU_LAB_CLIENT` 或 `WATARU_LAB_SERVER` 把一端换成另一版本，另一端仍是当前内核。换成的出口须是只支持 TCP
 //! 的旧版。需要监听本机 53 端口，只在一次性断网容器里运行。
 
 use serde_json::json;
@@ -15,9 +15,9 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
-use twinferry_base::{Abort, Target, config::Common};
-use twinferry_dns::{Context, Transport};
-use twinferry_lab::{
+use wataru_base::{Abort, Target, config::Common};
+use wataru_dns::{Context, Transport};
+use wataru_lab::{
     HOST,
     app::{App, Proxy, connect, post},
     datagram, fixture, pattern,
@@ -25,15 +25,15 @@ use twinferry_lab::{
     soon,
     target::Tcp,
 };
-use twinferry_routing::{Network, Options};
-use twinferry_tunnel::packet::Request;
+use wataru_routing::{Network, Options};
+use wataru_tunnel::packet::Request;
 
 /// 每条业务的内容，大于途中的全部缓冲。
 const BODY: usize = 2 * 1024 * 1024;
 const QUESTIONS: u16 = 128;
 
 pub async fn run() {
-    let is_old_exit = env::var_os("TWINFERRY_LAB_SERVER").is_some();
+    let is_old_exit = env::var_os("WATARU_LAB_SERVER").is_some();
     // 现行出口同时开放数据报能力，旧入口仍要能按原来的协议使用它。
     let capability = if is_old_exit { vec![] } else { vec!["--udp".to_owned(), "1".to_owned()] };
     let core = Core::from_env();

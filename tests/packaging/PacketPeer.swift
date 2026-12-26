@@ -82,7 +82,7 @@ struct PacketPeer {
         let mtu = settings.mtu
         guard mtu == 1280, settings.network.ipv4Settings?.includedRoutes?.isEmpty == false,
               settings.network.ipv6Settings?.includedRoutes?.isEmpty == false,
-              settings.network.dnsSettings?.servers == ["10.77.0.1", "fd77:7477:696e::1"] else {
+              settings.network.dnsSettings?.servers == ["10.77.0.1", "fd77:7761:7461:7275::1"] else {
             throw BridgeFailure.settings
         }
         let updates = Channel(config)

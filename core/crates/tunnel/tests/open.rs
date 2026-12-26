@@ -9,9 +9,9 @@ use tokio::{
     net::TcpListener,
     task::JoinHandle,
 };
-use twinferry_base::{Abort, Fault, Target};
-use twinferry_tls::{ClientTls, ServerTls, Trust};
-use twinferry_tunnel::{
+use wataru_base::{Abort, Fault, Target};
+use wataru_tls::{ClientTls, ServerTls, Trust};
+use wataru_tunnel::{
     frame::{END_FRAME, HEARTBEAT_FRAME, data_header},
     open::{Exit, Identity, open_packet, open_tcp},
     packet::Request,

@@ -9,7 +9,7 @@ import sys
 import uuid
 
 HELPERS = Path(sys.argv[1])
-CORE = HELPERS / "twinferry-core"
+CORE = HELPERS / "wataru-core"
 DATABASE = Path(__file__).resolve().parents[2] / "rules/database.json"
 
 

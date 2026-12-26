@@ -4,7 +4,7 @@
 use crate::support::{LIMIT, bytes, every_split, read_requests, read_response, text};
 use bytes::BytesMut;
 use serde_json::{Map, Value, json};
-use twinferry_http1::{Body, BodyReader, BodyWriter, Framing, HeadReader, request_out, response_out};
+use wataru_http1::{Body, BodyReader, BodyWriter, Framing, HeadReader, request_out, response_out};
 
 #[test]
 fn messages_parse_as_recorded() {

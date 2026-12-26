@@ -18,13 +18,13 @@ export CARGO_PROFILE_RELEASE_STRIP=none
 # 崩溃信息和 C 断言会记录源文件路径，不把构建者的目录写进成品。
 separator=$'\x1f'
 sysroot=$(rustc --print sysroot)
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=twinferry${separator}--remap-path-prefix=$cargo_home=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=wataru${separator}--remap-path-prefix=$cargo_home=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
 export CFLAGS="-ffile-prefix-map=$cargo_home=cargo"
 
 cargo build --locked --offline --release --target-dir "$build" --target "$target" \
-  --manifest-path core/Cargo.toml -p twinferry-app
+  --manifest-path core/Cargo.toml -p wataru-app
 mkdir -p "$(dirname "$output")"
-install -m 755 "$build/$target/release/twinferry-core" "$output"
+install -m 755 "$build/$target/release/wataru-core" "$output"
 strip -S -x "$output"
 if grep -aFq "$HOME/" "$output"; then
   echo "内核中残留构建者的目录" >&2

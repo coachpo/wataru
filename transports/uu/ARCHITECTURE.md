@@ -6,7 +6,7 @@ Mac 应用 → 本地 TCP 监听（官方 UU 远程，或 uu-client）
 被控设备（Linux uu-host 或官方 macOS UU Remote）→ 该设备可达的 TCP 目标
 ```
 
-两个程序共用协议和传输代码，各自使用独立的登录。基础映射不依赖两端版本相同；逐流[上传流控](docs/transport-contract.md#twinferry-可选的上传流控)按 SYN / SYN_ACK 显式协商，不从客户端名称或版本号推断。未提出该能力的主控端继续使用原消息。
+两个程序共用协议和传输代码，各自使用独立的登录。基础映射不依赖两端版本相同；逐流[上传流控](docs/transport-contract.md#wataru-可选的上传流控)按 SYN / SYN_ACK 显式协商，不从客户端名称或版本号推断。未提出该能力的主控端继续使用原消息。
 
 - [uu-host](crates/uu-host/)：Linux 被控端的命令行和前台运行。无参数首次使用在控制终端登录；独立的 `run` 只读取已有授权。
 - [uu-client](crates/uu-client/)：Mac 主控端的命令行、常驻会话和机器接口。唯一负责重连的地方是[会话循环](crates/uu-client/src/daemon.rs)。
@@ -34,7 +34,7 @@ Mac 应用 → 本地 TCP 监听（官方 UU 远程，或 uu-client）
 
 使用 [Cargo.lock](Cargo.lock) 锁定的 webrtc-rs 0.17.4 数据层组件，不构建完整的媒体引擎。[依赖检查](tests/network-only.sh)同时检查 Cargo 依赖树和实际 ELF。设备卡片是通过 HTTPS 上传的静态 PNG，不参与 WebRTC 协商，也不传输屏幕画面。
 
-## 与 TwinFerry 内核组合
+## 与 Wataru 内核组合
 
 外层映射只搬运字节，不读取内层凭据。授权主控还可以独立映射 Linux 可达的其他 TCP 目标，内层出口限制不约束这些映射。集成时核对[跨单元传输边界](../../docs/transports.md#uu-远程)。
 

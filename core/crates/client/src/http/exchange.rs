@@ -18,16 +18,16 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{SemaphorePermit, mpsc};
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     fault::{ABORTED, TIMED_OUT},
     log::log,
     sock::LINGER,
 };
-use twinferry_http1::{
+use wataru_http1::{
     Body, BodyReader, BodyWriter, CONTINUE, Expect, HeadReader, RequestHead, request_out, response_out,
 };
-use twinferry_tunnel::Channel;
+use wataru_tunnel::Channel;
 
 /// 源站没有给出完整的响应。
 const INCOMPLETE: &str = "ERR_INCOMPLETE_RESPONSE";
@@ -298,8 +298,8 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
-    use twinferry_base::sock;
-    use twinferry_tunnel::Tcp;
+    use wataru_base::sock;
+    use wataru_tunnel::Tcp;
 
     async fn sockets() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

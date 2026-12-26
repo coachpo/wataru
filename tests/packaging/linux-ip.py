@@ -20,8 +20,8 @@ tunnel_protocol = import_module("tunnel")
 def check(bundle, work):
     work.chmod(0o755)
     app = package.verify(bundle, work / "package")
-    command = app / "bin/twinferry"
-    helper = app / "bin/twinferry-tun"
+    command = app / "bin/wataru"
+    helper = app / "bin/wataru-tun"
     guest = work / "guest"
     guest.mkdir()
     os.chown(guest, 65534, 65534)

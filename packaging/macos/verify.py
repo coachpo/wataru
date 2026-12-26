@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 VERSION = (ROOT / "VERSION").read_text().strip()
 LOCK = json.loads((ROOT / "packaging/runtime/lock.json").read_text())
 # 文件名 → 签名标识的后缀。系统服务的标识写在它自己的安装记录里。
-HELPERS = {"twinferry-core": "twinferry-core", "cloudflared": "cloudflared", "uu-client": "uu-client",
+HELPERS = {"wataru-core": "wataru-core", "cloudflared": "cloudflared", "uu-client": "uu-client",
            "LocalTunOwner": "LocalTunOwner", "LocalTunService": "localtun"}
 PROVIDER_CAPABILITIES = {
     "packet-tunnel-provider-systemextension", "app-proxy-provider-systemextension", "dns-proxy-systemextension"
@@ -120,7 +120,7 @@ def preflight(core, helpers, work):
     """经控制接口预检一条 UU 线路，由内核自己确认随包组件配套，不拨号、不登录。"""
     token = Path(work) / "client.token"
     token.write_text(secrets.token_urlsafe(32))
-    identity = {"endpointID": "exit", "serverName": "exit.twinferry.test", "tokenFile": str(token)}
+    identity = {"endpointID": "exit", "serverName": "exit.wataru.test", "tokenFile": str(token)}
     uu = {"helper": str(helpers / "uu-client"), "stateDir": f"{work}/uu",
           "deviceID": "verify", "exitHost": "127.0.0.1", "exitPort": 57723}
     config = {
@@ -158,10 +158,10 @@ def inspect_helpers(contents, identifier, arch, team, application):
 
         # 集成测试用的构建信任公开的测试 CA，不能进入应用包。
         fixture = (ROOT / "core/test/fixtures/tls-ca.pem").read_text().splitlines()[1].encode()
-        require(fixture not in (helpers / "twinferry-core").read_bytes(), "内核是测试构建")
-        core = run(helpers / "twinferry-core", "version")
+        require(fixture not in (helpers / "wataru-core").read_bytes(), "内核是测试构建")
+        core = run(helpers / "wataru-core", "version")
         require(core == VERSION, f"内核版本不符: {core}")
-        rules = json.loads(run(helpers / "twinferry-core", "recommended",
+        rules = json.loads(run(helpers / "wataru-core", "recommended",
                                request={"action": "status", "path": f"{work}/recommended.json"}))
         database = hashlib.sha256((ROOT / "rules/database.json").read_bytes()).hexdigest()
         require(rules["ok"] and rules["bundled"] and rules["digest"] == database, "随包规则库与源码不符")
@@ -171,26 +171,26 @@ def inspect_helpers(contents, identifier, arch, team, application):
         run(helpers / "cloudflared", "access", "tcp", "--help")
         uu = json.loads(run(helpers / "uu-client", "--state-dir", work, "version", "--json"))["data"]
         require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
-        preflight(helpers / "twinferry-core", helpers, work)
-        print(f"twinferry-core {core} · {cf} · uu-client {uu['version']} ({application})")
+        preflight(helpers / "wataru-core", helpers, work)
+        print(f"wataru-core {core} · {cf} · uu-client {uu['version']} ({application})")
 
 
 def main(path, application, team):
     arch = native_arch()
     bundle = Path(path).resolve()
     contents = bundle / "Contents"
-    identifier = "local.twinferry.loopback" if application == "loopback" else "local.twinferry.app"
+    identifier = "local.wataru.loopback" if application == "loopback" else "local.wataru.app"
     extension = contents / f"Library/SystemExtensions/{identifier}.network.systemextension"
-    app = inspect_bundle(bundle, identifier, "TwinFerry", arch, team)
-    require(app["TwinFerryDataDirectory"] == bundle.stem
-            and app["TwinFerryNetworkProvisioned"] == (team != "LOCALBUILD"), "应用数据目录或扩展构建类型不符")
+    app = inspect_bundle(bundle, identifier, "Wataru", arch, team)
+    require(app["WataruDataDirectory"] == bundle.stem
+            and app["WataruNetworkProvisioned"] == (team != "LOCALBUILD"), "应用数据目录或扩展构建类型不符")
     resources = contents / "Resources"
     # SwiftPM 的旧构建引擎把资源直接放在资源包里，Swift 6.4 起默认的引擎放进它的 Contents/Resources。
-    images = resources / "TwinFerry_TwinFerry.bundle"
+    images = resources / "Wataru_Wataru.bundle"
     require((resources / app["CFBundleIconFile"]).is_file()
-            and any((images / place / "TunnelTemplate.png").is_file() for place in ("", "Contents/Resources")),
+            and any((images / place / "WataruTemplate.png").is_file() for place in ("", "Contents/Resources")),
             "应用缺少图标资源")
-    plugin = inspect_bundle(extension, identifier + ".network", "TwinFerryNetwork", arch, team)
+    plugin = inspect_bundle(extension, identifier + ".network", "WataruNetwork", arch, team)
     network = plugin["NetworkExtension"]
     require(plugin["CFBundlePackageType"] == "SYSX" and plugin.get("NSSystemExtensionUsageDescription"),
             "系统扩展类型或激活说明缺失")
@@ -199,7 +199,7 @@ def main(path, application, team):
                 f"com.apple.networkextension.{p}" for p in ("app-proxy", "packet-tunnel", "dns-proxy")
             }, "系统扩展未完整注册三类 Provider")
     # 系统按字符串找类；Swift 能成功链接并不保证 Info.plist 指向实际产物里的类。
-    objc = subprocess.check_output(["otool", "-ov", extension / "Contents/MacOS/TwinFerryNetwork"])
+    objc = subprocess.check_output(["otool", "-ov", extension / "Contents/MacOS/WataruNetwork"])
     decoded = subprocess.check_output(["xcrun", "swift-demangle"], input=objc).decode()
     names = set(re.findall(r"^\s*name\s+0x\w+\s+(\S+)", decoded, re.M))
     for provider in network["NEProviderClasses"].values():

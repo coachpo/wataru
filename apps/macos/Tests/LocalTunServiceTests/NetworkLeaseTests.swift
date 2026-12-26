@@ -34,7 +34,7 @@ struct NetworkLeaseTests {
     @Test func explicitProxyDestinationsOnly() throws {
         let outside = ["192.0.2.1"]
         for target in ["0.0.0.0/0", "::/0", "127.0.0.1", "::1", "fe80::1", "172.20.1.1",
-                       "198.18.5.1", "fd7a:7477:696e::99", "1.1.1.1/24", "1.1.1.1/32/32",
+                       "198.18.5.1", "fd7a:7761:7461:7275::99", "1.1.1.1/24", "1.1.1.1/32/32",
                        "::ffff:127.0.0.1", "1.1.1.1\u{0}X", "-host", "localhost"] {
             #expect(throws: NetworkFault.self) {
                 try NetworkPlan(fakeIP: false, domains: [], networks: [target], exclude: outside)
@@ -75,7 +75,7 @@ struct NetworkLeaseTests {
         let lease = try NetworkLease(plan: fake(), resources: device)
         #expect(device.steps == ["prepare"])
         try lease.activate()
-        #expect(device.steps == ["prepare", "prepare", "interface", "198.18.0.0/15", "fd7a:7477:696e::/64",
+        #expect(device.steps == ["prepare", "prepare", "interface", "198.18.0.0/15", "fd7a:7761:7461:7275::/64",
                                  "www.example.test", "active"])
         device.failure = "active"
         #expect(throws: NetworkFault.self) { try lease.validate() }
@@ -85,7 +85,7 @@ struct NetworkLeaseTests {
     }
 
     @Test func partialFailuresReleaseOnlyOwnedResources() throws {
-        for failure in ["prepare", "interface", "198.18.0.0/15", "fd7a:7477:696e::/64", "www.example.test", "active"] {
+        for failure in ["prepare", "interface", "198.18.0.0/15", "fd7a:7761:7461:7275::/64", "www.example.test", "active"] {
             let device = SimulatedInterface()
             device.failure = failure
             #expect(throws: NetworkFault.self) {
@@ -157,7 +157,7 @@ struct NetworkLeaseTests {
 
     @Test func routeConflictAndLoss() throws {
         let v4 = NetworkRoute(destination: NetworkIP("198.18.0.0")!, bits: 15, index: 7)
-        let v6 = NetworkRoute(destination: NetworkIP("fd7a:7477:696e::")!, bits: 64, index: 7)
+        let v6 = NetworkRoute(destination: NetworkIP("fd7a:7761:7461:7275::")!, bits: 64, index: 7)
         let other = NetworkRoute(destination: NetworkIP("198.19.0.1")!, bits: 32, index: 8)
         let plan = try fake()
         try plan.check(routes: [v4, v6], owner: 7, active: true)

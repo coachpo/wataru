@@ -23,7 +23,7 @@ use tokio::{
     select,
     sync::{mpsc, oneshot, watch},
 };
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     clock::{Tick, Timer, iso, sleep},
 };
@@ -136,7 +136,7 @@ impl Service {
     /// 启动并等到就绪。已在运行、启动或等待重启时直接成功，要立即重试须先停止。
     pub async fn start(&self) -> Result<()> {
         if !self.is_enabled() {
-            return Err(Fault::plain(format!("{} 未启用，请先运行 twinferry setup", self.role)));
+            return Err(Fault::plain(format!("{} 未启用，请先运行 wataru setup", self.role)));
         }
         let (done, started) = oneshot::channel();
         let _ = self.commands.send(Command::Start(done));
@@ -388,7 +388,7 @@ mod tests {
     use crate::testing::Sandbox;
     use std::fs;
     use tokio::time::Instant;
-    use twinferry_base::clock::within;
+    use wataru_base::clock::within;
 
     /// 就绪后一直运行，收到 SIGTERM 即退出。
     const STEADY: &str = "trap 'exit 0' TERM\necho 'Starting tunnel tunnelID=1' >&2\nwhile :; do sleep 0.02; done";
@@ -579,7 +579,7 @@ esac"#;
     async fn a_disabled_component_cannot_be_started() {
         let sandbox = Sandbox::new();
         let service = Service::new(Role::Uu, sandbox.package.clone(), Arc::new(sandbox.settings()));
-        assert_eq!(service.start().await.unwrap_err().to_string(), "uu 未启用，请先运行 twinferry setup");
+        assert_eq!(service.start().await.unwrap_err().to_string(), "uu 未启用，请先运行 wataru setup");
         service.stop().await.unwrap();
         assert_eq!(service.state(), State::Disabled);
     }

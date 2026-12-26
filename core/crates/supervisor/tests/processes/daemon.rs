@@ -13,7 +13,7 @@ use tokio::{
     process::{Child, Command},
     time::Instant,
 };
-use twinferry_base::{clock::within, instance};
+use wataru_base::{clock::within, instance};
 
 fn strings(parts: &[&[String]], tail: &[&str]) -> Vec<String> {
     parts.iter().flat_map(|part| part.iter().cloned()).chain(tail.iter().map(|text| text.to_string())).collect()
@@ -337,7 +337,7 @@ pub async fn invalid_commands_fail_before_touching_an_instance() {
     let fixture = Fixture::new();
     let help = fixture.daemon(&["--help"]).await;
     assert_eq!(help.code, Some(0));
-    assert!(help.text.starts_with("用法: twinferry-core daemon [守护参数] [-- 隧道程序参数]\n"));
+    assert!(help.text.starts_with("用法: wataru-core daemon [守护参数] [-- 隧道程序参数]\n"));
     let refused = fixture.daemon(&["--entry", "custom.js", "--detach"]).await;
     assert_eq!(refused.code, Some(1));
     assert!(refused.text.ends_with("错误: 不支持的入口 custom.js，请使用 server 或 client\n"), "{}", refused.text);

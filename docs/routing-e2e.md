@@ -28,7 +28,7 @@
 ```bash
 bin/test-policy
 bin/test-dns
-bin/test-core -p twinferry-routing -p twinferry-transports -p twinferry-app
+bin/test-core -p wataru-routing -p wataru-transports -p wataru-app
 ```
 
 `bin/test-network bridge` 需要[网络实验容器](network-e2e.md#复现)。以上未执行远程账号登录、真实 Apple 透明流接管、网络服务偏好写入或跨网切换，不用这些结果代替[真机检查](live-e2e.md)。

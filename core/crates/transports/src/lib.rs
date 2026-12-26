@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::process::Child;
-use twinferry_base::{clock::Timer, fault::errno_name, log::log};
+use wataru_base::{clock::Timer, fault::errno_name, log::log};
 
 /// 要求组件退出后到强制结束的时间。UU 组件最多用 4 秒结束会话，守卫在 2 秒后强制结束 cloudflared，
 /// 只有组件或守卫自己卡住时才会等满。

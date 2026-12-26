@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-dns"
+name = "wataru-dns"
 description = "DNS 报文、决策缓存与直连解析"
 version.workspace = true
 edition.workspace = true
@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 bytes.workspace = true
-twinferry-base.workspace = true
+wataru-base.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

@@ -34,11 +34,11 @@ use tokio::{
     process::Child,
     sync::watch,
 };
-use twinferry_base::{
+use wataru_base::{
     ipc,
     profile::{CloudflareRoute, Route, RouteKind, RouteStatus, UuRoute},
 };
-use twinferry_transports::{Pool, Program};
+use wataru_transports::{Pool, Program};
 
 /// 失败时才会等满的上限。
 const PATIENCE: Duration = Duration::from_secs(30);

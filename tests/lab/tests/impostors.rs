@@ -11,7 +11,7 @@ use tokio::{
     process::Command,
 };
 use tokio_rustls::client::TlsStream;
-use twinferry_lab::{soon, until};
+use wataru_lab::{soon, until};
 
 const MODES: [&str; 5] = ["wrongCertificate", "missingALPN", "badAck", "eofAck", "joinedAck"];
 
@@ -43,7 +43,7 @@ impl Fixture {
         let directory = stage.path().join("test");
         fs::create_dir(&directory).unwrap();
         let mut command = Command::new(LAB);
-        command.arg("extension").current_dir(&directory).env("TWINFERRY_CORE", kernel).env("TMPDIR", &directory);
+        command.arg("extension").current_dir(&directory).env("WATARU_CORE", kernel).env("TMPDIR", &directory);
         let process = Running::start(&mut command);
         let ready = directory.join("ready.json");
         until("公布连接参数", Duration::from_secs(10), || ready.exists()).await;

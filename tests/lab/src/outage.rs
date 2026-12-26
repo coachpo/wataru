@@ -9,15 +9,15 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use twinferry_base::{Abort, Target};
-use twinferry_lab::{
+use wataru_base::{Abort, Target};
+use wataru_lab::{
     HOST,
     datagram::{self, Session, probe, tcp},
     netem::{Band, Netem, TARGET},
     target::{Tcp, Udp},
     until,
 };
-use twinferry_tunnel::{open::Exit, packet::Request, proto::Exact};
+use wataru_tunnel::{open::Exit, packet::Request, proto::Exact};
 
 pub async fn run(helper: &str) {
     let (role, exit) = laboratory(Some(helper)).await;
@@ -39,7 +39,7 @@ pub async fn run(helper: &str) {
 
     netem.change(Band::Transit, "loss 100%");
     let start = Instant::now();
-    let lost = async |tunnel: &twinferry_tunnel::Tunnel| {
+    let lost = async |tunnel: &wataru_tunnel::Tunnel| {
         assert_eq!(tunnel.failed().await.code(), "ETIMEDOUT");
         start.elapsed().as_millis() as u64
     };

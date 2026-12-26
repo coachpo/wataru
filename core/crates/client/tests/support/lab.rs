@@ -13,22 +13,22 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
 };
-use twinferry_base::{
+use wataru_base::{
     Target,
     config::{Common, Env, Token},
     ipc::{self, Receiver},
     service::{Slots, listen, serve},
 };
-use twinferry_client::{
+use wataru_client::{
     checks::Checks,
     connection::Local,
     events::Publisher,
     metrics::Metrics,
     open::{Egress, Entry},
 };
-use twinferry_server::{Config, Server};
-use twinferry_tls::{ClientTls, Trust};
-use twinferry_tunnel::{
+use wataru_server::{Config, Server};
+use wataru_tls::{ClientTls, Trust};
+use wataru_tunnel::{
     Tcp,
     open::{Exit, Identity},
 };

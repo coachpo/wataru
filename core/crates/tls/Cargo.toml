@@ -1,6 +1,6 @@
 [package]
-name = "twinferry-tls"
-description = "TwinFerry 的 TLS 通道：证书校验、应用协议协商与本机桥身份"
+name = "wataru-tls"
+description = "Wataru 的 TLS 通道：证书校验、应用协议协商与本机桥身份"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,7 +19,7 @@ serde.workspace = true
 time.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
-twinferry-base.workspace = true
+wataru-base.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]

@@ -12,7 +12,7 @@ use std::{
     },
 };
 use tokio::sync::{mpsc, watch};
-use twinferry_base::{Abort, Fault, fault::Text};
+use wataru_base::{Abort, Fault, fault::Text};
 
 /// 接入侧报告的一步进度。带 `code` 或 `result` 的是失败。
 #[derive(Clone, Debug, PartialEq, Eq)]

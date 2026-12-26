@@ -15,7 +15,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     time::{Instant, sleep},
 };
-use twinferry_lab::{PATIENCE, console::Console};
+use wataru_lab::{PATIENCE, console::Console};
 
 /// 有断言失败过。
 static FAILED: AtomicBool = AtomicBool::new(false);

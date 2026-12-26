@@ -1,18 +1,18 @@
-//! 测试用软件包的 `bin/twinferry`，与正式成品一样按程序名区分管理命令和出口。
+//! 测试用软件包的 `bin/wataru`，与正式成品一样按程序名区分管理命令和出口。
 //!
-//! 以 `twinferry-identity` 为名时代替签发工具，每次生成一套只对 127.0.0.1 有效的身份。
+//! 以 `wataru-identity` 为名时代替签发工具，每次生成一套只对 127.0.0.1 有效的身份。
 
 use std::{env, fs, path::Path};
-use twinferry_tls::BridgeIdentity;
+use wataru_tls::BridgeIdentity;
 
 fn main() {
-    twinferry_base::process::enter();
+    wataru_base::process::enter();
     let mut args = env::args();
     let program = args.next().unwrap_or_default();
     match Path::new(&program).file_name().and_then(|name| name.to_str()) {
-        Some("twinferry-server") => twinferry_server::main(args),
-        Some("twinferry-identity") => issue(),
-        _ => twinferry_manager::main(args.collect()),
+        Some("wataru-server") => wataru_server::main(args),
+        Some("wataru-identity") => issue(),
+        _ => wataru_manager::main(args.collect()),
     }
 }
 

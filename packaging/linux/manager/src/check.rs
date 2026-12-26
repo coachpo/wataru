@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpListener, select};
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     addr::is_ip,
     cli::parse_port,
@@ -32,9 +32,9 @@ use twinferry_base::{
     dial::Dial,
     resolve::Resolver,
 };
-use twinferry_server::Config;
-use twinferry_tls::{ClientTls, ServerTls, TlsDial, Trust, describe};
-use twinferry_tunnel::packet::valid_mtu;
+use wataru_server::Config;
+use wataru_tls::{ClientTls, ServerTls, TlsDial, Trust, describe};
+use wataru_tunnel::packet::valid_mtu;
 
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 /// 证书名称不符时的错误码。
@@ -205,7 +205,7 @@ mod tests {
         let long = format!("{}.test", "a".repeat(63));
         let longest = format!("{}b", format!("{}.", "a".repeat(62)).repeat(4));
         for name in [
-            "exit.twinferry.test",
+            "exit.wataru.test",
             "EXIT.Test",
             "localhost",
             "1.2.3.4",

@@ -6,15 +6,15 @@ use std::{
     path::{Path, PathBuf},
     process::exit,
 };
-use twinferry_base::{Abort, Fault, Result, listener::local_host, log::fail, process};
-use twinferry_fetch::Https;
-use twinferry_policy::{database::install_database, source};
-use twinferry_supervisor::Kernel;
-use twinferry_tls::BridgeIdentity;
-use twinferry_transports::Program;
+use wataru_base::{Abort, Fault, Result, listener::local_host, log::fail, process};
+use wataru_fetch::Https;
+use wataru_policy::{database::install_database, source};
+use wataru_supervisor::Kernel;
+use wataru_tls::BridgeIdentity;
+use wataru_transports::Program;
 
 const USAGE: &str = "\
-用法: twinferry-core <角色> [选项]
+用法: wataru-core <角色> [选项]
 
   client      本地入口：HTTP、SOCKS5 与固定 TCP
   server      出口
@@ -23,7 +23,7 @@ const USAGE: &str = "\
   rules       从发行数据构建离线规则库
   version     显示版本
 
-各角色的选项见 `twinferry-core <角色> --help`。desktop、supervise、cloudflared-guard、local-tun、
+各角色的选项见 `wataru-core <角色> --help`。desktop、supervise、cloudflared-guard、local-tun、
 subscription 与 recommended 由应用内部使用。
 ";
 
@@ -34,13 +34,13 @@ fn main() {
     // GNU Linux 软件包只有一个可执行文件，管理命令与出口由程序名区分。
     #[cfg(target_os = "linux")]
     match Path::new(&program).file_name().and_then(|name| name.to_str()) {
-        Some("twinferry") => {
+        Some("wataru") => {
             require_native();
-            twinferry_manager::main(args.collect())
+            wataru_manager::main(args.collect())
         }
-        Some("twinferry-server") => {
+        Some("wataru-server") => {
             require_native();
-            twinferry_server::main(args)
+            wataru_server::main(args)
         }
         _ => {}
     }
@@ -48,17 +48,17 @@ fn main() {
     let _ = program;
     let role = args.next().unwrap_or_default();
     match role.as_str() {
-        "client" => twinferry_client::main(args),
-        "server" => twinferry_server::main(args),
-        "daemon" => twinferry_supervisor::main(kernel(), args.collect()),
-        "supervise" => twinferry_supervisor::hosted(kernel()),
-        "desktop" => twinferry_control::main(kernel(), guard(), args.collect()),
-        "cloudflared-guard" => twinferry_transports::cloudflare::guard(args),
+        "client" => wataru_client::main(args),
+        "server" => wataru_server::main(args),
+        "daemon" => wataru_supervisor::main(kernel(), args.collect()),
+        "supervise" => wataru_supervisor::hosted(kernel()),
+        "desktop" => wataru_control::main(kernel(), guard(), args.collect()),
+        "cloudflared-guard" => wataru_transports::cloudflare::guard(args),
         #[cfg(target_os = "linux")]
-        "manager" => twinferry_manager::worker(args.collect()),
-        "local-tun" => twinferry_local_tun::main(args.collect()),
+        "manager" => wataru_manager::worker(args.collect()),
+        "local-tun" => wataru_local_tun::main(args.collect()),
         "subscription" => subscription(&args.collect::<Vec<_>>()),
-        "recommended" => twinferry_rule_sources::recommended::main(),
+        "recommended" => wataru_rule_sources::recommended::main(),
         "loopback" => println!("{}", local_host(&args.next().unwrap_or_default())),
         "rules" => build_rules(args.collect()).unwrap_or_else(|fault| fail(fault)),
         "version" => println!("{}", env!("CARGO_PKG_VERSION")),
@@ -75,7 +75,7 @@ fn main() {
 fn require_native() {
     let expected = env::consts::ARCH;
     if fs::read_to_string("/proc/sys/kernel/arch").is_ok_and(|actual| actual.trim() != expected) {
-        fail(format_args!("此 TwinFerry 软件包仅支持原生 {expected}，请使用对应架构的软件包。"));
+        fail(format_args!("此 Wataru 软件包仅支持原生 {expected}，请使用对应架构的软件包。"));
     }
 }
 
@@ -101,9 +101,9 @@ fn guard() -> Program {
 /// 规则订阅的一次操作。每次都是独立的短命进程，不可信内容不进入长期运行的角色。
 fn subscription(args: &[String]) -> ! {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["download"] => twinferry_rule_sources::subscription::main(),
-        ["parse"] => twinferry_rule_import::main(),
-        ["validate"] => twinferry_local_tun::validate_subscription(),
+        ["download"] => wataru_rule_sources::subscription::main(),
+        ["parse"] => wataru_rule_import::main(),
+        ["validate"] => wataru_local_tun::validate_subscription(),
         _ => exit(2),
     }
 }
@@ -113,7 +113,7 @@ fn build_rules(args: Vec<String>) -> Result<()> {
     let (output, directory) = match &args[..] {
         [output] => (output, None),
         [output, directory] => (output, Some(directory)),
-        _ => return Err(Fault::plain("用法：twinferry-core rules 输出文件 [本地发行数据目录]")),
+        _ => return Err(Fault::plain("用法：wataru-core rules 输出文件 [本地发行数据目录]")),
     };
     let release = match directory {
         Some(directory) => source::local_release(Path::new(directory))?,

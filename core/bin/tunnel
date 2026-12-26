@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# TwinFerry 内核快捷启停脚本（不是 Linux 安装包管理器）。
+# Wataru 内核快捷启停脚本（不是 Linux 安装包管理器）。
 #
 # 用法:
 #   bin/tunnel up              启动两端（同机自测/同机部署；server 57723、client 57724）
@@ -12,7 +12,7 @@
 #   bin/tunnel restart <角色>  重启
 #   bin/tunnel fg <角色>       前台运行（调试用，Ctrl+C 结束）
 #
-# 配置来自环境变量，或 tunnel.env / ~/.simple-tunnel/env（见 tunnel.env.example）：
+# 配置来自环境变量，或 tunnel.env / ~/.wataru/env（见 tunnel.env.example）：
 #   TUNNEL_TOKEN               独立高熵客户端凭据（32 随机字节的 base64url）
 #   TUNNEL_TOKEN_FILE          凭据文件（推荐，不回显凭据）
 #   TUNNEL_TLS_CERT_FILE       server 的 PEM 证书链
@@ -31,18 +31,18 @@
 #   TUNNEL_HEARTBEAT_TIMEOUT_MS  已建隧道存活超时毫秒（可选）
 #   TUNNEL_STALL_TIMEOUT_MS    背压、半关闭与普通 HTTP 无进展超时毫秒（可选）
 #   TUNNEL_MAX_CONNECTIONS     连接上限（可选）
-#   TUNNEL_STATE_DIR           状态目录，默认 ~/.simple-tunnel
+#   TUNNEL_STATE_DIR           状态目录，默认 ~/.wataru
 #   TUNNEL_ENV                 第二个配置文件，默认 core/tunnel.env
-#   TWINFERRY_CORE             内核可执行文件，默认 core/target/release/twinferry-core
+#   WATARU_CORE             内核可执行文件，默认 core/target/release/wataru-core
 #
 # 后台进程由内核的 daemon 角色监管：角色退出后自动拉起，向监管进程发送 SIGTERM 停止监管。
 
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-STATE_DIR="${TUNNEL_STATE_DIR:-$HOME/.simple-tunnel}"
+STATE_DIR="${TUNNEL_STATE_DIR:-$HOME/.wataru}"
 ENV_FILE="${TUNNEL_ENV:-$ROOT/tunnel.env}"
-CORE="${TWINFERRY_CORE:-$ROOT/target/release/twinferry-core}"
+CORE="${WATARU_CORE:-$ROOT/target/release/wataru-core}"
 
 # 顺序 source，文件直接赋值会覆盖已有环境；后加载文件覆盖前一个。
 for candidate in "$STATE_DIR/env" "$ENV_FILE"; do
@@ -179,7 +179,7 @@ case "$COMMAND" in
   help|-h|--help|logs) ;;
   *)
     if [ ! -x "$CORE" ]; then
-      warn "找不到内核 $CORE。先运行 cargo build --release --manifest-path core/Cargo.toml -p twinferry-app，或设置 TWINFERRY_CORE。"
+      warn "找不到内核 $CORE。先运行 cargo build --release --manifest-path core/Cargo.toml -p wataru-app，或设置 WATARU_CORE。"
       exit 1
     fi
     ;;

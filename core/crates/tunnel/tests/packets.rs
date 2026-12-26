@@ -12,8 +12,8 @@ use std::{
 };
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use twinferry_base::{Result, Target};
-use twinferry_tunnel::{
+use wataru_base::{Result, Target};
+use wataru_tunnel::{
     Protocol, TlsStream, Tunnel,
     frame::HEARTBEAT_FRAME,
     link::{Framing, Lifetime},

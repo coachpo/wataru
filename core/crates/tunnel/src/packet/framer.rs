@@ -2,7 +2,7 @@
 
 use super::protocol;
 use bytes::{Buf, Bytes, BytesMut};
-use twinferry_base::Result;
+use wataru_base::Result;
 
 const PREFIX: usize = 2;
 /// IPv6 非 jumbo 的 UDP 载荷上限。IPv4 还受 IP 首部限制，由发送方按实际地址族检查。

@@ -1,6 +1,6 @@
-# TwinFerry · 双渡
+# Wataru · Wataru
 
-TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以用 UU 远程、Cloudflare Tunnel，或已有的 TCP 通道连接同一出口。App 内置代理内核、uu-client、[cloudflared](docs/runtime.md)、本地 TUN 组件和离线规则库。Linux 只需一份对应架构的软件包。
+Wataru 是自托管的原生 macOS 代理客户端和 Linux 出口。可以用 UU 远程、Cloudflare Tunnel，或已有的 TCP 通道连接同一出口。App 内置代理内核、uu-client、[cloudflared](docs/runtime.md)、本地 TUN 组件和离线规则库。Linux 只需一份对应架构的软件包。
 
 **先选接管方式，再选分流策略。** 只配置特定应用可用手动代理；遵循系统设置的应用可用系统代理。需要从已有 SOCKS 入口按应用和域名处理指定范围内的 TCP，可用[本地 TUN](apps/macos/docs/local-tun.md)。透明 TCP / UDP 及向 Linux 转发原始 IPv4 / IPv6 的远端 IP 隧道仍走系统扩展。全机接管与全局代理不是同一选项。
 
@@ -16,30 +16,30 @@ TwinFerry 是自托管的原生 macOS 代理客户端和 Linux 出口。可以�
 
 **已有运行官方 UU Remote 的远端 Mac 和兼容的隧道出口？** 可从第 2 步开始。选择内置 UU，填写原映射在远端访问的目标，不填本机转发端口。本机不必运行官方应用，但远端的 UU Remote 和出口服务仍需在线。已有映射请先看[逐路切换](apps/macos/docs/migration.md#独立命令行客户端逐路切换)和[官方 macOS 被控端实测](transports/uu/docs/official-macos.md)。
 
-1. **设置出口。** 在 GNU Linux 上按[安装说明](docs/linux.md)校验并解压软件包，在解压后的 `twinferry/` 目录运行以下命令。此例使用 UU，扫码后由同一用户启动服务：
+1. **设置出口。** 在 GNU Linux 上按[安装说明](docs/linux.md)校验并解压软件包，在解压后的 `wataru/` 目录运行以下命令。此例使用 UU，扫码后由同一用户启动服务：
 
    ```bash
-   bin/twinferry setup --uu
-   bin/twinferry uu login
-   bin/twinferry start
-   bin/twinferry doctor
+   bin/wataru setup --uu
+   bin/wataru uu login
+   bin/wataru start
+   bin/wataru doctor
    ```
 
    只用 Cloudflare 或已有转发器时不需要 UU 登录。两条线路也可并用，见[线路配置](docs/transports.md)。只将 `ca.pem` 和 `client.token` 安全交给 Mac，服务器私钥留在出口。不要将出口私有 CA 设为系统根证书。
 
-2. **在 Mac 配置身份和线路。** 使用 macOS 14 或更高版本。打开 [TwinFerry.app](apps/macos/docs/operations.md)，按向导填写出口证书名称，选择 CA 和客户端凭据。要让应用保管副本，请点「导入到双渡」并保存。使用内置客户端时，UU 远程需扫码、选设备和设备可达的出口端点；Cloudflare 需填写已发布的 Tunnel 主机名。要复用本机官方 UU Remote 或独立 cloudflared 已建立的转发，请选相应的「外部客户端」，填本机映射地址和端口。
+2. **在 Mac 配置身份和线路。** 使用 macOS 14 或更高版本。打开 [Wataru.app](apps/macos/docs/operations.md)，按向导填写出口证书名称，选择 CA 和客户端凭据。要让应用保管副本，请点「导入到Wataru」并保存。使用内置客户端时，UU 远程需扫码、选设备和设备可达的出口端点；Cloudflare 需填写已发布的 Tunnel 主机名。要复用本机官方 UU Remote 或独立 cloudflared 已建立的转发，请选相应的「外部客户端」，填本机映射地址和端口。
 
 3. **启用并核对路径。** 从手动代理开始，启动服务并检查链路。默认地址为 `127.0.0.1:57724`，可使用 SOCKS5h、HTTP 或 CONNECT。到「连接」核对实际目标、命中规则、直连或代理、出口和线路。确认后再选[接管和 DNS](apps/macos/docs/capture.md)。停止服务前先恢复本次接管；仅关闭控制台可保留后台和菜单栏。
 
 4. **需要同时使用两个代理端口？** 在同一控制台点「新增入口…」，使用不同的监听端口，分别配置和启动。只想让一个端口在同一出口的多条线路之间切换，则在该入口「出口与线路」内添加线路。见[多入口管理](apps/macos/docs/operations.md#管理多个入口)。
 
-要在同一端口保留两套 UU 配置，请在同一出口下添加两条线路，而非再建一个入口。官方客户端负责外部映射，双渡负责应用的代理端口。端口不同不代表可以同时控制同一台设备，见[内外部切换](apps/macos/docs/migration.md#同一入口保留两条-uu-线路)。
+要在同一端口保留两套 UU 配置，请在同一出口下添加两条线路，而非再建一个入口。官方客户端负责外部映射，Wataru负责应用的代理端口。端口不同不代表可以同时控制同一台设备，见[内外部切换](apps/macos/docs/migration.md#同一入口保留两条-uu-线路)。
 
 ### 使用现有入口智能分流
 
 在控制台验证已启动的回环手动代理，选择全局代理并锁定各自线路。打开「本地 TUN → 推荐方案」，启用智能分流并检查预填的分域范围，保存后再授权安装和启动。无需另装 Clash 或寻找订阅；[规则订阅](docs/rule-sources.md)只导入路由规则，不导入节点。到[连接中心](apps/macos/docs/connections.md)核对实际路径、查看应用流量或添加覆盖。
 
-本地 TUN 不替换默认路由。使用 UU、Cloudflare 或外部映射时只接管选中后缀的 Fake-IP；范围外或应用自带加密 DNS 的流量可能不经过双渡。普通 UDP、QUIC 和 ICMP 不走该 TCP 代理。
+本地 TUN 不替换默认路由。使用 UU、Cloudflare 或外部映射时只接管选中后缀的 Fake-IP；范围外或应用自带加密 DNS 的流量可能不经过Wataru。普通 UDP、QUIC 和 ICMP 不走该 TCP 代理。
 
 ### 如何选择
 

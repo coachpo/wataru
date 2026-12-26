@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CERTS = ROOT / "core/test/fixtures"
 PORT = 38443
 MTU = 1280
-LEFT = {4: "10.77.0.2", 6: "fd77:7477:696e::2"}
-RIGHT = {4: "10.77.0.1", 6: "fd77:7477:696e::1"}
+LEFT = {4: "10.77.0.2", 6: "fd77:7761:7461:7275::2"}
+RIGHT = {4: "10.77.0.1", 6: "fd77:7761:7461:7275::1"}
 LOCAL = {4: "127.0.0.1", 6: "::1"}
 
 
@@ -34,7 +34,7 @@ def ip(*args):
 def ingress(version):
     # 同一网络命名空间中的两端默认会在内核本机短路。只让本机发出的两个精确目标
     # 优先查各自的 TUN 表，从接口注入的回包仍走 local。离开前恢复初始 rule。
-    if not Path("/.dockerenv").exists() or set(os.listdir("/sys/class/net")) != {"lo", "twinferry0"}:
+    if not Path("/.dockerenv").exists() or set(os.listdir("/sys/class/net")) != {"lo", "wataru0"}:
         raise RuntimeError("必须仅有容器回环和已协商的出口 TUN")
     family = f"-{version}"
     with ExitStack() as cleanup:
@@ -47,7 +47,7 @@ def ingress(version):
         ip("link", "set", "tfclient", "mtu", str(MTU), "up")
         for num, device, destination, source in (
             (1, "tfclient", RIGHT[version], LEFT[version]),
-            (2, "twinferry0", LEFT[version], RIGHT[version]),
+            (2, "wataru0", LEFT[version], RIGHT[version]),
         ):
             table = str(100 + num)
             route = (destination, "dev", device, "src", source, "table", table)
@@ -206,7 +206,7 @@ async def exercise(pump, protocol):
             async with await asyncio.start_server(accept, host, PORT):
                 await asyncio.gather(*(request(block) for block in blocks))
         else:
-            alpn = ["twinferry-quic-test"]
+            alpn = ["wataru-quic-test"]
             server = QuicConfiguration(is_client=False, alpn_protocols=alpn)
             server.load_cert_chain(CERTS / "tls-server.pem", CERTS / "tls-server-key.pem")
             client = QuicConfiguration(is_client=True, alpn_protocols=alpn, server_name="localhost")

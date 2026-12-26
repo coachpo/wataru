@@ -1,16 +1,16 @@
-# TwinFerry 代理内核
+# Wataru 代理内核
 
-本目录提供手动代理、固定 TCP 入口、TLS 隧道两端和桌面监管。日常使用建议安装 [TwinFerry.app](../apps/macos/docs/operations.md) 和 [Linux 统一出口包](../docs/linux.md)，不必单独运行以下程序。已有出口可以继续通过 `simple-tunnel/6` 转发 TCP。使用 UDP 或 IP 隧道需要同时支持 [`twinferry/7`](../docs/packet.md) 并开启相应能力。
+本目录提供手动代理、固定 TCP 入口、TLS 隧道两端和桌面监管。日常使用建议安装 [Wataru.app](../apps/macos/docs/operations.md) 和 [Linux 统一出口包](../docs/linux.md)，不必单独运行以下程序。已有出口可以继续通过 `wataru/tcp-1` 转发 TCP。使用 UDP 或 IP 隧道需要同时支持 [`wataru/packet-1`](../docs/packet.md) 并开启相应能力。
 
 ## 从源码运行 TCP 代理
 
-1. 在完整的 TwinFerry 工作树中，用 [Rust](Cargo.toml) 1.100 或更高版本和 C 编译器从仓库根构建内核：
+1. 在完整的 Wataru 工作树中，用 [Rust](Cargo.toml) 1.100 或更高版本和 C 编译器从仓库根构建内核：
 
    ```bash
-   cargo build --locked --release --manifest-path core/Cargo.toml -p twinferry-app
+   cargo build --locked --release --manifest-path core/Cargo.toml -p wataru-app
    ```
 
-   入口和出口是同一个可执行文件 `core/target/release/twinferry-core` 的不同角色。下文两个终端均先从仓库根执行 `cd core`。
+   入口和出口是同一个可执行文件 `core/target/release/wataru-core` 的不同角色。下文两个终端均先从仓库根执行 `cd core`。
 
 2. 按[身份与凭据](docs/identity.md)准备出口证书、可信 CA 和独立客户端凭据。示例用私有 CA、证书 DNS 名 `exit.tunnel.test` 和同机回环。不要使用仓库中的公开测试材料部署服务。
 3. 分机运行时，请先确认[传输线路](../docs/transports.md)能把入口端的 TCP 连接送到出口监听点。已有[端口映射](docs/port-mapping.md)或[外部 Cloudflare 转发器](docs/cloudflare.md)时，将下方 `--server` 改成入口实际拨号地址；`--server-name` 则必须匹配出口证书。
@@ -18,15 +18,15 @@
 出口终端：
 
 ```bash
-D="$HOME/.simple-tunnel/identity"
-target/release/twinferry-core server --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem" --token-file "$D/client.token"
+D="$HOME/.wataru/identity"
+target/release/wataru-core server --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem" --token-file "$D/client.token"
 ```
 
 入口终端：
 
 ```bash
-D="$HOME/.simple-tunnel/identity"
-target/release/twinferry-core client --server 127.0.0.1:57723 --server-name exit.tunnel.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
+D="$HOME/.wataru/identity"
+target/release/wataru-core client --server 127.0.0.1:57723 --server-name exit.tunnel.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
 ```
 
 应用连接 `127.0.0.1:57724` 即可使用 SOCKS5、普通 HTTP 或 HTTPS CONNECT。用 `curl --noproxy "" --socks5-hostname 127.0.0.1:57724 https://example.com/` 传递域名，再对照出口目标记录和响应。更多检查、后台启停和超时设置见[运行手册](docs/operations.md)。

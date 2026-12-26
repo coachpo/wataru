@@ -23,7 +23,7 @@ use tokio::{
     sync::watch,
     task::JoinSet,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     addr::is_ip,
     clock::Tick,
@@ -34,12 +34,12 @@ use twinferry_base::{
     profile::{self, CaptureMode, Route, RouteStatus},
     resolve::Resolver,
 };
-use twinferry_dns::{Context, Dns, Question};
-use twinferry_policy::{
+use wataru_dns::{Context, Dns, Question};
+use wataru_policy::{
     self as policy, Action, Decision, Policy, PolicyProfile, Projection, database::read_database,
     domains::normalize_host,
 };
-use twinferry_tunnel::{
+use wataru_tunnel::{
     Channel, Tcp, Tunnel,
     link::Observer,
     open::{Identity, stage},

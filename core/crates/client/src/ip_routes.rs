@@ -13,14 +13,14 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::watch, task::JoinSet};
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result,
     addr::{ip_text, is_ip, split_zone},
     clock::{Tick, within},
     resolve::Resolver,
 };
-use twinferry_routing::Network;
-use twinferry_tunnel::{Tunnel, link::Observer};
+use wataru_routing::Network;
+use wataru_tunnel::{Tunnel, link::Observer};
 
 /// 交给系统扩展安装的一份路由。
 #[derive(Serialize)]

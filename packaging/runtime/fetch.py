@@ -100,7 +100,7 @@ def build_darwin(arch, output, cache):
             subprocess.run(["tar", "-xzf", archive, "-C", root], check=True)
         flags = (
             f"-X main.Version={spec['version']} "
-            "-X github.com/cloudflare/cloudflared/cmd/cloudflared/updater.BuiltForPackageManager=TwinFerry"
+            "-X github.com/cloudflare/cloudflared/cmd/cloudflared/updater.BuiltForPackageManager=Wataru"
         )
         subprocess.run([
             root / "go/bin/go", "build", "-trimpath", "-buildvcs=false", "-mod=readonly",
@@ -146,8 +146,8 @@ def main():
         parser.error(f"输出位置已被占用: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as work:
-        cache = Path(os.environ.get("TWINFERRY_RUNTIME_CACHE") or work).resolve()
-        offline = os.environ.get("TWINFERRY_RUNTIME_OFFLINE") == "1"
+        cache = Path(os.environ.get("WATARU_RUNTIME_CACHE") or work).resolve()
+        offline = os.environ.get("WATARU_RUNTIME_OFFLINE") == "1"
         ready = Path(work) / "ready"
         ready.mkdir()
         stage(args.platform, args.arch, ready, cache, offline)

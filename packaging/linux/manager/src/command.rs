@@ -6,7 +6,7 @@ use std::{
     process::Stdio,
 };
 use tokio::process::Command;
-use twinferry_base::{Fault, Result, fault::errno_name};
+use wataru_base::{Fault, Result, fault::errno_name};
 
 /// 命令行的写法，用于错误说明。参数只含文件路径，不含凭据。
 fn shown(command: &Command) -> String {

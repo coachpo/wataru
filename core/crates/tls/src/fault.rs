@@ -6,7 +6,7 @@
 use crate::trust::UNTRUSTED;
 use rustls::{AlertDescription, CertificateError, Error, InvalidMessage, PeerIncompatible, PeerMisbehaved};
 use std::io::{self, ErrorKind};
-use twinferry_base::{Fault, Result, fault::RESET};
+use wataru_base::{Fault, Result, fault::RESET};
 
 /// 接入的连接没有按时完成 TLS 握手。
 pub const HANDSHAKE_TIMED_OUT: &str = "ERR_TLS_HANDSHAKE_TIMEOUT";

@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use std::time::{Duration, Instant};
-use twinferry_lab::{
+use wataru_lab::{
     app::{App, Proxy},
     pattern,
     role::{Core, Role},
@@ -36,7 +36,7 @@ async fn measure(model: Model, args: &[String], policy: bool) {
     let entry = route.proxy();
     let small = pattern(64, 1);
     for _ in 0..10 {
-        twinferry_lab::app::round_trip(entry, Proxy::Socks5, echo.site(), &small).await;
+        wataru_lab::app::round_trip(entry, Proxy::Socks5, echo.site(), &small).await;
     }
     let before = idle(&route, &echo).await;
 

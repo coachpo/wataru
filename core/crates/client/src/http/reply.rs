@@ -7,12 +7,12 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
-use twinferry_base::{
+use wataru_base::{
     Result,
     clock::{Tick, Timer},
 };
-use twinferry_http1::error_response;
-use twinferry_tunnel::Tcp;
+use wataru_http1::error_response;
+use wataru_tunnel::Tcp;
 
 /// 排队的字节达到此值就停读对应的上游。写给应用时也按它分段，每写出一段算一次进展。
 pub const BUFFER: usize = 64 * 1024;

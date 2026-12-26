@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-lab"
+name = "wataru-lab"
 description = "网络实验、长测与性能测量的负载和对端，只用于测试"
 version.workspace = true
 edition.workspace = true
@@ -20,10 +20,10 @@ serde_json.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
-twinferry-base.workspace = true
-twinferry-dns.workspace = true
-twinferry-policy.workspace = true
-twinferry-routing.workspace = true
-twinferry-server.workspace = true
-twinferry-tls.workspace = true
-twinferry-tunnel.workspace = true
+wataru-base.workspace = true
+wataru-dns.workspace = true
+wataru-policy.workspace = true
+wataru-routing.workspace = true
+wataru-server.workspace = true
+wataru-tls.workspace = true
+wataru-tunnel.workspace = true

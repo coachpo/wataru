@@ -17,16 +17,16 @@ use tokio::{
     sync::watch,
     task::JoinSet,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Target,
     config::{Env, Token},
     dial::Dial,
     resolve::Resolver,
     service::{Slots, listen, serve},
 };
-use twinferry_server::{Config, Server};
-use twinferry_tls::{ClientTls, TlsDial, TlsStream, Trust};
-use twinferry_tunnel::open::{Exit, Identity};
+use wataru_server::{Config, Server};
+use wataru_tls::{ClientTls, TlsDial, TlsStream, Trust};
+use wataru_tunnel::open::{Exit, Identity};
 
 pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/fixtures");
 /// 公开的测试凭据。
@@ -56,7 +56,7 @@ impl Names {
             gate.asked.lock().unwrap().push(host.to_owned());
             drop(gate.released.wait_while(gate.held.lock().unwrap(), |held| *held).unwrap());
             if host == "missing.test" {
-                return Err(twinferry_base::Fault::new("ENOTFOUND", "getaddrinfo ENOTFOUND missing.test"));
+                return Err(wataru_base::Fault::new("ENOTFOUND", "getaddrinfo ENOTFOUND missing.test"));
             }
             Ok(vec!["127.0.0.1:0".parse().unwrap()])
         })
@@ -212,7 +212,7 @@ impl Helper {
         fs::create_dir(&directory).unwrap();
         let guard = "set -e\n[ -z \"$TUNNEL_TOKEN$HOME\" ]\n[ \"$1\" = --mtu ]\n";
         let record = "echo \"$2\" >> \"$(dirname \"$0\")/opened\"\necho $$ > \"$(dirname \"$0\")/pid\"\n";
-        let path = directory.join("twinferry-tun");
+        let path = directory.join("wataru-tun");
         // 由子进程写入：并行的用例正在创建进程时，本进程持有的可写描述符会让紧接着的执行报 `ETXTBSY`。
         let write = ["-c", "printf %s \"$1\" > \"$0\" && chmod 700 \"$0\""];
         let text = format!("#!/bin/sh\n{guard}{record}{script}\n");
@@ -224,7 +224,7 @@ impl Helper {
     }
 
     pub fn argument(&self) -> String {
-        format!("--tun-helper={}", self.0.join("twinferry-tun").display())
+        format!("--tun-helper={}", self.0.join("wataru-tun").display())
     }
 
     /// 每次启动时收到的 MTU。

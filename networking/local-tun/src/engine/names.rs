@@ -12,9 +12,9 @@ use futures::{
     future::{LocalBoxFuture, Shared, ready},
 };
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, net::IpAddr, rc::Rc, sync::LazyLock, time::Duration};
-use twinferry_base::{Abort, Fault, addr::is_ip};
-use twinferry_dns::{Context, Dns, Transport, wire::parse_query};
-use twinferry_policy::{
+use wataru_base::{Abort, Fault, addr::is_ip};
+use wataru_dns::{Context, Dns, Transport, wire::parse_query};
+use wataru_policy::{
     address::{Range, coalesce, contains, format_ip, overlaps, parse_ip, parse_range},
     domains::{domain, matches_suffix},
 };
@@ -29,7 +29,7 @@ const SERVFAIL: u8 = 2;
 const REFUSED: u8 = 5;
 
 /// 虚拟地址池。
-static POOLS: LazyLock<Vec<Range>> = LazyLock::new(|| ranges(&["198.18.0.0/15", "fd7a:7477:696e::/64"]));
+static POOLS: LazyLock<Vec<Range>> = LazyLock::new(|| ranges(&["198.18.0.0/15", "fd7a:7761:7461:7275::/64"]));
 /// 不能作为业务目标，也不能作为解析器的地址。
 static RESERVED: LazyLock<Vec<Range>> = LazyLock::new(|| {
     ranges(&["0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3", "::", "::1", "fe80::/10", "ff00::/8"])

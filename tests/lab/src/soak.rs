@@ -3,7 +3,7 @@
 use serde_json::json;
 use std::time::Duration;
 use tokio::time::{Instant, sleep, sleep_until};
-use twinferry_lab::{
+use wataru_lab::{
     app::{App, Proxy, post, round_trip},
     pattern,
     role::Core,

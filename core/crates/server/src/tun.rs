@@ -13,8 +13,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
-use twinferry_base::{Fault, Result, clock::within, sock::LINGER};
-use twinferry_tunnel::{
+use wataru_base::{Fault, Result, clock::within, sock::LINGER};
+use wataru_tunnel::{
     Tunnel,
     packet::{Framer, TUN_DEVICE},
 };

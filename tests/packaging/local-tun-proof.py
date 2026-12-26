@@ -158,7 +158,7 @@ def transfer(dev, echo, number, accepted):
 def verify(bundle, lab, work):
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", bundle], check=True)
     helpers = bundle / "Contents/Helpers"
-    core = helpers / "twinferry-core"
+    core = helpers / "wataru-core"
     args = argparse.Namespace(core=core)
     token = work / "client.token"
     token.write_text(secrets.token_urlsafe(32))
@@ -178,7 +178,7 @@ def verify(bundle, lab, work):
         events = []
         with frames.worker(args, proof(first.port, first.process.pid, first.opened), events, 4) as dev:
             transfer(dev, echo, 1, True)
-            # 会话进行中，同一端口换成了另一个同样由双渡签名的入口。
+            # 会话进行中，同一端口换成了另一个同样由Wataru签名的入口。
             first.stop()
             second = stack.enter_context(entry(core, echo.exit, token, first.port))
             assert second.port == first.port

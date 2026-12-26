@@ -38,17 +38,17 @@ impl Core {
         Self { client: role("client"), server: role("server") }
     }
 
-    /// 默认是 `TWINFERRY_CORE` 指向的内核。`TWINFERRY_LAB_CLIENT` 与 `TWINFERRY_LAB_SERVER` 可以换成
+    /// 默认是 `WATARU_CORE` 指向的内核。`WATARU_LAB_CLIENT` 与 `WATARU_LAB_SERVER` 可以换成
     /// 其他版本的启动命令，用于同环境对照。
     pub fn from_env() -> Self {
         let words = |name| env::var(name).ok().map(|line| line.split_whitespace().map(str::to_owned).collect());
-        let core = env::var("TWINFERRY_CORE").map(|program| Self::new(&program));
+        let core = env::var("WATARU_CORE").map(|program| Self::new(&program));
         let given = |name, role: fn(&Self) -> &Vec<String>| {
-            words(name).unwrap_or_else(|| role(core.as_ref().expect("需要 TWINFERRY_CORE")).clone())
+            words(name).unwrap_or_else(|| role(core.as_ref().expect("需要 WATARU_CORE")).clone())
         };
         Self {
-            client: given("TWINFERRY_LAB_CLIENT", |core| &core.client),
-            server: given("TWINFERRY_LAB_SERVER", |core| &core.server),
+            client: given("WATARU_LAB_CLIENT", |core| &core.client),
+            server: given("WATARU_LAB_SERVER", |core| &core.server),
         }
     }
 

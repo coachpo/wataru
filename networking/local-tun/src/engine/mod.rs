@@ -30,7 +30,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::OnceCell;
-use twinferry_base::clock::Tick;
+use wataru_base::clock::Tick;
 
 pub use config::{Config, Listeners};
 pub use decider::{Action, Report};

@@ -23,8 +23,8 @@ use std::{sync::Arc, time::Duration};
 use time::OffsetDateTime;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use twinferry_base::{Abort, Result, Target, dial::Dial, resolve::Resolver};
-use twinferry_tls::{ClientTls, Protocol, ServerTls, TlsDial, TlsStream, Trust};
+use wataru_base::{Abort, Result, Target, dial::Dial, resolve::Resolver};
+use wataru_tls::{ClientTls, Protocol, ServerTls, TlsDial, TlsStream, Trust};
 use x509_parser::der_parser::asn1_rs::{Any, FromDer};
 
 pub const CA: &[u8] = include_bytes!("../../../../test/fixtures/tls-ca.pem");

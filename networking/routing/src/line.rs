@@ -6,13 +6,13 @@ use crate::{
 };
 use serde::Serialize;
 use std::time::Duration;
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault,
     clock::iso_now,
     fault::Text,
     profile::{RouteState, RouteStatus},
 };
-use twinferry_tunnel::{open::stage, packet::Capabilities, proto::CAPABILITY};
+use wataru_tunnel::{open::stage, packet::Capabilities, proto::CAPABILITY};
 
 #[derive(Default)]
 pub(crate) struct LineState {

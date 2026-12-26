@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-supervisor"
+name = "wataru-supervisor"
 description = "后台监管：进程生命周期、控制通道、事件记录与启动交接"
 version.workspace = true
 edition.workspace = true
@@ -14,8 +14,8 @@ rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-transports.workspace = true
+wataru-base.workspace = true
+wataru-transports.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

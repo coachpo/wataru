@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpStream, sync::Notify};
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     clock::{Tick, Timer, within},
     service::Slot,

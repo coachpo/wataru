@@ -7,7 +7,7 @@
       "proxy-list.txt": "sha256:aa6f0e1ce5efdb84337220c37674c9e605502c5fb273f8ffb20e4b0d15b6536d",
       "geoip.dat": "sha256:54648face93ff9cdb6174b2dc4bf3f3394900333ef63084cb44e7dcbe7a82b9b"
     },
-    "format": "twinferry.geo/1",
+    "format": "wataru.geo/1",
     "geosite": {
       "cn": [
         "H4sIAAAAAAAAA1XIQQqAIBAF0L2n6ATybZe3KflOgjmQI3n8aNnu8VZsGwICACxC7cUYU3ONj89l2rjpjd1cHrVGzj3Z/6XYOQ6f9HKiKpUfX3d4drZWAAAA"
@@ -24,7 +24,7 @@
         "H4sIAAAAAAAAAzMysLQ0MDQwNDAwMFBIT83PLLBKyy9KzUzP40pOMjAwNzQw0AUzjAwMAJ/ajU8sAAAA"
       ]
     },
-    "snapshotDigest": "4f18cfd0aef30e7e8b1042d04ab47ea34d9fab6b0a24eb7687cfc5a55d603b45"
+    "snapshotDigest": "20b557a94250b92a2371ac4de90f5cd94467cc2e28dfb3c79a51738170e7f99d"
   },
   "older": {
     "version": "200001010000",
@@ -34,7 +34,7 @@
       "proxy-list.txt": "sha256:aa6f0e1ce5efdb84337220c37674c9e605502c5fb273f8ffb20e4b0d15b6536d",
       "geoip.dat": "sha256:54648face93ff9cdb6174b2dc4bf3f3394900333ef63084cb44e7dcbe7a82b9b"
     },
-    "format": "twinferry.geo/1",
+    "format": "wataru.geo/1",
     "geosite": {
       "cn": [
         "H4sIAAAAAAAAAzMyMDAwMDQwBFEK6an5xZklqVbJeVx5qeV6aZkVJaVFqXolqcUlXGmlOTlWqRWJySWo4umZJRmlSXrJ+blc6fn56TmpICYADad6ZFYAAAA="
@@ -51,6 +51,6 @@
         "H4sIAAAAAAAAAzMyMDAwMDQwBFEK6an5mQVWaflFqZnpeVzJSQYG5oYGBrpghpGBAQBrZkAiLAAAAA=="
       ]
     },
-    "snapshotDigest": "eb2a86d6e142108f6454bb552e1c03d45bc590d5523f1cdb9f0bf7a4d96a995a"
+    "snapshotDigest": "59543a00ec4c426bcfadfbc844a5b0747e387548b338ffd9b0d5343c4b8bf7b8"
   }
 }

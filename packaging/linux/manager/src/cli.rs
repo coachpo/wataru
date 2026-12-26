@@ -1,4 +1,4 @@
-//! `twinferry` 的命令行。
+//! `wataru` 的命令行。
 //!
 //! 成功的结果是标准输出上的一个 JSON 对象；失败是标准错误上的一行说明，退出码为 1，用法错误也不例外。
 
@@ -21,10 +21,10 @@ use std::{
     io::{self, Write},
 };
 use tokio::process::Command;
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 const HELP: &str = "\
-用法：twinferry <命令>，或 twinferry <server|uu|cloudflare> <命令>
+用法：wataru <命令>，或 wataru <server|uu|cloudflare> <命令>
   install | uninstall          将本目录下的管理命令和出口程序链接到 ~/.local/bin，或撤销链接
   setup [--name DNS或IP] [--identity 既有目录 | --new-identity] [--host IP] [--port 端口]
         [--uu | --uu-config 文件] [--cloudflare-token 文件] [--udp] [--tun] [--mtu 1280..9000]
@@ -50,7 +50,7 @@ pub async fn run(package: Package, args: Vec<String>) -> Result<i32> {
     match (role, action, rest) {
         (None, "setup", options) => {
             if request(&package, Action::Status, None).await?.is_some() {
-                return Err(Fault::plain("配置前请先用 twinferry stop 停止服务"));
+                return Err(Fault::plain("配置前请先用 wataru stop 停止服务"));
             }
             print(&setup(&package, options.iter().map(|option| (*option).to_owned()).collect()).await?);
         }
@@ -129,7 +129,7 @@ async fn version(package: &Package) -> Result<Value> {
         other => other,
     };
     Ok(json!({
-        "twinferry": own.trim(), "arch": arch,
+        "wataru": own.trim(), "arch": arch,
         "uu": part("uu-host", "version").await?, "cloudflared": part("cloudflared", "--version").await?,
     }))
 }

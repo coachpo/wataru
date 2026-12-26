@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-base"
+name = "wataru-base"
 description = "错误、取消、计时、日志、地址、解析与拨号等公共设施"
 version.workspace = true
 edition.workspace = true

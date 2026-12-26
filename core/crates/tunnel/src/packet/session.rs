@@ -3,7 +3,7 @@
 use super::{Framer, Request, payload_length};
 use crate::{link::Tunnel, meter::Meter};
 use std::{pin::pin, time::Duration};
-use twinferry_base::{Fault, Result, clock::within};
+use wataru_base::{Fault, Result, clock::within};
 
 /// 双向逐包校验并转发，任一方结束即结束整个会话。`meter` 只统计完整报文的载荷。
 ///

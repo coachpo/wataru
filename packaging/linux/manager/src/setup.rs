@@ -19,12 +19,12 @@ use std::{
     path::{Path, PathBuf},
 };
 use tokio::process::Command;
-use twinferry_base::{
+use uuid::Uuid;
+use wataru_base::{
     Fault, Result,
     cli::{parse_integer, parse_port},
     config::TOKEN_LENGTH,
 };
-use uuid::Uuid;
 
 /// 保存后的配置，以及在客户端上配置这个出口所需的内容。
 #[derive(Debug, Serialize)]
@@ -127,7 +127,7 @@ fn merge(package: &Package, previous: Option<&Settings>, edits: &Edits) -> Resul
 /// 在新目录中签发一套独立的 CA、证书和客户端凭据。
 async fn issue(package: &Package, name: &str, directory: &Path) -> Result<()> {
     create_dir(directory)?;
-    let mut command = Command::new(package.root.join("lib/twinferry-identity"));
+    let mut command = Command::new(package.root.join("lib/wataru-identity"));
     execute(command.arg(name).current_dir(directory).env_clear()).await?;
     let mut secret = [0; TOKEN_LENGTH];
     rand::fill(&mut secret).expect("系统随机数可用");
@@ -181,7 +181,7 @@ mod tests {
             third.to_file_text(),
             first
                 .to_file_text()
-                .replace("exit.twinferry.test", "b.test")
+                .replace("exit.wataru.test", "b.test")
                 .replace("a.test:1\"", "a.test:1\",\n  \"dns-ttl\": \"1\"")
         );
     }

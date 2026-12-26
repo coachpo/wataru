@@ -8,12 +8,12 @@
 
 ```bash
 bin/build-macos --dmg
-bash tests/packaging/macos.sh --service apps/macos/.build/TwinFerry.app
+bash tests/packaging/macos.sh --service apps/macos/.build/Wataru.app
 bin/build-macos --loopback --dmg
-bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
+bash tests/packaging/macos.sh "apps/macos/.build/Wataru Loopback.app"
 ```
 
-- 使用独立源码副本，隔离 HOME、XDG、TUNNEL 状态目录、Cargo 和 SwiftPM 缓存。先取得校验过的 cloudflared 和三个锁文件的 Rust 依赖，再设置 `TWINFERRY_RUNTIME_OFFLINE=1`、`CARGO_NET_OFFLINE=true` 组装。
+- 使用独立源码副本，隔离 HOME、XDG、TUNNEL 状态目录、Cargo 和 SwiftPM 缓存。先取得校验过的 cloudflared 和三个锁文件的 Rust 依赖，再设置 `WATARU_RUNTIME_OFFLINE=1`、`CARGO_NET_OFFLINE=true` 组装。
 - [构建检查](../packaging/macos/verify.py)核对主程序、扩展和 `Contents/Helpers` 下的全部程序：只有原生架构，标识匹配，没有非系统动态库，不含 JIT 或可执行内存例外，最低系统版本不高于 14.0，三种 Provider 的实际类名与扩展清单一致。它还经内核确认内置 UU 的应用描述，并确认内核不信任测试证书。
 - [包级用例](../tests/packaging/macos.py)只从移到独立目录的应用启动组件，PATH 仅含系统目录。核对桌面管道重建后仍接回同一个监管实例、真实回环 HTTP、固定 TCP、错误凭据不能绕过出口、停止后移除 PID 文件，以及单独编译的 [Swift 进程](../tests/packaging/PacketPeer.swift)用扩展实际的 `Channel` 和证书检查拒绝错误令牌、接受正确令牌。
 - 两个应用通过 `codesign --verify --deep --strict`，两个镜像通过 `hdiutil verify`。
@@ -22,8 +22,8 @@ bash tests/packaging/macos.sh "apps/macos/.build/TwinFerry Loopback.app"
 
 ## 图标来源
 
-应用图标为内置 `image_gen` 生成的原创双渡图形，交付源文件 [AppIcon.png](../apps/macos/Sources/TwinFerry/Resources/AppIcon.png) 是 1024 × 1024 RGBA。打包时从这个源文件生成多尺寸 ICNS。图标生成提示词：
+应用图标为内置 `image_gen` 生成的原创Wataru图形，交付源文件 [AppIcon.png](../apps/macos/Sources/Wataru/Resources/AppIcon.png) 是 1024 × 1024 RGBA。打包时从这个源文件生成多尺寸 ICNS。图标生成提示词：
 
 ```text
-Original TwinFerry macOS app icon. 1024x1024 transparent PNG. Single centered macOS continuous-curvature rounded square, 824px wide with transparent padding outside, deep saturated maritime ultramarine-to-azure subtle gradient with an elegant fine highlight at the top bevel. Bold, unmistakable white folded paper ferry sailing right, a second smaller vivid aqua folded ferry going left below it. Their two sweeping parallel wakes connect the opposite shores as two curved separated strokes. Geometric folded-paper silhouettes, minimal faceted shadows, restrained dimensional Apple-style materials, one compact iconic glyph grouped centrally, balanced, calm, high contrast legible at 16px, straight-on. No typography, letters, badges, scenery, fine detail, extra frames or other icons.
+Original Wataru macOS app icon. 1024x1024 transparent PNG. Single centered macOS continuous-curvature rounded square, 824px wide with transparent padding outside, deep saturated maritime ultramarine-to-azure subtle gradient with an elegant fine highlight at the top bevel. Bold, unmistakable white folded paper ferry sailing right, a second smaller vivid aqua folded ferry going left below it. Their two sweeping parallel wakes connect the opposite shores as two curved separated strokes. Geometric folded-paper silhouettes, minimal faceted shadows, restrained dimensional Apple-style materials, one compact iconic glyph grouped centrally, balanced, calm, high contrast legible at 16px, straight-on. No typography, letters, badges, scenery, fine detail, extra frames or other icons.
 ```

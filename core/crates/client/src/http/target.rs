@@ -1,8 +1,8 @@
 //! 普通请求的目标地址。
 
-use twinferry_base::{Target, addr::ipv6_text};
-use twinferry_policy::domains::normalize_host;
 use url::Host;
+use wataru_base::{Target, addr::ipv6_text};
+use wataru_policy::domains::normalize_host;
 
 const DEFAULT_PORT: u16 = 80;
 

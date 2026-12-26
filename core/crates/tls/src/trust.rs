@@ -17,7 +17,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, TrustAnchor, UnixTime},
 };
 use std::{fmt, sync::Arc, time::Duration};
-use twinferry_base::Fault;
+use wataru_base::Fault;
 use webpki::{EndEntityCert, KeyUsage, VerifiedPath, anchor_from_trusted_cert, spki_for_anchor};
 
 /// 证书有问题，但没有更具体的名称。

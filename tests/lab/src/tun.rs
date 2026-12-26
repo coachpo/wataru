@@ -3,9 +3,9 @@
 use crate::{quic::INTERFACE, stream::frames};
 use std::path::Path;
 use tokio::io::{AsyncWriteExt, stdin, stdout};
-use twinferry_base::{Abort, Fault};
-use twinferry_lab::{HOST, datagram, fixture, role::Core};
-use twinferry_tunnel::{open::Exit, packet::Request};
+use wataru_base::{Abort, Fault};
+use wataru_lab::{HOST, datagram, fixture, role::Core};
+use wataru_tunnel::{open::Exit, packet::Request};
 
 /// 标准输入结束后按 `ending` 结束会话：`cancel` 主动取消，`finish` 正常结束，`crash` 强制结束出口进程。
 pub async fn run(helper: &str, ending: &str) {

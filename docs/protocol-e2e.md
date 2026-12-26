@@ -3,7 +3,7 @@
 变更线上协议、认证、取消或中继时重跑。自己与自己互通不能证明兼容，对端必须是另一份独立实现。
 
 - **最近通过提交**：`af58a9ad05adc5241d2f2c5fe67d0d81a79b5e5a`。2026-12-25 UTC，Colima 虚拟机中的原生 Linux arm64 容器，`--network none`，Rust 1.100.1，公开测试证书和凭据。
-- 与 Node.js 对端互通的部分使用提交 `a2967b0` 的旧内核（26.15.1）和更早的原版 simple-tunnel 5.0.0（提交 `a55fe83182269b6cacee4f7c778f04aef53c67a3`）。它们是历史程序，只在一次性容器里运行，不属于本仓库的工具链。与 5.0.0 的双向检查由 [CI](ci.md) 每次执行，与旧内核的对照只在验收时进行。
+- 与 Node.js 对端互通的部分使用提交 `a2967b0` 的旧内核（26.15.1）和更早的原版 wataru 5.0.0（提交 `a55fe83182269b6cacee4f7c778f04aef53c67a3`）。它们是历史程序，只在一次性容器里运行，不属于本仓库的工具链。与 5.0.0 的双向检查由 [CI](ci.md) 每次执行，与旧内核的对照只在验收时进行。
 
 ## 双向兼容
 
@@ -49,7 +49,7 @@
 
 `bin/test-core` 和 `bin/test-network bridge` 按[验证命令](../CONTRIBUTING.md#验证命令)运行。
 
-与原版对照时，原版源码取自本仓库历史，只需要一个带 Node.js 的一次性容器。先构建发布版内核与 `twinferry-lab`，把目录记作 `$binaries`，从干净的检出执行：
+与原版对照时，原版源码取自本仓库历史，只需要一个带 Node.js 的一次性容器。先构建发布版内核与 `wataru-lab`，把目录记作 `$binaries`，从干净的检出执行：
 
 ```bash
 set -eo pipefail
@@ -59,13 +59,13 @@ docker run --rm --init --network none --env-file .github/scripts/isolated.env \
   --cap-add NET_ADMIN --add-host only-at-exit.test:127.0.0.1 \
   -v "$PWD:/src:ro" -v "$binaries:/bin-test:ro" -v /tmp/legacy:/legacy:ro -w /src \
   node:26.15.1-bookworm bash -ec '
-    export TWINFERRY_CORE=/bin-test/twinferry-core
+    export WATARU_CORE=/bin-test/wataru-core
     node=$(command -v node)
     for check in interop "soak B 20"; do
-      TWINFERRY_LAB_SERVER="$node /legacy/server.js" /bin-test/twinferry-lab $check
-      TWINFERRY_LAB_CLIENT="$node /legacy/client.js" /bin-test/twinferry-lab $check
+      WATARU_LAB_SERVER="$node /legacy/server.js" /bin-test/wataru-lab $check
+      WATARU_LAB_CLIENT="$node /legacy/client.js" /bin-test/wataru-lab $check
     done
   '
 ```
 
-[interop](../tests/lab/src/interop.rs) 让四种入口同时收发大块内容，核对出口的拒绝不会被入口绕过、旧出口拒绝新能力，并经出口做双栈 DNS 查询；`soak` 另外反复断线重连。`TWINFERRY_LAB_CLIENT` 和 `TWINFERRY_LAB_SERVER` 分别替换入口和出口的启动命令，其余步骤和断言不变。程序以清空的环境启动，因此要写绝对路径。
+[interop](../tests/lab/src/interop.rs) 让四种入口同时收发大块内容，核对出口的拒绝不会被入口绕过、旧出口拒绝新能力，并经出口做双栈 DNS 查询；`soak` 另外反复断线重连。`WATARU_LAB_CLIENT` 和 `WATARU_LAB_SERVER` 分别替换入口和出口的启动命令，其余步骤和断言不变。程序以清空的环境启动，因此要写绝对路径。

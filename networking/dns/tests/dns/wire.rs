@@ -2,8 +2,8 @@
 
 use crate::messages::{A, TXT, query, record, response, with_opt};
 use bytes::Bytes;
-use twinferry_base::Fault;
-use twinferry_dns::{
+use wataru_base::Fault;
+use wataru_dns::{
     Question, Transport,
     wire::{Edns, Query, Reply, inspect_response, parse_query},
 };

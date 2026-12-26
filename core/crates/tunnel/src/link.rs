@@ -26,13 +26,13 @@ use tokio::{
     io::{AsyncBufRead, AsyncWrite},
     sync::Notify,
 };
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     clock::{Tick, Timer, within},
     service::Slot,
     sock::LINGER,
 };
-use twinferry_tls::{Protocol, TlsStream, received};
+use wataru_tls::{Protocol, TlsStream, received};
 
 /// 已解密但上层尚未取走的字节超过高水位时停读，降到低水位后恢复。
 const INBOUND_HIGH: usize = 256 * 1024;

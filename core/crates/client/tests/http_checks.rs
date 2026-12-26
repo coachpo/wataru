@@ -14,15 +14,15 @@ use std::{
 };
 use support::*;
 use tokio::task::JoinHandle;
-use twinferry_base::{Abort, Fault, service::listen};
-use twinferry_client::{
+use wataru_base::{Abort, Fault, service::listen};
+use wataru_client::{
     connection::Local,
     http,
     probe::{Outcome, Plan, Report, Runner},
     socks5,
 };
-use twinferry_tls::{Trust, WebTls};
-use twinferry_tunnel::Tcp;
+use wataru_tls::{Trust, WebTls};
+use wataru_tunnel::Tcp;
 
 /// 按产品的方式接入：认领检查，再由首字节区分协议。
 async fn serve_entry(lab: &TestEntry) -> (SocketAddr, JoinHandle<()>) {

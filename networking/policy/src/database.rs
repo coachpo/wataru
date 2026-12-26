@@ -19,7 +19,7 @@ use std::{
     path::Path,
     sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
-use twinferry_base::{Abort, Fault, Result, config::file_fault};
+use wataru_base::{Abort, Fault, Result, config::file_fault};
 
 /// 随程序发布的规则库文件，与仓库中的 `rules/database.json` 逐字节相同。
 pub static BUNDLED_FILE: &str = include_str!("../../../rules/database.json");
@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn a_file_is_indexed_once_until_it_changes() {
-        let file = std::env::temp_dir().join(format!("twinferry-cache-{}.json", std::process::id()));
+        let file = std::env::temp_dir().join(format!("wataru-cache-{}.json", std::process::id()));
         // 用自己的缓存位：进程共用的那一个会被并行的用例换掉。
         let mut cache = None;
         let same = |a: &Database, b: &Database| Arc::ptr_eq(&a.0, &b.0);

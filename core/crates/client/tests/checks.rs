@@ -24,8 +24,8 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_rustls::TlsAcceptor;
-use twinferry_base::{Abort, Fault, Target, clock::Tick, service::listen};
-use twinferry_client::{
+use wataru_base::{Abort, Fault, Target, clock::Tick, service::listen};
+use wataru_client::{
     checks::Checks,
     connection::Local,
     fixed,
@@ -33,8 +33,8 @@ use twinferry_client::{
     probe::{Outcome, Plan, Report, Runner},
     socks5,
 };
-use twinferry_tls::{Trust, WebTls};
-use twinferry_tunnel::Tcp;
+use wataru_tls::{Trust, WebTls};
+use wataru_tunnel::Tcp;
 
 async fn serve_entry(lab: &TestEntry) -> (SocketAddr, JoinHandle<()>) {
     let listening = listen("127.0.0.1", 0).await.unwrap();

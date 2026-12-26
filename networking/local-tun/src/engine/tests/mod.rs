@@ -27,8 +27,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tokio::task::yield_now;
-use twinferry_dns::{Transport, wire};
-use twinferry_policy::address::format_ip;
+use wataru_dns::{Transport, wire};
+use wataru_policy::address::format_ip;
 
 /// 离开作用域时连同内容删除的目录。
 struct Folder(PathBuf);
@@ -36,7 +36,7 @@ struct Folder(PathBuf);
 impl Folder {
     fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("twinferry-engine-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = format!("wataru-engine-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let path = std::env::temp_dir().join(name);
         fs::create_dir(&path).unwrap();
         Self(path)

@@ -4,8 +4,8 @@ import ipaddress
 import struct
 
 
-SERVER = {4: "10.77.0.1", 6: "fd77:7477:696e::1"}
-CLIENT = {4: "10.77.0.2", 6: "fd77:7477:696e::2"}
+SERVER = {4: "10.77.0.1", 6: "fd77:7761:7461:7275::1"}
+CLIENT = {4: "10.77.0.2", 6: "fd77:7761:7461:7275::2"}
 
 
 def checksum(data):

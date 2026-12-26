@@ -4,13 +4,13 @@
 //! 这个出口；被问到过它的出口在当前目录留下 `resolved`。
 
 use std::{fs, net::SocketAddr, sync::Arc, time::Duration};
-use twinferry_base::{
+use wataru_base::{
     config::Env,
     resolve::{Resolver, system_lookup},
     service::{Slots, listen, serve},
 };
-use twinferry_lab::{HOST, fixture, target::NAME};
-use twinferry_server::{Config, Server};
+use wataru_lab::{HOST, fixture, target::NAME};
+use wataru_server::{Config, Server};
 
 /// 开始监听并返回端口，随进程结束。
 pub async fn start(token_file: &str) -> u16 {

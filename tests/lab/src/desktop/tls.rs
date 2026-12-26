@@ -11,8 +11,8 @@ use rustls::{
 };
 use std::{fs, sync::Arc};
 use tokio_rustls::TlsAcceptor;
-use twinferry_lab::fixture;
-use twinferry_tls::BridgeIdentity;
+use wataru_lab::fixture;
+use wataru_tls::BridgeIdentity;
 
 fn material(certificate: &[u8], key: &[u8]) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
     let chain = CertificateDer::pem_slice_iter(certificate).collect::<Result<_, _>>().expect("证书 PEM");

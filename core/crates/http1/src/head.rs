@@ -8,7 +8,7 @@ use crate::{
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::{fmt, mem};
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 /// 报文版本。响应写成 0.9 或 2.0 时按 `Http10` 处理。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

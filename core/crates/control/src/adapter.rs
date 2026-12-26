@@ -18,18 +18,18 @@ use std::{
     thread,
 };
 use tokio::{process::Command as Process, sync::mpsc, task::JoinSet};
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result,
     fault::ABORTED,
     log::{fail, guard_panics},
     profile::CloudflareRoute,
 };
-use twinferry_fetch::Https;
-use twinferry_policy::{Policy, PolicyProfile, Request as Target, database};
-use twinferry_supervisor::{Command, Kernel, Launch, command, launch};
-use twinferry_transports::{Program, cloudflare, uu};
+use wataru_fetch::Https;
+use wataru_policy::{Policy, PolicyProfile, Request as Target, database};
+use wataru_supervisor::{Command, Kernel, Launch, command, launch};
+use wataru_transports::{Program, cloudflare, uu};
 
-const USAGE: &str = "用法: twinferry-core desktop --state-dir <绝对路径>（供 macOS 控制台通过标准输入调用）";
+const USAGE: &str = "用法: wataru-core desktop --state-dir <绝对路径>（供 macOS 控制台通过标准输入调用）";
 
 struct Context {
     kernel: Kernel,
@@ -51,7 +51,7 @@ pub fn main(kernel: Kernel, guard: Program, args: Vec<String>) -> ! {
     guard_panics();
     for (name, _) in env::vars_os() {
         let text = name.to_string_lossy();
-        if text.starts_with("TUNNEL_") || text.starts_with("SIMPLE_TUNNEL_") {
+        if text.starts_with("TUNNEL_") || text.starts_with("WATARU_") {
             // SAFETY: 此时还没有启动任何线程。
             unsafe { env::remove_var(&name) };
         }
@@ -228,7 +228,7 @@ impl Context {
             return Err(broken());
         }
         if version != env!("CARGO_PKG_VERSION") {
-            return Err(Fault::new("ERR_CORE", "应用已更新，请退出后重新打开 TwinFerry。").with_field("corePath"));
+            return Err(Fault::new("ERR_CORE", "应用已更新，请退出后重新打开 Wataru。").with_field("corePath"));
         }
         Ok(version)
     }

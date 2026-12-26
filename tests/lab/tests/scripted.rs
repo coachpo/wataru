@@ -11,8 +11,8 @@ use tokio::{
     process::Command,
 };
 use tokio_rustls::client::TlsStream;
-use twinferry_base::sock::reset;
-use twinferry_lab::{soon, until};
+use wataru_base::sock::reset;
+use wataru_lab::{soon, until};
 
 struct Peer {
     process: Running,

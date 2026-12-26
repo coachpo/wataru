@@ -2,7 +2,7 @@
 
 use idna::{AsciiDenyList, domain_to_ascii_cow};
 use std::{borrow::Cow, collections::HashSet, net::Ipv4Addr};
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 /// 规则文本里的空白。计入 U+FEFF：IDNA 会忽略它，留到后面就成了看不见的别名。
 /// 不计入 U+0085：它是控制字符，由域名格式检查拒绝。

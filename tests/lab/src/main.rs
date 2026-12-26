@@ -15,10 +15,10 @@ mod weak;
 
 use desktop::{cloudflared, echo, extension, native, updated, uu_client};
 use std::{env, path::Path};
-use twinferry_lab::route::Model;
+use wataru_lab::route::Model;
 
 const USAGE: &str = "\
-用法: twinferry-lab <实验> [参数]，内核由 TWINFERRY_CORE 指定
+用法: wataru-lab <实验> [参数]，内核由 WATARU_CORE 指定
 
   tcp A|B                  延迟、丢包、限速与中断下的 TCP
   weak TUN组件             弱网下的 UDP、IP 与 QUIC
@@ -27,7 +27,7 @@ const USAGE: &str = "\
   rules                    规则库装载、判定与路由投影的开销
   soak A|B 秒数            长时间传输、连接轮换与故障循环
   soak-udp 秒数            长时间双栈 UDP 会话
-  interop                  与 TWINFERRY_LAB_CLIENT 或 TWINFERRY_LAB_SERVER 指定的另一版本互通
+  interop                  与 WATARU_LAB_CLIENT 或 WATARU_LAB_SERVER 指定的另一版本互通
   quic 端口 凭据文件 [ip]  经指定端口的出口运行 QUIC 对端
   stream 端口 CA 凭据 请求 标准输入输出与一个数据报会话对接，请求为 JSON
   tun TUN组件 [结束方式]   标准输入输出与一个 IP 会话对接，自带出口

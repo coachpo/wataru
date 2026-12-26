@@ -1,7 +1,7 @@
 //! `setup` 的命令行。严格解析：任何不认识或有歧义的写法都拒绝，不能让用户以为设置已经生效。
 
 use crate::settings::{Kind, Settings, kind};
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 /// 一次 `setup` 给出的选项。
 #[derive(Debug, Default, PartialEq)]

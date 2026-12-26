@@ -1,4 +1,4 @@
-//! 数据报协议 `twinferry/7`：能力探测、UDP 与原始 IP。
+//! 数据报协议 `wataru/packet-1`：能力探测、UDP 与原始 IP。
 //!
 //! OPEN 声明用途，RESULT 总是附带出口能力。之后的 DATA 流由 `长度(2) 报文` 组成。
 
@@ -10,7 +10,7 @@ use crate::proto::{CAPABILITY, Exact, TARGET, encode_target, read_target, status
 pub use framer::{Framer, payload_length, payloads};
 use serde::Serialize;
 pub use session::relay;
-use twinferry_base::{Fault, Result, Target};
+use wataru_base::{Fault, Result, Target};
 
 pub const DEFAULT_MTU: u16 = 1280;
 const MAX_MTU: u16 = 9000;
@@ -34,7 +34,7 @@ pub fn valid_mtu(mtu: u64) -> bool {
     (u64::from(DEFAULT_MTU)..=u64::from(MAX_MTU)).contains(&mtu)
 }
 
-fn protocol(message: impl Into<twinferry_base::fault::Text>) -> Fault {
+fn protocol(message: impl Into<wataru_base::fault::Text>) -> Fault {
     Fault::new(PROTOCOL, message)
 }
 

@@ -1,4 +1,4 @@
-//! 规则库文件格式 `twinferry.geo/1`。
+//! 规则库文件格式 `wataru.geo/1`。
 //!
 //! 每个分组是一段 gzip 文本的 Base64，切成定长字符串存放，可以单独解开。首行写明版本和组名，
 //! 防止分组错位或混入另一版本；其后每行一条：GeoSite 是域名，GeoIP 是十六进制的 `起-止`，
@@ -12,9 +12,9 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, Ipv6Addr},
 };
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
-pub const FORMAT: &str = "twinferry.geo/1";
+pub const FORMAT: &str = "wataru.geo/1";
 const CHUNK: usize = 4096;
 
 /// 地理分组。

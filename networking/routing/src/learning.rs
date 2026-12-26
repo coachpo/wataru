@@ -8,12 +8,12 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
 };
-use twinferry_base::{
+use wataru_base::{
     Result, Target,
     addr::{canonical_host, is_ip},
     clock::iso,
 };
-use twinferry_policy::{Action, domains::normalize_host};
+use wataru_policy::{Action, domains::normalize_host};
 
 const TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_ENTRIES: usize = 1024;

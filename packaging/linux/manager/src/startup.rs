@@ -3,7 +3,7 @@
 use crate::package::{Environment, Package};
 use rustix::{fs::Mode, process::umask};
 use std::{collections::BTreeMap, env, ffi::OsString, os::unix::process::CommandExt, process};
-use twinferry_base::{Fault, Result, sock::raise_file_limit};
+use wataru_base::{Fault, Result, sock::raise_file_limit};
 
 /// 固定权限掩码和环境变量。
 ///

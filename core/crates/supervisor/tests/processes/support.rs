@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, time::Instant};
-use twinferry_base::{Abort, Result, instance::read_pid, profile::Network};
-use twinferry_supervisor::{Command as Control, Launch, command, launch};
+use wataru_base::{Abort, Result, instance::read_pid, profile::Network};
+use wataru_supervisor::{Command as Control, Launch, command, launch};
 
 /// 等待条件成立，返回它给出的值。
 pub async fn eventually<T>(what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {

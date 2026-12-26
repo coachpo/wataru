@@ -24,20 +24,20 @@ if [[ $host != "$target" || $("$compiler" -dumpmachine) != "$cpu"-*linux-gnu* ]]
 fi
 version=$(< VERSION)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'VERSION 无效' >&2; exit 1; }
-name="twinferry-v$version-linux-$arch.tar.gz"
+name="wataru-v$version-linux-$arch.tar.gz"
 mkdir -p dist
 work=$(mktemp -d "$PWD/dist/.linux-$arch.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
-app="$work/twinferry"
+app="$work/wataru"
 mkdir -p "$app"/{lib,systemd,examples}
 
 python3 -IB packaging/runtime/fetch.py linux "$arch" "$app/bin"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/linux}"
 if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"; fi
-cargo build --locked --offline --release --target "$target" --manifest-path core/Cargo.toml -p twinferry-app
-install -m 755 "$CARGO_TARGET_DIR/$target/release/twinferry-core" "$app/bin/twinferry"
+cargo build --locked --offline --release --target "$target" --manifest-path core/Cargo.toml -p wataru-app
+install -m 755 "$CARGO_TARGET_DIR/$target/release/wataru-core" "$app/bin/wataru"
 # 出口与管理命令是同一个程序，按启动时的名称区分。
-ln -s twinferry "$app/bin/twinferry-server"
+ln -s wataru "$app/bin/wataru-server"
 (
   cd transports/uu
   bash scripts/package.sh "$target"
@@ -45,31 +45,31 @@ ln -s twinferry "$app/bin/twinferry-server"
 install -m 755 "$CARGO_TARGET_DIR/release-host/$target/release/uu-host" "$app/bin/"
 install -m 644 transports/uu/LICENSE "$app/uu-host-LICENSE"
 cargo build --locked --offline --release --target "$target" --manifest-path packaging/linux/identity/Cargo.toml
-install -m 755 "$CARGO_TARGET_DIR/$target/release/twinferry-identity" "$app/lib/"
+install -m 755 "$CARGO_TARGET_DIR/$target/release/wataru-identity" "$app/lib/"
 cc=("$compiler" -std=c11 -O2 -Wall -Wextra -Werror)
-"${cc[@]}" networking/packet/linux/tun.c -o "$app/bin/twinferry-tun"
-install -m 755 networking/packet/linux/tun-network "$app/bin/twinferry-tun-network"
-for executable in "$app"/bin/{twinferry,uu-host,cloudflared,twinferry-tun} "$app/lib/twinferry-identity"; do
+"${cc[@]}" networking/packet/linux/tun.c -o "$app/bin/wataru-tun"
+install -m 755 networking/packet/linux/tun-network "$app/bin/wataru-tun-network"
+for executable in "$app"/bin/{wataru,uu-host,cloudflared,wataru-tun} "$app/lib/wataru-identity"; do
   readelf -h "$executable" | grep -Ei "Machine:.*$machine" ||
     { echo "目标架构不符: $executable" >&2; exit 1; }
 done
 # 手册写明的系统要求：glibc 2.34 和 libgcc_s。更换构建镜像不得悄悄抬高它。
-for executable in "$app"/bin/{twinferry,uu-host,twinferry-tun} "$app/lib/twinferry-identity"; do
+for executable in "$app"/bin/{wataru,uu-host,wataru-tun} "$app/lib/wataru-identity"; do
   extra=$(readelf -d "$executable" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' |
     grep -Ev '^(libc|libm)\.so\.6$|^libgcc_s\.so\.1$|^ld-linux-') || true
   newest=$(readelf -V "$executable" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
   [[ -z "$extra" && "$(printf '%s\nGLIBC_2.34\n' "$newest" | sort -V | tail -1)" == GLIBC_2.34 ]] ||
     { echo "系统要求超出手册: $executable 需要 ${newest/_/ } $extra" >&2; exit 1; }
 done
-[[ "$(cd "$app/bin" && exec -a twinferry-core ./twinferry version)" == "$version" ]] ||
+[[ "$(cd "$app/bin" && exec -a wataru-core ./wataru version)" == "$version" ]] ||
   { echo "内核版本与 VERSION 不符" >&2; exit 1; }
 
-install -m 644 packaging/linux/systemd/twinferry.service "$app/systemd/"
+install -m 644 packaging/linux/systemd/wataru.service "$app/systemd/"
 install -m 644 packaging/linux/examples/cloudflared.yml "$app/examples/"
 install -m 644 VERSION docs/linux-tun.md "$app/"
 install -m 644 docs/linux.md "$app/README.md"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
-  -C "$work" -cf - twinferry | gzip -n > "$work/$name"
+  -C "$work" -cf - wataru | gzip -n > "$work/$name"
 (cd "$work" && sha256sum "$name" > "$name.sha256")
 mv "$work/$name" "$work/$name.sha256" dist/
 (cd dist && sha256sum -c "$name.sha256" && cat "$name.sha256")

@@ -3,7 +3,7 @@
 use crate::certificate::Certificate;
 use rustls::pki_types::ServerName;
 use std::net::IpAddr;
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     addr::{ascii_name, ip_text, is_ipv6},
 };

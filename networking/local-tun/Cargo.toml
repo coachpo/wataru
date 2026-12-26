@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-local-tun"
+name = "wataru-local-tun"
 description = "本地 TUN：用户态协议栈与选路引擎"
 workspace = "../../core"
 version.workspace = true
@@ -18,10 +18,10 @@ serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-dns.workspace = true
-twinferry-policy.workspace = true
-twinferry-rule-sources.workspace = true
+wataru-base.workspace = true
+wataru-dns.workspace = true
+wataru-policy.workspace = true
+wataru-rule-sources.workspace = true
 
 [dev-dependencies]
 libc.workspace = true

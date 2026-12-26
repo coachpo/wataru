@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 use std::time::Instant;
-use twinferry_lab::stats::{Resources, latency};
-use twinferry_policy::{Database, Policy, Request};
+use wataru_lab::stats::{Resources, latency};
+use wataru_policy::{Database, Policy, Request};
 
 const CASES: [(&str, &str); 7] = [
     ("www.baidu.com", "direct"),

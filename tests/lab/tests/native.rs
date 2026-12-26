@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use std::{fs, os::unix::fs::symlink, time::Duration};
 use support::{LAB, Running, Stage};
 use tokio::{io::AsyncWriteExt, process::Command};
-use twinferry_base::{Target, config::Token};
-use twinferry_lab::{HOST, datagram, route::Hop, soon, target::NAME, until};
-use twinferry_tunnel::{Tunnel, open::Exit};
+use wataru_base::{Target, config::Token};
+use wataru_lab::{HOST, datagram, route::Hop, soon, target::NAME, until};
+use wataru_tunnel::{Tunnel, open::Exit};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -81,7 +81,7 @@ async fn a_kernel_is_replaced_on_disk_after_it_has_started() {
 if [ "$1" = version ]; then echo current; exit; fi
 while read -r request; do printf '{"outcome":"succeeded","version":"%s","role":"%s"}\n' "$("$0" version)" "$1"; done
 "#;
-    let kernel = stage.program("twinferry-core", script);
+    let kernel = stage.program("wataru-core", script);
     let mut updated =
         Running::start(Command::new(LAB).arg("updated").arg(&kernel).args(["desktop", "--state-dir", "/"]));
     updated.input.as_mut().unwrap().write_all(b"{}\n").await.unwrap();
@@ -122,7 +122,7 @@ done
 
     let state = app.join("state");
     let mut command = Command::new(LAB);
-    command.args(["native", "named"]).current_dir(&app).env("TWINFERRY_CORE", &kernel).env("TUNNEL_STATE_DIR", &state);
+    command.args(["native", "named"]).current_dir(&app).env("WATARU_CORE", &kernel).env("TUNNEL_STATE_DIR", &state);
     let mut process = Running::start(&mut command);
     until("公布端口", PATIENCE, || app.join("ports.json").exists()).await;
     fs::create_dir(&state).unwrap();

@@ -13,7 +13,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
-use twinferry_base::{Abort, Fault, Result, clock::within, instance};
+use wataru_base::{Abort, Fault, Result, clock::within, instance};
 
 /// 等待下一条应答的期限。检查期间每条进度重新计时。
 const LIMIT: Duration = Duration::from_secs(8);
@@ -135,10 +135,10 @@ mod tests {
     use crate::testing::Directory;
     use std::fs;
     use tokio::{io::AsyncReadExt, net::UnixListener};
-    use twinferry_base::clock::{Tick, sleep};
+    use wataru_base::clock::{Tick, sleep};
 
     fn kernel() -> Kernel {
-        Kernel { program: "/core/twinferry-core".into(), directory: "/core".into(), identity: || Value::Null }
+        Kernel { program: "/core/wataru-core".into(), directory: "/core".into(), identity: || Value::Null }
     }
 
     fn snapshot(directory: &Directory) -> Command {
@@ -157,7 +157,7 @@ mod tests {
         let directory = Directory::new("command-limit");
         let pid = std::process::id();
         fs::write(directory.path().join("client.pid"), format!("{pid}\n")).unwrap();
-        let listener = UnixListener::bind(directory.path().join(format!(".simple-tunnel-{pid}.sock"))).unwrap();
+        let listener = UnixListener::bind(directory.path().join(format!(".wataru-{pid}.sock"))).unwrap();
         for (action, limit, steps) in [("snapshot", 8, 0), ("probe", 85, 3)] {
             let supervisor = async {
                 let mut stream = listener.accept().await.unwrap().0;

@@ -51,7 +51,7 @@ fn parse_pid(mut file: File, pid_file: &Path) -> Result<u32> {
 }
 
 fn socket_name(pid: u32) -> String {
-    format!(".simple-tunnel-{pid}.sock")
+    format!(".wataru-{pid}.sock")
 }
 
 fn directory(pid_file: &Path) -> &Path {
@@ -202,7 +202,7 @@ impl Claim {
         let info = file.metadata()?;
         let (dev, ino) = (info.dev(), info.ino());
         // 只占用内核中的名称，不创建锁文件；目录别名和工作目录都不影响归属判断。
-        let address = SocketAddr::from_abstract_name(format!("simple-tunnel-clean-{dev}-{ino}"))?;
+        let address = SocketAddr::from_abstract_name(format!("wataru-clean-{dev}-{ino}"))?;
         Ok(Self { file, identity: (dev, ino), _lock: StdListener::bind_addr(&address)? })
     }
 

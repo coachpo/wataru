@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-rule-import"
+name = "wataru-rule-import"
 description = "Clash 与 Mihomo 规则文件的解析"
 workspace = "../../core"
 version.workspace = true

@@ -9,12 +9,12 @@
 
 | 项目 | 可追溯的对象 | 保留方式 |
 |---|---|---|
-| simple-tunnel | `a55fe83182269b6cacee4f7c778f04aef53c67a3`，19 个提交 | 合仓提交 `7c3c6115b328812a8994e56ede928c0fe803b576` 第一父历史；[原生历史记录](../core/docs/legacy-macos-e2e.md) |
+| wataru | `a55fe83182269b6cacee4f7c778f04aef53c67a3`，19 个提交 | 合仓提交 `7c3c6115b328812a8994e56ede928c0fe803b576` 第一父历史；[原生历史记录](../core/docs/legacy-macos-e2e.md) |
 | uu-transport | 合仓基线 `ce4c852c20c133833739fbed896f3e08cc698d41`，6 个提交；原仓后继 `f4bc01c7371da318fd3208b6b6d7a36a0d51a3a9` | 合仓第二父历史及[后继提交接入记录](history-e2e.md#无标签克隆和原版主机)；[历史验收](../transports/uu/docs/legacy-e2e.md)与[证据文件](../transports/uu/docs/evidence/) |
 | 1.0.0 的 Node.js 内核 | `a2967b002e53291d14c48794756001b870fa0ee6`，工作树中已移除 | 本仓主线历史。携带它的安装包可能仍在使用，切换和退回步骤见 [Linux 手册](linux.md#从-100-旧版升级与退回)与[迁移与回退](../apps/macos/docs/migration.md) |
 | UU v0.1.0 | 注释标签对象 `1537abcfaa55de95ac5df254a1cd0344a91ed334`，目标 `f0147e55583e8eca0d2e586cca447f2c0a88c9b1` | 原标签保留在旧远程。本地迁移引用为 `legacy/uu-transport/v0.1.0`；仅克隆新仓 main 时，从可达原提交构建，不要求新远程发布该标签 |
 
-分支只带入可达历史，不能保存另一个克隆的 stash、reflog、中间快照或忽略文件。Git 也不包含托管平台的 Release 说明、附件及校验记录。历史结果不是[TwinFerry 验收](product-e2e.md)。
+分支只带入可达历史，不能保存另一个克隆的 stash、reflog、中间快照或忽略文件。Git 也不包含托管平台的 Release 说明、附件及校验记录。历史结果不是[Wataru 验收](product-e2e.md)。
 
 ## 移除本地副本前
 

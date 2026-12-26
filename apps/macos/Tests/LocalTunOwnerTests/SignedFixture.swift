@@ -10,7 +10,7 @@ struct SignedFixture {
     private final class Marker {}
 
     let root: URL
-    /// 未另行签名的替身，文件名不属于双渡的任何组件。
+    /// 未另行签名的替身，文件名不属于Wataru的任何组件。
     let program: URL
     /// 本轮构建的核验工具，与测试包在同一个产物目录。
     static let ownerTool = Bundle(for: Marker.self).bundleURL.deletingLastPathComponent().appending(path: "LocalTunOwner")

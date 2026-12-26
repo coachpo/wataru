@@ -1,7 +1,7 @@
 """系统扩展的本机桥，经完整的监管者、入口与出口核对。扩展一侧是独立的 Python 实现。
 
 在断网的一次性 Linux 容器里以 root 运行：DNS 用例要占用回环地址的 53 端口。
-用法: python3 -IB tests/integration/bridge.py --core twinferry-core
+用法: python3 -IB tests/integration/bridge.py --core wataru-core
 """
 
 import argparse

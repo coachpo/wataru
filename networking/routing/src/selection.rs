@@ -16,7 +16,7 @@ use std::{
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::Tick,
     config::{Common, Env, load_token},
@@ -24,7 +24,7 @@ use twinferry_base::{
     listener::{self, SELF, conflicts},
     profile::{self, RouteKind, RoutePolicy, RouteState, RouteStatus},
 };
-use twinferry_tunnel::{
+use wataru_tunnel::{
     open::{Exit, Identity},
     packet::Capabilities,
 };

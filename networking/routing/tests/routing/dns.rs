@@ -6,10 +6,10 @@ use crate::{
 };
 use bytes::Bytes;
 use serde_json::json;
-use twinferry_base::{Abort, Result};
-use twinferry_dns::{Context, Transport};
-use twinferry_routing::{Network, Purpose};
-use twinferry_tunnel::proto::status;
+use wataru_base::{Abort, Result};
+use wataru_dns::{Context, Transport};
+use wataru_routing::{Network, Purpose};
+use wataru_tunnel::proto::status;
 
 pub const UDP: Context<'static> =
     Context { host: "192.0.2.1", port: 53, protocol: Transport::Udp, app: None, component: None };

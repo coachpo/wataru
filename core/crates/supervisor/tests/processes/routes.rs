@@ -7,8 +7,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, time::Duration};
-use twinferry_base::{Abort, Fault, profile::Network};
-use twinferry_supervisor::{Command as Control, Launch, command, launch};
+use wataru_base::{Abort, Fault, profile::Network};
+use wataru_supervisor::{Command as Control, Launch, command, launch};
 
 /// UU 组件替身，行为由状态目录中的脚本决定，运行中可以改写。
 struct Helper {

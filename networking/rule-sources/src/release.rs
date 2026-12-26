@@ -4,14 +4,14 @@ use crate::{recommended::is_digest, tunnel};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::{net::TcpStream, sync::Semaphore};
-use twinferry_base::{Abort, Fault, Result, Target};
-use twinferry_fetch::{Https, Route};
-use twinferry_policy::{
+use url::Url;
+use wataru_base::{Abort, Fault, Result, Target};
+use wataru_fetch::{Https, Route};
+use wataru_policy::{
     Fetch, Reply,
     source::{ASSETS, Release, fetch_release},
 };
-use twinferry_tls::Trust;
-use url::Url;
+use wataru_tls::Trust;
 
 /// 发行信息和发行件经过的全部主机。
 const HOSTS: [&str; 4] =

@@ -6,10 +6,10 @@ use tokio::{
     net::TcpStream,
 };
 use tokio_rustls::client::TlsStream;
-use twinferry_base::{Fault, Result, fault::RESET};
-use twinferry_http1::{Body, BodyReader, Framing, HeadReader, ResponseHead, Version};
-use twinferry_tls::{WebTls, received};
 use url::{Position, Url};
+use wataru_base::{Fault, Result, fault::RESET};
+use wataru_http1::{Body, BodyReader, Framing, HeadReader, ResponseHead, Version};
+use wataru_tls::{WebTls, received};
 
 /// 一次只处理一个请求，正文收全之后才能发下一个。
 pub struct Connection {

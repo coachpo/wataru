@@ -21,13 +21,13 @@ struct WorkerVerificationTests {
 
     @Test func signedWorkerMustOwnBothTheListenerAndAcceptedSocketInTheRightGeneration() throws {
         try SignedFixture.run { fixture in
-            let id = "local.twinferry.loopback.twinferry-core"
-            let core = try fixture.install("Fixture.app/Contents/Helpers/twinferry-core", identifier: id)
+            let id = "local.wataru.loopback.wataru-core"
+            let core = try fixture.install("Fixture.app/Contents/Helpers/wataru-core", identifier: id)
             var pipe = OwnerPipe()
             pipe.lookup.processes = { Issue.record("核验必须限定指定的进程"); return [] }
             let allowed = WorkerIdentity(core: core, identifier: id)
             try withWorker(core) { first, release in
-                pipe.worker = WorkerIdentity(core: core, identifier: "local.twinferry.app.twinferry-core")
+                pipe.worker = WorkerIdentity(core: core, identifier: "local.wataru.app.wataru-core")
                 #expect(pipe.accept(first.line()) == no)
                 pipe.worker = WorkerIdentity(core: core.deletingLastPathComponent().appending(path: "other"), identifier: id)
                 #expect(pipe.accept(first.line()) == no)
@@ -53,8 +53,8 @@ struct WorkerVerificationTests {
     /// 出口、监管者和本地 TUN 都是同一个签名文件，只有入口角色可以得到目标。
     @Test func otherRolesOfTheSameSignedCoreAreNotEntries() throws {
         try SignedFixture.run { fixture in
-            let id = "local.twinferry.loopback.twinferry-core"
-            let core = try fixture.install("Fixture.app/Contents/Helpers/twinferry-core", identifier: id)
+            let id = "local.wataru.loopback.wataru-core"
+            let core = try fixture.install("Fixture.app/Contents/Helpers/wataru-core", identifier: id)
             var pipe = OwnerPipe()
             pipe.worker = WorkerIdentity(core: core, identifier: id)
             for role in ["server", "supervise", "local-tun", "Client", ""] {
@@ -91,7 +91,7 @@ struct WorkerVerificationTests {
     /// 核验工具由真实的签名父进程启动。只有同一个应用包里以本地 TUN 角色运行的内核能得到肯定答复。
     @Test func onlyTheLocalTunCoreOfTheSameApplicationIsAnswered() throws {
         try SignedFixture.run { fixture in
-            let core = "local.twinferry.loopback.twinferry-core", tool = "local.twinferry.loopback.LocalTunOwner"
+            let core = "local.wataru.loopback.wataru-core", tool = "local.wataru.loopback.LocalTunOwner"
             let app = try Helpers(core: core, tool: tool, in: fixture)
             let other = try Helpers(core: core, tool: tool, in: fixture)
             try withWorker(app.core) { worker, _ in
@@ -108,10 +108,10 @@ struct WorkerVerificationTests {
                 #expect(try app.ask(worker, from: other.core) == no)
             }
             for (core, tool, expected) in [
-                ("local.twinferry.app.twinferry-core", "local.twinferry.app.LocalTunOwner", yes),
-                ("local.twinferry.app.twinferry-core", "local.twinferry.loopback.LocalTunOwner", no),
-                ("test.twinferry-core", "local.twinferry.loopback.LocalTunOwner", no),
-                ("test.twinferry-core", "test.LocalTunOwner", no),
+                ("local.wataru.app.wataru-core", "local.wataru.app.LocalTunOwner", yes),
+                ("local.wataru.app.wataru-core", "local.wataru.loopback.LocalTunOwner", no),
+                ("test.wataru-core", "local.wataru.loopback.LocalTunOwner", no),
+                ("test.wataru-core", "test.LocalTunOwner", no),
             ] {
                 let app = try Helpers(core: core, tool: tool, in: fixture)
                 try withWorker(app.core) { worker, _ in
@@ -125,8 +125,8 @@ struct WorkerVerificationTests {
     /// 控制台退出后内核会被系统收养，它在收尾期间也不再得到肯定答复。
     @Test func anOrphanedCoreIsNotAnswered() throws {
         try SignedFixture.run { fixture in
-            let app = try Helpers(core: "local.twinferry.loopback.twinferry-core",
-                                  tool: "local.twinferry.loopback.LocalTunOwner", in: fixture)
+            let app = try Helpers(core: "local.wataru.loopback.wataru-core",
+                                  tool: "local.wataru.loopback.LocalTunOwner", in: fixture)
             let detach = #"exec 3<&0; "$0" local-tun spawn "$1" "$1" <&3 & exec 3<&-"#
             let console = URL(fileURLWithPath: "/bin/sh")
             try withWorker(app.core) { worker, _ in
@@ -146,7 +146,7 @@ struct WorkerVerificationTests {
 
         init(core: String, tool: String, in fixture: SignedFixture) throws {
             let folder = UUID().uuidString + ".app/Contents/Helpers/"
-            self.core = try fixture.install(folder + "twinferry-core", identifier: core)
+            self.core = try fixture.install(folder + "wataru-core", identifier: core)
             self.tool = try fixture.install(folder + "LocalTunOwner", identifier: tool, from: SignedFixture.ownerTool)
         }
 

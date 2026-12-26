@@ -5,8 +5,8 @@ mod support;
 use rcgen::{KeyPair, PKCS_ECDSA_P384_SHA384, PKCS_ED25519};
 use rustls::pki_types::{PrivatePkcs8KeyDer, pem::PemObject};
 use support::*;
-use twinferry_base::clock::iso;
-use twinferry_tls::{ServerTls, Trust, describe};
+use wataru_base::clock::iso;
+use wataru_tls::{ServerTls, Trust, describe};
 
 async fn handshake(cert: &str, key: &str, name: &str) -> String {
     let tls = ServerTls::new(cert.as_bytes(), key.as_bytes()).unwrap();

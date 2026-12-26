@@ -17,7 +17,8 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::{convert::Infallible, fmt, future::pending, time::Duration};
 use tokio::{net::UnixStream, select, sync::mpsc, task::JoinSet};
-use twinferry_base::{
+use uuid::Uuid;
+use wataru_base::{
     Fault, Result, Target,
     clock::{Tick, Timer, sleep},
     instance::Channel,
@@ -25,8 +26,7 @@ use twinferry_base::{
     process::signal_name,
     profile::Network,
 };
-use twinferry_transports::Pool;
-use uuid::Uuid;
+use wataru_transports::Pool;
 
 /// 存活不到此时长就退出，按启动失败延长下次重启的等待，避免端口占用等持续错误造成密集重启。
 const FAST_EXIT: Duration = Duration::from_secs(10);

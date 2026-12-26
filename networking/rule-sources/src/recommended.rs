@@ -12,14 +12,14 @@ use std::{
     path::Path,
     process,
 };
-use twinferry_base::{Abort, Fault, Result, config::file_fault};
-use twinferry_policy::{
+use wataru_base::{Abort, Fault, Result, config::file_fault};
+use wataru_policy::{
     Database,
     database::{BUNDLED_FILE, count_entries, install_private},
     domains::matches_suffix,
     source::{ASSETS, FORMAT, REPOSITORY},
 };
-use twinferry_tls::Trust;
+use wataru_tls::Trust;
 
 /// 接管域名由这些预设和用户选择确定，更新分类库不会扩大系统 DNS 的作用范围。
 pub const AI: [&str; 12] = [
@@ -230,7 +230,7 @@ async fn manage(request: &Value, trust: &Trust, signal: &Abort) -> Result<Value>
     }))
 }
 
-/// `twinferry-core recommended`：查询、更新或恢复推荐规则。
+/// `wataru-core recommended`：查询、更新或恢复推荐规则。
 pub fn main() -> ! {
     // 失败原因可能含有文件路径或下载地址，只报告概括。
     let failed = |_| json!({ "ok": false, "error": "无法读取或更新推荐规则，请检查更新线路和快照。" });

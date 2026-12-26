@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use twinferry_base::clock::Tick;
+use wataru_base::clock::Tick;
 
 const SOURCE: &str = "https://feed.example/list?auth=hidden";
 const PUBLIC: &str = "1.1.1.1";

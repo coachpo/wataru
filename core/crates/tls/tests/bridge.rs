@@ -14,23 +14,22 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
-use twinferry_tls::{BridgeIdentity, Protocol, ServerTls};
+use wataru_tls::{BridgeIdentity, Protocol, ServerTls};
 use x509_parser::{certificate::X509Certificate, prelude::FromDer};
 
 /// 待签名内容，[`VARIABLE`] 各处以零填充。
 ///
 /// 系统扩展只信任逐字节相同的叶证书，系统的证书校验又对编码很挑剔，改动结构前须在独立的扩展进程中实测。
 const TEMPLATE: &str = "\
-    30820125a00302010202110100000000000000000000000000000000300a06082a8648ce3d040302301d311b3019060355\
-    04030c125477696e4665727279204c6f6f706261636b301e170d3030303030303030303030305a170d3030303030303030\
-    303030305a301d311b301906035504030c125477696e4665727279204c6f6f706261636b3059301306072a8648ce3d0201\
-    06082a8648ce3d030107034200040000000000000000000000000000000000000000000000000000000000000000000000\
-    0000000000000000000000000000000000000000000000000000000000a3463044300c0603551d130101ff040230003\
-    00e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300f0603551d11040830068704\
-    7f000001";
+    3082011fa00302010202110100000000000000000000000000000000300a06082a8648ce3d040302301a31183016060355\
+    04030c0f576174617275204c6f6f706261636b301e170d3030303030303030303030305a170d3030303030303030303030\
+    305a301a3118301606035504030c0f576174617275204c6f6f706261636b3059301306072a8648ce3d020106082a8648ce\
+    3d030107034200040000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000000000000000000000000000a3463044300c0603551d130101ff04023000300e0603551d0f01\
+    01ff04040302078030130603551d25040c300a06082b06010505070301300f0603551d110408300687047f000001";
 
 /// 每次不同的部分：序列号、起始时间、到期时间和公钥。
-const VARIABLE: [(Range<usize>, u8); 4] = [(12..28, 0), (75..87, b'0'), (90..102, b'0'), (161..225, 0)];
+const VARIABLE: [(Range<usize>, u8); 4] = [(12..28, 0), (72..84, b'0'), (87..99, b'0'), (155..219, 0)];
 
 #[test]
 fn every_identity_is_a_fresh_loopback_leaf_with_a_fixed_structure() {
@@ -83,7 +82,7 @@ async fn only_the_extension_protocol_is_accepted() {
     let tls = ServerTls::bridge(&identity).unwrap();
     let (listener, port) = listen().await;
     const REFUSED: Option<&str> = Some("ERR_TUNNEL_ALPN");
-    for (protocols, code) in [(&["twinferry/local-2"][..], None), (&["twinferry/7"], REFUSED), (&[], REFUSED)] {
+    for (protocols, code) in [(&["wataru/local-1"][..], None), (&["wataru/packet-1"], REFUSED), (&[], REFUSED)] {
         let connector = connector(identity.cert.as_bytes(), &[&TLS13], protocols);
         let client = async {
             let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();

@@ -13,7 +13,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, stdin},
     net::TcpStream,
 };
-use twinferry_lab::{
+use wataru_lab::{
     HOST,
     app::post,
     fixture,
@@ -53,7 +53,7 @@ pub async fn run(named: bool) -> ! {
     if left {
         // 测试从这个目录里的链接启动内核，macOS 按链接而不是它指向的文件计算内核的位置。
         let core = state.with_file_name("reclaim");
-        symlink(env::var_os("TWINFERRY_CORE").expect("需要 TWINFERRY_CORE"), &core).expect("链接内核");
+        symlink(env::var_os("WATARU_CORE").expect("需要 WATARU_CORE"), &core).expect("链接内核");
         outcome::reclaim(&core, &state).await;
     }
     outcome::finish(completed && stopped && !left)

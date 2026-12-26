@@ -4,10 +4,10 @@ use bytes::BytesMut;
 use serde_json::Value;
 use std::{fs, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, stdin, stdout};
-use twinferry_base::{Abort, Fault, Result, Target, config::Token};
-use twinferry_lab::{HOST, datagram, fixture, soon};
-use twinferry_tls::{ClientTls, Trust};
-use twinferry_tunnel::{
+use wataru_base::{Abort, Fault, Result, Target, config::Token};
+use wataru_lab::{HOST, datagram, fixture, soon};
+use wataru_tls::{ClientTls, Trust};
+use wataru_tunnel::{
     Tunnel,
     open::{Exit, Identity},
     packet::Request,

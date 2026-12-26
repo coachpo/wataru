@@ -23,7 +23,7 @@ use tokio::{
     select,
     sync::mpsc,
 };
-use twinferry_base::{
+use wataru_base::{
     Result,
     clock::{iso_now, within},
     ipc,
@@ -86,7 +86,7 @@ impl Worker {
         let log = open_log(&package.log(role))?;
         let (report, events) = mpsc::unbounded_channel();
         let mut command = match role {
-            Role::Server => package.command(role, "twinferry-server"),
+            Role::Server => package.command(role, "wataru-server"),
             Role::Uu => uu::command(package, settings, "run"),
             Role::Cloudflare => cloudflared::command(package, settings),
         };
@@ -170,7 +170,7 @@ impl Worker {
 
     /// 组件同时在写这份日志，每行必须一次写完。
     fn note(&mut self, message: fmt::Arguments<'_>) {
-        let _ = self.log.write_all(format!("{} [twinferry] {message}\n", iso_now()).as_bytes());
+        let _ = self.log.write_all(format!("{} [wataru] {message}\n", iso_now()).as_bytes());
     }
 }
 

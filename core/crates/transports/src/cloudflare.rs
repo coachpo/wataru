@@ -29,7 +29,7 @@ use tokio::{
     process::{Child, Command},
     sync::{Mutex, mpsc, watch},
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result,
     addr::is_ip,
     clock::{Timer, sleep, within},

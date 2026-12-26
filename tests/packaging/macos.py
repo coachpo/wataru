@@ -45,7 +45,7 @@ class Page(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", "18")
         self.end_headers()
-        self.wfile.write(b"TwinFerry-package\n")
+        self.wfile.write(b"Wataru-package\n")
 
 
 def fetch(port, path):
@@ -53,7 +53,7 @@ def fetch(port, path):
     try:
         connection.request("GET", path)
         response = connection.getresponse()
-        assert (response.status, response.read()) == (200, b"TwinFerry-package\n")
+        assert (response.status, response.read()) == (200, b"Wataru-package\n")
     finally:
         connection.close()
 
@@ -136,7 +136,7 @@ def access_login():
     call("cloudflareLogin",
          cloudflare={"hostname": "offline.example.test", "helper": str(helper), "stateDir": str(state)})
     names = set((state / "names").read_text().split())
-    assert not any(name.startswith(("TUNNEL_", "TWINFERRY_", "SIMPLE_TUNNEL_")) for name in names), names
+    assert not any(name.startswith(("TUNNEL_", "WATARU_", "WATARU_")) for name in names), names
 
 
 def main():

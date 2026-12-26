@@ -9,8 +9,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
-use twinferry_base::{Target, sock};
-use twinferry_client::{fixed, socks5};
+use wataru_base::{Target, sock};
+use wataru_client::{fixed, socks5};
 
 const SHORT: Duration = Duration::from_millis(200);
 const LONG: Duration = Duration::from_secs(5);

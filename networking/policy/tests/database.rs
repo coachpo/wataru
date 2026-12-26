@@ -14,8 +14,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
-use twinferry_base::{Abort, Fault, Result, clock::Tick};
-use twinferry_policy::{
+use wataru_base::{Abort, Fault, Result, clock::Tick};
+use wataru_policy::{
     Action, Database, Fetch, Policy, PolicyProfile, Reply, Request,
     address::cidrs,
     database::{BUNDLED_FILE, count_entries, install_database, install_private, read_database, update_database},
@@ -33,7 +33,7 @@ struct State(PathBuf);
 impl State {
     fn empty() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("twinferry-rules-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let name = format!("wataru-rules-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let directory = std::env::temp_dir().join(name);
         fs::create_dir(&directory).unwrap();
         Self(directory)
@@ -416,7 +416,7 @@ async fn damaged_releases_never_replace_the_last_valid_rules() {
         data.to_string()
     };
     let mut packed = valid.clone();
-    packed["format"] = "twinferry.geo/1".into();
+    packed["format"] = "wataru.geo/1".into();
     let mut unknown = valid.clone();
     unknown["format"] = Value::Null;
     for (content, reason) in [

@@ -40,7 +40,7 @@ fn parse(input: &[u8]) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 
-/// `twinferry-core subscription parse`：解析标准输入里的一份规则。
+/// `wataru-core subscription parse`：解析标准输入里的一份规则。
 pub fn main() -> ! {
     std::process::exit(if serve().is_ok() { 0 } else { 1 })
 }

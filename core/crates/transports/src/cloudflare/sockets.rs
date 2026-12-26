@@ -29,7 +29,7 @@ mod procfs {
         fs, io,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
     };
-    use twinferry_base::addr::ip_text;
+    use wataru_base::addr::ip_text;
 
     const ESTABLISHED: &str = "01";
     const LISTEN: &str = "0A";
@@ -103,7 +103,7 @@ mod procfs {
 mod lsof {
     use std::{process::Stdio, time::Duration};
     use tokio::process::Command;
-    use twinferry_base::{addr::is_ip, clock::within};
+    use wataru_base::{addr::is_ip, clock::within};
 
     const LIMIT: Duration = Duration::from_secs(1);
 

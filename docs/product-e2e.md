@@ -1,4 +1,4 @@
-# TwinFerry 1.0.0 本地候选 · 验收索引
+# Wataru 1.0.0 本地候选 · 验收索引
 
 [最终产品验收矩阵](product-acceptance.md)按用户任务判定，这里汇总现行内核的实际检查结果。
 
@@ -33,13 +33,13 @@
 | 与原版 5.0.0 和 1.0.0 旧内核互通 | 历史程序在带 Node.js 的一次性容器中运行 | 两个方向都通过，见[双向兼容](protocol-e2e.md#双向兼容) |
 | `bin/test-macos`、`bin/build-macos`、`tests/packaging/macos.sh`、跨包检查 | 需要 Mac | 未执行 |
 
-规则库版本 `202612232203` 随内核编译，内容与上一候选相同（文件 SHA-256 `83b7cadf4d7cac2fd6578fc6b5e86ed629516d518de4177a5d41d2744a10f2ad`），没有重新下载。生成工具改为 `twinferry-core rules`，它的压缩字节与旧工具不同，比较时应比较解压后的正文。
+规则库版本 `202612232203` 随内核编译，内容与上一候选相同（文件 SHA-256 `83b7cadf4d7cac2fd6578fc6b5e86ed629516d518de4177a5d41d2744a10f2ad`），没有重新下载。生成工具改为 `wataru-core rules`，它的压缩字节与旧工具不同，比较时应比较解压后的正文。
 
 ## 构件与完整性
 
 | 文件 | 字节 | SHA-256 |
 |---|---:|---|
-| `twinferry-v1.0.0-linux-arm64.tar.gz` | 32,209,616 | `a0fc03e0ac3a26680c7b857b949fe40a5cf68964eff1e01a40a6ccd69a7ae4cb` |
+| `wataru-v1.0.0-linux-arm64.tar.gz` | 32,209,616 | `a0fc03e0ac3a26680c7b857b949fe40a5cf68964eff1e01a40a6ccd69a7ae4cb` |
 
 该包只供本地验证，未发布，不提交到 Git。版本号与携带 Node.js 的旧包相同，以[包内结构](linux.md#从-100-旧版升级与退回)区分。没有现行内核的 Mac 镜像。
 

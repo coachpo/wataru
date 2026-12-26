@@ -13,8 +13,8 @@ use std::{
     time::Duration,
 };
 use tokio::{sync::oneshot, time::advance};
-use twinferry_base::{Abort, Fault, Result, clock::Tick, resolve::Resolver};
-use twinferry_dns::{Context, Dns, Question, Transport};
+use wataru_base::{Abort, Fault, Result, clock::Tick, resolve::Resolver};
+use wataru_dns::{Context, Dns, Question, Transport};
 
 const TIMEOUT: Duration = Duration::from_millis(30);
 const RESOLVER: Context<'static> =

@@ -2,14 +2,14 @@
 
 use rustix::fs::{Access, access};
 use std::{io, path::Path, time::Duration};
-use twinferry_base::{
+use wataru_base::{
     Fault, Result, Target,
     addr::parse_fixed_target,
     cli::{Options, parse_integer},
     config::{Common, Env, Token, file_fault, load_common, load_token, read_file},
 };
-use twinferry_tls::ServerTls;
-use twinferry_tunnel::packet::{Capabilities, DEFAULT_MTU, Grant, valid_mtu};
+use wataru_tls::ServerTls;
+use wataru_tunnel::packet::{Capabilities, DEFAULT_MTU, Grant, valid_mtu};
 
 const DEFAULT_PORT: u16 = 57723;
 const DNS_TTL: u64 = 60;
@@ -35,9 +35,9 @@ const FLAGS: &[(&str, &str)] = &[
 ];
 
 pub const HELP: &str = "\
-用法: twinferry-core server [选项]
+用法: wataru-core server [选项]
 
-TwinFerry 出口：认证后转发 TCP、可选 UDP 或原始 IP 包。不提供本地 SOCKS5/HTTP 代理。
+Wataru 出口：认证后转发 TCP、可选 UDP 或原始 IP 包。不提供本地 SOCKS5/HTTP 代理。
 
   -p, --port <端口>             监听端口（默认 57723）
   -h, --host <地址>             监听地址（默认 127.0.0.1）
@@ -47,7 +47,7 @@ TwinFerry 出口：认证后转发 TCP、可选 UDP 或原始 IP 包。不提供
       --allow-target <主机:端口> 仅允许此 TCP 目标（默认不限）；域名不区分大小写，拒绝时不查 DNS
                                IPv6 写作 [IPv6]:端口，仅支持十六进制分组及 ::
       --udp <0|1>              启用 UDP 数据报转发（默认 0）
-      --tun-helper <绝对路径>   指定 Linux twinferry-tun，启用 IP 隧道（默认关闭）
+      --tun-helper <绝对路径>   指定 Linux wataru-tun，启用 IP 隧道（默认关闭）
       --mtu <字节>             IP 隧道 MTU 上限（1280 至 9000，默认 1280）
                                UDP 和 IP 均不能与 --allow-target 同时启用
       --connect-timeout <毫秒>  连接上游目标的超时（默认 15000）
@@ -60,7 +60,7 @@ TwinFerry 出口：认证后转发 TCP、可选 UDP 或原始 IP 包。不提供
 也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CERT_FILE / TUNNEL_TLS_KEY_FILE，
 以及 TUNNEL_PORT / TUNNEL_HOST / TUNNEL_ALLOW_TARGET / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS / TUNNEL_DNS_TTL。
 存活与无进展期限可用 TUNNEL_HEARTBEAT_TIMEOUT_MS / TUNNEL_STALL_TIMEOUT_MS。
-仅接受 TLS 1.3：TCP 用 simple-tunnel/6，能力探测、UDP 与 IP 用 twinferry/7。
+仅接受 TLS 1.3：TCP 用 wataru/tcp-1，能力探测、UDP 与 IP 用 wataru/packet-1。
 ";
 
 pub struct Config {

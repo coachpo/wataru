@@ -1,13 +1,13 @@
 //! 握手失败日志。扫描和误连可能很密集，按窗口和阶段聚合，避免最后一条错误掩盖其他阶段。
 
 use std::sync::{Arc, Mutex};
-use twinferry_base::{
+use wataru_base::{
     Fault,
     clock::sleep,
     fault::TIMED_OUT,
     log::{DROP_WINDOW, log},
 };
-use twinferry_tls::HANDSHAKE_TIMED_OUT;
+use wataru_tls::HANDSHAKE_TIMED_OUT;
 
 #[derive(Clone, Default)]
 pub struct Failures(Arc<Mutex<Vec<Bucket>>>);

@@ -2,8 +2,8 @@
 
 use crate::stage::{Frozen, Puppet, Stage, guard, is_alive, kill};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
-use twinferry_base::{Abort, Fault, profile::CloudflareRoute};
-use twinferry_transports::cloudflare::{check, login};
+use wataru_base::{Abort, Fault, profile::CloudflareRoute};
+use wataru_transports::cloudflare::{check, login};
 
 fn config(helper: &str, state_dir: &str) -> CloudflareRoute {
     CloudflareRoute {

@@ -11,19 +11,19 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     config::{Env, HEARTBEAT, load_token},
     listener::{address_text, local_host},
 };
-use twinferry_tunnel::{
+use wataru_tunnel::{
     open::{self, Exit, open_packet},
     packet::{Capabilities, Request},
 };
 
 const PROBE_LIMIT: Duration = Duration::from_secs(5);
 const TUN_DEVICE: &str = "/dev/net/tun";
-const TUN_MTU: &str = "/sys/class/net/twinferry0/mtu";
+const TUN_MTU: &str = "/sys/class/net/wataru0/mtu";
 
 /// 检查全部已启用的组件，返回输出内容和是否一切正常。单项失败不影响其他项。
 ///
@@ -131,7 +131,7 @@ pub async fn ip_status(package: &Package, settings: &Settings) -> IpStatus {
 
 /// 由组件自己核对权限、设备和转发，失败时附它给出的原因。
 async fn check_helper(package: &Package) -> Result<()> {
-    let mut command = Command::new(package.bin("twinferry-tun"));
+    let mut command = Command::new(package.bin("wataru-tun"));
     command.arg("--check").env_clear().stdin(Stdio::null());
     let output = command.output().await.map_err(spawn_failed(&command))?;
     if output.status.success() {

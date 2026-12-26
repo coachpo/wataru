@@ -56,7 +56,7 @@ fn malformed_download_requests_are_answered_in_words() {
 
 #[test]
 fn the_bundled_rules_can_be_inspected_and_restored_without_a_network() {
-    let folder = std::env::temp_dir().join(format!("twinferry-roles-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("wataru-roles-{}", std::process::id()));
     fs::create_dir(&folder).unwrap();
     let (file, local) = (folder.join("recommended.json"), folder.join("rules.json"));
     fs::write(&local, "local").unwrap();

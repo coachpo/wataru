@@ -21,7 +21,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::spawn_local,
 };
-use twinferry_base::clock::{Tick, sleep};
+use wataru_base::clock::{Tick, sleep};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// 助手失效之后的等待，毫秒。连续失效时逐次加倍，应答一次即复位。

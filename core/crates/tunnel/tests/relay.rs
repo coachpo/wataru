@@ -11,8 +11,8 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     task::JoinSet,
 };
-use twinferry_base::{Result, clock::Tick, sock};
-use twinferry_tunnel::{
+use wataru_base::{Result, clock::Tick, sock};
+use wataru_tunnel::{
     Channel, Protocol, Tcp, Tunnel,
     frame::END_FRAME,
     proto::Exact,

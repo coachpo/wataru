@@ -62,7 +62,7 @@ enum TunPeer {
 
     static func main() throws {
         guard getuid() != 0 else { exit(EXIT_FAILURE) }
-        let ident = "local.twinferry.loopback"
+        let ident = "local.wataru.loopback"
         let signature = try TunSignature(file: Bundle.main.bundleURL, identifier: ident)
         let plan = try ServiceInstallation.current()
         let helper = try ServiceInstallation.bundledHelper()

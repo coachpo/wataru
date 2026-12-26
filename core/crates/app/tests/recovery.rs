@@ -8,8 +8,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::sleep,
 };
-use twinferry_base::{Abort, Target, config::Token, dial::Dial, resolve::Resolver, sock};
-use twinferry_lab::{
+use wataru_base::{Abort, Target, config::Token, dial::Dial, resolve::Resolver, sock};
+use wataru_lab::{
     HOST, PATIENCE,
     app::{App, Proxy, Site, connect},
     fixture, pattern,
@@ -18,7 +18,7 @@ use twinferry_lab::{
     target::Tcp,
     until,
 };
-use twinferry_tls::{ClientTls, TlsDial, TlsStream, Trust};
+use wataru_tls::{ClientTls, TlsDial, TlsStream, Trust};
 
 const LIMITS: Limits = Limits {
     connect: Duration::from_secs(5),

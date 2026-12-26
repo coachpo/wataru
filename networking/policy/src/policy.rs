@@ -10,7 +10,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::LazyLock;
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 /// 始终直连，优先于所有用户规则。
 static SYSTEM: LazyLock<Vec<Range>> =
@@ -167,7 +167,7 @@ impl Policy {
     /// 判定一个目标，采用第一条命中的条目。目标无效时 `code` 为 `ERR_POLICY_TARGET`。
     pub fn decide(&self, request: &Request<'_>) -> Result<Decision> {
         if request.component {
-            return Ok(Decision::new(Action::Direct, "TwinFerry 组件自身通信"));
+            return Ok(Decision::new(Action::Direct, "Wataru 组件自身通信"));
         }
         let target = identify(request).map_err(|fault| fault.or_code("ERR_POLICY_TARGET"))?;
         if target.name.as_deref() == Some(".") {

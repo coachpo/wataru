@@ -628,7 +628,7 @@ async fn malformed_replies_cancel_the_host_flow_but_real_rejections_do_not() {
     let mut script = viewer.script().await;
     let mut app = viewer.connect().await;
     let key = script.syn().await;
-    let invalid = br#"{"version":1,"ok":true,"twinferry_credit":1,"twinferry_window":0}"#;
+    let invalid = br#"{"version":1,"ok":true,"wataru_credit":1,"wataru_window":0}"#;
     script.reply(&key, Reply::parse(3, invalid).unwrap()).await;
     assert!(script.fin().await == key);
     assert_reset(&mut app).await;

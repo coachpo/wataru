@@ -6,13 +6,13 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpListener;
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::Tick,
     dial::Dial,
     resolve::{Addresses, Lookup, Resolver, system_lookup},
 };
-use twinferry_dns::Dns;
+use wataru_dns::Dns;
 
 const LIMIT: Duration = Duration::from_secs(5);
 

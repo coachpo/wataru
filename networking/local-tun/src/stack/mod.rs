@@ -21,7 +21,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     time::{Duration, timeout},
 };
-use twinferry_base::sock::raise_file_limit;
+use wataru_base::sock::raise_file_limit;
 
 fn invalid() -> io::Error {
     io::Error::other("invalid local tunnel session")
@@ -54,7 +54,7 @@ async fn run() -> io::Result<()> {
         return Err(invalid());
     }
     let mut stop = signal(SignalKind::terminate())?;
-    let path = std::env::var_os("TF_LOCAL_TUN_CONFIG_PATH").ok_or_else(invalid)?;
+    let path = std::env::var_os("WATARU_LOCAL_TUN_CONFIG_PATH").ok_or_else(invalid)?;
     let file = session::private_file(&PathBuf::from(path))?;
     let mut config: Config = serde_json::from_reader(BufReader::new(file))?;
     let lease = config.lease_path.take();
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn a_failure_inside_the_engine_ends_the_session_without_details() {
         const NAME: &str = "stack::tests::a_failure_inside_the_engine_ends_the_session_without_details";
-        const INNER: &str = "TWINFERRY_TEST_INNER";
+        const INNER: &str = "WATARU_TEST_INNER";
         if std::env::var_os(INNER).is_some() {
             end_on_panic();
             let config = json!({ "entries": [], "defaultEntry": "reject", "networks": ["192.0.2.0/24"] });

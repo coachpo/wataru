@@ -7,8 +7,8 @@ use crate::{
 };
 use serde_json::json;
 use std::{fs, time::Duration};
-use twinferry_base::{Abort, Target, clock::Tick};
-use twinferry_routing::Purpose;
+use wataru_base::{Abort, Target, clock::Tick};
+use wataru_routing::Purpose;
 
 #[tokio::test]
 async fn the_entry_cannot_be_its_own_line() {

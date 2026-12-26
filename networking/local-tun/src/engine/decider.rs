@@ -30,7 +30,7 @@ use std::{
     time::Duration,
 };
 use tokio::task::spawn_local;
-use twinferry_base::clock::sleep;
+use wataru_base::clock::sleep;
 
 const INVALID: Refusal = Refusal("invalid");
 const LOOP: Refusal = Refusal("loop");

@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use twinferry_base::{Abort, clock::Tick};
-use twinferry_routing::{Notify, Purpose};
-use twinferry_tunnel::packet::Capabilities;
+use wataru_base::{Abort, clock::Tick};
+use wataru_routing::{Notify, Purpose};
+use wataru_tunnel::packet::Capabilities;
 
 /// 收到的线路接通通知。
 type Notices = Arc<Mutex<Vec<(String, u16)>>>;

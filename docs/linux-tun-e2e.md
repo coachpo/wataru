@@ -6,16 +6,16 @@
 
 ## Linux 内核与协议
 
-[功能实验](../tests/network/linux-tun.py)使用 `--network none`、`--cap-add NET_ADMIN`、`--device /dev/net/tun:/dev/net/tun:rw`，仅在容器内启用双栈转发。入口分别使用直接的 v7 客户端（`twinferry-lab tun`）和[受管入口](../tests/network/managed-tun.py)。受管入口使用真实监管者、入口、本机桥和 TLS 出口；由脚本提供 IP 包，不是 macOS 的 `packetFlow`。
+[功能实验](../tests/network/linux-tun.py)使用 `--network none`、`--cap-add NET_ADMIN`、`--device /dev/net/tun:/dev/net/tun:rw`，仅在容器内启用双栈转发。入口分别使用直接的 v7 客户端（`wataru-lab tun`）和[受管入口](../tests/network/managed-tun.py)。受管入口使用真实监管者、入口、本机桥和 TLS 出口；由脚本提供 IP 包，不是 macOS 的 `packetFlow`。
 
-- **受管入口**：[独立的 Python 扩展](../tests/support/bridge.py)通过 TLS 1.3 协商 `twinferry/local-2`，将叶证书与本代托管的证书逐字节比对，再发送独立的 32 字节令牌，收到成功应答后才请求 IP 或路由订阅。核对双栈路由排除项、隧道 DNS 例外、切网时的订阅更新，以及锁定至不可用线路时关闭原 IP 会话、拒绝另走备用线路。
+- **受管入口**：[独立的 Python 扩展](../tests/support/bridge.py)通过 TLS 1.3 协商 `wataru/local-1`，将叶证书与本代托管的证书逐字节比对，再发送独立的 32 字节令牌，收到成功应答后才请求 IP 或路由订阅。核对双栈路由排除项、隧道 DNS 例外、切网时的订阅更新，以及锁定至不可用线路时关闭原 IP 会话、拒绝另走备用线路。
 - **权限**：出口及 helper 以 UID/GID 65534 运行，只有 [helper](../networking/packet/linux/tun.c) 被授予文件能力。未授权的副本执行 `--check` 报 `missing effective CAP_NET_ADMIN`，有权限的副本成功。监听 RTMGRP_LINK 未见预检创建设备；独立容器关闭 IPv6 转发时预检也失败。就绪后核对 helper 的 CapEff、CapPrm、CapAmb 均为 0、NoNewPrivs 为 1。
 - **认证与会话**：错误凭据、能力探测不会留下虚拟接口。已授权 IP OPEN 协商 MTU 1500 → 1280；尝试并发建立第二条会话被拒绝，原会话仍可收发。正常关闭、取消、直接强杀 helper 和强杀其父出口后，接口及双栈路由均回收；新连接再次成功。
 - **首包和边界**：helper 等到对应接口的 IPv6 local 路由通知后才报告就绪，仅等待地址配置 ACK 会丢失 IPv6 首包。两种入口均校验 IPv4 / IPv6 的 1280 字节 ICMP、逆序分片后由内核重组的 1800 字节 UDP 载荷。残帧、超长、错误源地址、非法 MTU 必须失败。
 - **回程**：第二个真实 TUN `wanlab` 充当隔离的出网口。抓取经过 [nftables 规则](../networking/packet/linux/tun-network) 的 IPv4 / IPv6 UDP，核对源地址转换、目的地址、端口、校验和与随机载荷，再注入反向应答核对恢复后的虚拟地址及全部数据。重载防火墙后可重装已消失的专用表；与外部同名或规则已被他人改动时不得覆盖或删除。
 - **背压与退出**：MTU 9000 下，阻塞下行时反向 UDP 仍能送达。满 MTU 回包已开始写出时关闭标准输入，仍须交付 9002 字节（含前缀）的完整帧。
 
-并发拒绝与强制中止用例会输出 `TUNSETIFF twinferry0: Device or resource busy` 和 `TUN or control channel closed`，是否通过以断言和退出码为准。
+并发拒绝与强制中止用例会输出 `TUNSETIFF wataru0: Device or resource busy` 和 `TUN or control channel closed`，是否通过以断言和退出码为准。
 
 ## 三十分钟持续采样
 

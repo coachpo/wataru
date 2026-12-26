@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     issuer.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     issuer
         .distinguished_name
-        .push(DnType::CommonName, "TwinFerry Exit CA");
+        .push(DnType::CommonName, "Wataru Exit CA");
     issuer.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let signing_key = KeyPair::generate()?;
     let ca = issuer.self_signed(&signing_key)?;

@@ -30,7 +30,7 @@ impl BridgeIdentity {
         // 首字节固定为 1，序列号总是正数且长度不变。
         params.serial_number = Some(SerialNumber::from_slice(&[&[1][..], &random::<16>()].concat()));
         params.distinguished_name = DistinguishedName::new();
-        params.distinguished_name.push(DnType::CommonName, "TwinFerry Loopback");
+        params.distinguished_name.push(DnType::CommonName, "Wataru Loopback");
         // 系统的证书校验对编码很挑剔。扩展全部写成最短 DER，不用生成库自带的字段。
         params.custom_extensions = vec![
             extension(&[2, 5, 29, 19], true, &[0x30, 0]), // basicConstraints：不是 CA

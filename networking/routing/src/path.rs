@@ -1,8 +1,8 @@
 //! 业务目标与它实际所走的路径。
 
 use serde::Serialize;
-use twinferry_base::Target;
-use twinferry_policy::Action;
+use wataru_base::Target;
+use wataru_policy::Action;
 
 /// 应用请求的目标，附带系统扩展提供的来源信息。
 #[derive(Clone, Debug, PartialEq, Eq)]

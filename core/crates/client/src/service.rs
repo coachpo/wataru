@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
 use tokio::net::TcpStream;
-use twinferry_base::{
+use wataru_base::{
     Fault, Result, Target,
     addr::is_loopback_host,
     clock::within,
@@ -29,9 +29,9 @@ use twinferry_base::{
     service::{Signals, Slot, Slots, listen, serve},
     sock::{raise_file_limit, tune},
 };
-use twinferry_routing::{Network, Options};
-use twinferry_tls::BridgeIdentity;
-use twinferry_tunnel::{Tcp, open::Exit};
+use wataru_routing::{Network, Options};
+use wataru_tls::BridgeIdentity;
+use wataru_tunnel::{Tcp, open::Exit};
 
 /// 角色入口。
 pub fn main(args: impl IntoIterator<Item = String>) -> ! {
@@ -57,10 +57,10 @@ enum Setup {
 async fn run(args: Vec<String>) -> ! {
     let env = Env::process();
     let enabled = |name| env.get(name) == Some("1");
-    let supervised = enabled("SIMPLE_TUNNEL_SUPERVISED");
+    let supervised = enabled("WATARU_SUPERVISED");
     let (sender, mut receiver) = inherited().and_then(Result::ok).unzip();
-    let desktop = sender.clone().filter(|_| supervised && enabled("SIMPLE_TUNNEL_DESKTOP")).map(Desktop::new);
-    let managed = desktop.is_some() && enabled("TWINFERRY_NETWORK");
+    let desktop = sender.clone().filter(|_| supervised && enabled("WATARU_DESKTOP")).map(Desktop::new);
+    let managed = desktop.is_some() && enabled("WATARU_NETWORK");
     let config = match Config::load(args, &env, managed) {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -123,7 +123,7 @@ async fn ignore(mut receiver: Receiver) {
 
 struct Started {
     entry: Arc<Entry>,
-    listening: twinferry_base::service::Listening,
+    listening: wataru_base::service::Listening,
     network: Option<Arc<Network>>,
     signals: Signals,
 }
@@ -246,7 +246,7 @@ fn describe(common: &Common, target: Option<&Target>, server: Option<&str>, port
     let limit = if common.max_connections == 0 { "不限".to_owned() } else { common.max_connections.to_string() };
     log(format_args!("{mode}已监听 {}:{port} → {egress}{target}（连接上限 {limit}）", common.host));
     let [connect, heartbeat, stall] = [common.connect, common.heartbeat, common.stall].map(|limit| limit.as_millis());
-    log(format_args!("传输: TLS 1.3 / simple-tunnel/6；建链 {connect}ms，存活 {heartbeat}ms，无进展 {stall}ms"));
+    log(format_args!("传输: TLS 1.3 / wataru/tcp-1；建链 {connect}ms，存活 {heartbeat}ms，无进展 {stall}ms"));
     if !is_loopback_host(&common.host) {
         log(format_args!("注意: {mode}监听非回环地址，且未启用认证，请确认可信网络。"));
     }

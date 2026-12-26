@@ -9,7 +9,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use twinferry_lab::{
+use wataru_lab::{
     HOST, PATIENCE,
     console::{Console, Scratch, merge},
     fixture, soon,
@@ -146,7 +146,7 @@ async fn the_whole_trust_file_is_checked() {
 #[tokio::test]
 async fn a_replaced_kernel_is_refused_while_the_old_instance_stays_manageable() {
     let scratch = Scratch::new();
-    let program = scratch.path().join("twinferry-core");
+    let program = scratch.path().join("wataru-core");
     // 由子进程复制：并行的用例正在创建进程时，本进程持有的可写描述符会让紧接着的执行报 `ETXTBSY`。
     assert!(std::process::Command::new("/bin/cp").arg(CORE).arg(&program).status().unwrap().success());
     let mut console = Console::open(&program, &scratch.state());

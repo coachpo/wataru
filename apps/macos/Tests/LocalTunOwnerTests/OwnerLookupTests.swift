@@ -86,13 +86,13 @@ struct OwnerLookupTests {
 
     @Test func intermediateProgramsDoNotBecomeSourceApps() {
         // 升级应用后仍在运行的 1.0.0 后台，内核是包内的 node。
-        for path in ["/test/twinferry-core", "/test/TwinFerry.app/Contents/Helpers/node", "/test/uu-client",
+        for path in ["/test/wataru-core", "/test/Wataru.app/Contents/Helpers/node", "/test/uu-client",
                      "/test/cloudflared", "/test/UURemote"] {
             let owner = Owner.identify(pid: 1, url: URL(fileURLWithPath: path), signed: nil, parent: nil)
             #expect(owner == Owner(originStatus: "forwarder"))
         }
-        for id in ["local.twinferry.app.twinferry-core", "local.twinferry.loopback.twinferry-core",
-                   "local.twinferry.app.node", "local.twinferry.app.local-tun-stack"] {
+        for id in ["local.wataru.app.wataru-core", "local.wataru.loopback.wataru-core",
+                   "local.wataru.app.node", "local.wataru.app.local-tun-stack"] {
             let helper = SignedIdentity(signingID: id, bundle: nil, appName: nil)
             let owner = Owner.identify(pid: 1, url: URL(fileURLWithPath: "/test/renamed"), signed: helper, parent: nil)
             #expect(owner == Owner(originStatus: "forwarder"))
@@ -118,9 +118,9 @@ struct OwnerLookupTests {
                 let replies = try result.split(separator: 10).map {
                     try JSONDecoder().decode(Owner.self, from: $0)
                 }
-                let child = Owner(process: "Child", bundle: "test.twinferry.child", pid: pid,
-                                  processPath: helper.path, signingID: "test.twinferry.child",
-                                  appName: "Child App", parentBundle: "test.twinferry.parent", originStatus: "socket")
+                let child = Owner(process: "Child", bundle: "test.wataru.child", pid: pid,
+                                  processPath: helper.path, signingID: "test.wataru.child",
+                                  appName: "Child App", parentBundle: "test.wataru.parent", originStatus: "socket")
                 #expect(replies == [child, .unknown, child])
                 pipe.lookup.processes = { [pid] }
                 #expect(pipe.lookup.resolve([flow]).first?.parentBundle == nil)
@@ -129,7 +129,7 @@ struct OwnerLookupTests {
     }
 
     private func application(_ path: String, name: String, in fixture: SignedFixture) throws -> URL {
-        let id = "test.twinferry." + name.lowercased()
+        let id = "test.wataru." + name.lowercased()
         let app = fixture.root.appending(path: path)
         let contents = app.appending(path: "Contents")
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)

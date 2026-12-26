@@ -1,20 +1,20 @@
-# TwinFerry（双渡）macOS 控制台
+# Wataru（Wataru）macOS 控制台
 
-一个 TwinFerry.app 可同时管理多个代理入口。选择内置客户端时，Mac 无需开发环境、源码、官方 UU Remote 或独立 cloudflared。选择外部客户端时，仍须运行对应的映射工具。自建 Linux 出口时另按说明[安装并配置出口](../../../docs/linux.md)。
+一个 Wataru.app 可同时管理多个代理入口。选择内置客户端时，Mac 无需开发环境、源码、官方 UU Remote 或独立 cloudflared。选择外部客户端时，仍须运行对应的映射工具。自建 Linux 出口时另按说明[安装并配置出口](../../../docs/linux.md)。
 
 ## 安装和首次配置
 
-使用 macOS 14 或更高版本。选择与 Mac 架构匹配的安装包，核对校验值，将 **TwinFerry.app** 拖入「应用程序」，推出磁盘镜像后从应用程序目录打开。不要使用开发用的 Loopback 包登录真实 UU。系统扩展依赖匹配的签名、能力和系统批准，临时签名不能代替正式安装。见[正式分发](#developer-id-分发)。
+使用 macOS 14 或更高版本。选择与 Mac 架构匹配的安装包，核对校验值，将 **Wataru.app** 拖入「应用程序」，推出磁盘镜像后从应用程序目录打开。不要使用开发用的 Loopback 包登录真实 UU。系统扩展依赖匹配的签名、能力和系统批准，临时签名不能代替正式安装。见[正式分发](#developer-id-分发)。
 
 1. 打开引导，确认内置组件可用。换机请先看[配置备份与恢复](backup.md)；来自旧应用或独立命令行客户端的用户请先看[迁移指南](migration.md)。
-2. **出口身份**：给出口命名，填写其证书里的服务器名称，例如 `exit.twinferry.test`。选择出口提供的私有 CA 证书和客户端凭据文件；只有证书链受内核自带的公共根证书信任时才可省略 CA，系统钥匙串中的根证书不起作用。服务器私钥只留在出口服务器。证书名称、UU 设备和 Cloudflare 主机名是不同概念。
+2. **出口身份**：给出口命名，填写其证书里的服务器名称，例如 `exit.wataru.test`。选择出口提供的私有 CA 证书和客户端凭据文件；只有证书链受内核自带的公共根证书信任时才可省略 CA，系统钥匙串中的根证书不起作用。服务器私钥只留在出口服务器。证书名称、UU 设备和 Cloudflare 主机名是不同概念。
 3. **线路与接管**：选择下文的一种线路，填写对应参数。通常先用手动代理和默认监听地址 `127.0.0.1:57724` 验证；本地入口无需认证，改成非回环地址前应确认访问范围。需要自动接管时，请仔细核对[各模式的实际作用范围](capture.md)。
 4. **验证**：代理入口可填写响应可预期的 HTTPS 目标，选择「启动并检查」。固定映射只检查目标 TCP 建链。没有检查目标时可先保存，稍后在「诊断」中配置。不要把本机监听成功当作线路、出口身份或系统接管通过。
 
 ### 身份文件放在哪里
 
 - **引用外部文件**：只选择文件并保存时，应用仍使用原路径。移动、重命名或更换文件后，在「出口与线路 → 编辑出口」重新选择并保存。
-- **由双渡管理**：选好材料后点「导入到双渡」，核对状态再完成保存。双渡使用应用数据目录中的副本，不修改原件。「在访达中显示」可查看当前文件。替换材料时重新选择、导入、保存并验证；其他入口不会自动改用新副本。 多个入口共用原件时，见[逐入口迁移](migration.md#解除对外部身份文件的依赖)。
+- **由Wataru管理**：选好材料后点「导入到Wataru」，核对状态再完成保存。Wataru使用应用数据目录中的副本，不修改原件。「在访达中显示」可查看当前文件。替换材料时重新选择、导入、保存并验证；其他入口不会自动改用新副本。 多个入口共用原件时，见[逐入口迁移](migration.md#解除对外部身份文件的依赖)。
 - 只有确认所有入口和回退配置均不再引用原路径后，才能移动原件。换机时另行保管每个出口的身份材料；应用备份不包含凭据。
 
 ## 管理多个入口
@@ -34,7 +34,7 @@ UU 远程和 Cloudflare 均可选「内置客户端（推荐）」或「外部�
 
 首次使用 UU 或 Cloudflare 手动代理时，可开启「沿用固定代理设置」：全局代理、锁定所选线路、建链超时 45 秒。内置客户端需要主动勾选；未调整默认策略的外部映射默认开启。已有规则及必要的系统、防回环例外仍然生效。要保留两个旧端口，请按[逐路切换示例](migration.md)配置。
 
-系统代理和系统扩展仅由主入口控制。远端 IP 隧道无法可靠排除另一入口的外层流量，请先停止其他入口；外部客户端的上游无法由双渡完整枚举，不和透明代理或远端 IP 隧道同时启用。主入口接管期间，若需为另一入口重新登录 Access，请先恢复手动代理。两个入口不要选择同一台 UU 主机。
+系统代理和系统扩展仅由主入口控制。远端 IP 隧道无法可靠排除另一入口的外层流量，请先停止其他入口；外部客户端的上游无法由Wataru完整枚举，不和透明代理或远端 IP 隧道同时启用。主入口接管期间，若需为另一入口重新登录 Access，请先恢复手动代理。两个入口不要选择同一台 UU 主机。
 
 [本地 TUN 代理](local-tun.md)在控制台顶部单独管理，可复用内置或外部线路的代理入口。要跨入口按应用、域名选择代理，请在该面板配置，不要解锁原线路。重新登录 Access 前先停止本地 TUN。
 
@@ -46,7 +46,7 @@ UU 的设备选择按设备 ID 保存，登录状态独立于线路。同一份�
 
 ## 入口与分流
 
-- **手动代理**：将实际监听地址填入应用的 SOCKS5、HTTP 或 HTTPS CONNECT 配置。使用 SOCKS5h 将域名交给双渡判断。菜单栏可复制地址、代理 URL 和终端配置；复制本身不会执行命令。
+- **手动代理**：将实际监听地址填入应用的 SOCKS5、HTTP 或 HTTPS CONNECT 配置。使用 SOCKS5h 将域名交给Wataru判断。菜单栏可复制地址、代理 URL 和终端配置；复制本身不会执行命令。
 - **固定 TCP 映射**：在「设置 → 入口」选择固定模式，填写 Linux 能访问的目标，如 `127.0.0.1:8080`。应用直接连接本地监听端口。此例中的回环地址表示 **Linux 本机**；目标不参与业务分流，不能为固定入口开启系统代理。
 - **自动接管**：只有主入口可在「设置 → 入口」选择系统代理、透明代理或远端 IP 隧道。系统代理按网络服务设置。透明代理可使用系统实际提供的应用与域名信息。远端 IP 隧道要求[Linux IP 出口](../../../docs/linux-tun.md)，进入虚拟接口的包都送往出口；不能靠目的 IP 推断应用或域名。使用多个入口或依赖外部映射时，先用手动代理；不要让主入口接管外层转发器连接而形成回环。
 - **远端 IP 隧道与 DNS**：当前可用线路中只要有内置 UU、内置 Cloudflare 或以域名拨号的 TCP 线路，请在「设置 → 入口」勾选「同时启用独立的 DNS 代理」。这样线路重连时无需依靠已断开的隧道解析自己的地址。只有外层全部使用 IP 地址的 TCP 线路时才可不勾选，此时系统 DNS 通过隧道送到出口。自动模式包括同出口备用线路与规则指定的其他线路；手动锁定时只使用锁定线路。额外排除的 IP 或 CIDR 可以留空。没有需要接管的 IP 路由时不能启动远端 IP 隧道。
@@ -86,7 +86,7 @@ UU 的设备选择按设备 ID 保存，登录状态独立于线路。同一份�
 
 分发检查按 [Apple TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) 分别核对两个描述文件的有效期、设备范围、实际签名叶证书、团队与应用标识，以及签名和描述文件中三类网络扩展能力与 App 的安装权限。它使用可读的 plist 做构建诊断，不替代系统对 DER 描述文件的验证。可在隔离容器内运行 `python3 -IB tests/packaging/macos-profiles.py`，仅用合成描述文件和公开测试证书检查拒绝分支。
 
-1. 在获准的签名环境设置 `TWINFERRY_SIGN_IDENTITY`（Developer ID Application 身份）、`TWINFERRY_TEAM_ID`、`TWINFERRY_APP_PROFILE` 和 `TWINFERRY_NETWORK_PROFILE`（两个独立的 Developer ID 描述文件路径）。两个标识分别是 `local.twinferry.app` 与 `local.twinferry.app.network`。能力与 [App.entitlements](../Extensions/App.entitlements)、[Network.entitlements](../Extensions/Network.entitlements) 一致，`TEAMID` 在组装时替换。App 包含安装系统扩展的能力，两个签名都需要对应的 Network Extension 能力和应用组。
-2. 运行 `bin/build-macos --distribution --dmg`。脚本嵌入描述文件，按[从内到外的顺序](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac)签名并检查包和镜像。不要在签名后修改包内文件。镜像名为 `dist/TwinFerry-v<版本>-macos-arm64.dmg` 或 `dist/TwinFerry-v<版本>-macos-x64.dmg`。
+1. 在获准的签名环境设置 `WATARU_SIGN_IDENTITY`（Developer ID Application 身份）、`WATARU_TEAM_ID`、`WATARU_APP_PROFILE` 和 `WATARU_NETWORK_PROFILE`（两个独立的 Developer ID 描述文件路径）。两个标识分别是 `local.wataru.app` 与 `local.wataru.app.network`。能力与 [App.entitlements](../Extensions/App.entitlements)、[Network.entitlements](../Extensions/Network.entitlements) 一致，`TEAMID` 在组装时替换。App 包含安装系统扩展的能力，两个签名都需要对应的 Network Extension 能力和应用组。
+2. 运行 `bin/build-macos --distribution --dmg`。脚本嵌入描述文件，按[从内到外的顺序](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac)签名并检查包和镜像。不要在签名后修改包内文件。镜像名为 `dist/Wataru-v<版本>-macos-arm64.dmg` 或 `dist/Wataru-v<版本>-macos-x64.dmg`。
 3. 仅在明确获准上传对应镜像后，在目标原生架构的机器上执行 `bash packaging/macos/notarize.sh --submit arm64 <钥匙串配置名>` 或原生 Intel 环境对应的 `x64` 命令。脚本使用已有的 [notarytool 钥匙串配置](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)，等待 Apple 应答；通过后附加票据、检查 Gatekeeper 结果并输出最终 SHA-256。发布清单使用附加票据**之后**的摘要。
 4. 在获准的干净机器上验证安装、应用启动、[扩展激活和替换](https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers)及实际网络路径。应用应先复制到“应用程序”，不要在镜像内启动服务。升级和卸载前先停止接管，检查系统代理、路由与 DNS 已恢复。

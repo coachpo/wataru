@@ -20,9 +20,9 @@ from tunnel import address, authenticated, data, exact, receive
 
 RUNTIME = Path(__file__).resolve().parents[2] / "packaging/runtime"
 LOCK = json.loads((RUNTIME / "lock.json").read_text())
-EXECUTABLES = {"bin/twinferry", "bin/uu-host", "bin/cloudflared", "bin/twinferry-tun", "lib/twinferry-identity"}
+EXECUTABLES = {"bin/wataru", "bin/uu-host", "bin/cloudflared", "bin/wataru-tun", "lib/wataru-identity"}
 FILES = EXECUTABLES | {
-    "bin/twinferry-tun-network", "systemd/twinferry.service", "examples/cloudflared.yml",
+    "bin/wataru-tun-network", "systemd/wataru.service", "examples/cloudflared.yml",
     "VERSION", "README.md", "linux-tun.md", "uu-host-LICENSE",
 }
 
@@ -88,13 +88,13 @@ def verify(bundle, directory):
     # 逐项核对全部内容：不得夹带身份、运行状态、测试材料，或锁定清单以外的运行时。
     with tarfile.open(bundle) as archive:
         entries = [entry for entry in archive if not entry.isdir()]
-    assert sorted(entry.name for entry in entries if entry.isfile()) == sorted(f"twinferry/{name}" for name in FILES)
+    assert sorted(entry.name for entry in entries if entry.isfile()) == sorted(f"wataru/{name}" for name in FILES)
     links = {entry.name: entry.linkname for entry in entries if not entry.isfile()}
-    assert links == {"twinferry/bin/twinferry-server": "twinferry"}, links
+    assert links == {"wataru/bin/wataru-server": "wataru"}, links
     directory.mkdir()
     subprocess.run(["tar", "-xzf", bundle, "-C", directory], check=True)
-    root = directory / "twinferry"
-    for name in EXECUTABLES | {"bin/twinferry-server", "bin/twinferry-tun-network"}:
+    root = directory / "wataru"
+    for name in EXECUTABLES | {"bin/wataru-server", "bin/wataru-tun-network"}:
         assert os.access(root / name, os.X_OK), name
     for name in EXECUTABLES:
         with (root / name).open("rb") as binary:
@@ -106,7 +106,7 @@ def verify(bundle, directory):
 def restore_exit(cli, destination, profile, config, identity):
     """模拟服务用户和路径均发生变化；恢复前不启动旧出口或复制运行状态。"""
     destination.mkdir()
-    settings = destination / ".config/twinferry/config.json"
+    settings = destination / ".config/wataru/config.json"
     settings.parent.mkdir(parents=True)
     shutil.copy2(config, settings)
     backup = settings.read_bytes()
@@ -150,9 +150,9 @@ def exercise(bundle, work):
     user = work / "user"
     user.mkdir()
     state = user / "state"
-    command = user / ".local/bin/twinferry"
-    cli = first / "bin/twinferry"
-    newer = second / "bin/twinferry"
+    command = user / ".local/bin/wataru"
+    cli = first / "bin/wataru"
+    newer = second / "bin/wataru"
     marker = "unexpected-inherited-credential"
     env = {
         "HOME": str(user), "PATH": "/usr/bin:/bin", "XDG_STATE_HOME": str(state),
@@ -177,18 +177,18 @@ def exercise(bundle, work):
     def stop():
         result = run("stop")
         assert result["manager"] is None
-        assert not (state / "twinferry/manager.pid").exists()
+        assert not (state / "wataru/manager.pid").exists()
 
     versions = run("version", program=cli)
     assert versions["uu"].startswith("uu-host ")
     assert versions["cloudflared"].split()[:3] == ["cloudflared", "version", LOCK["cloudflared"]["version"]]
-    assert set(versions) == {"twinferry", "arch", "uu", "cloudflared"}
+    assert set(versions) == {"wataru", "arch", "uu", "cloudflared"}
     arch, reported, _ = native()
     assert versions["arch"] == reported
-    assert bundle.name == f'twinferry-v{versions["twinferry"]}-linux-{arch}.tar.gz'
+    assert bundle.name == f'wataru-v{versions["wataru"]}-linux-{arch}.tar.gz'
     run("install", program=cli)
     assert command.resolve() == cli
-    assert "--allow-target" in run("--help", program=command.with_name("twinferry-server"), plain=True)
+    assert "--allow-target" in run("--help", program=command.with_name("wataru-server"), plain=True)
     assert run("check-config", program=first / "bin/uu-host")["valid"]
     assert run("status", program=first / "bin/uu-host")["session"] == "stopped"
     print("版本与独立组件", versions, flush=True)
@@ -264,7 +264,7 @@ def exercise(bundle, work):
         print("身份、v6 TCP 及 v7 UDP 收发、UU 无头等待和监听归属通过", flush=True)
 
         # 只中断本次隔离监管者的子进程。验证 UU 不受影响且恢复后仍能转发真实数据。
-        assert int((state / "twinferry/manager.pid").read_text()) == pid
+        assert int((state / "wataru/manager.pid").read_text()) == pid
         assert Path(f"/proc/{server}/stat").read_text().split(") ")[1].split()[1] == str(pid)
         os.kill(server, signal.SIGKILL)
         recovered = until(lambda: run("server", "status", expected=(0, 1))["components"]["server"],
@@ -279,7 +279,7 @@ def exercise(bundle, work):
         assert restarted["components"]["server"]["pid"] != recovered["pid"]
         assert restarted["manager"] == pid
         # 杀死本次启动的监管者，验证子进程不残留，并可回收旧 PID/套接字。
-        assert int((state / "twinferry/manager.pid").read_text()) == pid
+        assert int((state / "wataru/manager.pid").read_text()) == pid
         assert Path(f"/proc/{pid}/exe").resolve() == cli
         os.kill(pid, signal.SIGKILL)
         for component in ("server", "uu"):
@@ -350,13 +350,13 @@ def exercise(bundle, work):
             assert foreground.wait(timeout=15) == 0
         assert run("status", expected=(3,))["manager"] is None
         run("uninstall")
-        assert not command.is_symlink() and not command.with_name("twinferry-server").is_symlink()
+        assert not command.is_symlink() and not command.with_name("wataru-server").is_symlink()
         assert {f.name: f.read_bytes() for f in identity.iterdir()} == files
         assert not (user / "legacy").exists()
         print("安装、升级、回退、前台监管、卸载与身份保留通过", flush=True)
         restore_exit(newer, work / "new home", cert, backup, identity)
     finally:
-        if (state / "twinferry/manager.pid").exists():
+        if (state / "wataru/manager.pid").exists():
             stop()
 
 

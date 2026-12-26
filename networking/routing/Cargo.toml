@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-routing"
+name = "wataru-routing"
 description = "按规则、线路状态和近期结果选择直连或线路"
 version.workspace = true
 edition.workspace = true
@@ -15,12 +15,12 @@ bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-dns.workspace = true
-twinferry-policy.workspace = true
-twinferry-tunnel.workspace = true
+wataru-base.workspace = true
+wataru-dns.workspace = true
+wataru-policy.workspace = true
+wataru-tunnel.workspace = true
 
 [dev-dependencies]
 socket2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-twinferry-tls.workspace = true
+wataru-tls.workspace = true

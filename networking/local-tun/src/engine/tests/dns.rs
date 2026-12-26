@@ -160,7 +160,7 @@ async fn scopes_and_resolvers_that_would_loop_or_escape_are_invalid() {
         json!({ "upstreams": ["127.0.0.1"] }),
     ];
     let servers =
-        ["127.0.0.1", "192.0.2.1", "198.18.1.1", "::1", "fd7a:7477:696e::99", "fe80::53%en0", "resolver.test"];
+        ["127.0.0.1", "192.0.2.1", "198.18.1.1", "::1", "fd7a:7761:7461:7275::99", "fe80::53%en0", "resolver.test"];
     settings.extend(servers.map(custom));
     for dns in settings {
         assert!(names_with(scope(json!({ "dns": dns })), |_| {}).is_err(), "{dns}");

@@ -14,12 +14,12 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::Duration,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, sleep, within},
     profile::RouteKind,
 };
-use twinferry_tunnel::{
+use wataru_tunnel::{
     Tunnel,
     open::{Exit, Observer, open_packet, open_tcp, stage},
     packet::{Capabilities, Grant, Request},

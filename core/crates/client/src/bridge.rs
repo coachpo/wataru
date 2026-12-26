@@ -20,7 +20,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     addr::is_ip,
     clock::{sleep, within},
@@ -30,11 +30,11 @@ use twinferry_base::{
     service::{Slot, Slots, listen, serve},
     sock::LINGER,
 };
-use twinferry_dns::{Context, Transport};
-use twinferry_policy::address::{format_ip, parse_ip};
-use twinferry_routing::{Datagrams, Destination, Network, Path, Watch};
-use twinferry_tls::{BridgeIdentity, ServerTls, TlsStream, finish};
-use twinferry_tunnel::{
+use wataru_dns::{Context, Transport};
+use wataru_policy::address::{format_ip, parse_ip};
+use wataru_routing::{Datagrams, Destination, Network, Path, Watch};
+use wataru_tls::{BridgeIdentity, ServerTls, TlsStream, finish};
+use wataru_tunnel::{
     Channel, Tunnel,
     link::{Framing, Lifetime},
     meter::Meter,

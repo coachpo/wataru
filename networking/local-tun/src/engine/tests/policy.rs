@@ -42,7 +42,7 @@ async fn selected_names_get_virtual_addresses_in_both_families_that_lead_back_to
     let four = lab.resolve("Admin.App.test", A).await.unwrap();
     let six = lab.resolve("admin.app.test", AAAA).await.unwrap();
     assert!(four.starts_with("198.18.") || four.starts_with("198.19."), "{four}");
-    assert!(six.starts_with("fd7a:7477:696e:"), "{six}");
+    assert!(six.starts_with("fd7a:7761:7461:7275:"), "{six}");
     let again = lab.exchange("admin.app.test", A, 200).await.unwrap();
     assert_eq!((word(&again, 0), address(&again)), (200, Some(four.clone())));
     assert_eq!(lab.resolve("otherapp.test", A).await, None);
@@ -69,7 +69,7 @@ async fn expired_unallocated_and_unselected_addresses_are_never_ordinary_targets
     for (address, reason) in [
         (&*known, "stale_fake"),
         ("198.18.0.1", "stale_fake"),
-        ("fd7a:7477:696e::2", "stale_fake"),
+        ("fd7a:7761:7461:7275::2", "stale_fake"),
         ("127.1.2.3", "loop"),
         ("::ffff:127.0.0.1", "loop"),
         ("::1", "loop"),
@@ -296,7 +296,7 @@ async fn invalid_selectors_foreign_endpoints_and_conflicting_scopes_never_become
         json!({ "networks": ["127.0.0.1"] }),
         json!({ "networks": ["192.0.2.0/24"], "exclude": ["192.0.2.12"] }),
         json!({ "networks": ["198.18.0.0/15"] }),
-        json!({ "networks": ["fd7a:7477:696e::/64"] }),
+        json!({ "networks": ["fd7a:7761:7461:7275::/64"] }),
         json!({ "exclude": ["198.18.0.0/16"] }),
         json!({ "exclude": ["fe80::1%en0"] }),
         json!({ "domains": ["localhost"] }),

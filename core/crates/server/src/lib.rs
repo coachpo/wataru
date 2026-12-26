@@ -9,7 +9,7 @@ pub use config::{Config, HELP};
 pub use session::Server;
 
 use std::sync::Arc;
-use twinferry_base::{
+use wataru_base::{
     addr::is_loopback_host,
     config::{Common, Env},
     ipc::inherited,
@@ -44,7 +44,7 @@ async fn run(config: Config) -> ! {
     if let Some(sender) = &sender {
         sender.send(&listening.announcement(&config.common.host));
     }
-    let supervised = std::env::var_os("SIMPLE_TUNNEL_SUPERVISED").is_some_and(|value| value == "1");
+    let supervised = std::env::var_os("WATARU_SUPERVISED").is_some_and(|value| value == "1");
     let parent = receiver
         .as_mut()
         .filter(|_| supervised)
@@ -75,10 +75,10 @@ fn describe(config: &Config, port: u16) {
         log(format_args!("仅允许目标 {target}"));
     }
     let [connect, heartbeat, stall] = [connect, heartbeat, stall].map(|limit| limit.as_millis());
-    log(format_args!("传输: TLS 1.3 / simple-tunnel/6；目标拨号 {connect}ms，存活 {heartbeat}ms，无进展 {stall}ms"));
+    log(format_args!("传输: TLS 1.3 / wataru/tcp-1；目标拨号 {connect}ms，存活 {heartbeat}ms，无进展 {stall}ms"));
     let udp = if *udp { "开启" } else { "关闭" };
     let ip = tun_helper.as_ref().map_or_else(|| "关闭".to_owned(), |_| format!("MTU 上限 {mtu}"));
-    log(format_args!("twinferry/7：UDP {udp}，IP {ip}"));
+    log(format_args!("wataru/packet-1：UDP {udp}，IP {ip}"));
     if !is_loopback_host(host) {
         log("注意: TLS 入口监听非回环地址，请核对可访问该端口的网络范围。");
     }

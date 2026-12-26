@@ -21,7 +21,7 @@ use std::{
     rc::Rc,
 };
 use tokio::sync::oneshot;
-use twinferry_policy::{
+use wataru_policy::{
     address::{format_ip, parse_ip},
     domains::domain,
 };

@@ -3,8 +3,8 @@
 use crate::package::{Package, Role};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use twinferry_base::{Fault, Result, config::read_file};
-use twinferry_tunnel::packet::DEFAULT_MTU;
+use wataru_base::{Fault, Result, config::read_file};
+use wataru_tunnel::packet::DEFAULT_MTU;
 
 /// 只由出口解释的参数，按用户输入的原文保存，与出口的命令行选项同名。
 const LIMITS: [&str; 5] = ["connect-timeout", "heartbeat-timeout", "stall-timeout", "max-connections", "dns-ttl"];
@@ -59,7 +59,7 @@ impl Identity {
 impl Settings {
     pub fn defaults(package: &Package) -> Self {
         let defaults = json!({
-            "name": "exit.twinferry.test", "identity": package.config_dir.join("identity"),
+            "name": "exit.wataru.test", "identity": package.config_dir.join("identity"),
             "host": "127.0.0.1", "port": 57723, "udp": false, "tun": false, "mtu": DEFAULT_MTU, "uu": false,
         });
         match defaults {
@@ -94,7 +94,7 @@ impl Settings {
     }
 
     pub fn load(package: &Package) -> Result<Self> {
-        Self::read(package)?.ok_or_else(|| Fault::plain("请先运行 twinferry setup"))
+        Self::read(package)?.ok_or_else(|| Fault::plain("请先运行 wataru setup"))
     }
 
     pub fn value(&self, key: &str) -> &Value {
@@ -163,7 +163,7 @@ impl Settings {
             add("udp", "1".into());
         }
         if self.is_on("tun") {
-            add("tun-helper", path(package.bin("twinferry-tun")));
+            add("tun-helper", path(package.bin("wataru-tun")));
             add("mtu", self.number("mtu"));
         }
         args
@@ -186,7 +186,7 @@ mod tests {
     fn a_missing_file_is_not_an_empty_configuration() {
         let sandbox = Sandbox::new();
         assert_eq!(Settings::read(&sandbox.package).unwrap(), None);
-        assert_eq!(Settings::load(&sandbox.package).unwrap_err().to_string(), "请先运行 twinferry setup");
+        assert_eq!(Settings::load(&sandbox.package).unwrap_err().to_string(), "请先运行 wataru setup");
     }
 
     #[test]
@@ -251,7 +251,7 @@ mod tests {
         settings.set("allow-target", "127.0.0.1:80");
         settings.set("tun", true);
         settings.set("udp", true);
-        let helper = sandbox.package.bin("twinferry-tun").to_string_lossy().into_owned();
+        let helper = sandbox.package.bin("wataru-tun").to_string_lossy().into_owned();
         let limits = ["--allow-target", "127.0.0.1:80", "--dns-ttl", "007"];
         let packets = ["--udp", "1", "--tun-helper", &helper, "--mtu", "1280"];
         assert_eq!(settings.server_args(&sandbox.package), [&common[..], &files, &limits, &packets].concat());

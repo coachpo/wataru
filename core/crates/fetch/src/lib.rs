@@ -16,11 +16,11 @@ use std::{
     time::Duration,
 };
 use tokio::net::TcpStream;
-use twinferry_base::{Abort, Fault, Result, Target, clock::within, dial::Dial, resolve::Resolver};
-use twinferry_http1::ResponseHead;
-use twinferry_policy::{Fetch, Reply};
-use twinferry_tls::{Trust, WebTls};
 use url::Url;
+use wataru_base::{Abort, Fault, Result, Target, clock::within, dial::Dial, resolve::Resolver};
+use wataru_http1::ResponseHead;
+use wataru_policy::{Fetch, Reply};
+use wataru_tls::{Trust, WebTls};
 
 /// 在一条连接上从发起请求到收到完整响应头的期限，包括接通新的线路。
 const HEAD_LIMIT: Duration = Duration::from_secs(10);
@@ -139,7 +139,7 @@ impl<R: Route> Https<R> {
     ) -> Result<(ResponseHead, Connection, Target)> {
         let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
         let target = Target::new(host, url.port_or_known_default().unwrap_or(443));
-        let fields = [&[("User-Agent", "TwinFerry")], headers].concat();
+        let fields = [&[("User-Agent", "Wataru")], headers].concat();
         // 空闲连接可能已经失效。GET 可以安全重发，换新连接再试一次，并重新计时。
         if let Some(idle) = self.reuse(&target)
             && let Some(Ok((head, connection))) = within(HEAD_LIMIT, idle.get(url, &fields, MAX_HEAD)).await

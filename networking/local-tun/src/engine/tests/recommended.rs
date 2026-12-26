@@ -9,7 +9,7 @@ use super::{
     },
     *,
 };
-use twinferry_rule_sources::recommended::{ADS, AI, APPLE_CN, DEVELOPMENT, MEDIA};
+use wataru_rule_sources::recommended::{ADS, AI, APPLE_CN, DEVELOPMENT, MEDIA};
 
 /// 由此前的版本写出的快照，`newer` 比随包规则库新，`older` 比它旧，内容相同。
 ///

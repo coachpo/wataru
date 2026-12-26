@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, sleep_until};
-use twinferry_lab::{
+use wataru_lab::{
     HOST,
     datagram::{Session, exit, probe},
     role::Core,

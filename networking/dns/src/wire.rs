@@ -5,7 +5,7 @@
 
 use bytes::{Bytes, BytesMut};
 use std::net::{IpAddr, Ipv4Addr};
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     addr::{ipv6_text, is_ipv4},
 };

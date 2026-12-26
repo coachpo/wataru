@@ -11,7 +11,7 @@ usage="usage: bin/test-integration [--binaries DIR] [--tun-helper PATH] [--quic]
 archive_legacy_host() {
   local commit=f0147e55583e8eca0d2e586cca447f2c0a88c9b1
   if ! git merge-base --is-ancestor "$commit" HEAD; then
-    echo "Missing uu-host v0.1.0 in HEAD history ($commit); use a full TwinFerry checkout." >&2
+    echo "Missing uu-host v0.1.0 in HEAD history ($commit); use a full Wataru checkout." >&2
     return 1
   fi
   git archive --format=tar "$commit"
@@ -46,16 +46,16 @@ if [[ -z "$lab" ]]; then
   cargo build --locked --release --manifest-path "$work/Cargo.toml" \
     --target-dir "$target/legacy" -p uu-host
   cargo build --locked --release --manifest-path core/Cargo.toml \
-    --target-dir "$target" -p twinferry-app -p twinferry-lab
+    --target-dir "$target" -p wataru-app -p wataru-lab
   client="$target/release/uu-client"
   relay="$target/release/examples/relay-fixture"
-  kernel=(--core "$target/release/twinferry-core" --peer "$target/release/twinferry-lab")
+  kernel=(--core "$target/release/wataru-core" --peer "$target/release/wataru-lab")
   hosts=("$target/legacy/release/uu-host" "$target/release/uu-host")
 else
   # CI 分开使用构建容器和离线运行容器。
   client="$lab/uu-client"
   relay="$lab/relay-fixture"
-  kernel=(--core "$lab/twinferry-core" --peer "$lab/twinferry-lab")
+  kernel=(--core "$lab/wataru-core" --peer "$lab/wataru-lab")
   hosts=("$lab/released/uu-host" "$lab/current/uu-host")
 fi
 # 只有出口需要解析的目标名称。它不是回环名称，分流规则会把它交给出口。

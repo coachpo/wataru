@@ -27,7 +27,7 @@ def managed_roles():
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():
             argv = (entry / "cmdline").read_bytes().split(b"\x00")
-            if Path(os.fsdecode(argv[0])).name == "twinferry-core":
+            if Path(os.fsdecode(argv[0])).name == "wataru-core":
                 assert roles.setdefault(os.fsdecode(argv[1]), int(entry.name)) == int(entry.name), argv
     helper, = children(roles["server"])
     return {"client": roles["client"], "server": roles["server"], "helper": helper, "supervisor": roles["supervise"]}

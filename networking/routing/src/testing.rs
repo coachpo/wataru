@@ -6,15 +6,15 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort,
     clock::Tick,
     config::{Common, HEARTBEAT, STALL, Token},
     profile::{Network, RouteStatus},
 };
-use twinferry_policy::Action;
-use twinferry_tls::{ClientTls, Trust};
-use twinferry_tunnel::open::Identity;
+use wataru_policy::Action;
+use wataru_tls::{ClientTls, Trust};
+use wataru_tunnel::open::Identity;
 
 fn merge(base: Value, extra: Value) -> Value {
     let (Value::Object(mut base), Value::Object(extra)) = (base, extra) else { panic!("需要对象") };

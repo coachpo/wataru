@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, VecDeque},
     hash::Hash,
 };
-use twinferry_base::clock::Tick;
+use wataru_base::clock::Tick;
 
 const MAX_ENTRIES: usize = 1024;
 

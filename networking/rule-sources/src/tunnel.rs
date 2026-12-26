@@ -6,8 +6,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
-use twinferry_base::{Fault, Result, Target, fault::RESET, sock::tune};
-use twinferry_http1::HeadReader;
+use wataru_base::{Fault, Result, Target, fault::RESET, sock::tune};
+use wataru_http1::HeadReader;
 
 const MAX_HEAD: usize = 16 * 1024;
 

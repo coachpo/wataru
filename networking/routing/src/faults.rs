@@ -1,10 +1,10 @@
 //! 选路自身的错误，以及哪些失败说明线路有问题。
 
-use twinferry_base::{
+use wataru_base::{
     Fault,
     fault::{RESET, TIMED_OUT},
 };
-use twinferry_tunnel::open::stage;
+use wataru_tunnel::open::stage;
 
 pub const RULE: &str = "ERR_ROUTE_RULE";
 pub const UNAVAILABLE: &str = "ERR_ROUTE_UNAVAILABLE";

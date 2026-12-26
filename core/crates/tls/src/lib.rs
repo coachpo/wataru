@@ -1,4 +1,4 @@
-//! TwinFerry 的 TLS 通道。只交付证书、主机身份、TLS 版本与应用协议都已核对的连接。
+//! Wataru 的 TLS 通道。只交付证书、主机身份、TLS 版本与应用协议都已核对的连接。
 
 mod bridge;
 mod certificate;
@@ -23,7 +23,7 @@ use rustls::crypto::{
 };
 use std::sync::Arc;
 use tokio::{io::AsyncWriteExt, net::TcpStream};
-use twinferry_base::{
+use wataru_base::{
     clock::within,
     sock::{self, LINGER},
 };
@@ -45,9 +45,9 @@ pub enum Protocol {
 impl Protocol {
     pub const fn alpn(self) -> &'static [u8] {
         match self {
-            Self::Tcp => b"simple-tunnel/6",
-            Self::Packet => b"twinferry/7",
-            Self::Bridge => b"twinferry/local-2",
+            Self::Tcp => b"wataru/tcp-1",
+            Self::Packet => b"wataru/packet-1",
+            Self::Bridge => b"wataru/local-1",
         }
     }
 

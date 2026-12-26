@@ -14,13 +14,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast;
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result,
     ipc::{Receiver, Sender},
     profile::RouteStatus,
 };
-use twinferry_routing::Network;
-use twinferry_tls::{Trust, WebTls};
+use wataru_routing::Network;
+use wataru_tls::{Trust, WebTls};
 
 /// 监管者经父子通道发来的消息。
 #[derive(Deserialize)]

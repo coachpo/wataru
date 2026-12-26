@@ -10,13 +10,13 @@ use aws_lc_rs::constant_time::verify_slices_are_equal;
 use bytes::BytesMut;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     cli::MAX_TIMEOUT_MS,
     clock::within,
     config::{TOKEN_LENGTH, Token},
 };
-use twinferry_tls::{Protocol, TlsStream, finish, received};
+use wataru_tls::{Protocol, TlsStream, finish, received};
 
 const ACCEPTED: u8 = 0;
 const REJECTED: u8 = 1;

@@ -119,11 +119,11 @@ async fn a_failed_first_setup_leaves_no_identity() {
     let output = user.run(&["setup"]).await;
     assert_eq!(output.reason(), "证书身份不符，请用 --name 指定证书的 DNS 名或 IP");
     assert_eq!(names(&directory), [""; 0]);
-    let tool = user.root.join("lib/twinferry-identity");
+    let tool = user.root.join("lib/wataru-identity");
     fs::remove_file(&tool).unwrap();
     crate::support::script(&tool, "echo \"no entropy for $1\" >&2; exit 3\n");
     let output = user.run(&["setup", "--name", "127.0.0.1"]).await;
-    let expected = format!("twinferry: Command failed: {} 127.0.0.1\nno entropy for 127.0.0.1", tool.display());
+    let expected = format!("wataru: Command failed: {} 127.0.0.1\nno entropy for 127.0.0.1", tool.display());
     assert!(output.code == 1 && output.stderr.contains(&expected), "{output:?}");
     assert_eq!(names(&directory), [""; 0]);
 }
@@ -249,7 +249,7 @@ async fn relative_user_directories_are_refused() {
     let mut command = user.command(&["setup", "--name", "127.0.0.1"]);
     command.env("XDG_CONFIG_HOME", "").env_remove("XDG_STATE_HOME");
     let output = user.finish(command).await.json();
-    assert_eq!(output["configFile"], json!(user.home.join(".config/twinferry/config.json")));
+    assert_eq!(output["configFile"], json!(user.home.join(".config/wataru/config.json")));
     let mut command = user.command(&["status"]);
     command.env_remove("HOME");
     assert_eq!(user.finish(command).await.reason(), "需要设置 HOME");

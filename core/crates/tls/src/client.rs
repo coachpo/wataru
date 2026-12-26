@@ -13,7 +13,7 @@ use rustls::{
 use std::sync::{Arc, atomic::AtomicBool};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     clock::within,
     dial::Dial,

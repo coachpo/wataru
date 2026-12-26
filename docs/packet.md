@@ -3,14 +3,14 @@
 > **读取时机**：改动 UDP/IP 能力协商、报文边界、取消或设备接口之前
 > **适用路径**：`core/crates/tunnel/src/packet/**`、`core/crates/tunnel/src/frame.rs`、`core/crates/tunnel/src/handshake.rs`、`core/crates/tunnel/src/link.rs`、`core/crates/tunnel/src/open.rs`、`core/crates/tunnel/src/proto.rs`、`core/crates/server/src/session.rs`、`core/crates/server/src/tun.rs`、`networking/packet/linux/**`、`apps/macos/Extensions/Packet*.swift`
 
-TwinFerry 在同一个出口监听端口上以 ALPN 区分两种协议。传输线路只提供双向字节流，不终止内层 TLS；外层使用了 UDP、WebRTC 或 QUIC，不等于应用可以发送 UDP。
+Wataru 在同一个出口监听端口上以 ALPN 区分两种协议。传输线路只提供双向字节流，不终止内层 TLS；外层使用了 UDP、WebRTC 或 QUIC，不等于应用可以发送 UDP。
 
 | 用途 | ALPN | AUTH 版本 | 出口能力 |
 |---|---|---|---|
-| SOCKS5 CONNECT、HTTP、HTTPS CONNECT、固定 TCP、经代理的 TCP 流 | `simple-tunnel/6` | `0x06` | [原 TCP 契约](../core/docs/tcp.md#线上协议)，旧出口可用 |
-| 探测、单目标 UDP、完整 IP 会话 | `twinferry/7` | `0x07` | 新版出口；UDP 与 IP 各自显式启用 |
+| SOCKS5 CONNECT、HTTP、HTTPS CONNECT、固定 TCP、经代理的 TCP 流 | `wataru/tcp-1` | `0x06` | [原 TCP 契约](../core/docs/tcp.md#线上协议)，旧出口可用 |
+| 探测、单目标 UDP、完整 IP 会话 | `wataru/packet-1` | `0x07` | 新版出口；UDP 与 IP 各自显式启用 |
 
-[Linux 管理器](linux.md)用 `twinferry setup --udp` 开启单目标 UDP，`--tun` 开启 IP 隧道。直接运行 `twinferry-server` 时分别使用 `--udp 1`、`--tun-helper /绝对路径/twinferry-tun`，可用 `--mtu 1280` 设定上限。默认只提供 TCP 转发和能力探测。TCP 出口设置 `--allow-target` 时不得同时启用这两种数据面；这一限制不约束其他独立的 UU 映射。
+[Linux 管理器](linux.md)用 `wataru setup --udp` 开启单目标 UDP，`--tun` 开启 IP 隧道。直接运行 `wataru-server` 时分别使用 `--udp 1`、`--tun-helper /绝对路径/wataru-tun`，可用 `--mtu 1280` 设定上限。默认只提供 TCP 转发和能力探测。TCP 出口设置 `--allow-target` 时不得同时启用这两种数据面；这一限制不约束其他独立的 UU 映射。
 
 ## 协商和认证
 
@@ -64,12 +64,12 @@ TwinFerry 在同一个出口监听端口上以 ALPN 区分两种协议。传输�
 
 **UDP** 只承载 UDP 载荷，允许空报文；IPv4 载荷最多 65507 字节，普通 IPv6 载荷最多 65527 字节。实际可达长度取决于路径 MTU。一个会话仅与一个对端通信，不根据回包更改目标。上行遵守写入背压；下行不能让目标停止发包，阻塞时只丢弃完整 UDP 报文，待恢复后记录数量。不存在 UDP 交付保证。
 
-**IP** 承载一整个 IPv4 或 IPv6 包，长度不能大于协商 MTU。校验版本、首部与包长，保留扩展首部和原始分片，由目标 IP 栈重组。客户端使用 `10.77.0.2` 和 `fd77:7477:696e::2`；[Linux helper](../networking/packet/linux/tun.c)校验源地址和回包目的地址。helper 独占非持久 TUN，管道起始的 `00 00` 仅在本机表示就绪，不发送到远端。Linux 端路由、转发、权限与恢复见[Linux IP 出口](linux-tun.md)。
+**IP** 承载一整个 IPv4 或 IPv6 包，长度不能大于协商 MTU。校验版本、首部与包长，保留扩展首部和原始分片，由目标 IP 栈重组。客户端使用 `10.77.0.2` 和 `fd77:7761:7461:7275::2`；[Linux helper](../networking/packet/linux/tun.c)校验源地址和回包目的地址。helper 独占非持久 TUN，管道起始的 `00 00` 仅在本机表示就绪，不发送到远端。Linux 端路由、转发、权限与恢复见[Linux IP 出口](linux-tun.md)。
 
 IP 隧道直接承载 TCP、UDP、QUIC 等 IP 流量，不依赖单目标 UDP 开关。双栈 MTU 下限按 [IPv6 的最小链路 MTU](https://www.rfc-editor.org/rfc/rfc8200.html#section-5)设置；[QUIC Initial](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1)要求足够的 UDP 载荷空间。外层仍是有序字节流：某段丢包会推迟后续报文，IP 会话中的不同流也可能一起等待。隧道不终止内层 QUIC、重写 HTTPS 或替应用重试。
 
 ## 实现与验证
 
 - [客户端](../core/crates/tunnel/src/open.rs)的 `open_packet` 返回隧道，以及出口给出的能力与 MTU。`Tunnel::peer` 是本次实际拨号地址，可能是回环地址，不是 UU 或 Cloudflare 公网端点清单。能力探测返回时会话已经正常关闭；UDP 和 IP 的隧道双向传递长度前缀字节流，每次读取的边界不是协议边界。正常退出用 `finish` 并等待 `closed`，撤销使用 `Abort` 或 `destroy`；双向 END 完成前丢弃隧道也按撤销处理。
-- 在[隔离环境](../CONTRIBUTING.md#验证命令)中运行 `bin/test-core -p twinferry-tunnel -p twinferry-server`，核对拒绝路径、回收、背压与双栈 UDP。测试中的替身组件仅验证协议，不证明真实 TUN 可用。不带参数的 `bin/test-core` 另用[独立协议实现](../tests/integration/wire.py)双向核对线上字节。
+- 在[隔离环境](../CONTRIBUTING.md#验证命令)中运行 `bin/test-core -p wataru-tunnel -p wataru-server`，核对拒绝路径、回收、背压与双栈 UDP。测试中的替身组件仅验证协议，不证明真实 TUN 可用。不带参数的 `bin/test-core` 另用[独立协议实现](../tests/integration/wire.py)双向核对线上字节。
 - 在专属的无外网 Linux 网络空间运行 `bin/test-network packet`、`bin/test-network weak`、`bin/test-network outage`，以及[四进程互通](uu-e2e.md#一次跑完-uu-与内核互通)。实际 Cloudflare 客户端的本地 WSS 检查见[传输线路](transports.md#离线验证)。离线检查不能替代真实账号、Apple 系统扩展与跨网验收。

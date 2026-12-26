@@ -16,17 +16,17 @@ use std::{
 };
 use time::{Date, Month, PrimitiveDateTime, Time, macros::format_description};
 use tokio::net::TcpStream;
-use twinferry_base::{
+use url::{Host, Url};
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::within,
     dial::Dial,
     resolve::{Addresses, Lookup, Resolver, literal},
 };
-use twinferry_fetch::Connection;
-use twinferry_http1::{Framing, Headers, ResponseHead};
-use twinferry_policy::address::{Range, coalesce, contains, parse_ip, parse_range};
-use twinferry_tls::{Trust, WebTls};
-use url::{Host, Url};
+use wataru_fetch::Connection;
+use wataru_http1::{Framing, Headers, ResponseHead};
+use wataru_policy::address::{Range, coalesce, contains, parse_ip, parse_range};
+use wataru_tls::{Trust, WebTls};
 
 const REQUEST_LIMIT: u64 = 16 * 1024;
 const FILE_LIMIT: usize = 8 * 1024 * 1024;
@@ -409,7 +409,7 @@ fn is_storable(headers: &Headers) -> bool {
     !forbidden && !headers.has_token("vary", "*")
 }
 
-/// `twinferry-core subscription download`：处理标准输入里的一个下载请求。
+/// `wataru-core subscription download`：处理标准输入里的一个下载请求。
 pub fn main() -> ! {
     let result = read_request().and_then(|request| {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();

@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-control"
+name = "wataru-control"
 description = "控制台适配器与启动预检"
 version.workspace = true
 edition.workspace = true
@@ -13,14 +13,14 @@ workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-client.workspace = true
-twinferry-fetch.workspace = true
-twinferry-policy.workspace = true
-twinferry-supervisor.workspace = true
-twinferry-tls.workspace = true
-twinferry-transports.workspace = true
-twinferry-tunnel.workspace = true
+wataru-base.workspace = true
+wataru-client.workspace = true
+wataru-fetch.workspace = true
+wataru-policy.workspace = true
+wataru-supervisor.workspace = true
+wataru-tls.workspace = true
+wataru-transports.workspace = true
+wataru-tunnel.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

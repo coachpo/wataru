@@ -8,8 +8,8 @@ use tokio::{
     select,
     signal::unix::{SignalKind, signal},
 };
-use twinferry_base::{Abort, instance, ipc, log, service};
-use twinferry_supervisor::{Command, Launch, command, launch};
+use wataru_base::{Abort, instance, ipc, log, service};
+use wataru_supervisor::{Command, Launch, command, launch};
 
 fn block_on(work: impl Future<Output = ()>) -> ! {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(work);
@@ -50,10 +50,10 @@ pub fn worker(args: &[String]) -> ! {
         let variable = |name| env::var(name).ok();
         record(json!({"started": {
             "pid": std::process::id(), "supervisor": std::os::unix::process::parent_id(), "args": args,
-            "directory": env::current_dir().unwrap(), "supervised": variable("SIMPLE_TUNNEL_SUPERVISED"),
-            "desktop": variable("SIMPLE_TUNNEL_DESKTOP"), "network": variable("TWINFERRY_NETWORK"),
+            "directory": env::current_dir().unwrap(), "supervised": variable("WATARU_SUPERVISED"),
+            "desktop": variable("WATARU_DESKTOP"), "network": variable("WATARU_NETWORK"),
         }}));
-        if variable("TWINFERRY_NETWORK").is_some() {
+        if variable("WATARU_NETWORK").is_some() {
             let Some(message) = messages.recv::<Value>().await else { return };
             assert_eq!(message["type"], "network", "运行配置必须是第一条消息");
             let identity = &message["bridgeIdentity"];

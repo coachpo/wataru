@@ -91,7 +91,7 @@ async fn a_killed_manager_takes_its_components_along() {
     gone(manager).await;
     assert_eq!(user.manage(&["status"], 3).await["manager"], Value::Null);
     assert_eq!(fs::read_to_string(user.pid_file()).unwrap(), format!("{manager}\n"));
-    let socket = user.state().join(format!(".simple-tunnel-{manager}.sock"));
+    let socket = user.state().join(format!(".wataru-{manager}.sock"));
     assert!(socket.exists());
     assert_ne!(user.manage(&["start"], 0).await["manager"], manager);
     assert!(!socket.exists());
@@ -199,7 +199,7 @@ async fn a_manager_that_cannot_start_is_reported() {
     }
     fs::remove_file(user.pid_file()).unwrap();
     let direct = user.run(&["manager"]).await;
-    assert_eq!(direct.reason(), "后台监管者只能由 twinferry start 启动");
+    assert_eq!(direct.reason(), "后台监管者只能由 wataru start 启动");
 }
 
 #[tokio::test]

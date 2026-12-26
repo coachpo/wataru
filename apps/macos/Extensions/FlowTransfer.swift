@@ -4,9 +4,9 @@ import os
 
 enum ComponentIdentity {
     static func contains(_ identifier: String) -> Bool {
-        for base in ["local.twinferry.app", "local.twinferry.loopback"] {
+        for base in ["local.wataru.app", "local.wataru.loopback"] {
             // 升级应用不会停止仍在运行的 1.0.0 后台，它的内核签名为 .node。
-            for suffix in ["", ".network", ".twinferry-core", ".node", ".uu-client", ".cloudflared"] {
+            for suffix in ["", ".network", ".wataru-core", ".node", ".uu-client", ".cloudflared"] {
                 if identifier == base + suffix { return true }
             }
         }

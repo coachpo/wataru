@@ -7,8 +7,8 @@ use crate::{
 use serde_json::Value;
 use std::collections::HashMap;
 use tokio::{select, sync::mpsc};
-use twinferry_base::{Abort, ipc};
-use twinferry_transports::Pool;
+use wataru_base::{Abort, ipc};
+use wataru_transports::Pool;
 
 /// 依次读出入口的消息，归因后交给监管循环，直到通道关闭。
 pub async fn relay(mut messages: ipc::Receiver, mut attribution: Option<Attribution>, events: mpsc::Sender<Event>) {

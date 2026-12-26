@@ -1,5 +1,5 @@
 [package]
-name = "twinferry-server"
+name = "wataru-server"
 description = "出口：认证后转发 TCP、UDP 与 IP 包"
 version.workspace = true
 edition.workspace = true
@@ -14,9 +14,9 @@ bytes.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-twinferry-base.workspace = true
-twinferry-tls.workspace = true
-twinferry-tunnel.workspace = true
+wataru-base.workspace = true
+wataru-tls.workspace = true
+wataru-tunnel.workspace = true
 
 [dev-dependencies]
 socket2.workspace = true

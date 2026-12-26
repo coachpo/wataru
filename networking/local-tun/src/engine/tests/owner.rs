@@ -7,7 +7,7 @@ use super::{
 use rustix::process::{Pid, test_kill_process};
 use std::{cell::Cell, time::Duration};
 use tokio::time::sleep;
-use twinferry_base::clock::Tick;
+use wataru_base::clock::Tick;
 
 const PROOF: Proof = Proof { pid: 800, opened_at: 1111 };
 
@@ -29,7 +29,8 @@ impl Desk {
     }
 
     async fn identify(&self) -> Owner {
-        let [source, target] = ["[fd00::2]:52000", "[fd7a:7477:696e::9]:443"].map(|address| address.parse().unwrap());
+        let [source, target] =
+            ["[fd00::2]:52000", "[fd7a:7761:7461:7275::9]:443"].map(|address| address.parse().unwrap());
         self.owners.identify(source, target, 1234).await
     }
 
@@ -185,7 +186,7 @@ async fn the_helper_sees_queries_in_order_and_nothing_else() {
     let desk = Desk::new(helper);
     let (owner, verified, again) = tokio::join!(desk.identify(), desk.verify(52000), desk.identify());
     assert_eq!((owner.process.as_deref(), verified, again.process.as_deref()), (Some("Demo"), true, Some("Demo")));
-    let identify = r#"{"srcIP":"fd00::2","srcPort":52000,"ip":"fd7a:7477:696e::9","port":443,"openedAtMs":1234}"#;
+    let identify = r#"{"srcIP":"fd00::2","srcPort":52000,"ip":"fd7a:7761:7461:7275::9","port":443,"openedAtMs":1234}"#;
     let verify =
         r#"{"verifyPID":800,"srcIP":"127.0.0.1","srcPort":12001,"ip":"127.0.0.1","port":52000,"openedAtMs":1111}"#;
     let expected = [identify, verify, identify].map(|query| format!("0|/usr/bin:/bin|||{query}"));

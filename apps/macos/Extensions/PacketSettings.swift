@@ -18,7 +18,7 @@ struct PacketSettings {
         let routes = try Routes(included)
         let outside = try Routes(excluded)
         let ipv4 = NEIPv4Settings(addresses: ["10.77.0.2"], subnetMasks: ["255.255.255.252"])
-        let ipv6 = NEIPv6Settings(addresses: ["fd77:7477:696e::2"], networkPrefixLengths: [126])
+        let ipv6 = NEIPv6Settings(addresses: ["fd77:7761:7461:7275::2"], networkPrefixLengths: [126])
         ipv4.includedRoutes = routes.v4
         ipv4.excludedRoutes = outside.v4
         ipv6.includedRoutes = routes.v6

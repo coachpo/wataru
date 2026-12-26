@@ -16,7 +16,7 @@ LOCK = json.loads((RUNTIME / "lock.json").read_text(encoding="utf-8"))
 
 
 def fetch(system, arch, cache, output, expected_error=None):
-    env = {"PATH": "", "TWINFERRY_RUNTIME_CACHE": str(cache), "TWINFERRY_RUNTIME_OFFLINE": "1"}
+    env = {"PATH": "", "WATARU_RUNTIME_CACHE": str(cache), "WATARU_RUNTIME_OFFLINE": "1"}
     result = subprocess.run(
         [sys.executable, "-IB", RUNTIME / "fetch.py", system, arch, output],
         env=env, capture_output=True, encoding="utf-8", check=False,
@@ -88,5 +88,5 @@ if __name__ == "__main__":
     if args.system != sys.platform or ("arm64" if args.arch == "arm64" else "x86_64") != native:
         parser.error(f"必须在目标系统和架构上验证，目前为 {sys.platform}/{native}")
     with TemporaryDirectory() as temporary:
-        check(args.system, args.arch, Path(os.environ["TWINFERRY_RUNTIME_CACHE"]).resolve(), Path(temporary))
+        check(args.system, args.arch, Path(os.environ["WATARU_RUNTIME_CACHE"]).resolve(), Path(temporary))
     print(f"{args.system}/{args.arch}: 缺失、损坏、已有目录和离线构件检查通过")

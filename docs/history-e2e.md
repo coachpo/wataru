@@ -4,7 +4,7 @@
 
 ## 原始基线 · 2026-12-24 UTC
 
-两个旧工作树均为干净的非浅 main。simple-tunnel 为 a55fe83182269b6cacee4f7c778f04aef53c67a3（19 个提交、158 个跟踪路径、5.0.0），uu-transport 为 ce4c852c20c133833739fbed896f3e08cc698d41（6 个提交、102 个跟踪路径、0.1.0，8 个 crate）。两者没有额外本地分支，源仓无改动。新仓起始为无提交的 main。
+两个旧工作树均为干净的非浅 main。wataru 为 a55fe83182269b6cacee4f7c778f04aef53c67a3（19 个提交、158 个跟踪路径、5.0.0），uu-transport 为 ce4c852c20c133833739fbed896f3e08cc698d41（6 个提交、102 个跟踪路径、0.1.0，8 个 crate）。两者没有额外本地分支，源仓无改动。新仓起始为无提交的 main。
 
 - 原 Node 版本范围 ^24.22.1 或 ^26.12.1，无第三方运行依赖。合并前以旧 HEAD 的 git archive 输入 `docker --context orbstack run --rm --init -i --network none`，一次性根下设置 HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 和 XDG_STATE_HOME。node:24-bookworm v24.24.0 执行 `npm test`，340/340 通过，0 跳过，62351.956316 ms。涵盖 TLS / AUTH、SOCKS5、HTTP 每次请求、CONNECT、固定 TCP、取消、背压与半关闭、服务监管、控制/探测与 UU 替身；不是新应用验收。
 - 原 Swift 6 / macOS 14+ 依赖外部 Node 和源码目录。原 Rust 1.100.1 四进程检查要求外部源码，CI 比较 v0.1.0 主机。合并前 Rust 全目标 107/107、双主机验证及原内核四进程结果见 [UU 基线](../transports/uu/docs/transport-e2e.md#基线与协议)。UU 的可靠 FILE 通道只有 TCP 映射，不保证原生半关闭；独立主机有任意可达 TCP 访问能力，内层授权不限制它。旧 Linux 出口只支持 TCP。原 Cloudflare 手动方式是外部 TCP 映射。

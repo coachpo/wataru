@@ -10,7 +10,7 @@ use base64::{
     engine::{GeneralPurpose, GeneralPurposeConfig},
 };
 use rustls::pki_types::CertificateDer;
-use twinferry_base::{Fault, Result};
+use wataru_base::{Fault, Result};
 
 /// OpenSSL 不核对最后一个字符中多余的比特，这样写出的证书能用。
 const BASE64: GeneralPurpose =

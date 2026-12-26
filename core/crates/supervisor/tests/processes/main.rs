@@ -21,10 +21,10 @@ use std::{
     thread,
     time::Duration,
 };
-use twinferry_supervisor::Kernel;
+use wataru_supervisor::Kernel;
 
 /// 只有测试派生的进程才按参数切换角色。
-const ROLES: &str = "TWINFERRY_TEST_ROLES";
+const ROLES: &str = "WATARU_TEST_ROLES";
 /// 多数用例在等待进程启动和退避，可以并行。
 const THREADS: usize = 4;
 /// 单个用例的期限，按真实时间计算：有的用例会暂停 tokio 的时钟。
@@ -108,7 +108,7 @@ tests! {
 fn kernel() -> Kernel {
     Kernel {
         program: env::current_exe().unwrap(),
-        directory: PathBuf::from("/nonexistent/TwinFerry.app/内核 core"),
+        directory: PathBuf::from("/nonexistent/Wataru.app/内核 core"),
         identity,
     }
 }
@@ -120,7 +120,7 @@ fn identity() -> Value {
 }
 
 fn main() {
-    twinferry_base::process::enter();
+    wataru_base::process::enter();
     let args: Vec<String> = env::args().skip(1).collect();
     if env::var_os(ROLES).is_none() {
         // SAFETY: 此时还没有启动其他线程。
@@ -130,9 +130,9 @@ fn main() {
     let rest = args[1..].to_vec();
     match args[0].as_str() {
         "client" | "server" => fake::worker(&rest),
-        "supervise" => twinferry_supervisor::hosted(kernel()),
-        "daemon" => twinferry_supervisor::main(kernel(), rest),
-        "cloudflared-guard" => twinferry_transports::cloudflare::guard(rest),
+        "supervise" => wataru_supervisor::hosted(kernel()),
+        "daemon" => wataru_supervisor::main(kernel(), rest),
+        "cloudflared-guard" => wataru_transports::cloudflare::guard(rest),
         "uu-helper" => fake::uu_helper(&rest),
         "hold-cleanup" => fake::hold_cleanup(&rest),
         "console" => fake::console(&rest),

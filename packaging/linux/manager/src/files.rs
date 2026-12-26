@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::Path,
 };
-use twinferry_base::{Fault, Result, config::file_fault};
+use wataru_base::{Fault, Result, config::file_fault};
 
 /// 说明哪个操作在哪个路径上失败，例如 `EACCES: permission denied, mkdir '/path'`。
 pub fn failed(call: &str, path: &Path) -> impl Fn(io::Error) -> Fault {

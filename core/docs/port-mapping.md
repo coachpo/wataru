@@ -18,8 +18,8 @@
 
 ## 准备两台电脑
 
-- 两端均按[源码入口](../README.md#从源码运行-tcp-代理)构建内核。运行内核的终端先从仓库根执行 `cd core`，用 `target/release/twinferry-core version` 检查。
-- 按[身份与凭据](identity.md)准备 `$HOME/.simple-tunnel/identity`。示例使用私有 CA 和 `exit.tunnel.test`。使用自己的证书时替换预期身份，使用公共 CA 签发的证书时省略 `--ca-file`。
+- 两端均按[源码入口](../README.md#从源码运行-tcp-代理)构建内核。运行内核的终端先从仓库根执行 `cd core`，用 `target/release/wataru-core version` 检查。
+- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例使用私有 CA 和 `exit.tunnel.test`。使用自己的证书时替换预期身份，使用公共 CA 签发的证书时省略 `--ca-file`。
 - 选好三个端口。示例值可以独立替换，入口两个端口必须彼此不同且可用。出口电脑需要能访问应用的目标。
 
 | 位置 | 示例 | 必须匹配的设置 |
@@ -31,8 +31,8 @@
 ## 在出口启动服务端
 
 ```bash
-D="$HOME/.simple-tunnel/identity"
-target/release/twinferry-core server --host 127.0.0.1 --port 39821 \
+D="$HOME/.wataru/identity"
+target/release/wataru-core server --host 127.0.0.1 --port 39821 \
   --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem" \
   --token-file "$D/client.token"
 ```
@@ -46,20 +46,20 @@ target/release/twinferry-core server --host 127.0.0.1 --port 39821 \
 使用 UU 官方 Mac 客户端时，Linux 可以运行软件包内的 [uu-host](../../docs/linux.md#uu)，不需要桌面。保持出口设备在线，在入口电脑操作。授权主控端也能映射出口设备可达的其他 TCP 服务；内层 `--allow-target` 不能限制这些独立映射。
 
 1. 进入“我的设备”，选择运行服务端的出口电脑。在设备详情的“更多”中打开“端口映射”。
-2. 添加一条 TCP 映射，名称可填 `TwinFerry`。本地端口填 `40512`，目标地址填 `127.0.0.1`，目标端口填 `39821`。保存并启用。
+2. 添加一条 TCP 映射，名称可填 `Wataru`。本地端口填 `40512`，目标地址填 `127.0.0.1`，目标端口填 `39821`。保存并启用。
 3. 等待设备显示已连接、映射规则显示成功。**保持端口映射面板打开**。恢复时检查设备在线状态、面板和规则开关，再验证实际代理请求。参见 [UU 主机与主控端](../../transports/uu/README.md)。
 
 ### 使用其他映射工具
 
-在工具中选择远端设备和 TCP 服务，建立从入口 `127.0.0.1:40512` 到出口 `127.0.0.1:39821` 的转发。工具若分配了其他可达地址，请将下一步的 `--server` 换为实际地址。需要独立、有序、双向的 TCP 字节流，不能在流中插入 HTTP 头或终止 TwinFerry 的 TLS。按工具的使用方式保持映射可用。
+在工具中选择远端设备和 TCP 服务，建立从入口 `127.0.0.1:40512` 到出口 `127.0.0.1:39821` 的转发。工具若分配了其他可达地址，请将下一步的 `--server` 换为实际地址。需要独立、有序、双向的 TCP 字节流，不能在流中插入 HTTP 头或终止 Wataru 的 TLS。按工具的使用方式保持映射可用。
 
-映射规则仅指向出口 TLS 服务。不要映射入口的无认证代理端口，也无需在映射工具中导入 TwinFerry 的私钥、CA 或凭据。
+映射规则仅指向出口 TLS 服务。不要映射入口的无认证代理端口，也无需在映射工具中导入 Wataru 的私钥、CA 或凭据。
 
 ## 在入口启动客户端
 
 ```bash
-D="$HOME/.simple-tunnel/identity"
-target/release/twinferry-core client --host 127.0.0.1 --port 40513 --server 127.0.0.1:40512 \
+D="$HOME/.wataru/identity"
+target/release/wataru-core client --host 127.0.0.1 --port 40513 --server 127.0.0.1:40512 \
   --server-name exit.tunnel.test --ca-file "$D/ca.pem" \
   --token-file "$D/client.token" --connect-timeout 45000
 ```
@@ -93,8 +93,8 @@ Linux  服务 127.0.0.1:8080 ← 服务端 127.0.0.1:39821 ← 转发出口
 **出口**：用 `--allow-target` 把此服务端限制为一个目标。这里的回环地址指 Linux 本机。
 
 ```bash
-D="$HOME/.simple-tunnel/identity"
-target/release/twinferry-core server --host 127.0.0.1 --port 39821 --allow-target 127.0.0.1:8080 \
+D="$HOME/.wataru/identity"
+target/release/wataru-core server --host 127.0.0.1 --port 39821 --allow-target 127.0.0.1:8080 \
   --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem" \
   --token-file "$D/client.token"
 ```
@@ -110,8 +110,8 @@ uu-client run --device DEVICE_ID --target 127.0.0.1:39821 --listen 127.0.0.1:405
 **入口**：用 `--target` 指定出口连接的业务目标。`--server` 指向本地转发工具，`--server-name` 仍填写出口证书身份。
 
 ```bash
-D="$HOME/.simple-tunnel/identity"
-target/release/twinferry-core client --host 127.0.0.1 --port 18080 --target 127.0.0.1:8080 \
+D="$HOME/.wataru/identity"
+target/release/wataru-core client --host 127.0.0.1 --port 18080 --target 127.0.0.1:8080 \
   --server 127.0.0.1:40512 --server-name exit.tunnel.test \
   --ca-file "$D/ca.pem" --token-file "$D/client.token" --connect-timeout 45000
 ```

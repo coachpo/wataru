@@ -17,20 +17,20 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::runtime::Handle;
-use twinferry_base::{
+use uuid::Uuid;
+use wataru_base::{
     Fault, Target,
     clock::{Tick, iso, sleep},
     fault::{ABORTED, TIMED_OUT},
     listener::address_text,
 };
-use twinferry_policy::Action;
-use twinferry_routing::{Path, Watch};
-use twinferry_tunnel::{
+use wataru_policy::Action;
+use wataru_routing::{Path, Watch};
+use wataru_tunnel::{
     meter::{Meter, Phase},
     open::stage,
     proto::status,
 };
-use uuid::Uuid;
 
 /// 回执的保留时间，要长过几次采样，控制台才不会漏掉两次采样之间的短连接。
 const RECEIPT_LIFE: Duration = Duration::from_secs(5);
@@ -497,7 +497,7 @@ pub fn reject(metrics: Option<&Arc<Metrics>>, check: Option<&Arc<Check>>, protoc
 mod tests {
     use super::*;
     use tokio::time::advance;
-    use twinferry_base::ipc;
+    use wataru_base::ipc;
 
     const PORT: u16 = 1000;
 

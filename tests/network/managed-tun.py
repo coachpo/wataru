@@ -19,7 +19,7 @@ from bridge import Channel, covers
 from console import Console
 
 FIXTURES = ROOT / "core/test/fixtures"
-CORE = os.environ["TWINFERRY_CORE"]
+CORE = os.environ["WATARU_CORE"]
 LO = "127.0.0.1"
 
 

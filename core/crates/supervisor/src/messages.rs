@@ -4,8 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use twinferry_base::profile::{Network, RouteStatus};
-pub use twinferry_transports::Report;
+use wataru_base::profile::{Network, RouteStatus};
+pub use wataru_transports::Report;
 
 /// 入口实际监听的地址。`host` 是请求监听的主机，其余来自系统。
 #[derive(Clone, Deserialize)]

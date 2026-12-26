@@ -3,7 +3,7 @@
 use serde_json::json;
 use std::time::Duration;
 use tokio::{io::AsyncWriteExt, time::timeout};
-use twinferry_lab::{
+use wataru_lab::{
     HOST,
     app::{App, Proxy, Site, post},
     netem::{Band, Netem, TRANSIT, counter},

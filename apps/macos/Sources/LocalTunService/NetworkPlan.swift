@@ -119,7 +119,7 @@ struct NetworkPlan {
 
     var routes: [[String]] {
         var result: [[String]] = domains.isEmpty ? [] : [
-            ["-inet", "-net", "198.18.0.0/15"], ["-inet6", "-net", "fd7a:7477:696e::/64"]
+            ["-inet", "-net", "198.18.0.0/15"], ["-inet6", "-net", "fd7a:7761:7461:7275::/64"]
         ]
         for ip in hosts { result.append([ip.v4 ? "-inet" : "-inet6", "-host", ip.text]) }
         return result

@@ -16,7 +16,7 @@ final class DarwinNetwork: NetworkResources {
 
     init() throws {
         guard geteuid() == 0,
-              let session = SCDynamicStoreCreate(nil, "TwinFerry Local TUN" as CFString, nil, nil)
+              let session = SCDynamicStoreCreate(nil, "Wataru Local TUN" as CFString, nil, nil)
         else { throw NetworkFault.unavailable }
         store = session
         let socket = Darwin.socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL)
@@ -70,7 +70,7 @@ final class DarwinNetwork: NetworkResources {
     func configureInterface() throws {
         try perform("/sbin/ifconfig", [name, "inet", "198.18.0.2", "198.18.0.2",
                                        "netmask", "255.255.255.255", "mtu", "1500", "up"])
-        try perform("/sbin/ifconfig", [name, "inet6", "fd7a:7477:696e::2", "prefixlen", "128", "alias"])
+        try perform("/sbin/ifconfig", [name, "inet6", "fd7a:7761:7461:7275::2", "prefixlen", "128", "alias"])
     }
 
     func addRoute(_ arguments: [String]) throws {
@@ -79,7 +79,7 @@ final class DarwinNetwork: NetworkResources {
 
     func publishDNS(_ domains: [String]) throws {
         let dns: NSDictionary = [
-            kSCPropNetDNSServerAddresses: ["198.18.0.1", "fd7a:7477:696e::1"],
+            kSCPropNetDNSServerAddresses: ["198.18.0.1", "fd7a:7761:7461:7275::1"],
             kSCPropNetDNSSupplementalMatchDomains: domains,
             "SupplementalMatchDomainsNoSearch": 1
         ]

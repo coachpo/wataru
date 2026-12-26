@@ -1,4 +1,4 @@
-"""以控制台的方式驱动内核：经匿名管道与 `twinferry-core desktop` 逐行交换 JSON。"""
+"""以控制台的方式驱动内核：经匿名管道与 `wataru-core desktop` 逐行交换 JSON。"""
 
 import json
 import queue

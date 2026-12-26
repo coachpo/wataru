@@ -8,14 +8,14 @@ use crate::{
     metrics::{Addresses, Flow, Metrics, Protocol, Trace},
 };
 use std::{pin::pin, sync::Arc};
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, within},
     config::Common,
     log::log,
 };
-use twinferry_routing::{Destination, Network, Purpose, Ready, Watch};
-use twinferry_tunnel::{
+use wataru_routing::{Destination, Network, Purpose, Ready, Watch};
+use wataru_tunnel::{
     Channel,
     open::{Exit, open_tcp},
     proto::connect_status,

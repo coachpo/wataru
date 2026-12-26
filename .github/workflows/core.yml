@@ -13,15 +13,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare the locked toolchain and dependencies
-        run: docker build --target core -t twinferry-core -f .github/scripts/ci.Dockerfile .
+        run: docker build --target core -t wataru-core -f .github/scripts/ci.Dockerfile .
       - name: Check both wire protocols and the routing policy
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src twinferry-core bash -ec '
+            -v "$PWD:/src:ro" -w /src wataru-core bash -ec '
               bin/test-core
               bin/test-policy
               bin/test-dns
               for check in utun streams; do
-                python3 -IB "networking/local-tun/tests/$check.py" /build/debug/twinferry-core
+                python3 -IB "networking/local-tun/tests/$check.py" /build/debug/wataru-core
               done
             '

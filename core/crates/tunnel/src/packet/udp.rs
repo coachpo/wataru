@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{io::Interest, net::UdpSocket};
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{sleep, within},
     fault::TIMED_OUT,

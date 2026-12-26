@@ -5,12 +5,12 @@
 
 use crate::selection::{Selection, State};
 use std::{convert::Infallible, mem, time::Duration};
-use twinferry_base::{
+use wataru_base::{
     Abort, Result,
     clock::{Tick, sleep},
     fault::TIMED_OUT,
 };
-use twinferry_tunnel::{
+use wataru_tunnel::{
     open::{open_packet, stage},
     packet::{Capabilities, Request},
     proto::CAPABILITY,

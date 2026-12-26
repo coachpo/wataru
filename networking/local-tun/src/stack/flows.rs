@@ -13,7 +13,7 @@ use tokio::time::{Duration, Instant, timeout};
 pub fn dns_endpoint(endpoint: SocketAddr) -> bool {
     endpoint.port() == 53
         && (endpoint.ip() == Ipv4Addr::new(198, 18, 0, 1)
-            || endpoint.ip() == Ipv6Addr::new(0xfd7a, 0x7477, 0x696e, 0, 0, 0, 0, 1))
+            || endpoint.ip() == Ipv6Addr::new(0xfd7a, 0x7761, 0x7461, 0x7275, 0, 0, 0, 1))
 }
 
 async fn tcp_dns(mut peer: VirtualStream, policy: Policy) -> io::Result<()> {

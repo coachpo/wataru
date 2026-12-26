@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
-use twinferry_base::{
+use wataru_base::{
     Fault, Result, Target,
     addr::{ipv6_text, is_ipv6},
     clock::within,

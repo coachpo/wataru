@@ -10,7 +10,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     process::Command,
 };
-use twinferry_lab::{
+use wataru_lab::{
     HOST,
     console::Scratch,
     fixture,
@@ -42,7 +42,7 @@ impl Wrapper {
         let env = BTreeMap::from([
             ("PATH", "/usr/bin:/bin".to_owned()),
             ("HOME", scratch.path().to_str().unwrap().to_owned()),
-            ("TWINFERRY_CORE", CORE.to_owned()),
+            ("WATARU_CORE", CORE.to_owned()),
             ("TUNNEL_STATE_DIR", state),
             ("TUNNEL_ENV", "/nonexistent".to_owned()),
             ("TUNNEL_TOKEN_FILE", scratch.token()),

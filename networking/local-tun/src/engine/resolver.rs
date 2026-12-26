@@ -11,8 +11,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
 };
-use twinferry_base::clock::within;
-use twinferry_dns::{Transport, wire};
+use wataru_base::clock::within;
+use wataru_dns::{Transport, wire};
 
 /// 等待一个服务器的时间，UDP 与 TCP 分别计算。
 const TIMEOUT: Duration = Duration::from_secs(2);

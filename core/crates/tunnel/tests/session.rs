@@ -6,8 +6,8 @@ use bytes::Bytes;
 use std::time::Duration;
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use twinferry_base::{Fault, clock::Tick};
-use twinferry_tunnel::{
+use wataru_base::{Fault, clock::Tick};
+use wataru_tunnel::{
     Protocol, Tunnel,
     frame::{CANCEL_FRAME, END_FRAME, HEARTBEAT_FRAME, data_header},
     handshake::{admit, login},

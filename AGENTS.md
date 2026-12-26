@@ -1,4 +1,4 @@
-# TwinFerry 仓库操作规则
+# Wataru 仓库操作规则
 
 适用于全仓。项目文档使用中文；从[产品入口](README.md)、[单元与专题](ARCHITECTURE.md)和[贡献指南](CONTRIBUTING.md)进入。下列命令默认从仓库根执行。
 

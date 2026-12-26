@@ -21,7 +21,7 @@ use tokio::{
     sync::{mpsc, oneshot},
     task::JoinSet,
 };
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     clock::{sleep, within},
     instance::{Channel, clear_stale, read_pid},

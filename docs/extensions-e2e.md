@@ -6,14 +6,14 @@
 
 ## 原生检查
 
-`bin/test-macos` 使用临时目录、源码副本、独立用户环境和公开夹具；只复核下表时运行 `bin/test-macos --filter TwinFerryNetworkTests`。
+`bin/test-macos` 使用临时目录、源码副本、独立用户环境和公开夹具；只复核下表时运行 `bin/test-macos --filter WataruNetworkTests`。
 
 | 层次 | 需要观察到的结果 |
 |---|---|
-| 类映射和设置对象 | [Provider 契约](../apps/macos/Tests/TwinFerryNetworkTests/ProviderContractTests.swift)检查 Info.plist 名称、出站规则的协议和方向、签名标识判断、启动时取消；[路由设置](../apps/macos/Tests/TwinFerryNetworkTests/PacketSettingsTests.swift)检查双栈地址、包含和排除路由、MTU、分片长度和 DNS。有隧道解析器时设置默认匹配域，空列表不安装默认解析器。不把设置交给系统。 |
-| 本机身份与认证顺序 | [Swift 通道](../apps/macos/Tests/TwinFerryNetworkTests/CoreBridgeTests.swift)连接真实内核的[本机桥](../core/crates/client/src/bridge.rs)。仅在本代叶证书完整 DER、TLS 1.3、套件及 ALPN `twinferry/local-2` 匹配后发送 32 字节原始令牌，收到单字节 `00` 后才交付请求。替代证书、缺 ALPN 的对端收不到令牌或请求；非零应答、应答前 EOF、成功字节与 JSON 粘连的对端收不到目标信息。错误令牌被真实桥拒绝。 |
+| 类映射和设置对象 | [Provider 契约](../apps/macos/Tests/WataruNetworkTests/ProviderContractTests.swift)检查 Info.plist 名称、出站规则的协议和方向、签名标识判断、启动时取消；[路由设置](../apps/macos/Tests/WataruNetworkTests/PacketSettingsTests.swift)检查双栈地址、包含和排除路由、MTU、分片长度和 DNS。有隧道解析器时设置默认匹配域，空列表不安装默认解析器。不把设置交给系统。 |
+| 本机身份与认证顺序 | [Swift 通道](../apps/macos/Tests/WataruNetworkTests/CoreBridgeTests.swift)连接真实内核的[本机桥](../core/crates/client/src/bridge.rs)。仅在本代叶证书完整 DER、TLS 1.3、套件及 ALPN `wataru/local-1` 匹配后发送 32 字节原始令牌，收到单字节 `00` 后才交付请求。替代证书、缺 ALPN 的对端收不到令牌或请求；非零应答、应答前 EOF、成功字节与 JSON 粘连的对端收不到目标信息。错误令牌被真实桥拒绝。 |
 | 业务与路径 | 透明模式拒绝 IP 会话。TCP 上传后半关闭，核对先到的内容和全部回显；UDP 分别往返空报文、1 字节和 1280 字节。停止后活跃数归零。TUN 与独立 DNS 代理并用时，引导域名返回直连，明确的业务应用查询同名域名仍走代理线路，线路拨不通时返回 `ECONNREFUSED`，不改走直连。应用身份是夹具输入，不是 macOS 实际识别结果。 |
-| 可控 TLS 对端 | [脚本测试](../apps/macos/Tests/TwinFerryNetworkTests/ChannelTests.swift)独立写入帧，检查两种半闭顺序、双 END 前 TLS 截断、UDP 截断、取消、IP 和首行粘连、动态路由整表替换、重复快照、断订阅和 MTU 冲突。普通 DNS 单问题在出口不可用时返回 SERVFAIL，不改走原解析器；EDNS(0) 保留最小 OPT。 |
+| 可控 TLS 对端 | [脚本测试](../apps/macos/Tests/WataruNetworkTests/ChannelTests.swift)独立写入帧，检查两种半闭顺序、双 END 前 TLS 截断、UDP 截断、取消、IP 和首行粘连、动态路由整表替换、重复快照、断订阅和 MTU 冲突。普通 DNS 单问题在出口不可用时返回 SERVFAIL，不改走原解析器；EDNS(0) 保留最小 OPT。 |
 
 ## 本机通道的设计依据
 

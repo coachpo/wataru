@@ -70,8 +70,7 @@ impl Drop for Scratch {
         for record in entries.filter(|path| path.extension().is_some_and(|extension| extension == "pid")) {
             let pid = fs::read_to_string(record).ok().and_then(|text| text.trim().parse().ok());
             // 记录可能已经失效，进程号可能属于别的程序。
-            let own =
-                |pid: i32| program(pid.cast_unsigned()).is_some_and(|program| program.ends_with("twinferry-core"));
+            let own = |pid: i32| program(pid.cast_unsigned()).is_some_and(|program| program.ends_with("wataru-core"));
             if let Some(pid) = pid.filter(|&pid| own(pid)).and_then(Pid::from_raw) {
                 let _ = kill_process(pid, Signal::KILL);
             }

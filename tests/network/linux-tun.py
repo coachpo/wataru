@@ -19,10 +19,10 @@ echo = importlib.import_module("linux-echo")
 # 实验对端与受管实例都承载 IP 会话，标准输入输出与 TUN 组件的格式相同。
 CLIENTS = {
     "managed": [sys.executable, "-IB", "tests/network/managed-tun.py"],
-    "direct": [os.environ.get("TWINFERRY_LAB", "twinferry-lab"), "tun"],
+    "direct": [os.environ.get("WATARU_LAB", "wataru-lab"), "tun"],
 }
 NETWORK = "networking/packet/linux/tun-network"
-INTERFACE = Path("/sys/class/net/twinferry0")
+INTERFACE = Path("/sys/class/net/wataru0")
 UNPRIVILEGED = dict(user=65534, group=65534, extra_groups=[])
 
 
@@ -52,7 +52,7 @@ def check_released():
     assert not INTERFACE.exists()
     for version in (4, 6):
         routes = command("ip", f"-{version}", "route", "show", "table", "all")
-        assert "twinferry0" not in routes
+        assert "wataru0" not in routes
 
 
 @contextlib.contextmanager
@@ -86,7 +86,7 @@ def helper_lifecycle(helper):
         p = subprocess.run([helper, "--check"], **UNPRIVILEGED, capture_output=True)
         assert p.returncode == 0 and not p.stdout and not p.stderr, p
         while select.select([watch], [], [], 0)[0]:
-            assert b"twinferry0" not in watch.recv(65535)
+            assert b"wataru0" not in watch.recv(65535)
     for bad_mtu in ("1279", "9001"):
         p = subprocess.run([helper, "--mtu", bad_mtu], **UNPRIVILEGED, capture_output=True)
         assert p.returncode == 2 and b"invalid MTU" in p.stderr and not p.stdout
@@ -271,24 +271,24 @@ def require_lab():
 
 def main(helper):
     require_lab()
-    assert "twinferry" not in command("nft", "list", "tables")
+    assert "wataru" not in command("nft", "list", "tables")
     helper_lifecycle(helper)
     backpressure(helper)
     for version in (4, 6):
         drain_after_eof(helper, version)
     with wan() as dev:
         # 同名外部表不得合并或覆盖。
-        command("nft", "create", "table", "inet", "twinferry")
-        before = command("nft", "-a", "list", "table", "inet", "twinferry")
+        command("nft", "create", "table", "inet", "wataru")
+        before = command("nft", "-a", "list", "table", "inet", "wataru")
         command(NETWORK, "up", "wanlab", success=False)
-        assert before == command("nft", "-a", "list", "table", "inet", "twinferry")
-        command("nft", "delete", "table", "inet", "twinferry")
+        assert before == command("nft", "-a", "list", "table", "inet", "wataru")
+        command("nft", "delete", "table", "inet", "wataru")
 
         # 防火墙重载删除了专属表后，up 可重建，down 也应能清理旧记录。
         command(NETWORK, "up", "wanlab")
-        command("nft", "delete", "table", "inet", "twinferry")
+        command("nft", "delete", "table", "inet", "wataru")
         command(NETWORK, "up", "wanlab")
-        command("nft", "delete", "table", "inet", "twinferry")
+        command("nft", "delete", "table", "inet", "wataru")
         command(NETWORK, "down")
 
         command(NETWORK, "up", "wanlab")
@@ -297,12 +297,12 @@ def main(helper):
             # 不复用上一条会话的 conntrack 映射。
             tunnel(helper, dev, "direct", 40123)
             tunnel(helper, dev, "managed", 40124)
-            command("nft", "add", "chain", "inet", "twinferry", "changed")
+            command("nft", "add", "chain", "inet", "wataru", "changed")
             assert "已被修改" in command(NETWORK, "down", success=False)
-            command("nft", "delete", "chain", "inet", "twinferry", "changed")
+            command("nft", "delete", "chain", "inet", "wataru", "changed")
         finally:
             command(NETWORK, "down")
-        assert "twinferry" not in command("nft", "list", "tables")
+        assert "wataru" not in command("nft", "list", "tables")
     assert os.listdir("/sys/class/net") == ["lo"]
     print("network: unrelated/changed rules preserved; session, routes and NAT released")
 

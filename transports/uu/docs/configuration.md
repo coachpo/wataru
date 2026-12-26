@@ -45,7 +45,7 @@
 
 字段和校验分别以[主机配置](../crates/uu-runtime/src/config.rs)、[身份选项](../crates/uu-identity/src/application.rs)和[映射限制](../crates/uu-mapping/src/lib.rs)为准。非默认 profile 需要独立的状态文件，设备名在首次登记时确定。HTTPS、WSS 和 TURN/TLS 的信任根分开配置。`UU_SIGN_KEY` 非空时优先于配置覆盖及打包值；正式包不能重定向服务源。[回环示例](../examples/direct-host.toml)只用于隔离测试。
 
-并发流数、每流待写入目标的缓存、目标拨号期限和停滞期限是不同的限制。后者也影响失去信令后的排空。缓存上限不代表进程总内存，不能替代[协商流控](transport-contract.md#twinferry-可选的上传流控)。
+并发流数、每流待写入目标的缓存、目标拨号期限和停滞期限是不同的限制。后者也影响失去信令后的排空。缓存上限不代表进程总内存，不能替代[协商流控](transport-contract.md#wataru-可选的上传流控)。
 
 ## uu-client
 

@@ -1,9 +1,9 @@
 //! 随源码公开的测试身份，不能用于真实部署。
 
 use std::fs;
-use twinferry_base::config::Token;
-use twinferry_tls::{ClientTls, Trust};
-use twinferry_tunnel::open::Identity;
+use wataru_base::config::Token;
+use wataru_tls::{ClientTls, Trust};
+use wataru_tunnel::open::Identity;
 
 const DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/test/fixtures");
 pub const TOKEN: &str = "_jgluoPAuWfa9knrocl1d8UL95tDSN4u25CmhQnCAzU";

@@ -4,12 +4,12 @@ use crate::stream::frames;
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Stdio, time::Duration};
 use tokio::process::Command;
-use twinferry_base::{Abort, Target, config::Token};
-use twinferry_lab::{HOST, datagram, netem::require_isolation, soon, stats::Resources, until};
-use twinferry_tunnel::{open::Exit, packet::Request};
+use wataru_base::{Abort, Target, config::Token};
+use wataru_lab::{HOST, datagram, netem::require_isolation, soon, stats::Resources, until};
+use wataru_tunnel::{open::Exit, packet::Request};
 
 /// 与隧道接口同寿命的系统接口。
-pub const INTERFACE: &str = "/sys/class/net/twinferry0";
+pub const INTERFACE: &str = "/sys/class/net/wataru0";
 const PORT: u16 = 38443;
 
 /// 运行一次对端并返回它的报告。`dns` 只用于 IP 隧道，是期望的请求与应答。

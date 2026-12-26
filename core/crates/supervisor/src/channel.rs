@@ -12,8 +12,8 @@ use tokio::{
     select,
     sync::mpsc,
 };
-use twinferry_base::{Fault, clock::within};
 use uuid::Uuid;
+use wataru_base::{Fault, clock::within};
 
 /// 控制通信的空闲期限。停止请求要等入口退出才有应答，因此必须长于强制结束入口的期限。
 pub const LIMIT: Duration = Duration::from_secs(8);
@@ -114,7 +114,7 @@ impl Caller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twinferry_base::clock::{Tick, sleep};
+    use wataru_base::clock::{Tick, sleep};
 
     /// 控制连接的客户端一侧，以及监管循环收到的事件。
     fn connect() -> (UnixStream, mpsc::Receiver<Event>) {

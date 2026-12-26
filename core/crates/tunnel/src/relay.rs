@@ -3,7 +3,7 @@
 use crate::channel::Channel;
 use bytes::Bytes;
 use std::time::Duration;
-use twinferry_base::{
+use wataru_base::{
     Fault, Result,
     clock::{sleep, within},
 };

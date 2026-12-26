@@ -9,7 +9,7 @@ use crate::{
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::fmt::{self, Write};
-use twinferry_base::Result;
+use wataru_base::Result;
 
 /// 单个块的扩展名和值的总长上限。扩展不转发，也不占内存，超出只说明对端异常。
 const EXTENSION_LIMIT: usize = 16 * 1024;

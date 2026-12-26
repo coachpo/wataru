@@ -12,11 +12,11 @@ use std::{
     path::PathBuf,
     rc::Rc,
 };
-use twinferry_policy::address::format_ip;
+use wataru_policy::address::format_ip;
 
 /// 地址池里的第一个可分配地址。更低的几个留给虚拟解析器和接口自身。
 const FIRST4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 3);
-const FIRST6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x7477, 0x696e, 0, 0, 0, 0, 3);
+const FIRST6: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x7761, 0x7461, 0x7275, 0, 0, 0, 3);
 /// 每个地址族可以分配的地址数，由较小的 `198.18.0.0/15` 决定。
 const CAPACITY: u32 = (1 << 17) - 4;
 /// 一页最多列出的租约数。
@@ -229,9 +229,10 @@ mod tests {
     /// 分配完整个地址池之后不从头复用，清理也不能让用过的地址重新可用。
     #[test]
     fn addresses_run_out_instead_of_being_reused() {
-        for (family, last, first) in
-            [(Family::V4, "198.19.255.254", "198.18.0.3"), (Family::V6, "fd7a:7477:696e::1:fffe", "fd7a:7477:696e::3")]
-        {
+        for (family, last, first) in [
+            (Family::V4, "198.19.255.254", "198.18.0.3"),
+            (Family::V6, "fd7a:7761:7461:7275::1:fffe", "fd7a:7761:7461:7275::3"),
+        ] {
             let leases = fresh();
             let advance = |offset, issued| {
                 let State { v4, v6, .. } = &mut *leases.state.borrow_mut();

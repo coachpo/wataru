@@ -3,8 +3,8 @@
 use crate::stage::{Stage, is_alive};
 use serde_json::{Value, json};
 use std::{cell::Cell, collections::BTreeMap, env, fs, os::unix::fs::PermissionsExt};
-use twinferry_base::{Abort, Fault};
-use twinferry_transports::uu::{Command, check, run};
+use wataru_base::{Abort, Fault};
+use wataru_transports::uu::{Command, check, run};
 
 #[tokio::test]
 async fn only_a_matching_component_passes_the_check() {
@@ -18,7 +18,7 @@ async fn only_a_matching_component_passes_the_check() {
     for data in [json!({"name": "uu-client", "control": 2}), json!({"name": "uu-host", "control": 1}), json!(null)] {
         let fault = check(&version("other", data), &dir).await.unwrap_err();
         assert_eq!(fault.code(), "ERR_PROJECT");
-        assert_eq!(fault.to_string(), "内置 UU 组件与 TwinFerry 不配套，请重新安装应用。");
+        assert_eq!(fault.to_string(), "内置 UU 组件与 Wataru 不配套，请重新安装应用。");
         assert_eq!((fault.field.as_deref(), fault.capability.as_deref()), (Some("corePath"), Some("uu")));
     }
 

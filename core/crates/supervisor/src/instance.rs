@@ -11,7 +11,7 @@ use tokio::{
     net::UnixStream,
     signal::unix::{Signal, SignalKind, signal},
 };
-use twinferry_base::{Fault, Result, clock::within, instance};
+use wataru_base::{Fault, Result, clock::within, instance};
 
 /// 消去 `.`、`..` 和重复的分隔符，得到绝对路径。不解析符号链接，也不要求路径存在。
 ///

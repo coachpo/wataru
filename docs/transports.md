@@ -1,23 +1,23 @@
 # 出口与传输线路
 
 > **读取时机**：改动 UU 或 Cloudflare 组件监管、Access 或外层端点发现之前
-> **适用路径**：`core/crates/transports/**`、`apps/macos/Sources/TwinFerry/Model/AccessLogin.swift`、`packaging/linux/manager/src/cloudflared.rs`、`packaging/linux/manager/src/service.rs`、`packaging/linux/manager/src/uu.rs`、`packaging/linux/manager/src/worker.rs`
+> **适用路径**：`core/crates/transports/**`、`apps/macos/Sources/Wataru/Model/AccessLogin.swift`、`packaging/linux/manager/src/cloudflared.rs`、`packaging/linux/manager/src/service.rs`、`packaging/linux/manager/src/uu.rs`、`packaging/linux/manager/src/worker.rs`
 
 出口代表一套 TLS 服务器身份、可信 CA 和独立客户端凭据。线路决定**如何到达这个出口**。只有确实指向同一出口、使用相同身份的线路才作为彼此的备用。若不同本地代理端口必须各自固定线路，请按[多入口管理](../apps/macos/docs/operations.md#管理多个入口)分别设置。
 
 | 线路 | Mac 端填写 | 远端准备 |
 |---|---|---|
-| UU 远程 · 内置 | 扫码登录、选择被控设备，填写从该设备可达的出口地址 | 保持兼容的端口映射服务在线；自建 Linux 主机用 `twinferry setup --uu`，再用 `twinferry uu login` 扫码 |
+| UU 远程 · 内置 | 扫码登录、选择被控设备，填写从该设备可达的出口地址 | 保持兼容的端口映射服务在线；自建 Linux 主机用 `wataru setup --uu`，再用 `wataru uu login` 扫码 |
 | UU 远程 · 外部 | 官方 UU Remote 等已有映射在 Mac 上的地址和端口 | 确认该映射指向出口服务 |
-| Cloudflare · 内置 | Tunnel 应用的完整主机名，例如 `exit.example.com` | 将该主机名指向 **TCP** 服务 `tcp://127.0.0.1:57723`，为专属连接器配置 `twinferry setup --cloudflare-token /absolute/path/connector.token` |
+| Cloudflare · 内置 | Tunnel 应用的完整主机名，例如 `exit.example.com` | 将该主机名指向 **TCP** 服务 `tcp://127.0.0.1:57723`，为专属连接器配置 `wataru setup --cloudflare-token /absolute/path/connector.token` |
 | Cloudflare · 外部 | 独立 cloudflared 建立的本地映射地址和端口 | 保留已有 Tunnel 与连接器，核对源站端口 |
 | 通用 TCP | Mac 实际可连接的主机与端口，可以是已有映射的本机端点 | 确保出口监听地址从这条线路可达；外部映射由原管理程序维护 |
 
-外部客户端和通用 TCP 都只提供拨号点。双渡不会替它们登录、启动、停止或修改映射；不能从通用 TCP 地址推断提供方、设备或 Tunnel 主机名。这里的「就绪」只表示已有可用的拨号参数，须用业务连接证明映射有效。
+外部客户端和通用 TCP 都只提供拨号点。Wataru不会替它们登录、启动、停止或修改映射；不能从通用 TCP 地址推断提供方、设备或 Tunnel 主机名。这里的「就绪」只表示已有可用的拨号参数，须用业务连接证明映射有效。
 
-只替换一种方式可「编辑线路」。要保留两套参数，用「添加线路」并分别命名。启用锁定后只运行所选线路；自动策略可能同时拉起同一出口的多个组件。外部映射没有可供双渡核实的设备身份，同一设备的内外部 UU 请按[单独切换步骤](../apps/macos/docs/migration.md#同一入口保留两条-uu-线路)操作。
+只替换一种方式可「编辑线路」。要保留两套参数，用「添加线路」并分别命名。启用锁定后只运行所选线路；自动策略可能同时拉起同一出口的多个组件。外部映射没有可供Wataru核实的设备身份，同一设备的内外部 UU 请按[单独切换步骤](../apps/macos/docs/migration.md#同一入口保留两条-uu-线路)操作。
 
-本地代理端口供 Mac 上的应用连接，外部映射端口供双渡拨号，设备端出口端口由 `twinferry-server` 监听。固定映射中的 `127.0.0.1:8080` 则是 Linux 上的**业务目标**。Linux 初始化、独立启停与升级见[出口管理](linux.md)。
+本地代理端口供 Mac 上的应用连接，外部映射端口供Wataru拨号，设备端出口端口由 `wataru-server` 监听。固定映射中的 `127.0.0.1:8080` 则是 Linux 上的**业务目标**。Linux 初始化、独立启停与升级见[出口管理](linux.md)。
 
 ## UU 远程
 
@@ -25,7 +25,7 @@
 
 Mac 内置 `uu-client`。若被控端为自建 Linux 主机，运行 `uu-host`，两端使用同一 UU 账号。内置授权在[所属入口目录](control.md#配置)下的 `uu/` 中，与出口身份分开。同一授权目录一次只连接一台设备，优先使用当前选中的 UU 线路。即使是不同入口或官方客户端，同一个 `uu-host` 仍只接受一个主控端：已有会话时请继续使用现有映射，或在原客户端主动断开后再用内置客户端连接。P2P 或 TURN 以实际会话报告为准，不表示最终业务是 TCP 还是 UDP。
 
-设备离线、设备被占用、登录过期、会话中断和设备侧拒绝 TCP 连接是不同的故障。先查看主控的登录、设备、会话及映射诊断，自建 Linux 主机还可用 `twinferry uu status`，再检查设备侧出口端口是否可达。已授权的 UU 主控端还能独立映射被控设备可达的其他 TCP 目标；出口的 `--allow-target` 仅限制经过内层隧道的 TCP 请求。详见[UU 主控端](../transports/uu/docs/configuration.md#uu-client)和[传输契约](../transports/uu/docs/transport-contract.md)。
+设备离线、设备被占用、登录过期、会话中断和设备侧拒绝 TCP 连接是不同的故障。先查看主控的登录、设备、会话及映射诊断，自建 Linux 主机还可用 `wataru uu status`，再检查设备侧出口端口是否可达。已授权的 UU 主控端还能独立映射被控设备可达的其他 TCP 目标；出口的 `--allow-target` 仅限制经过内层隧道的 TCP 请求。详见[UU 主控端](../transports/uu/docs/configuration.md#uu-client)和[传输契约](../transports/uu/docs/transport-contract.md)。
 
 ## Cloudflare 与 Access
 
@@ -34,9 +34,9 @@ Mac 内置 `uu-client`。若被控端为自建 Linux 主机，运行 `uu-host`�
 3. 内置组件在[所属入口目录](control.md#配置)下使用独立的 `cloudflare/`，不借用外部 cloudflared 的会话。Access 会话、Linux 的[连接器令牌](https://developers.cloudflare.com/tunnel/reference/run-parameters/)和内层客户端凭据不能互换。两个进程都识别的 `TUNNEL_TOKEN`、`TUNNEL_TOKEN_FILE` 不会透传给内置 cloudflared。
 4. 已有共享连接器保持原管理方式。不要再用同一令牌启动专属实例。已有本机转发端口请选「Cloudflare → 外部客户端」，Access 到期时使用原客户端重新认证。
 
-在主入口使用系统代理、透明代理或远端 IP 隧道时，浏览器访问 Access 登录页可能依赖尚未认证的线路。主入口提示「暂停接管并登录」时，先暂停敏感操作并核对主机名。**暂停期间其他应用可能直接访问目标，现有连接可能中断。** 不希望暂停时可取消确认；双渡不会添加同域直连规则。附加入口不控制系统接管，若其登录受阻，先在主入口核对网络设置。工作区级本地 TUN 不使用此暂停流程，须先停止接管再登录。
+在主入口使用系统代理、透明代理或远端 IP 隧道时，浏览器访问 Access 登录页可能依赖尚未认证的线路。主入口提示「暂停接管并登录」时，先暂停敏感操作并核对主机名。**暂停期间其他应用可能直接访问目标，现有连接可能中断。** 不希望暂停时可取消确认；Wataru不会添加同域直连规则。附加入口不控制系统接管，若其登录受阻，先在主入口核对网络设置。工作区级本地 TUN 不使用此暂停流程，须先停止接管再登录。
 
-接受暂停后，无论验证完成、失败或取消，双渡都会重新核对后台归属和监听，再尝试恢复接管。请保持控制台运行并允许必要的系统授权；不要在此期间切换 VPN、DNS 或其他代理。后台或系统设置已改变、恢复失败时，请检查主入口「设置 → 入口」并按提示重试，确认接管状态后重新检查链路。登录成功不代表出口可用。
+接受暂停后，无论验证完成、失败或取消，Wataru都会重新核对后台归属和监听，再尝试恢复接管。请保持控制台运行并允许必要的系统授权；不要在此期间切换 VPN、DNS 或其他代理。后台或系统设置已改变、恢复失败时，请检查主入口「设置 → 入口」并按提示重试，确认接管状态后重新检查链路。登录成功不代表出口可用。
 
 内置模式使用固定版本的[官方 cloudflared](runtime.md) 建立 `access tcp` 监听。端口由系统分配，应用只认自有子进程实际持有的回环监听，不根据日志猜测，也不会为确认监听而提前发起 Access 登录。该 TCP 服务由 WebSocket 承载；[Cloudflare 的路由说明](https://developers.cloudflare.com/tunnel/concepts/routing/)对长连接另有建议。内层心跳不能保证平台一直保留连接。
 
@@ -52,14 +52,14 @@ Mac 内置 `uu-client`。若被控端为自建 Linux 主机，运行 `uu-host`�
 
 ## 离线验证
 
-在[隔离测试环境](../CONTRIBUTING.md#验证命令)中执行 `bin/test-core -p twinferry-transports -p twinferry-supervisor`，覆盖模拟 Access 登录和重新认证提示、子进程归属、取消、异常退出与独立恢复。监管测试经实际控制通道核对检查进度、错误码、故障阶段和事件记录，不访问真实账号。
+在[隔离测试环境](../CONTRIBUTING.md#验证命令)中执行 `bin/test-core -p wataru-transports -p wataru-supervisor`，覆盖模拟 Access 登录和重新认证提示、子进程归属、取消、异常退出与独立恢复。监管测试经实际控制通道核对检查进度、错误码、故障阶段和事件记录，不访问真实账号。
 
-[网络工作流](../.github/workflows/networking.yml)的 Cloudflare 步骤使用专属 `--network none` 容器和仅容器内信任的临时证书。容器的 hosts 须把 `edge.twinferry.test` 和 `only-at-exit.test` 指向 `127.0.0.1`。按该步骤准备依赖、内核构建产物、证书和网络空间后，在容器里运行：
+[网络工作流](../.github/workflows/networking.yml)的 Cloudflare 步骤使用专属 `--network none` 容器和仅容器内信任的临时证书。容器的 hosts 须把 `edge.wataru.test` 和 `only-at-exit.test` 指向 `127.0.0.1`。按该步骤准备依赖、内核构建产物、证书和网络空间后，在容器里运行：
 
 ```bash
-python3 -IB tests/integration/cloudflare.py --core /bin-test/twinferry-core \
-  --cloudflared /helpers/cloudflared --tun-helper /tmp/twinferry-tun \
-  --edge-certificate /etc/ssl/certs/twinferry-edge.pem --edge-key /tmp/edge.key
+python3 -IB tests/integration/cloudflare.py --core /bin-test/wataru-core \
+  --cloudflared /helpers/cloudflared --tun-helper /tmp/wataru-tun \
+  --edge-certificate /etc/ssl/certs/wataru-edge.pem --edge-key /tmp/edge.key
 ```
 
 该[检查](../tests/integration/cloudflare.py)运行真实 cloudflared 客户端，**只用本地 WSS 转发点代替云端边缘和连接器**。它核验错误凭据、切网期间的 TCP 半关闭和双栈 UDP，再让 QUIC 双端分别经过 UDP 会话和 Linux TUN 上的 IP 会话。五个参数都是必需的，容器须具备 `/dev/net/tun`、`NET_ADMIN` 和双栈转发。不能据此推断公网 Tunnel、真实 Access 登录、跨网络稳定性或 Apple 系统扩展已经可用。

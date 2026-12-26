@@ -6,7 +6,7 @@
 
 使用真实 UU 账号和网易服务，用户两次亲自扫码：一次在终端登录 Linux 主机，一次在 Simple Tunnel 应用内登录 Mac 客户端。没有建立端口映射。官方 Mac 客户端（4.51.0）只用来核对设备列表和测试占用，没有参与其他连接。
 
-- **Linux**：Colima 临时虚拟机中的一次性容器（Debian 12 ARM64，非 root），运行 GitHub Releases 的 `uu-host-v0.1.0-linux-arm64.tar.gz`（压缩包 SHA-256 `9b41919abe872a20a4c1c6a8c5728f7d7ffabd7f5984d59b64f0d9579d029fd0`），使用默认设置，全程没有修改。同一容器里是现有的 simple-tunnel `server.js` 和只监听回环的 HTTP 目标站点。
+- **Linux**：Colima 临时虚拟机中的一次性容器（Debian 12 ARM64，非 root），运行 GitHub Releases 的 `uu-host-v0.1.0-linux-arm64.tar.gz`（压缩包 SHA-256 `9b41919abe872a20a4c1c6a8c5728f7d7ffabd7f5984d59b64f0d9579d029fd0`），使用默认设置，全程没有修改。同一容器里是现有的 wataru `server.js` 和只监听回环的 HTTP 目标站点。
 - **Mac**：Apple Silicon、macOS 26.7.3，应用内置的 `uu-client`。联调中几次修正客户端，各项结果来自以下构建：
 
 | 组件 SHA-256 | 用它完成的项目 |
@@ -58,7 +58,7 @@
 | --- | --- | --- |
 | [client.py](../tests/client.py) `login`、`faults`、`traffic`（直连、TURN/UDP、TURN/TCP、TURN/TLS）、`far` | 全部通过，`login` 另用 zbar 独立解码二维码 | 全部通过 |
 | `frozen`（TURN/TCP、TURN/TLS） | 通过 | 不适用，依赖 Linux 的发送缓冲设置 |
-| [four_process.py](../tests/four_process.py) `proxy`、`recovery`，两端使用真实的 simple-tunnel 客户端、服务端和桌面监管 | 直连、TURN/UDP、TURN/TLS 通过 | 直连、TURN/TLS 通过 |
+| [four_process.py](../tests/four_process.py) `proxy`、`recovery`，两端使用真实的 wataru 客户端、服务端和桌面监管 | 直连、TURN/UDP、TURN/TLS 通过 | 直连、TURN/TLS 通过 |
 | `login`、`faults`、四条路径的 `traffic` 和 `far`，主机换成当时工作树的构建 | 全部通过 | 未运行 |
 
 2026-12-24 修正设备列表、重启时的等待和失败原因后，用 debug 构建重跑受影响的项目，主机由同一 v0.1.0 源码在独立目录中构建：Linux（Rust 1.100.1、Node.js 24.24.0）和 macOS（Rust 1.97.0、Node.js 24.22.3）上的 `login`、`faults` 和四进程的直连 `proxy`、`recovery` 全部通过，macOS 另有 TURN/TLS 的 `proxy`。`recovery` 新增停止后立即重启并检查的用例，换回修正前的客户端则失败。Linux 上主机换成当前构建时，`login` 和 `faults` 同样通过。数据传输没有改动，`traffic`、`far` 和 `frozen` 没有重跑。
@@ -115,6 +115,6 @@ Apple Silicon、macOS 26.7.3、Command Line Tools。
 
 真实联调使用同一台 Mac 上的原生 ARM64 客户端与 OrbStack Linux ARM64 非 root 主机（受测主机包 SHA-256：`f8c6a42b4dd3eb5edc471fd992ed945379dcdbed977be70270bdd67425d35615`）。两端分别在新状态目录扫码。主机的同步记录与安装、设备、账号和 PNG 的联合摘要匹配。**用户在官方 UU 远程的设备列表中确认「该设备仅支持端口映射」完整清晰。** 未记录查看卡片的客户端平台或版本，也未测试远程桌面。
 
-此次直接映射 TCP 到容器回环 HTTP 目标，不经过 simple-tunnel。主机重启前后双方均选中 `p2p`，两个不同的随机请求各返回一次 HTTP 200，响应实例和路径匹配，流排空且失败数为零。重启期间客户端收到两次 `account API rejected request (code 2001)` 后自动恢复，无需重扫；卡片摘要文件的修改时间未变。未强制中继。已清理临时进程、容器和本地授权，未删除账号内设备。
+此次直接映射 TCP 到容器回环 HTTP 目标，不经过 wataru。主机重启前后双方均选中 `p2p`，两个不同的随机请求各返回一次 HTTP 200，响应实例和路径匹配，流排空且失败数为零。重启期间客户端收到两次 `account API rejected request (code 2001)` 后自动恢复，无需重扫；卡片摘要文件的修改时间未变。未强制中继。已清理临时进程、容器和本地授权，未删除账号内设备。
 
 以上卡片测试使用当时的双端程序。完整的[双端协议与设备卡片验收记录](https://github.com/coachpo/uu-transport/blob/2c02704b1b5002129d9980401b0a148bb6acd979/docs/acceptance.md)仅适用于该历史版本。

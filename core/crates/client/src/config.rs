@@ -1,12 +1,12 @@
 //! 本地入口的命令行与环境变量。
 
-use twinferry_base::{
+use wataru_base::{
     Fault, Result, Target,
     addr::{parse_authority, parse_fixed_target},
     cli::Options,
     config::{Common, Env, load_common, load_token},
 };
-use twinferry_tunnel::open::Identity;
+use wataru_tunnel::open::Identity;
 
 const DEFAULT_PORT: u16 = 57724;
 const DEFAULT_SERVER_PORT: u16 = 57723;
@@ -31,7 +31,7 @@ const FLAGS: &[(&str, &str)] = &[
 ];
 
 pub const HELP: &str = "\
-用法: twinferry-core client --server <主机[:端口]> --token-file <凭据文件> [选项]
+用法: wataru-core client --server <主机[:端口]> --token-file <凭据文件> [选项]
 
 默认在同一端口提供 SOCKS5、普通 HTTP 和 CONNECT 代理；指定 --target 时仅转发原始 TCP。
 默认由出口解析并连接。启用分流时，只有直连使用本地解析。IPv6 目标写作 [IPv6]:端口。
@@ -53,7 +53,7 @@ pub const HELP: &str = "\
 也可用 TUNNEL_TOKEN_FILE / TUNNEL_TOKEN / TUNNEL_TLS_CA_FILE / TUNNEL_TLS_SERVER_NAME，
 以及 TUNNEL_SERVER / TUNNEL_TARGET / TUNNEL_PORT / TUNNEL_HOST / TUNNEL_CONNECT_TIMEOUT_MS / TUNNEL_MAX_CONNECTIONS。
 存活与无进展期限可用 TUNNEL_HEARTBEAT_TIMEOUT_MS / TUNNEL_STALL_TIMEOUT_MS。
-仅接受 TLS 1.3 与 simple-tunnel/6，必须验证服务器身份并提供独立凭据。
+仅接受 TLS 1.3 与 wataru/tcp-1，必须验证服务器身份并提供独立凭据。
 ";
 
 pub struct Config {

@@ -4,7 +4,7 @@ use crate::Role;
 use rustix::process::{Pid, Signal, kill_process};
 use std::{io, os::unix::process::ExitStatusExt, path::Path, process::ExitStatus};
 use tokio::process::{Child, Command};
-use twinferry_base::{Abort, Fault, ipc, process::signal_name};
+use wataru_base::{Abort, Fault, ipc, process::signal_name};
 
 /// 向尚未回收的子进程发信号。回收后 `id()` 为空，不会误伤复用同一 PID 的其他进程。
 pub fn send_signal(child: &Child, signal: Signal) {
@@ -46,8 +46,8 @@ impl Worker {
     ) -> io::Result<(Self, ipc::Receiver)> {
         let ((messages, receiver), channel) = ipc::pair()?;
         let mut command = Command::new(program);
-        command.arg(role.name()).args(args).stdin(channel).env(ipc::ENV, "stdin").env("SIMPLE_TUNNEL_SUPERVISED", "1");
-        for (name, enabled) in [("SIMPLE_TUNNEL_DESKTOP", desktop), ("TWINFERRY_NETWORK", network)] {
+        command.arg(role.name()).args(args).stdin(channel).env(ipc::ENV, "stdin").env("WATARU_SUPERVISED", "1");
+        for (name, enabled) in [("WATARU_DESKTOP", desktop), ("WATARU_NETWORK", network)] {
             if enabled {
                 command.env(name, "1")
             } else {

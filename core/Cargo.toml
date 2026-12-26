@@ -1,4 +1,4 @@
-# TwinFerry 内核的独立工作区。与 transports/uu、packaging/linux/identity 分开锁定依赖：
+# Wataru 内核的独立工作区。与 transports/uu、packaging/linux/identity 分开锁定依赖：
 # 升级内核依赖不应连带重新验收 UU 组件，也不把 GPL 组件链接进内核。
 [workspace]
 resolver = "3"
@@ -21,24 +21,24 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
-twinferry-base = { path = "crates/base" }
-twinferry-tls = { path = "crates/tls" }
-twinferry-http1 = { path = "crates/http1" }
-twinferry-transports = { path = "crates/transports" }
-twinferry-supervisor = { path = "crates/supervisor" }
-twinferry-tunnel = { path = "crates/tunnel" }
-twinferry-server = { path = "crates/server" }
-twinferry-client = { path = "crates/client" }
-twinferry-fetch = { path = "crates/fetch" }
-twinferry-control = { path = "crates/control" }
-twinferry-policy = { path = "../networking/policy" }
-twinferry-dns = { path = "../networking/dns" }
-twinferry-routing = { path = "../networking/routing" }
-twinferry-rule-import = { path = "../networking/rule-import" }
-twinferry-rule-sources = { path = "../networking/rule-sources" }
-twinferry-local-tun = { path = "../networking/local-tun" }
-twinferry-manager = { path = "../packaging/linux/manager" }
-twinferry-lab = { path = "../tests/lab" }
+wataru-base = { path = "crates/base" }
+wataru-tls = { path = "crates/tls" }
+wataru-http1 = { path = "crates/http1" }
+wataru-transports = { path = "crates/transports" }
+wataru-supervisor = { path = "crates/supervisor" }
+wataru-tunnel = { path = "crates/tunnel" }
+wataru-server = { path = "crates/server" }
+wataru-client = { path = "crates/client" }
+wataru-fetch = { path = "crates/fetch" }
+wataru-control = { path = "crates/control" }
+wataru-policy = { path = "../networking/policy" }
+wataru-dns = { path = "../networking/dns" }
+wataru-routing = { path = "../networking/routing" }
+wataru-rule-import = { path = "../networking/rule-import" }
+wataru-rule-sources = { path = "../networking/rule-sources" }
+wataru-local-tun = { path = "../networking/local-tun" }
+wataru-manager = { path = "../packaging/linux/manager" }
+wataru-lab = { path = "../tests/lab" }
 
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.22"

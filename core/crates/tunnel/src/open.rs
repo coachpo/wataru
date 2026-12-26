@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use twinferry_base::{
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::within,
     config::{Token, check_identity, read_file},
@@ -21,7 +21,7 @@ use twinferry_base::{
     fault::RESET,
     resolve::Resolver,
 };
-use twinferry_tls::{ClientTls, TlsDial, Trust};
+use wataru_tls::{ClientTls, TlsDial, Trust};
 
 /// 失败阶段。只有前两个阶段的线路错误允许换线。
 pub mod stage {

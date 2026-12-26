@@ -6,8 +6,8 @@ use bytes::Bytes;
 use std::time::Duration;
 use support::*;
 use tokio::net::UdpSocket;
-use twinferry_base::{Abort, Fault, Result, Target, resolve::Resolver};
-use twinferry_tunnel::{
+use wataru_base::{Abort, Fault, Result, Target, resolve::Resolver};
+use wataru_tunnel::{
     Protocol, Tunnel,
     meter::Meter,
     packet::{Framer, payloads, udp},

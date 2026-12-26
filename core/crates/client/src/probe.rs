@@ -17,15 +17,15 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpSocket, TcpStream},
 };
-use twinferry_base::{
+use url::{Position, Url};
+use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, iso, sleep, within},
     fault::{ABORTED, RESET, TIMED_OUT, Text},
 };
-use twinferry_http1::{Body, BodyReader, HeadReader};
-use twinferry_tls::{WebTls, received};
-use twinferry_tunnel::{open::stage, proto::encode_target};
-use url::{Position, Url};
+use wataru_http1::{Body, BodyReader, HeadReader};
+use wataru_tls::{WebTls, received};
+use wataru_tunnel::{open::stage, proto::encode_target};
 
 const BUDGET: Duration = Duration::from_secs(75);
 /// 代理检查结束后只留短暂的关闭窗口，不能因源站不关连接等满整项期限。

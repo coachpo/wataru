@@ -26,7 +26,7 @@
 - `cargo fmt --all -- --check`、`cargo clippy --locked -p uu-rtc -p uu-wire --all-targets -- -D warnings`、`cargo test --locked -p uu-rtc -p uu-wire --all-targets`：30/30 通过。覆盖握手分类、短 RTT 的集中 ACK、序号回绕、高 RTT 窗口增长、代次隔离；另以真实 ICE 双端协商 4096 字节消息上限，连续发送 1 MiB，逐字节比对分块和 FIN，取消两端驱动。
 - 保留上述 64 KiB 发送缓冲环境，用原样 [client.py](../tests/client.py) 的 `traffic` 各跑一轮，均通过原有的 24 MiB 单向上传摘要、双向并发、慢读、半关闭和短连接检查。直连、TURN/UDP、TURN/TCP、TURN/TLS 的上传步骤分别约 10.6、0.7、0.7、7.9 秒；该步计时不拆出载荷准备和调度。旧主机 `legacy` 单次 SYN 和 `frozen --route tcp` 断线恢复、新主机 `credit` 独立流背压也分别通过。
 - 按 [lab.py](../tests/lab.py) 的 `distant` 给主控端至 TURN/UDP 增加单向 75 ms 延迟，使用常规缓冲。两个独立容器按对照→当前、当前→对照交错，各占 4 个 CPU 的调度集合。每组新建会话，同代连续上传两次 4 MiB，检查字节数和 SHA-256。对照 10.312/7.838/7.688/7.960 秒，中位 7.899 秒；当前 8.362/6.761/7.462/7.658 秒，中位 7.560 秒。未再观察到固定小队列导致的吞吐减半；样本不能推断公网速率或给出性能承诺。
-- **旧端仍有限制**：相同 64 KiB 压力下，额外让目标先停读 1500 ms 再读时，本次主控向旧主机的 24 MiB 上传仍有一次 `AssertionError: 1 of 1 failed`，主机为 `overflow`，未收到完整摘要。同一主控经已协商额度的新主机在该场景约 13.784 秒通过。不能把普通流量验证通过理解为旧主机任意慢写可用；需要可靠的上传背压时请升级主机和主控端，并检查[逐流协商结果](transport-contract.md#twinferry-可选的上传流控)。
+- **旧端仍有限制**：相同 64 KiB 压力下，额外让目标先停读 1500 ms 再读时，本次主控向旧主机的 24 MiB 上传仍有一次 `AssertionError: 1 of 1 failed`，主机为 `overflow`，未收到完整摘要。同一主控经已协商额度的新主机在该场景约 13.784 秒通过。不能把普通流量验证通过理解为旧主机任意慢写可用；需要可靠的上传背压时请升级主机和主控端，并检查[逐流协商结果](transport-contract.md#wataru-可选的上传流控)。
 
 ## 复现
 

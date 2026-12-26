@@ -88,15 +88,15 @@ struct Owner: Codable, Equatable {
     static let unknown = Owner()
 
     private static let forwarders: Set<String> = [
-        "twinferry-core", "localtunowner", "localtunservice",
-        "twinferry", "twinferry loopback", "twinferrynetwork", "uu-client", "uu-host",
+        "wataru-core", "localtunowner", "localtunservice",
+        "wataru", "wataru loopback", "watarunetwork", "uu-client", "uu-host",
         "cloudflared", "uuremote", "uuremotehelper", "uuremoteservice", "uuremoteserver", "uuremotedaemon",
     ]
 
     static func identify(pid: pid_t, url: URL, signed: SignedIdentity?, parent: String?) -> Owner {
         let name = url.lastPathComponent
         let internalID = [signed?.signingID, signed?.bundle].compactMap { $0?.lowercased() }.contains { id in
-            ["local.twinferry", "com.netease.uuremote", "com.cloudflare.cloudflared"].contains {
+            ["local.wataru", "com.netease.uuremote", "com.cloudflare.cloudflared"].contains {
                 id == $0 || id.hasPrefix($0 + ".")
             }
         }

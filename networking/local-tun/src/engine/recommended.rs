@@ -7,8 +7,8 @@ use super::{
 };
 use serde_json::json;
 use std::{cell::RefCell, path::PathBuf};
-use twinferry_policy::{Action, Database, Policy, Request, domains::SiteGroup};
-use twinferry_rule_sources::recommended::{ADS, AI, APPLE_CN, DEVELOPMENT, MEDIA, Stamp, load, stamp};
+use wataru_policy::{Action, Database, Policy, Request, domains::SiteGroup};
+use wataru_rule_sources::recommended::{ADS, AI, APPLE_CN, DEVELOPMENT, MEDIA, Stamp, load, stamp};
 
 /// 推荐方案的结论。来源标识固定为 `recommended`，规则标识以 `recommended:` 开头。
 #[derive(Clone, Debug, PartialEq, Eq)]
