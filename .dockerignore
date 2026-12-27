@@ -1,0 +1,8 @@
+# 直接用工作树构建镜像时，本机配置、凭据和构建产物不进入镜像层。
+# bin/source-tar 会排除 .gitignore 列出的全部文件，本机优先使用它。
+**/tunnel.env
+**/*.token
+**/password
+**/*.password
+**/target
+**/.build
