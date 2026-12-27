@@ -148,3 +148,5 @@ wataru start
 ```
 
 由 systemd 管理时，首尾两步改用 `systemctl --user stop wataru.service` 和 `systemctl --user start wataru.service`。
+
+本版损坏而无法执行 `uninstall` 时，确认服务已经停止，删除 `~/.local/opt/wataru-current` 这个链接，再装回旧版。

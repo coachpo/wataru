@@ -31,9 +31,11 @@
 #   TUNNEL_HEARTBEAT_TIMEOUT_MS  已建隧道存活超时毫秒（可选）
 #   TUNNEL_STALL_TIMEOUT_MS    背压、半关闭与普通 HTTP 无进展超时毫秒（可选）
 #   TUNNEL_MAX_CONNECTIONS     连接上限（可选）
+#
+# 以下设置只能来自环境变量，写进配置文件不起作用：
 #   TUNNEL_STATE_DIR           状态目录，默认 ~/.wataru
 #   TUNNEL_ENV                 第二个配置文件，默认 core/tunnel.env
-#   WATARU_CORE             内核可执行文件，默认 core/target/release/wataru-core
+#   WATARU_CORE                内核可执行文件，默认 core/target/release/wataru-core
 #
 # 后台进程由内核的 daemon 角色监管：角色退出后自动拉起，向监管进程发送 SIGTERM 停止监管。
 
