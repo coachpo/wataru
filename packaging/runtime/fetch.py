@@ -72,16 +72,17 @@ def acquire(component, name, cache, offline):
 @contextmanager
 def cloudflared_source(cache):
     """解出锁定的官方源码和 Go 工具链，交出在源码目录里为指定平台运行 go 的函数。"""
+    go = LOCK["go"]
+    cpu = "amd64" if native_arch() == "x86_64" else "arm64"
+    compiler = f"{go['version']}.{sys.platform}-{cpu}.tar.gz"
+    if compiler not in go["sha256"]:
+        raise ValueError(f"没有锁定适用于 {sys.platform}/{platform.machine()} 的 Go 工具链")
     spec = LOCK["cloudflared"]
     commit = spec["commit"]
     source = cached(
         cache / spec["version"] / "cloudflared-source.tar.gz", spec["source_sha256"], False,
         lambda out: download(f"https://codeload.github.com/cloudflare/cloudflared/tar.gz/{commit}", out),
     )
-    go = LOCK["go"]
-    compiler = f"{go['version']}.{sys.platform}-arm64.tar.gz"
-    if compiler not in go["sha256"]:
-        raise ValueError(f"没有锁定适用于 {sys.platform}/{platform.machine()} 的 Go 工具链")
     toolchain = acquire(go, compiler, cache, False)
     with TemporaryDirectory() as work:
         root = Path(work)

@@ -63,7 +63,7 @@ Rust 依赖按锁文件、目标平台和启用的特性解析，不含过程宏
 | 文件 | 内容 | 更新 |
 |---|---|---|
 | [rust.txt](../packaging/licenses/rust.txt) | Rust 标准库和随它链接的 crate | 升级工具链后运行 `python3 -IB packaging/licenses/update.py rust`，需要 `rust-src` 组件 |
-| [cloudflared.txt](../packaging/licenses/cloudflared.txt) | cloudflared、Go 标准库和各平台链接的模块 | 升级 cloudflared 后运行 `python3 -IB packaging/licenses/update.py cloudflared` |
+| [cloudflared.txt](../packaging/licenses/cloudflared.txt) | cloudflared、Go 标准库和各平台链接的模块 | 升级 cloudflared 后运行 `python3 -IB packaging/licenses/update.py cloudflared`，脚本用本机架构的 Go 工具链列出所有目标的依赖。升级 Go 时从[官方清单](https://go.dev/dl/)同步更新 macOS arm64、Linux arm64 和 amd64 的归档摘要 |
 | [reviewed.txt](../packaging/licenses/reviewed.txt) | 人工核对过的组件，以及发布包没有带上的原文，开头写明了各项原因 | 对应组件换版本后重新核对 |
 | [rules.txt](../packaging/licenses/rules.txt) | 编入内核的规则数据及其上游 | 更换数据源或转换方法时人工核对 |
 

@@ -10,7 +10,8 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "packaging/licenses"))
+sys.path[:0] = [str(ROOT / "packaging/licenses"), str(ROOT / "packaging/runtime")]
+import fetch
 import notices
 
 MIT = """Copyright (c) 2026 Example
@@ -47,6 +48,21 @@ checker = { path = "../checker" }
 
 
 COPIED = ("VERSION", *notices.LOCKS, "core/Cargo.toml", "packaging/runtime/lock.json", "rules/database.json")
+
+
+class CloudflaredTests(unittest.TestCase):
+    def test_source_setup_requests_the_locked_native_go_archive(self):
+        go = fetch.LOCK["go"]
+        cache = Path("cache")
+        for system, machine, arch in (("linux", "x86_64", "amd64"), ("linux", "aarch64", "arm64"),
+                                      ("darwin", "arm64", "arm64")):
+            with self.subTest(system=system, machine=machine):
+                archive = f"{go['version']}.{system}-{arch}.tar.gz"
+                with mock.patch.object(fetch, "sys", platform=system), \
+                        mock.patch.object(fetch.platform, "machine", return_value=machine), \
+                        mock.patch.object(fetch, "cached") as cached, mock.patch.object(fetch.subprocess, "run"):
+                    with fetch.cloudflared_source(cache):
+                        cached.assert_any_call(cache / go["version"] / archive, go["sha256"][archive], False, mock.ANY)
 
 
 class NoticeTests(unittest.TestCase):
