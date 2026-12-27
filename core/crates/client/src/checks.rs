@@ -83,15 +83,17 @@ fn canonical(address: SocketAddr) -> SocketAddr {
 
 impl Checks {
     /// 登记一条即将发起的连接。`local` 必须已经绑定。`observer` 在接入侧的任务里执行，不能阻塞。
+    /// 接入随分项的 `signal` 取消，不必等待登记释放；迟到的连接仍可认领，但不会启动会话。
     pub fn register(
         &self,
         local: SocketAddr,
         entry: SocketAddr,
+        signal: &Abort,
         observer: impl Fn(Progress) + Send + Sync + 'static,
     ) -> Registration {
         let check = Arc::new(Check {
             observer: Box::new(observer),
-            signal: Abort::new(),
+            signal: signal.child(),
             handed_over: AtomicBool::new(false),
             finished: watch::channel(false).0,
         });
@@ -156,7 +158,8 @@ mod tests {
         let (local, entry) = (address("127.0.0.1:50000"), address("127.0.0.1:57724"));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
-        let mut registration = checks.register(local, entry, move |progress| log.lock().unwrap().push(progress));
+        let signal = Abort::new();
+        let mut registration = checks.register(local, entry, &signal, move |step| log.lock().unwrap().push(step));
         assert!(checks.claim(address("127.0.0.1:50001"), entry).is_none());
         // 双栈监听看到的是映射地址。
         let check = checks.claim(address("[::ffff:127.0.0.1]:50000"), address("[::ffff:127.0.0.1]:57724")).unwrap();
@@ -167,13 +170,14 @@ mod tests {
         assert!(!registration.handed_over());
         drop(registration);
         assert!(check.signal.is_aborted());
+        assert!(!signal.is_aborted());
     }
 
     #[tokio::test]
     async fn an_unclaimed_registration_leaves_nothing_behind() {
         let checks = Checks::default();
         let (local, entry) = (address("127.0.0.1:50000"), address("127.0.0.1:57724"));
-        drop(checks.register(local, entry, |_| {}));
+        drop(checks.register(local, entry, &Abort::new(), |_| {}));
         assert!(checks.claim(local, entry).is_none());
     }
 }

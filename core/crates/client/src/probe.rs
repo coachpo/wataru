@@ -265,7 +265,7 @@ impl Runner {
         socket.bind(own)?;
         let steps = steps.clone();
         let observer = move |progress| steps.advance(progress);
-        let mut registration = self.checks.register(socket.local_addr()?, entry, observer);
+        let mut registration = self.checks.register(socket.local_addr()?, entry, signal, observer);
         let mut arriving = Box::pin(async move {
             let stream = socket.connect(entry).await.map_err(Fault::from);
             let refused = async {
@@ -285,14 +285,20 @@ impl Runner {
             }
             Ok(Session { registration, stream, status: None })
         });
+        let mut started = false;
         tokio::select! {
             biased;
             reason = signal.aborted() => {
-                // 已经发起的连接稍后仍会被接入。登记要保留到那时，否则迟到的检查会被当成业务去拨号。
-                tokio::spawn(arriving);
+                // 已发起的连接须保留登记到入口认领，不能当作业务。若 LOCAL 回调就取消，则不再发起连接。
+                if started {
+                    tokio::spawn(arriving);
+                }
                 Err(reason)
             }
-            arrived = &mut arriving => arrived,
+            arrived = async {
+                started = true;
+                arriving.as_mut().await
+            } => arrived,
         }
     }
 

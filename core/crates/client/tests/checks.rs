@@ -181,6 +181,25 @@ async fn an_immediate_failure_is_still_attributed_to_the_entry() {
     assert_eq!((report.outcome, report.retryable), (Some(Outcome::Failed), Some(true)));
 }
 
+/// 报告第一步时就被撤销的检查不能再连接本地入口。
+#[tokio::test(start_paused = true)]
+async fn cancelling_at_local_never_starts_the_connection() {
+    let listening = listen("127.0.0.1", 0).await.unwrap();
+    let runner = Runner { checks: Checks::default(), entry: listening.address, web: WebTls::new(&Trust::bundled()) };
+    let plan = Plan::parse(&fixed_plan(), true).unwrap();
+    let signal = Abort::new();
+    let stop = signal.clone();
+    let cancel = move |report: &Report| {
+        if report.outcome.is_none() {
+            assert_eq!(report.stage, "LOCAL");
+            stop.abort(Fault::aborted("取消"));
+        }
+    };
+    let results = runner.run(&plan, &signal, cancel).await;
+    assert_eq!(results[0].outcome, Some(Outcome::Cancelled));
+    assert!(tokio::time::timeout(Duration::from_secs(1), listening.socket.accept()).await.is_err());
+}
+
 /// 迟到的接入也必须被认作检查，不能当成业务去拨号。
 #[tokio::test]
 async fn cancelling_before_the_entry_accepts_never_dials() {
@@ -191,17 +210,16 @@ async fn cancelling_before_the_entry_accepts_never_dials() {
     let plan = Plan::parse(&fixed_plan(), true).unwrap();
     let signal = Abort::new();
     let runner = runner(&lab, listening.address);
-    let (results, ()) = soon(async {
-        tokio::join!(runner.run(&plan, &signal, |_| {}), async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            signal.abort(Fault::aborted("取消"));
-        })
-    })
-    .await;
+    let mut running = pin!(runner.run(&plan, &signal, |_| {}));
+    // 发出本地连接后立刻取消，入口还没有开始接入。
+    assert!(poll_fn(|cx| Poll::Ready(running.as_mut().poll(cx).is_pending())).await);
+    signal.abort(Fault::aborted("取消"));
+    let results = soon(running).await;
     assert_eq!((results[0].outcome, results[0].code.as_deref()), (Some(Outcome::Cancelled), Some("ABORT_ERR")));
     let (stream, peer) = soon(listening.socket.accept()).await.unwrap();
     let check = lab.checks.claim(peer, stream.local_addr().unwrap()).expect("仍应认得这条检查");
-    soon(check.supervise(std::future::pending())).await;
+    // 认领后立即派发，不给后台清理登记的任务先执行的机会。
+    soon(check.supervise(async { panic!("已取消的检查不能启动入口会话") })).await;
 }
 
 #[tokio::test]
