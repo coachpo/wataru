@@ -8,6 +8,7 @@ from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
@@ -38,7 +39,7 @@ LOCKS = ("core/Cargo.lock", "transports/uu/Cargo.lock", "packaging/linux/identit
 INPUTS = (
     *LOCKS, "core/Cargo.toml", "core/crates/*/Cargo.toml", "networking/*/Cargo.toml", "packaging/linux/*/Cargo.toml",
     "transports/uu/Cargo.toml", "transports/uu/crates/*/Cargo.toml", "packaging/runtime/lock.json",
-    "rules/database.json", "packaging/licenses/*.py", "packaging/licenses/*.txt",
+    "VERSION", "rules/database.json", "packaging/licenses/*.py", "packaging/licenses/*.txt",
 )
 CRATE = re.compile(rb"/registry/src/[^/]+/([\w-]+?)-(\d+\.\d+\.[^/]+)/")
 # Go 程序里 debug/buildinfo 的头部，以及模块清单前后的固定标记。
@@ -174,17 +175,40 @@ def document(package):
     return package / ("Resources" if sys.platform == "darwin" else "") / NAME
 
 
+def header(target, source_digest, body):
+    rules = json.loads((ROOT / "rules/database.json").read_text())
+    return f"""\
+Wataru {(ROOT / "VERSION").read_text().strip()} 第三方许可证声明（{target}）
+
+方括号里是包内的程序，或者它们共用的部分，下面每行是一个组件和它的许可证。
+写作 A OR B 的可以任选其一。之后是各组件发布的许可证、版权和声明原文，
+每段原文前的“>>>”行列出它适用的组件和来源文件。
+
+Rust 组件的源码在 https://crates.io/crates/名称/版本 ，
+Go 模块的源码在 https://pkg.go.dev/名称@版本 。
+规则库编入内核，取自 https://github.com/{rules["repository"]}/releases/tag/{rules["version"]} 。
+Wataru 自己的代码不在此列，同目录的 uu-*-LICENSE 是 UU 组件的许可证。
+
+依赖和登记内容 sha256:{source_digest}
+以下内容 sha256:{digest(body.encode())}"""
+
+
 def check(package):
     """核对包内声明：由当前的依赖和登记内容生成，没有改动过，并覆盖从包内程序读出的全部成分。"""
     path = document(package)
     if not path.is_file():
         raise SystemExit(f"缺少第三方许可证声明: {path}")
-    introduction, _, body = path.read_text(encoding="utf-8").partition("\n\n[")
-    if inputs() not in introduction:
-        raise SystemExit("第三方许可证声明与当前的依赖或登记内容不符，需要重新构建")
-    if digest(f"[{body}".encode()) not in introduction:
+    introduction, _, rest = path.read_bytes().decode().partition("\n\n[")
+    body = "[" + rest
+    source_digest = inputs()
+    if source_digest not in introduction:
+        raise SystemExit("第三方许可证声明与当前的版本、依赖或登记内容不符，需要重新构建")
+    # 验包机没有 Rust 工具链，按本机架构还原构建目标。
+    cpu = "aarch64" if platform.machine() == "arm64" else platform.machine()
+    target = f"{cpu}-apple-darwin" if sys.platform == "darwin" else f"{cpu}-unknown-linux-gnu"
+    if introduction != header(target, source_digest, body):
         raise SystemExit("第三方许可证声明不完整，或者生成后被改动过")
-    sections, programs = listed(f"[{body}"), PROGRAMS[sys.platform]
+    sections, programs = listed(body), PROGRAMS[sys.platform]
     for name in programs:
         if not (package / name).is_file():
             raise SystemExit(f"包内缺少 {name}")
@@ -235,25 +259,10 @@ def write(package):
         if not covered(license, identify(texts[component].values()) & DATA_LICENSES.keys()):
             raise SystemExit(f"rules.txt: {component} 缺少 {license} 的原文")
 
-    rules = json.loads((ROOT / "rules/database.json").read_text())
     body = render(sections, texts)
     path = document(package)
-    path.write_text(f"""\
-Wataru {(ROOT / "VERSION").read_text().strip()} 第三方许可证声明（{compiler["host"]}）
-
-方括号里是包内的程序，或者它们共用的部分，下面每行是一个组件和它的许可证。
-写作 A OR B 的可以任选其一。之后是各组件发布的许可证、版权和声明原文，
-每段原文前的“>>>”行列出它适用的组件和来源文件。
-
-Rust 组件的源码在 https://crates.io/crates/名称/版本 ，
-Go 模块的源码在 https://pkg.go.dev/名称@版本 。
-规则库编入内核，取自 https://github.com/{rules["repository"]}/releases/tag/{rules["version"]} 。
-Wataru 自己的代码不在此列，同目录的 uu-*-LICENSE 是 UU 组件的许可证。
-
-依赖和登记内容 sha256:{inputs()}
-以下内容 sha256:{digest(body.encode())}
-
-{body}""", encoding="utf-8")
+    introduction = header(compiler["host"], inputs(), body)
+    path.write_text(f"{introduction}\n\n{body}", encoding="utf-8")
     path.chmod(0o644)
     check(package)
     print(f"{path.name}: {len(texts)} 个组件，{path.stat().st_size} 字节")

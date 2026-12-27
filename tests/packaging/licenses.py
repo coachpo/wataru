@@ -46,7 +46,7 @@ checker = { path = "../checker" }
 """
 
 
-COPIED = (*notices.LOCKS, "core/Cargo.toml", "packaging/runtime/lock.json", "rules/database.json")
+COPIED = ("VERSION", *notices.LOCKS, "core/Cargo.toml", "packaging/runtime/lock.json", "rules/database.json")
 
 
 class NoticeTests(unittest.TestCase):
@@ -54,7 +54,7 @@ class NoticeTests(unittest.TestCase):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.root = Path(work.name).resolve()
-        for name in (*COPIED, "VERSION"):
+        for name in COPIED:
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, self.root / name)
         shutil.copytree(ROOT / "packaging/licenses", self.root / "packaging/licenses")
@@ -198,6 +198,18 @@ class NoticeTests(unittest.TestCase):
         _, content = self.declaration()
         notices.document(self.package).write_text(content.replace(MIT, ""), encoding="utf-8")
         self.rejects(notices.check, "不完整")
+
+    def test_edited_header_is_rejected_even_with_both_digests_intact(self):
+        _, content = self.declaration()
+        version = (self.root / "VERSION").read_text().strip()
+        target = content.split("（", 1)[1].split("）", 1)[0]
+        source = next(line for line in content.splitlines() if "/releases/tag/" in line)
+        for original, replacement in ((version, "0.0.0-test"), (target, "other-target"), (source, "")):
+            with self.subTest(original=original):
+                edited = content.replace(original, replacement, 1)
+                self.assertNotEqual(edited, content)
+                notices.document(self.package).write_text(edited, encoding="utf-8")
+                self.rejects(notices.check, "被改动过")
 
     def test_declaration_that_does_not_match_the_programs_is_found(self):
         notices.write(self.package)
