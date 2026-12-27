@@ -46,12 +46,18 @@ pub struct Owner {
     pub supervisor_id: String,
 }
 
+/// 采集期间的线路通知仍含旧的外层地址。采集结果必须排在它们之后，并且只交还给发起采集的入口。
+enum RouteUpdate {
+    Changed(Vec<RouteStatus>),
+    Outside { messages: ipc::Sender, states: Vec<RouteStatus> },
+}
+
 /// 由监管者管理线路的会话才有的配置。
 pub struct Managed {
     profile: Network,
     pub pool: Pool,
-    /// 线路池每次变化后的全部状态。
-    changes: mpsc::UnboundedReceiver<Vec<RouteStatus>>,
+    updates: mpsc::UnboundedSender<RouteUpdate>,
+    changes: mpsc::UnboundedReceiver<RouteUpdate>,
     /// 本机桥身份，含私钥。监管者一生不变，入口换代沿用。
     identity: Option<Value>,
 }
@@ -60,13 +66,14 @@ impl Managed {
     /// 线路组件与入口并列监管：组件重启或端口变化不影响本地监听和其他连接。
     pub fn new(kernel: &Kernel, profile: Network) -> Self {
         let guard = Program { path: kernel.program.clone(), args: vec!["cloudflared-guard".into()] };
-        let (sender, changes) = mpsc::unbounded_channel();
+        let (updates, changes) = mpsc::unbounded_channel();
+        let sender = updates.clone();
         let pool = Pool::new(profile.routes.clone(), guard, move |states| {
-            let _ = sender.send(states);
+            let _ = sender.send(RouteUpdate::Changed(states));
         });
         // 只为需要系统扩展的会话生成，也不分发给线路组件。
         let identity = profile.capture.uses_extension().then(kernel.identity);
-        Self { profile, pool, changes, identity }
+        Self { profile, pool, updates, changes, identity }
     }
 }
 
@@ -392,12 +399,19 @@ impl Session {
 
     /// 处理线路池已经通知的变化。
     fn absorb_routes(&mut self) {
-        while let Some(states) = self.managed.as_mut().and_then(|managed| managed.changes.try_recv().ok()) {
-            self.routes_changed(states);
+        while let Some(update) = self.managed.as_mut().and_then(|managed| managed.changes.try_recv().ok()) {
+            self.route_update(update);
         }
     }
 
-    fn routes_changed(&mut self, states: Vec<RouteStatus>) {
+    fn route_update(&mut self, update: RouteUpdate) {
+        let states = match update {
+            RouteUpdate::Changed(states) => states,
+            RouteUpdate::Outside { messages, states } => {
+                messages.send(&ToWorker::Outside { states: &states });
+                return;
+            }
+        };
         self.send(&ToWorker::Routes { states: &states });
         for route in &states {
             let old = self.routes.iter().find(|old| old.id == route.id);
@@ -434,8 +448,11 @@ impl Session {
             FromWorker::RefreshOutside => {
                 if let (Some(managed), Some(worker)) = (&self.managed, &self.worker) {
                     let (pool, messages) = (managed.pool.clone(), worker.messages.clone());
+                    let updates = managed.updates.clone();
                     tokio::spawn(async move {
-                        messages.send(&ToWorker::Outside { states: &pool.refresh_outside().await });
+                        pool.refresh_outside().await;
+                        // 采集结束到本任务恢复之间可能又有变化。在监管线程上取最新状态并立即入队。
+                        let _ = updates.send(RouteUpdate::Outside { messages, states: pool.snapshot() });
                     });
                 }
             }
@@ -504,18 +521,18 @@ impl Session {
     pub async fn run(&mut self) -> Infallible {
         loop {
             match poll_fn(|cx| self.poll_next(cx)).await {
-                Some(states) => self.routes_changed(states),
+                Some(update) => self.route_update(update),
                 None => self.expire(),
             }
         }
     }
 
     /// 新的线路状态，或者有事项到期。
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<RouteStatus>>> {
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<RouteUpdate>> {
         if let Some(managed) = &mut self.managed
-            && let Poll::Ready(Some(states)) = managed.changes.poll_recv(cx)
+            && let Poll::Ready(Some(update)) = managed.changes.poll_recv(cx)
         {
-            return Poll::Ready(Some(states));
+            return Poll::Ready(Some(update));
         }
         let mut expired = self.journal.poll_due(cx).is_ready();
         for pending in &mut self.pending {
@@ -793,14 +810,18 @@ mod tests {
         assert_eq!(snapshot["cursor"], json!({"supervisorID": "supervisor", "seq": 3}));
     }
 
-    #[tokio::test]
-    async fn a_new_worker_is_not_sent_states_older_than_its_configuration() {
+    fn tcp_route() -> Managed {
         let profile = serde_json::from_value(json!({
             "routes": [{"id": "route-1", "endpointID": "exit", "kind": "tcp", "dialHost": "192.0.2.1", "dialPort": 1}],
             "endpointID": "exit", "selectedRouteID": "route-1", "routePolicy": "automatic", "capture": {"mode": "manual"},
         }));
         let kernel = Kernel { program: "/core/program".into(), directory: "/core".into(), identity: || Value::Null };
-        let managed = Managed::new(&kernel, profile.unwrap());
+        Managed::new(&kernel, profile.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_new_worker_is_not_sent_states_older_than_its_configuration() {
+        let managed = tcp_route();
         let pool = managed.pool.clone();
         let mut stage = Stage::with(Some(managed));
         // 线路在两代入口之间变化，通知还在排队。
@@ -811,6 +832,25 @@ mod tests {
         for (kind, state) in [("network", "ready"), ("routes", "stopped")] {
             let message = inbox.next().await;
             assert_eq!((&message["type"], &message["states"][0]["state"]), (&json!(kind), &json!(state)));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outside_reply_follows_queued_route_changes() {
+        let managed = tcp_route();
+        let pool = managed.pool.clone();
+        let mut stage = Stage::with(Some(managed));
+        let mut inbox = stage.listen();
+        assert_eq!(inbox.next().await["type"], "network");
+        // 两份不同的排除项都还在排队。暂停监管循环，先让采集任务运行到完成。
+        pool.start();
+        pool.stop().await;
+        stage.session.receive(FromWorker::RefreshOutside);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        stage.pass(Duration::from_millis(1)).await;
+        for (kind, addresses) in [("routes", json!(["192.0.2.1"])), ("routes", json!([])), ("outside", json!([]))] {
+            let message = inbox.next().await;
+            assert_eq!((&message["type"], &message["states"][0]["outside"]), (&json!(kind), &addresses));
         }
     }
 
