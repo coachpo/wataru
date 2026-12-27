@@ -34,6 +34,8 @@ spec.loader.exec_module(frames)
 # 虚拟数据包没有真实的来源套接字，来源由替身直接应答，不拿合成地址去扫描整个系统。
 OWNER = """#!/usr/bin/python3
 import json, os, sys
+if len(sys.argv) > 1:
+    sys.exit()
 request, reply = os.pipe(), os.pipe()
 if os.fork():
     os.dup2(request[0], 0)
@@ -165,6 +167,8 @@ def verify(bundle, lab, work):
     owner = work / "owner"
     owner.write_text(OWNER.format(tool=str(helpers / "LocalTunOwner")))
     owner.chmod(0o700)
+    # 系统在首次运行新文件前先检查它，这段时间不应占用助手的期限。
+    subprocess.run([owner, "--warm-up"], check=True)
 
     def proof(port, pid, opened):
         return dict(entries=[dict(id="proxy", port=port)], defaultEntry="proxy", fakeIP=True, domains=[NAME],

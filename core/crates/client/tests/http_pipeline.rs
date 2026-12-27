@@ -8,6 +8,7 @@ mod support;
 use lab::*;
 use std::time::Duration;
 use support::*;
+use wataru_client::open::Egress;
 
 /// 向 [`host`] 发送的请求，配合逐条控制的出口使用。
 fn request(method: &str, path: &str, extra: &str) -> String {
@@ -120,14 +121,16 @@ async fn other_methods_wait_for_everything_before_them_and_hold_back_everything_
 async fn an_early_response_does_not_start_the_next_request() {
     let mut gateway = Gateway::start(LONG).await;
     for cut in CUTS {
-        for (framing, one, two) in [
-            ("Content-Length: 524288\r\n", "x", "x".repeat(524_287)),
-            ("Transfer-Encoding: chunked\r\n", "5\r\npa", "rt \r\n0\r\n\r\n".to_owned()),
+        for (framing, one, forwarded, two) in [
+            ("Content-Length: 524288\r\n", "x", "x", "x".repeat(524_287)),
+            ("Transfer-Encoding: chunked\r\n", "5\r\npa", "a\r\n", "rt \r\n0\r\n\r\n".to_owned()),
         ] {
             let lab = patient(gateway.address);
             let mut app = App::with_cut(&lab, cut).await;
             app.send(request("POST", "/upload", framing) + one).await;
-            let session = granted(&mut gateway, "POST /upload").await;
+            let mut session = granted(&mut gateway, "POST /upload").await;
+            // 应答之前已经发出的部分照常送达，可能比请求头晚一步。
+            session.until(forwarded).await;
             // 剩余的上传就地读掉，不再发给源站。
             session.reply("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\n\r\n").await;
             app.expect("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
@@ -288,12 +291,12 @@ async fn a_blocked_response_does_not_hold_up_the_queue() {
 /// 等待前面响应的内容不能无限占用内存，前面的响应再慢也不能让它超时。
 #[tokio::test]
 async fn a_finished_response_waits_for_a_slow_one_in_front() {
-    let (heartbeat, stall) = (Duration::from_millis(1_500), Duration::from_millis(1_200));
+    let (heartbeat, stall) = (Duration::from_secs(3), Duration::from_millis(2_400));
     let mut gateway = Gateway::start(heartbeat).await;
     let mut lab = TestEntry::with(gateway.address, TOKEN, None, LONG, stall);
     // 心跳期限短于等待时间：停读的隧道不能被误判为断开。
-    let entry = std::sync::Arc::get_mut(&mut lab.entry).unwrap();
-    entry.common.heartbeat = heartbeat;
+    let Egress::Exit(exit) = &mut std::sync::Arc::get_mut(&mut lab.entry).unwrap().egress else { unreachable!() };
+    exit.heartbeat = heartbeat;
     let mut app = App::open(&lab).await;
     let large = pattern(16 << 20);
     app.send(get("/slow") + &get("/large") + &get("/small") + "CONNECT echo.test:7 HTTP/1.1\r\n\r\nearly").await;

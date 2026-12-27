@@ -571,7 +571,7 @@ async fn a_component_is_asked_to_finish_before_it_is_killed() {
     let stage = Stage::new();
     // 外层的 sh 收到 SIGTERM 后稍等片刻，留下记号再退出。木偶报到时它已经准备好。
     let setup = "if [ -z \"$INNER\" ]; then
-        trap 'sleep 0.1; touch \"$0.finished\"; exit' TERM
+        trap 'sleep 0.1; : > \"$0.finished\"; exit' TERM
         INNER=1 \"$0\" \"$@\" &
         wait
         fi";

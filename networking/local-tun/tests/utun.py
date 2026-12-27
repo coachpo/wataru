@@ -344,6 +344,8 @@ def verify(args):
         helper.write_text("""#!/usr/bin/env python3
 import json,os,sys,time
 from pathlib import Path
+if len(sys.argv) > 1:
+    sys.exit()
 Path(__file__).with_name("pid").write_text(str(os.getpid()))
 for request in sys.stdin:
     data = json.loads(request)
@@ -360,6 +362,8 @@ for request in sys.stdin:
 time.sleep(600)  # Outlive the closed pipe: the worker has to terminate us.
 """)
         helper.chmod(0o700)
+        # macOS inspects a new file before its first launch; keep that out of the helper's time limit.
+        subprocess.run([helper, "--warm-up"], env={"PATH": "/usr/bin:/bin"}, check=True)
         settings = config(first.port, second.port, "fallback")
         settings["ownerHelper"] = str(helper)
         for i, pid in enumerate([10001, 10002, 10003, 10004]):

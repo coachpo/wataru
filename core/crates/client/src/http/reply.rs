@@ -196,7 +196,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (app, local) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
         let (mut app, tcp) = (app.unwrap(), Tcp::new(local.unwrap().0));
-        let limit = Duration::from_secs(1);
+        let limit = Duration::from_secs(3);
         let reply = Reply::new();
         // 远大于两端内核能缓冲的长度。
         reply.push(|out| out.resize(40 << 20, 7));

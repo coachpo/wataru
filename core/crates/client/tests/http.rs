@@ -433,15 +433,15 @@ async fn lingering_origins_do_not_delay_the_next_request() {
     let mut app = App::open(&lab).await;
     let started = Instant::now();
     let mut lingering = Vec::new();
-    for _ in 0..30 {
+    for _ in 0..60 {
         app.send(format!("PUT {} HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n", origin.url("/"))).await;
         let (mut site, _) = origin.request().await;
         site.send(answer("ok")).await;
         app.expect(&answered("ok")).await;
         lingering.push(site);
     }
-    // 逐条等待上一条的上游释放，至少需要三秒。
-    assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    // 逐条等待上一条的上游释放，至少需要六秒。
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     app.leave().await;
 }
 

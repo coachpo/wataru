@@ -220,8 +220,19 @@ class TLS:
 
 def reload(profile, secure, connect):
     """重新编译很大的规则表只占用引擎线程：新连接等待判定期间，已有的连接照常往返。"""
+    # 编译挡住协议栈时，不论规则多少都只有一两次往返。机器慢时加大规则表，给往返留出时间。
+    for count in (20000, 40000, 80000):
+        frames, slowest, waited = compile_rules(count, profile, secure, connect)
+        if frames >= 20:
+            break
+    assert frames >= 20, (frames, slowest, waited)
+    print(f"PASS {frames} round trips on an open connection while {count} rules compile in {waited:.2f} s;",
+          f"slowest {slowest * 1000:.0f} ms")
+
+
+def compile_rules(count, profile, secure, connect):
     rules = [dict(id=str(i), type="suffix", value=f"n{i}.example.test", action="proxy", endpointID="first")
-             for i in range(20000)]
+             for i in range(count)]
     staged = profile.with_suffix(".next")
     staged.write_text(json.dumps(dict(mode="proxy", rules=rules)))
     staged.replace(profile)
@@ -235,9 +246,7 @@ def reload(profile, secure, connect):
         frames, slowest = frames + 1, max(slowest, time.monotonic() - before)
     waited = time.monotonic() - started
     assert exact(fresh.read, len(RESPONSE)) == RESPONSE
-    assert frames >= 20, (frames, slowest, waited)
-    print(f"PASS {frames} round trips on an open connection while {len(rules)} rules compile in {waited:.2f} s;",
-          f"slowest {slowest * 1000:.0f} ms")
+    return frames, slowest, waited
 
 
 def verify(args):

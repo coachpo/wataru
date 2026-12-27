@@ -156,6 +156,12 @@ struct LocalTunRuntimeTests {
         """
         try #require(fs.createFile(atPath: dir.appending(path: "LocalTunOwner").path,
                                    contents: Data(owner.utf8), attributes: [.posixPermissions: 0o700]))
+        // 系统在首次运行新文件前先检查它，这段时间不应占用助手的期限。
+        let first = Process()
+        first.executableURL = dir.appending(path: "LocalTunOwner")
+        first.standardInput = FileHandle.nullDevice
+        try first.run()
+        first.waitUntilExit()
         let test = Process()
         test.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         test.arguments = ["-IB", tools.appending(path: "local-tun-session.py").path]
@@ -245,10 +251,11 @@ struct LocalTunRuntimeTests {
                 }
                 try #require(driver.isRunning, "\(tun.status)")
                 try await wait("分流决定") {
+                    // 界面可能还停在上一条连接的结果上。
                     let result = tun.recentDecisions.first
-                    return index == 2 ? result?.action == "reject" : result?.success == true
+                    if index == 2 { return result?.action == "reject" }
+                    return result?.success == true && result?.entryID == (index == 0 ? "primary" : second)
                 }
-                if index < 2 { #expect(tun.recentDecisions.first?.entryID == (index == 0 ? "primary" : second)) }
                 #expect(try LocalTunSettings.load(from: store) == saved)
                 #expect(try store.load().current.capture.mode == .manual)
             }

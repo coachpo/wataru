@@ -161,7 +161,9 @@ async fn an_unready_interface_is_never_reported_as_usable() {
 
 #[tokio::test]
 async fn an_interface_that_fails_while_draining_is_not_a_clean_end() {
-    for script in ["printf '\\000\\000'; cat >/dev/null; exit 4", "printf '\\000\\000'; sleep 0.05; exit 0"] {
+    // 第二种情况收到一个报文（含两字节长度）才退出，此时客户端还没有结束。
+    for script in ["printf '\\000\\000'; cat >/dev/null; exit 4", "printf '\\000\\000'; head -c 22 >/dev/null; exit 0"]
+    {
         let helper = Helper::new(script);
         let exit = TestExit::start(&[&helper.argument()]).await;
         let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();

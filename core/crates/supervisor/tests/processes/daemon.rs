@@ -327,7 +327,8 @@ pub async fn signals_are_forwarded_and_the_exit_code_is_kept() {
     }
     // 等待重启期间没有子进程，正常停止不能沿用上一代的失败退出码。
     let worker = fixture.worker(0, json!({"fail": "ERR_CONFIG"}));
-    let args = strings(&[&strings(&[&fixture.owner("client")], &["--"]), &worker], &[]);
+    let slow = ["--restart-delay=60000", "--max-delay=60000", "--"];
+    let args = strings(&[&strings(&[&fixture.owner("client")], &slow), &worker], &[]);
     let mut daemon = fixture.command(&borrowed(&args)).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let mut output = BufReader::new(daemon.stdout.take().unwrap()).lines();
     while !output.next_line().await.unwrap().unwrap().contains("后拉起") {}

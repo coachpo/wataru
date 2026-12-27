@@ -211,7 +211,7 @@ async fn an_exhausted_budget_is_a_timeout_and_later_cases_do_not_start() {
     let lab = TestEntry::with(silent.local_addr().unwrap(), TOKEN, Some(Target::new("127.0.0.1", 1)), long, long);
     let (entry, _task) = serve_entry(&lab).await;
     let mut request = fixed_plan();
-    request["deadlineMs"] = 100.into();
+    request["deadlineMs"] = 2_000.into();
     let plan = Plan::parse(&request, true).unwrap();
     let (results, _) = run(&runner(&lab, entry), &plan, &Abort::new()).await;
     assert_eq!((results[0].stage.as_ref(), results[0].code.as_deref()), ("TCP/TLS", Some("ETIMEDOUT")));

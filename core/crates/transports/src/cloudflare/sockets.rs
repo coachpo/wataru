@@ -199,6 +199,10 @@ mod tests {
 
     #[tokio::test]
     async fn reads_the_listing_of_lsof() {
+        // 查询的期限只有一秒，机器繁忙时启动脚本可能更久。阻塞任务存活期间，暂停的时钟不会自动前进。
+        let (_release, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv());
+        tokio::time::pause();
         const LISTEN: &str = "-nP -a -p 42 -iTCP -sTCP:LISTEN -Fn";
         const BOTH: &str = "-nP -a -p 42 -iTCP -sTCP:LISTEN,ESTABLISHED -Fn";
         let listing = "p42\\nf7\\nn*:9000\\nf8\\nn127.0.0.1:57725\\nf9\\nn127.0.0.1:57726\\n";

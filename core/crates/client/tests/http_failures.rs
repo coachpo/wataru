@@ -465,9 +465,9 @@ async fn a_reset_is_noticed_while_the_upload_is_blocked() {
     app.send(request("POST", "/", &format!("Content-Length: {}\r\n", body.len()))).await;
     let session = granted(&mut gateway, "/").await;
     assert!(app.fill_up(&body).await < body.len());
-    let started = Instant::now();
-    app.leave().await;
-    assert!(started.elapsed() < Duration::from_secs(3));
+    // 应用写满了窗口时，macOS 偶尔会丢弃它的复位，要到保活探测（30 秒）才能得知。无进展期限更长，不会是它起作用。
+    let limit = Duration::from_secs(if cfg!(target_os = "macos") { 40 } else { 3 });
+    tokio::time::timeout(limit, app.depart()).await.expect("入口没有释放连接").unwrap();
     soon(session.tunnel.failed()).await;
     let events = lab.events_until("tunnel.interrupted").await;
     assert_eq!((events.len(), &events[1]["code"]), (2, &"ABORT_ERR".into()));
@@ -586,7 +586,7 @@ async fn an_unanswered_opening_times_out() {
 /// 等着到期的用例使用的期限。
 const STALL: Duration = Duration::from_millis(400);
 /// 证明不会到期的用例使用的期限，给繁忙的机器留出余量。
-const ROOMY: Duration = Duration::from_millis(1_500);
+const ROOMY: Duration = Duration::from_secs(3);
 
 /// 源站一直没有给出响应头时回 504，已经开始的响应只能复位。
 #[tokio::test]
@@ -811,7 +811,8 @@ async fn an_abandoned_upload_is_bounded() {
     let mut lab = impatient(&gateway, ROOMY);
     let mut app = App::open(&lab).await;
     app.send(request("POST", "/", "Content-Length: 1000\r\n") + "x").await;
-    let session = granted(&mut gateway, "/").await;
+    let mut session = granted(&mut gateway, "/").await;
+    session.until("x").await;
     session.reply("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\n\r\n").await;
     app.expect("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n").await;
     for _ in 0..4 {

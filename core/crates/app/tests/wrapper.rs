@@ -146,8 +146,14 @@ async fn both_roles_start_recover_and_stop() {
     for role in ["server", "client"] {
         until("角色重新监听", Duration::from_secs(20), || wrapper.log(role).matches("已监听").count() >= 2).await;
     }
-    let (again, back) =
-        (status(&wrapper.ok(&["status", "server"]).await), status(&wrapper.ok(&["status", "client"]).await));
+    // 角色的日志和就绪通知分两路送达，监管者可能稍后才更新状态。
+    let recovered = async |role: &str| loop {
+        let output = wrapper.run(&["status", role]).await;
+        if output.status.success() {
+            return status(&String::from_utf8(output.stdout).unwrap());
+        }
+    };
+    let (again, back) = (soon(recovered("server")).await, soon(recovered("client")).await);
     assert_eq!((again.supervisor, again.port, back.supervisor), (server.supervisor, server.port, client.supervisor));
     assert!(again.worker != server.worker && back.worker != client.worker);
     round_trip(back.port, b"recovered").await;

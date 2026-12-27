@@ -1,6 +1,6 @@
 //! UU 组件的一次性命令。
 
-use crate::stage::{Stage, is_alive};
+use crate::stage::{Frozen, Stage, is_alive};
 use serde_json::{Value, json};
 use std::{cell::Cell, collections::BTreeMap, env, fs, os::unix::fs::PermissionsExt};
 use wataru_base::{Abort, Fault};
@@ -86,6 +86,8 @@ async fn short_commands_return_the_answer_or_the_reason() {
 #[tokio::test]
 async fn a_cancelled_login_returns_only_after_the_component_has_exited() {
     let stage = Stage::new();
+    // 时钟不走动，组件不会因为宽限期结束而被终止。
+    let _clock = Frozen::new();
     let (component, dir) = (stage.fake("uu", ""), stage.path("state"));
     let (signal, released) = (Abort::new(), Cell::new(false));
     let work = async {

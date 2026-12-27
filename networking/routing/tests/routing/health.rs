@@ -123,10 +123,10 @@ async fn a_stuck_probe_gives_way_without_blaming_the_line() {
     let watch = Recorder::default();
     let started = Tick::now();
     let (destination, signal) = (target("a.test", 80), Abort::new());
-    // 期限 3 秒，探测和两条线路各占一份。
-    let opening = network.tcp(&destination, Purpose::Business, &signal, started + Duration::from_secs(3), &watch);
+    // 期限 9 秒，探测和两条线路各占一份。
+    let opening = network.tcp(&destination, Purpose::Business, &signal, started + Duration::from_secs(9), &watch);
     let ready = soon(opening).await.unwrap();
-    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() >= Duration::from_secs(3));
     assert_eq!(exchange(&ready.channel, "one").await.as_deref(), Ok("exit"));
     stuck.drained().await;
     let route = sample(&network, "stuck");

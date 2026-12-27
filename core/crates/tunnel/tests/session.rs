@@ -128,8 +128,8 @@ async fn an_ended_direction_leaves_the_other_open() {
 /// 请求发完之后，应答可能很久才来。双方照常发送心跳，等待不能被当成对端失联。
 #[tokio::test]
 async fn waiting_after_an_end_may_exceed_the_lifetime() {
-    let lifetime = Duration::from_millis(600);
-    for client_first in [true, false] {
+    let lifetime = Duration::from_millis(1_500);
+    let wait = async |client_first| {
         let (client, server) = tunnels(Protocol::Tcp, lifetime, lifetime).await;
         client.monitor();
         server.monitor();
@@ -142,7 +142,8 @@ async fn waiting_after_an_end_may_exceed_the_lifetime() {
         assert_eq!(soon(collect(first)).await.unwrap(), b"late answer");
         assert_eq!(soon(client.closed()).await, Ok(()));
         assert_eq!(soon(server.closed()).await, Ok(()));
-    }
+    };
+    tokio::join!(wait(true), wait(false));
 }
 
 #[tokio::test]

@@ -244,7 +244,8 @@ pub async fn records_sharing_a_socket_are_cleared_one_at_a_time() {
     };
     instance::clear_stale(&server, own, nested).await.unwrap();
     assert_eq!(fixture.files(), ["client.pid"]);
-    instance::clear_stale(&client, own, async || Ok(false)).await.unwrap();
+    // 其他用例此刻派生的进程在执行之前短暂带有本进程的描述符，锁要等它们放手。
+    eventually("锁已释放", async || instance::clear_stale(&client, own, async || Ok(false)).await.ok()).await;
     assert!(fixture.files().is_empty());
 }
 
@@ -772,6 +773,7 @@ pub async fn an_instance_outlives_the_console_that_started_it() {
     let args = serde_json::to_string(&fixture.worker(0, json!({}))).unwrap();
     let console = Command::new(kernel().program)
         .args(["console", fixture.state.to_str().unwrap(), &args])
+        .current_dir(&fixture.root)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();

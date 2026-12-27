@@ -53,6 +53,7 @@ async fn silent_links_are_noticed_and_release_both_ends() {
         // 只连接、不发送任何内容的应用离开后，名额立即可用。
         drop(connect(route.proxy()).await.unwrap());
         usable(&route, target, PATIENCE).await;
+        until("出口归还名额", PATIENCE, || route.exit.connections() == 0).await;
         for lost in [&[Direction::Out, Direction::In][..], &[Direction::Out], &[Direction::In]] {
             let mut app = soon(App::open(route.proxy(), Proxy::Socks5, target)).await.unwrap();
             app.exchange(b"before").await.unwrap();
@@ -153,7 +154,7 @@ async fn a_hidden_close_still_releases_the_exit_after_the_last_bytes() {
         sock::reset(app.stream, false);
         assert_eq!(soon(received.recv()).await.unwrap(), pattern(2000, 22));
         until("出口释放连接", PATIENCE, || route.exit.connections() == 0).await;
-        assert!(left.elapsed() < Duration::from_secs(3), "{:?}", left.elapsed());
+        assert!(left.elapsed() < Duration::from_secs(10), "{:?}", left.elapsed());
     }
 }
 

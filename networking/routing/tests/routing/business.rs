@@ -386,12 +386,12 @@ async fn a_silent_line_cannot_use_up_the_budget_of_the_others() {
     let (silent, good, names) = (Exit::start("silent").await, Exit::start("good").await, Names::default());
     silent.hold(Step::Accept);
     let lines = [line("one", "tcp", silent.port), line("two", "tcp", good.port)];
-    let network = network(&lines, &names, json!({"connectMs": 3000}));
+    let network = network(&lines, &names, json!({"connectMs": 9000}));
     bind(&network);
     silent.occupied(|sessions| sessions > 0).await;
     let (watch, signal) = (Recorder::default(), Abort::new());
     let started = Tick::now();
-    let limit = Duration::from_millis(3000);
+    let limit = Duration::from_secs(9);
     let github = target("github.com", 443);
     let opening = network.tcp(&github, Purpose::Business, &signal, started + limit, &watch);
     let ready = tokio::time::timeout(limit, opening).await.expect("超过总期限").unwrap();

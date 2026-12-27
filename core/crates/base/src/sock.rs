@@ -203,7 +203,8 @@ mod tests {
     async fn the_last_reply_survives_unread_input() {
         let (mut client, server) = connected().await;
         client.write_all(&[1; 65_536]).await.unwrap();
-        server.readable().await.unwrap();
+        // 等数据全部到达。关闭之后才到的数据仍会引起复位，那不是这里要考察的。
+        drained(&client, Duration::from_secs(30)).await;
         finish(server, b"refused").await;
         let mut reply = Vec::new();
         client.read_to_end(&mut reply).await.unwrap();

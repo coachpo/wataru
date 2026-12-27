@@ -260,18 +260,21 @@ async fn a_blocked_application_is_dropped_after_the_stall_limit() {
 
 #[tokio::test]
 async fn half_closed_applications_must_keep_making_progress() {
-    let limit = Duration::from_secs(1);
-    let (mut app, far, task) = bridge(Protocol::Tcp, Stall { limit, tunnels: false }).await;
+    let limit = Duration::from_secs(2);
+    let (near, far) = tunnels(Protocol::Tcp, PATIENCE, PATIENCE).await;
+    let (mut app, local) = sockets().await;
+    let stall = Stall { limit, tunnels: false };
+    let task = tokio::spawn(relay(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), stall));
     let started = Tick::now();
     far.finish();
     assert_eq!(soon(app.read(&mut [0; 1])).await.unwrap(), 0);
     // 有数据就重新计时，总时长可以超过期限。
-    for _ in 0..5 {
-        tokio::time::sleep(limit / 4).await;
+    for _ in 0..10 {
+        tokio::time::sleep(limit / 8).await;
         app.write_all(b"x").await.unwrap();
     }
     let fault = soon(task).await.unwrap().unwrap_err();
-    assert_eq!((fault.code(), fault.to_string()), ("ETIMEDOUT", "半关闭后无数据进展（1000ms）".into()));
+    assert_eq!((fault.code(), fault.to_string()), ("ETIMEDOUT", "半关闭后无数据进展（2000ms）".into()));
     assert!(started.elapsed() >= limit * 9 / 4);
 }
 

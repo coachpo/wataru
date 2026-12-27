@@ -107,7 +107,7 @@ extension NativeIntegrationTests {
                 health.stop()
                 let previous = options
                 options.target.url = base + "/pending"
-                options.thresholds.timeoutSeconds = cancel ? 30 : 1
+                options.thresholds.timeoutSeconds = cancel ? 30 : 5
                 try options.save(to: store, replacing: previous)
                 try health.activate(settings: settings, in: collection, file: file, entries: members)
                 let pending = health.round

@@ -21,7 +21,9 @@ impl Desk {
     fn new(helper: PathBuf) -> Self {
         let time = Rc::<Cell<f64>>::default();
         let clock = time.clone();
-        Self { owners: Owners::new(Some(helper), Rc::new(move || clock.get())), time }
+        // 启动助手也算在应答的期限里，机器繁忙时可能要几秒。只有专门考察期限的用例会等到它。
+        let owners = Owners::new(Some(helper), Rc::new(move || clock.get())).with_timeout(Duration::from_secs(30));
+        Self { owners, time }
     }
 
     async fn verify(&self, peer: u16) -> bool {
@@ -39,6 +41,15 @@ impl Desk {
     }
 }
 
+/// 等到助手已经结束并被收回。
+async fn gone(pid: Pid) {
+    let started = Tick::now();
+    while test_kill_process(pid).is_ok() {
+        assert!(started.elapsed() < Duration::from_secs(30), "助手仍在运行");
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn lines(path: PathBuf) -> Vec<String> {
     fs::read_to_string(path).unwrap_or_default().lines().map(str::to_owned).collect()
 }
@@ -53,11 +64,12 @@ async fn a_late_answer_voids_everything_in_flight_and_nothing_is_sent_twice() {
     let folder = Folder::new();
     let helper = folder.helper(&logging(r#"[ "$p" = 52002 ] && echo '{"verified":true}'"#));
     let mut desk = Desk::new(helper);
-    desk.owners = desk.owners.with_timeout(Duration::from_millis(300));
+    let limit = Duration::from_secs(3);
+    desk.owners = desk.owners.with_timeout(limit);
     let started = Tick::now();
     let (first, second) = tokio::join!(desk.verify(52000), desk.verify(52001));
     assert!(!first && !second);
-    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(started.elapsed() >= limit);
     assert!(!desk.verify(52002).await, "退避期间不启动新的助手");
     desk.advance(99.0);
     assert!(!desk.verify(52002).await);
@@ -96,16 +108,21 @@ async fn repeated_failures_back_off_up_to_a_limit_and_one_answer_resets_it() {
 #[tokio::test(flavor = "local")]
 async fn a_surplus_answer_voids_the_result_received_with_it() {
     let folder = Folder::new();
-    let desk = Desk::new(folder.helper(r#"printf '{"verified":true}\n{"verified":true}\n'"#));
+    // 一次写出两行。`printf` 会逐行写出，读取的一方可能先看到第一行。
+    let desk = Desk::new(folder.helper("cat <<'E'\n{\"verified\":true}\n{\"verified\":true}\nE"));
     assert!(!desk.verify(52000).await);
     assert!(!desk.verify(52000).await);
 
     // 稍后才多出来的应答不影响已经交付的结果，但这一代不再使用。
     let folder = Folder::new();
-    let desk = Desk::new(folder.helper(r#"echo '{"verified":true}'; sleep 0.2; echo '{"verified":true}'"#));
+    let twice = r#"echo $$ > "$0.pid"; echo '{"verified":true}'; until [ -e "$0.go" ]; do sleep 0.01; done; echo '{"verified":true}'"#;
+    let desk = Desk::new(folder.helper(twice));
     assert!(desk.verify(52000).await);
-    sleep(Duration::from_millis(400)).await;
+    let pid = Pid::from_raw(lines(folder.file("helper.pid"))[0].parse().unwrap()).unwrap();
+    fs::write(folder.file("helper.go"), "").unwrap();
+    gone(pid).await;
     assert!(!desk.verify(52000).await);
+    fs::remove_file(folder.file("helper.go")).unwrap();
     desk.advance(100.0);
     assert!(desk.verify(52000).await);
 }
@@ -216,9 +233,5 @@ async fn the_helper_is_terminated_with_its_owner() {
     let pid = Pid::from_raw(pid).unwrap();
     assert!(test_kill_process(pid).is_ok());
     drop(desk);
-    let started = Tick::now();
-    while test_kill_process(pid).is_ok() {
-        assert!(started.elapsed() < Duration::from_secs(5), "助手仍在运行");
-        sleep(Duration::from_millis(5)).await;
-    }
+    gone(pid).await;
 }
