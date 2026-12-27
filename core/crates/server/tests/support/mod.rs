@@ -134,6 +134,7 @@ impl TestExit {
         let ca = fs::read(format!("{FIXTURES}/tls-ca.pem")).unwrap();
         Exit {
             server: Target::new(self.address.ip().to_string(), self.address.port()),
+            resolver: Resolver::new(Duration::ZERO),
             identity: Identity {
                 name: "localhost".into(),
                 tls: ClientTls::new(&Trust::from_pem(&ca)),

@@ -9,7 +9,7 @@ use tokio::{
     net::TcpListener,
     task::JoinHandle,
 };
-use wataru_base::{Abort, Fault, Target};
+use wataru_base::{Abort, Fault, Target, resolve::Resolver};
 use wataru_tls::{ClientTls, ServerTls, Trust};
 use wataru_tunnel::{
     frame::{END_FRAME, HEARTBEAT_FRAME, data_header},
@@ -54,7 +54,8 @@ async fn scripted_exit(reply: Vec<u8>, then: Then) -> (Exit, JoinHandle<()>) {
         token: token(3),
     };
     let server = Target::new(address.ip().to_string(), address.port());
-    (Exit { server, identity, avoid: None, connect: PATIENCE, heartbeat: Duration::from_secs(5) }, serving)
+    let resolver = Resolver::new(Duration::ZERO);
+    (Exit { server, identity, resolver, avoid: None, connect: PATIENCE, heartbeat: Duration::from_secs(5) }, serving)
 }
 
 fn message(payload: &[u8], tail: &[u8]) -> Vec<u8> {

@@ -15,6 +15,7 @@ use wataru_base::{
     Abort, Fault, Result, Target,
     config::{Env, HEARTBEAT, load_token},
     listener::{address_text, local_host},
+    resolve::Resolver,
 };
 use wataru_tunnel::{
     open::{self, Exit, open_packet},
@@ -81,6 +82,7 @@ async fn probe(settings: &Settings, listening: &Value) -> Result<Authenticated> 
     let port = listening["port"].as_u64().and_then(|port| port.try_into().ok()).unwrap_or_default();
     let exit = Exit {
         server: Target::new(host, port),
+        resolver: Resolver::new(Duration::ZERO),
         identity: open::Identity::load(settings.text("name"), ca.as_deref(), token)?,
         avoid: None,
         connect: PROBE_LIMIT,

@@ -2,7 +2,7 @@
 
 use crate::{fixture, pattern, soon};
 use std::time::Duration;
-use wataru_base::{Abort, Result, Target};
+use wataru_base::{Abort, Result, Target, resolve::Resolver};
 use wataru_tunnel::{
     Tunnel,
     open::{Exit, open_packet, open_tcp},
@@ -21,6 +21,7 @@ pub async fn open(exit: &Exit, request: &Request, signal: &Abort) -> Result<(Tun
 pub fn exit(host: &str, port: u16) -> Exit {
     Exit {
         server: Target::new(host, port),
+        resolver: Resolver::new(Duration::ZERO),
         identity: fixture::identity(fixture::TOKEN),
         avoid: None,
         connect: Duration::from_secs(20),

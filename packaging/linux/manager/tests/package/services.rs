@@ -13,6 +13,7 @@ use tokio::{
 use wataru_base::{
     Abort, Target,
     config::{Env, HEARTBEAT, load_token},
+    resolve::Resolver,
 };
 use wataru_tunnel::open::{Exit, Identity, open_tcp};
 
@@ -24,6 +25,7 @@ async fn traffic(profile: &Value) {
     let port = profile["port"].as_u64().unwrap().try_into().unwrap();
     let exit = Exit {
         server: Target::new(text("address"), port),
+        resolver: Resolver::new(std::time::Duration::ZERO),
         identity: Identity::load(text("serverName"), Some(text("caFile")), token).unwrap(),
         avoid: None,
         connect: std::time::Duration::from_secs(5),

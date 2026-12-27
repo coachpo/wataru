@@ -17,6 +17,7 @@ use wataru_base::{
     Target,
     config::{Common, Env, Token},
     ipc::{self, Receiver},
+    resolve::Resolver,
     service::{Slots, listen, serve},
 };
 use wataru_client::{
@@ -122,7 +123,8 @@ impl TestEntry {
         let heartbeat = Duration::from_secs(5);
         let common = Common { host: "127.0.0.1".into(), port: 0, connect, heartbeat, stall, max_connections: 0 };
         let server = Target::new(server.ip().to_string(), server.port());
-        let exit = Exit { server, identity: identity(token), avoid: None, connect, heartbeat };
+        let resolver = Resolver::new(Duration::ZERO);
+        let exit = Exit { server, identity: identity(token), resolver, avoid: None, connect, heartbeat };
         let metrics = Some(Metrics::new(Publisher::new(sender)));
         Self {
             entry: Arc::new(Entry { common, egress: Egress::Exit(exit), target, metrics }),

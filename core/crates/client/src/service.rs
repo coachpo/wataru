@@ -13,7 +13,7 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpStream;
 use wataru_base::{
     Fault, Result, Target,
@@ -25,7 +25,7 @@ use wataru_base::{
     listener::{SELF, address_text, conflicts, local_host},
     log::{exit, fail, guard_panics, log, on_skipped},
     profile::{self, Capture, CaptureMode, Route, RouteKind, RoutePolicy, RouteState, RouteStatus},
-    resolve::literal,
+    resolve::{Resolver, literal},
     service::{Signals, Slot, Slots, listen, serve},
     sock::{raise_file_limit, tune},
 };
@@ -180,7 +180,15 @@ async fn start(
     let egress = match (&network, server) {
         (None, Some(server)) => {
             let avoid = (server.port == own.port).then_some(own);
-            Egress::Exit(Exit { server, identity, avoid, connect: common.connect, heartbeat: common.heartbeat })
+            let resolver = Resolver::new(Duration::ZERO);
+            Egress::Exit(Exit {
+                server,
+                identity,
+                resolver,
+                avoid,
+                connect: common.connect,
+                heartbeat: common.heartbeat,
+            })
         }
         (Some(network), _) => Egress::Network(network.clone()),
         (None, None) => unreachable!("未受管时必有拨号地址"),

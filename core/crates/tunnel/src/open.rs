@@ -57,6 +57,8 @@ impl Identity {
 pub struct Exit {
     pub server: Target,
     pub identity: Identity,
+    /// 入口各次拨号共用的线路解析队列，与业务 DNS 分开。
+    pub resolver: Resolver,
     /// 本地监听地址，端口相同时剔除会回到自身的候选。
     pub avoid: Option<Target>,
     pub connect: Duration,
@@ -88,9 +90,13 @@ impl<'a> Steps<'a> {
 }
 
 async fn authenticate(exit: &Exit, protocol: Protocol, signal: &Abort, steps: &Steps<'_>) -> Result<Tunnel> {
-    let resolver = Resolver::new(Duration::ZERO);
-    let dial =
-        Dial { target: &exit.server, timeout: exit.connect, resolver: &resolver, avoid: exit.avoid.as_ref(), signal };
+    let dial = Dial {
+        target: &exit.server,
+        timeout: exit.connect,
+        resolver: &exit.resolver,
+        avoid: exit.avoid.as_ref(),
+        signal,
+    };
     let packet = protocol == Protocol::Packet;
     let Identity { name, tls, token } = &exit.identity;
     let tls = TlsDial { dial, name, tls, packet }.connect().await?;

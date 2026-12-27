@@ -23,6 +23,7 @@ use wataru_base::{
     fault::Text,
     listener::{self, SELF, conflicts},
     profile::{self, RouteKind, RoutePolicy, RouteState, RouteStatus},
+    resolve::Resolver,
 };
 use wataru_tunnel::{
     open::{Exit, Identity},
@@ -42,6 +43,8 @@ pub(crate) struct Selection {
     policies: HashMap<String, RoutePolicy>,
     pub connect: Duration,
     pub heartbeat: Duration,
+    /// 取消建链不能撤销已提交的系统查询，跨线路、跨网络代次共用名额，但不缓存地址。
+    resolver: Resolver,
     notify: Option<Notify>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
@@ -120,6 +123,7 @@ impl Selection {
             policies: profile.route_policies.clone(),
             connect: common.connect,
             heartbeat: common.heartbeat,
+            resolver: Resolver::new(Duration::ZERO),
             notify,
             state: Mutex::new(state),
             changed: tokio::sync::Notify::new(),
@@ -292,7 +296,8 @@ impl Selection {
             return Err(Fault::new(SELF, "转发地址指向本地入口").at(TRANSPORT));
         }
         let identity = self.endpoints[self.lines[line].endpoint].identity.clone();
-        Ok(Exit { server, identity, avoid, connect: self.connect, heartbeat: self.heartbeat })
+        let resolver = self.resolver.clone();
+        Ok(Exit { server, identity, resolver, avoid, connect: self.connect, heartbeat: self.heartbeat })
     }
 
     /// `wanted` 改经这条线路时的去向。
@@ -519,6 +524,47 @@ mod tests {
         // 域名要到解析之后才知道是否回指。
         selection.update(vec![status("cloudflare", "cloudflare", json!({"dialHost": "exit.test", "dialPort": 9}))]);
         assert_eq!(selection.exit(1).unwrap().avoid, Some(own(9)));
+    }
+
+    /// 入口放弃建链后，仍在执行的系统查询继续占用名额。切网重试也不能另开一批线程。
+    #[tokio::test]
+    async fn cancelled_dials_share_the_lookup_limit_across_networks() {
+        use wataru_tunnel::open::open_tcp;
+
+        let mut routes = selection(json!([["one", "tcp"], ["two", "tcp"]]), json!({}));
+        routes.update(vec![
+            status("one", "tcp", json!({"dialHost": "busy.test"})),
+            status("two", "tcp", json!({"dialHost": "skipped.test"})),
+        ]);
+        let (submitted, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        routes.resolver = Resolver::with_lookup(Duration::ZERO, move |host, _| {
+            submitted.send(host.to_owned()).unwrap();
+            let _ = gate.lock().unwrap().recv();
+            Err(Fault::new("ENOTFOUND", "离线"))
+        });
+        let target = Target::new("origin.test", 443);
+        let dial = async |exit: Exit| {
+            let signal = Abort::new();
+            open_tcp(&exit, &target, &signal, &|_| {}).await
+        };
+        for _ in 0..4 {
+            tokio::select! {
+                _ = dial(routes.exit(0).unwrap()) => panic!("系统查询尚未返回"),
+                host = seen.recv() => assert_eq!(host.as_deref(), Some("busy.test")),
+            }
+        }
+        routes.change_network(None);
+        // 推进到等待解析后丢弃。等所有系统线程退出再核对，避免把尚未调度当作没有提交。
+        tokio::select! {
+            biased;
+            _ = dial(routes.exit(1).unwrap()) => panic!("名额已用尽"),
+            () = std::future::ready(()) => {}
+        }
+        drop(routes);
+        drop(release);
+        assert_eq!(seen.recv().await, None);
     }
 
     #[test]
