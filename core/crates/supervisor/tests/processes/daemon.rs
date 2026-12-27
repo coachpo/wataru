@@ -177,8 +177,8 @@ pub async fn arguments_after_the_separator_belong_to_the_role() {
     assert_eq!(worker["args"], json!(args));
     assert_eq!(worker["supervised"], "1");
     assert_eq!((&worker["desktop"], &worker["network"]), (&Value::Null, &Value::Null));
-    // 相对路径参数以启动命令所在的目录为准。
-    assert_eq!(worker["directory"], json!(fixture.root));
+    // 相对路径参数以启动命令所在的目录为准。系统报告的是解析过符号链接的路径，macOS 的临时目录就是一个链接。
+    assert_eq!(worker["directory"], json!(fixture.root.canonicalize().unwrap()));
     assert!(!fixture.log("client").contains("--behave"), "日志不回显参数");
 
     // 入口不同就不是同一个实例。
