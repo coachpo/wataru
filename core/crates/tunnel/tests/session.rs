@@ -198,6 +198,24 @@ async fn truncation_is_never_a_clean_end() {
     }
 }
 
+/// 应用已请求结束，但前面的 DATA 还没发完，不能把对端的取消认作正常关闭。
+#[tokio::test]
+async fn a_queued_finish_is_not_a_sent_end() {
+    let (mut local, mut peer) = channel(Protocol::Tcp).await;
+    peer.write_all(&END_FRAME).await.unwrap();
+    peer.shutdown().await.unwrap();
+    // 接管时对端的 END 和 TLS EOF 都已经到达；第一批发送装不下全部 DATA。
+    let mut early = [0; 3];
+    local.read_exact(&mut early).await.unwrap();
+    assert_eq!(local.read(&mut [0]).await.unwrap(), 0);
+    let lifetime = Lifetime { own: SECOND, peer: SECOND };
+    let tunnel = Tunnel::start(local, &early, Framing::Frames, lifetime).unwrap();
+    tunnel.write(vec![1; 128 * 1024]).await.unwrap();
+    tunnel.finish();
+    let (closed, _) = soon(async { tokio::join!(tunnel.closed(), read_all(&mut peer)) }).await;
+    assert_eq!(closed.unwrap_err().to_string(), "隧道被截断：双向应用 END 完成前 TLS 已结束");
+}
+
 /// 出口拒绝目标时写完状态和 END 就关闭 TLS，不等我方的 END。
 #[tokio::test]
 async fn complete_input_stays_readable_after_the_peer_cuts_the_local_side() {

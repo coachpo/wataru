@@ -582,7 +582,8 @@ impl Driver {
         let mut state = self.shared.state();
         if let Some(decoder) = &self.decoder {
             let whole = decoder.ended() && decoder.is_complete();
-            if !(whole && state.local_end) {
+            // finish() 只表示上层不再写入，背压下仍可能有多批 DATA 排在 END 前面。
+            if !(whole && self.end_sent) {
                 state.cut = whole;
                 return Err(Fault::plain("隧道被截断：双向应用 END 完成前 TLS 已结束"));
             }
