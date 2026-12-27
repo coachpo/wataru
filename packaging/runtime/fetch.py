@@ -1,6 +1,7 @@
 """获取已固定的官方 cloudflared，不执行目标平台的二进制。"""
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -68,9 +69,9 @@ def acquire(component, name, cache, offline):
     return cached(target, component["sha256"][name], offline, lambda out: download(url, out))
 
 
-def build_darwin(output, cache):
-    # Cloudflare 的预编译 Darwin 资产要求 15.0；用同版官方源和纯 Go 内部链接，
-    # 保留工具链实际支持的最低系统版本，不修改 Mach-O 加载命令。
+@contextmanager
+def cloudflared_source(cache):
+    """解出锁定的官方源码和 Go 工具链，交出在源码目录里为指定平台运行 go 的函数。"""
     spec = LOCK["cloudflared"]
     commit = spec["commit"]
     source = cached(
@@ -80,25 +81,36 @@ def build_darwin(output, cache):
     go = LOCK["go"]
     compiler = f"{go['version']}.{sys.platform}-arm64.tar.gz"
     if compiler not in go["sha256"]:
-        raise ValueError(f"不支持在 {sys.platform}/{platform.machine()} 上构建 macOS 版 cloudflared")
+        raise ValueError(f"没有锁定适用于 {sys.platform}/{platform.machine()} 的 Go 工具链")
     toolchain = acquire(go, compiler, cache, False)
     with TemporaryDirectory() as work:
         root = Path(work)
         for archive in (source, toolchain):
             subprocess.run(["tar", "-xzf", archive, "-C", root], check=True)
-        flags = (
-            f"-X main.Version={spec['version']} "
-            "-X github.com/cloudflare/cloudflared/cmd/cloudflared/updater.BuiltForPackageManager=Wataru"
-        )
-        subprocess.run([
-            root / "go/bin/go", "build", "-trimpath", "-buildvcs=false", "-mod=readonly",
-            "-modcacherw", "-ldflags", flags, "-o", output, "./cmd/cloudflared",
-        ], check=True, cwd=root / f"cloudflared-{commit}", env={
-            "PATH": "/usr/bin:/bin", "GOTOOLCHAIN": "local", "GOENV": "off", "GOAUTH": "off",
-            "GOWORK": "off", "GOPROXY": os.environ.get("GOPROXY") or "https://proxy.golang.org",
-            "GOPATH": str(root / "modules"),
-            "GOCACHE": str(root / "cache"), "GOOS": "darwin", "GOARCH": "arm64", "CGO_ENABLED": "0",
-        })
+
+        def run(system, arch, command, *options):
+            return subprocess.check_output([
+                root / "go/bin/go", command, "-mod=readonly", "-modcacherw", *options,
+            ], text=True, cwd=root / f"cloudflared-{commit}", env={
+                "PATH": "/usr/bin:/bin", "GOTOOLCHAIN": "local", "GOENV": "off", "GOAUTH": "off",
+                "GOWORK": "off", "GOPROXY": os.environ.get("GOPROXY") or "https://proxy.golang.org",
+                "GOPATH": str(root / "modules"),
+                "GOCACHE": str(root / "cache"), "GOOS": system, "GOARCH": arch, "CGO_ENABLED": "0",
+            })
+
+        yield run
+
+
+def build_darwin(output, cache):
+    # Cloudflare 的预编译 Darwin 资产要求 15.0；用同版官方源和纯 Go 内部链接，
+    # 保留工具链实际支持的最低系统版本，不修改 Mach-O 加载命令。
+    flags = (
+        f"-X main.Version={LOCK['cloudflared']['version']} "
+        "-X github.com/cloudflare/cloudflared/cmd/cloudflared/updater.BuiltForPackageManager=Wataru"
+    )
+    with cloudflared_source(cache) as go:
+        go("darwin", "arm64", "build", "-trimpath", "-buildvcs=false", "-ldflags", flags, "-o", output,
+           "./cmd/cloudflared")
 
 
 def stage(platform, arch, directory, cache, offline):
