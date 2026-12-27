@@ -68,6 +68,7 @@ install -m 644 packaging/linux/systemd/wataru.service "$app/systemd/"
 install -m 644 packaging/linux/examples/cloudflared.yml "$app/examples/"
 install -m 644 VERSION docs/linux-tun.md "$app/"
 install -m 644 docs/linux.md "$app/README.md"
+python3 -IB packaging/licenses/notices.py "$app"
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@${SOURCE_DATE_EPOCH:-0}" \
   -C "$work" -cf - wataru | gzip -n > "$work/$name"
 (cd "$work" && sha256sum "$name" > "$name.sha256")

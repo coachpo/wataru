@@ -12,7 +12,7 @@ file="wataru-v$(cat VERSION)-linux-arm64.tar.gz"
 python3 -IB tests/packaging/linux.py "/packages/$file"
 ```
 
-[成品脚本](../tests/packaging/linux.py)检查归档布局、架构、内置版本、命令链接与用户服务文件。首次创建、轮换和恢复身份后，核对证书名、指纹和客户端参数；信任错误不能提交配置。用独立 TLS 对端比对 TCP 半关闭后的响应及跨帧 UDP 报文。停止、崩溃重启和卸载都不能接管其他进程或删除身份。
+[成品脚本](../tests/packaging/linux.py)检查归档布局、架构、内置版本、[第三方许可证声明](runtime.md#第三方许可证声明)、命令链接与用户服务文件。首次创建、轮换和恢复身份后，核对证书名、指纹和客户端参数；信任错误不能提交配置。用独立 TLS 对端比对 TCP 半关闭后的响应及跨帧 UDP 报文。停止、崩溃重启和卸载都不能接管其他进程或删除身份。
 
 ## IP 出口
 

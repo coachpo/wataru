@@ -37,6 +37,7 @@ jobs:
               cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
               cargo test --locked --manifest-path "$manifest" --all-targets
               python3 -IB tests/packaging/runtime.py linux ${{ matrix.arch }}
+              python3 -IB tests/packaging/licenses.py
               bin/build-linux
               mkdir /tmp/standalone
               package=(transports/uu/dist/uu-host-v*-linux-${{ matrix.arch }}.tar.gz)

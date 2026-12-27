@@ -70,6 +70,7 @@ bash packaging/macos/build-core.sh "$contents/Helpers/wataru-core"
   if [ "$application" = loopback ]; then set -- --loopback; else set --; fi
   bash scripts/package-macos.sh "$@" "$contents/Helpers/uu-client"
 )
+python3 -IB packaging/licenses/notices.py "$contents"
 
 # Bundle 身份、系统扩展名和 NEMachServiceName 必须作为整体切换。
 cp "$project/Info.plist" "$contents/"

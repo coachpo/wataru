@@ -47,7 +47,7 @@ bash tests/packaging/macos.sh --service apps/macos/.build/Wataru.app
 
 [原生测试](../../bin/test-macos) 使用临时源码副本、独立用户目录、公开测试证书和隔离的 SwiftPM 缓存，可追加 `--filter`。脚本从当前源码构建内核和[测试对端](../../tests/lab/)；这份内核在链路检查中信任公开测试 CA，不能放进应用。为避免多个窗口同时争用同一个 NSApp，脚本让 [Swift Testing 串行调度用例](https://developer.apple.com/documentation/testing/parallelization)，不改变用例内部并发。默认 SDK 没有可用的 Swift 宏插件时，可用 `SDKROOT` 指向已安装的配套 SDK。
 
-[构建检查](../../packaging/macos/verify.py) 核对主程序、扩展和五个辅助程序的架构、最低系统版本、动态库依赖和签名标识，不接受强化运行时例外；对照扩展二进制和声明的三个 Provider 类名，检查 UU 应用类型和内核版本，拒绝信任公开测试 CA 的内核构建，实际执行 cloudflared 命令帮助，并让内核经控制接口预检随包组件。
+[构建检查](../../packaging/macos/verify.py) 核对主程序、扩展和五个辅助程序的架构、最低系统版本、动态库依赖和签名标识，不接受强化运行时例外；对照扩展二进制和声明的三个 Provider 类名，检查 UU 应用类型、内核版本和[第三方许可证声明](../../docs/runtime.md#第三方许可证声明)，拒绝信任公开测试 CA 的内核构建，实际执行 cloudflared 命令帮助，并让内核经控制接口预检随包组件。
 
 [包级检查](../../tests/packaging/macos.sh) 将应用单独复制到临时目录，用包内内核从无项目依赖的目录启动控制台适配器、监管者、入口及回环出口，验证规则库加载、扩展回环桥的[本代证书和独立令牌认证](../../docs/control.md#系统扩展)、HTTP、固定 TCP、错误凭据不能绕过出口、关闭控制管道后重新接管和停止清理。[单独编译的 Swift 进程](../../tests/packaging/PacketPeer.swift)也必须用扩展的实际通道连接包内后台并取得探测结果，不能只在 SwiftPM 测试宿主中检查。两种构建都只向真实线路组件查询版本或帮助，使用合成 Access 助手检查环境隔离。检查不操作真实系统代理、路由、登录项或扩展，不证明 GUI 交互、系统接管、真实跨网或干净机器安装已经通过。
 

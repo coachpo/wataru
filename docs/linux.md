@@ -1,6 +1,6 @@
 # Wataru Linux 出口
 
-Linux GNU 软件包内含出口与管理命令、`uu-host`、`cloudflared`、身份工具和 IP 隧道组件，不需要另装 OpenSSL 命令行程序或官方 UU 客户端。普通 TCP 和 UDP 不需要 root 权限。完整 IP 出口还需要管理员准备专用网络，见 [Linux IP 出口](linux-tun.md)。
+Linux GNU 软件包内含出口与管理命令、`uu-host`、`cloudflared`、身份工具和 IP 隧道组件，不需要另装 OpenSSL 命令行程序或官方 UU 客户端。普通 TCP 和 UDP 不需要 root 权限。完整 IP 出口还需要管理员准备专用网络，见 [Linux IP 出口](linux-tun.md)。第三方组件的许可证见软件包根目录的 `THIRD-PARTY-LICENSES.txt`，`uu-host` 的许可证见 `uu-host-LICENSE`。
 
 系统需要提供：
 

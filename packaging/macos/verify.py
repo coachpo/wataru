@@ -14,6 +14,9 @@ import threading
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "packaging/licenses"))
+import notices
+
 VERSION = (ROOT / "VERSION").read_text().strip()
 LOCK = json.loads((ROOT / "packaging/runtime/lock.json").read_text())
 # 文件名 → 签名标识的后缀。系统服务的标识写在它自己的安装记录里。
@@ -190,6 +193,7 @@ def main(path, application, team):
     require((resources / app["CFBundleIconFile"]).is_file()
             and any(all((artwork / place / name).is_file() for name in images) for place in ("", "Contents/Resources")),
             "应用缺少图标资源")
+    notices.check(contents)
     plugin = inspect_bundle(extension, identifier + ".network", "WataruNetwork", arch, team)
     network = plugin["NetworkExtension"]
     require(plugin["CFBundlePackageType"] == "SYSX" and plugin.get("NSSystemExtensionUsageDescription"),

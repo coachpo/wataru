@@ -40,6 +40,7 @@ jobs:
         run: |
           python3 -IB tests/packaging/macos-profiles.py
           python3 -IB tests/packaging/runtime.py darwin arm64
+          python3 -IB tests/packaging/licenses.py
           bin/test-macos
       - name: Build and verify the ad hoc service app without signing in
         run: |

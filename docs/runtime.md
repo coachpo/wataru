@@ -1,7 +1,7 @@
 # 内置组件与构建来源
 
-> **读取时机**：变更内置 cloudflared、下载校验、内核构建参数或构建目标之前
-> **适用路径**：`packaging/runtime/**`、`packaging/macos/build-core.sh`、`core/Cargo.toml`、`core/Cargo.lock`、`tests/packaging/runtime.py`、`bin/build-macos`、`bin/build-linux`
+> **读取时机**：变更内置 cloudflared、下载校验、内核构建参数、构建目标、Rust 依赖或随包的许可证声明之前
+> **适用路径**：`packaging/runtime/**`、`packaging/licenses/**`、`packaging/macos/build-core.sh`、`core/Cargo.toml`、`core/Cargo.lock`、`transports/uu/Cargo.lock`、`packaging/linux/identity/Cargo.lock`、`rules/database.json`、`tests/packaging/runtime.py`、`tests/packaging/licenses.py`、`bin/build-macos`、`bin/build-linux`
 
 应用和 Linux 软件包自带运行所需的程序，最终用户不必安装构建工具。只有 cloudflared 取自外部发行，由 [lock.json](../packaging/runtime/lock.json) 锁定，其余都从仓库源码构建。
 
@@ -50,4 +50,31 @@ python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/helpers
 - 本版官方 Darwin 预编译文件要求 macOS 15.0，不符合应用的 14.0 最低版本。使用[同一发布提交](https://github.com/cloudflare/cloudflared/tree/73fc76dfd2d2af8e9714d0b31fbb81b95e4f40df)的未修改源码和其 `go.mod` 指定的 [Go 1.27.5](https://go.dev/dl/) 构建；Go 1.27 [支持 macOS 13 及以上](https://go.dev/doc/go1.27#darwin)。不修改 Mach-O 的系统版本字段。打包时的签名独立于本步骤。
 - Darwin 缓存未命中时校验下载的源码和 Go 归档，通过 `GOPROXY`（默认 `https://proxy.golang.org`，也可使用完整的 `file://` 模块镜像）获取上游 `go.sum` 固定的依赖，在临时目录用纯 Go 内部链接。关闭自动切换工具链和工作区继承。版本及包管理标记采用上游 [Makefile](https://github.com/cloudflare/cloudflared/blob/73fc76dfd2d2af8e9714d0b31fbb81b95e4f40df/Makefile) 的参数；产物的签名前 SHA256 也必须与清单一致。缓存命中后不再调用 Go。
 
-升级时同步核对 cloudflared 的 CLI 参数、日志文本、Go 工具链版本和最低系统版本。cloudflared 没有机器接口：[Mac 守卫](../core/crates/transports/src/cloudflare/guard.rs)按输出文本识别登录提示和连接失败，[Linux 连接器管理](../packaging/linux/manager/src/cloudflared.rs)按日志文本和 `/ready` 应答判断就绪，文本变化后这些状态就无法识别。分别核对上游文件摘要、在 arm64 上复现 Darwin 构建并更新签名前摘要，不能把校验失败时打印的值直接当作可信更新。验证脚本必须在对应系统和 CPU 上运行；它会检查缓存缺失、篡改、输出目录冲突、ELF 或 Mach-O 架构及 macOS 最低版本，并实际运行 `cloudflared --version`。此检查不能替代真实线路验收。
+升级时同步核对 cloudflared 的 CLI 参数、日志文本、Go 工具链版本、最低系统版本和[许可证声明](#第三方许可证声明)。cloudflared 没有机器接口：[Mac 守卫](../core/crates/transports/src/cloudflare/guard.rs)按输出文本识别登录提示和连接失败，[Linux 连接器管理](../packaging/linux/manager/src/cloudflared.rs)按日志文本和 `/ready` 应答判断就绪，文本变化后这些状态就无法识别。分别核对上游文件摘要、在 arm64 上复现 Darwin 构建并更新签名前摘要，不能把校验失败时打印的值直接当作可信更新。验证脚本必须在对应系统和 CPU 上运行；它会检查缓存缺失、篡改、输出目录冲突、ELF 或 Mach-O 架构及 macOS 最低版本，并实际运行 `cloudflared --version`。此检查不能替代真实线路验收。
+
+## 第三方许可证声明
+
+两个平台的包都带有 `THIRD-PARTY-LICENSES.txt`，Linux 在软件包根目录，应用在 `Contents/Resources`。它列出每个程序实际链接的组件、许可证和原文，由 [notices.py](../packaging/licenses/notices.py) 在打包时生成，验包时用同一脚本核对。
+
+Rust 依赖按锁文件、目标平台和启用的特性解析，不含过程宏和只用于构建、测试的依赖。原文取自 Cargo 已经下载的源码包，既有单独的许可证文件，也有只写在源码注释里的许可和版权声明。离线构建本来就需要这些输入，所以生成时不联网，也不增加构建工具，依赖升级后声明随下一次构建更新。没有采用 cargo-about：它需要另外安装，[离线时不使用人工补充的说明](https://embarkstudios.github.io/cargo-about/cli/generate/index.html)，也不覆盖标准库、cloudflared 和规则数据。
+
+构建现场没有的原文登记在 [packaging/licenses](../packaging/licenses/)：
+
+| 文件 | 内容 | 更新 |
+|---|---|---|
+| [rust.txt](../packaging/licenses/rust.txt) | Rust 标准库和随它链接的 crate | 升级工具链后运行 `python3 -IB packaging/licenses/update.py rust`，需要 `rust-src` 组件 |
+| [cloudflared.txt](../packaging/licenses/cloudflared.txt) | cloudflared、Go 标准库和各平台链接的模块 | 升级 cloudflared 后运行 `python3 -IB packaging/licenses/update.py cloudflared` |
+| [reviewed.txt](../packaging/licenses/reviewed.txt) | 人工核对过的组件，以及发布包没有带上的原文，开头写明了各项原因 | 对应组件换版本后重新核对 |
+| [rules.txt](../packaging/licenses/rules.txt) | 编入内核的规则数据及其上游 | 更换数据源或转换方法时人工核对 |
+
+以下情况构建失败：
+
+- 组件没有许可证信息，或者没有附原文，只写链接也算没有。
+- 只能选用 [originals.py](../packaging/licenses/originals.py) 尚未登记的许可证，或者原文提到 GPL、MPL、Commons Clause 等需要留意的条款而没有人工核对。
+- 登记的版本与锁文件、工具链或 cloudflared 自带的模块清单不符。
+
+验包时，声明缺失、被改动，不是由当前的依赖和登记内容生成，或者没有列出从程序里读得出的成分，都会失败。Go 程序自带完整的模块清单，Rust 程序只读得出一部分 crate，其余依靠生成时的解析。
+
+出现新的许可证或限制条款时先核对原文，由用户决定能否接受，再登记到 `originals.py` 或 `reviewed.txt`。脚本认不出没有写明来源的代码和数据，新增或升级含 C、汇编代码、数据表的组件，以及自称改写自其他项目的组件时，要人工核对。Swift 代码目前没有第三方依赖，引入时须先扩展脚本。
+
+glibc、`libgcc_s` 和 macOS 系统库由目标系统提供，不随包分发，不在声明中。

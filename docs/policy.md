@@ -62,7 +62,7 @@
 
 ## 数据来源和更新
 
-应用内置[离线快照](../rules/database.json)，无需联网初始化。在「DNS 与数据库」查看版本或点「在线更新」。公开更新源是 [Loyalsoldier/v2ray-rules-dat 的 GitHub Releases](https://github.com/Loyalsoldier/v2ray-rules-dat/releases)。控制组件需要能直接访问 GitHub API 和发行件下载地址，更新不使用系统、环境变量或 Wataru 自身的代理设置。版本、各组和来源摘要一起保存；不能将这些分类当作网站所在地、CDN 实际机房或当前可达性的证明。
+应用内置[离线快照](../rules/database.json)，无需联网初始化。在「DNS 与数据库」查看版本或点「在线更新」。公开更新源是 [Loyalsoldier/v2ray-rules-dat 的 GitHub Releases](https://github.com/Loyalsoldier/v2ray-rules-dat/releases)。控制组件需要能直接访问 GitHub API 和发行件下载地址，更新不使用系统、环境变量或 Wataru 自身的代理设置。版本、各组和来源摘要一起保存；不能将这些分类当作网站所在地、CDN 实际机房或当前可达性的证明。数据的上游、许可证和修改说明登记在 [rules.txt](../packaging/licenses/rules.txt)，随包分发，更换来源或转换方法时须同步修改。
 
 - 域名取同一版本的 `direct-list.txt` 和 `proxy-list.txt`，分别对应 `cn`、`foreign`。普通条目按标签后缀匹配，`full:` 精确匹配；不执行上游正则表达式。两组可能有重叠，智能默认规则优先采用大陆分类。
 - `geoip.dat` 按 [GeoIPList、GeoIP、CIDR 的公开定义](https://github.com/v2fly/v2ray-core/blob/master/app/router/routercommon/common.proto)读取。仅使用两字母国家或地区组，非 CN 组归并后扣除 CN 覆盖的范围；不把 ASN、服务商或 PRIVATE 条目当成境外地址。

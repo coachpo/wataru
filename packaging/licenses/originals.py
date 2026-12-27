@@ -1,0 +1,185 @@
+"""从组件源码里收集许可证、版权和声明原文，并识别其中的许可证。"""
+
+import os
+from pathlib import Path
+import re
+
+
+# 许可证标识 → 识别全文的特征，写成 plain() 处理后的样子。只写“见某某链接”的文件不算原文。
+# 组件只能选用表外的许可证时构建失败：条款要由人核对，确认可以接受后再登记。
+LICENSES = {
+    "0BSD": ["for any purpose with or without fee is hereby granted. the software is provided"],
+    "Apache-2.0": ["apache license version 2.0 january 2004", "grant of patent license"],
+    "BSD-2-Clause": ["redistributions in binary form must reproduce the above copyright"],
+    "BSD-3-Clause": ["redistributions in binary form must reproduce the above copyright",
+                     "endorse or promote products derived from"],
+    "BSL-1.0": ["boost software license - version 1.0"],
+    "CDLA-Permissive-2.0": ["community data license agreement - permissive - version 2.0"],
+    "ISC": ["for any purpose with or without fee is hereby granted provided that the above copyright notice"],
+    "LLVM-exception": ["llvm exceptions to the apache 2.0 license"],
+    "MIT": ["permission is hereby granted free of charge to any person obtaining a copy",
+            "the above copyright notice and this permission notice"],
+    "MIT-0": ["to whom the software is furnished to do so. the software is provided"],
+    "Unicode-3.0": ["unicode license v3"],
+    "Unlicense": ["this is free and unencumbered software released into the public domain"],
+    "Zlib": ["altered source versions must be plainly marked as such"],
+}
+# 目前只用于编入内核的规则数据。链接进程序的组件改用其中任何一种，同样要先核对。
+DATA_LICENSES = {
+    **LICENSES,
+    "CC-BY-SA-4.0": ["attribution-sharealike 4.0 international"],
+    "GPL-3.0": ["gnu general public license version 3 29 june 2007"],
+    "LGPL-2.1": ["gnu lesser general public license version 2.1 february 1999"],
+    # 这份协议没有允许转载，声明里只写名称和地址。
+    "LicenseRef-GeoLite-EULA": ["geolite end user license agreement"],
+    "WTFPL": ["do what the fuck you want to public license"],
+}
+# 出现这些字样的组件必须先人工核对。它们可能是 copyleft，也可能在宽松许可证上附加了限制。
+RESTRICTIONS = re.compile(
+    "general public license|mozilla public license|eclipse public license|common development and distribution"
+    "|server side public license|business source license|commons clause|noncommercial"
+    "|good not evil|all advertising materials")
+NOTICE = re.compile(r"licen[cs]e|copying|copyright|notice|patents", re.I)
+# zstd 可在 BSD 与 GPL-2.0 之间任选，zstd-sys 声明采用 BSD，不附带另一份。
+UNUSED = {"zstd/COPYING"}
+SKIPPED = {"test", "tests", "benches", "examples", "fuzz", "target"}
+# 各种源文件的行注释。块注释都是 /* */。
+COMMENTS = {
+    **dict.fromkeys((".c", ".cc", ".cpp", ".go", ".h", ".inc", ".inl", ".rs"), "//"),
+    **dict.fromkeys((".S", ".s"), "//|#"), ".asm": ";",
+}
+BLOCKS = {
+    mark: re.compile(rf"/\*(?s:.*?)\*/|(?m:^[ \t]*(?:{mark}).*\n?)(?:[ \t]*(?:{mark}).*\n?)*")
+    for mark in set(COMMENTS.values())
+}
+MARKERS = re.compile(r"(?m)^[ \t]*(?://[/!]?|/\*+!?|\*+/?|[#;>])+[ \t]?|[ \t]*\*+/[ \t]*$")
+# 要求随副本保留全文的授权语句。
+GRANTS = re.compile("permission is hereby granted|permission to use copy modify|notice is preserved"
+                    "|redistribution and use in source and binary|altered source versions")
+COPYRIGHT = re.compile(
+    r"\bcopyright\b[ \t]*(?:\(c\)|©|\d{4}|by\b)|©[ \t]*\d{4}"
+    r"|^\W*copyright[ \t]+(?!(?:notice|and|holder|file|owner|law|is|in|of)\b)\w", re.I)
+# 先按字节排除没有声明的文件和注释，绝大多数都没有。
+HINTS = ("opyright", "OPYRIGHT", "©", "ermission", "edistribution", "is preserved", "SPDX-", "icense")
+BYTE_HINTS = tuple(hint.encode() for hint in HINTS)
+
+
+def decode(data):
+    try:
+        return data.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return data.decode("latin-1").replace("\r\n", "\n")
+
+
+def plain(text):
+    """去掉注释符、引用符、逗号和引号，只留单个空格，用于比对。"""
+    return " ".join(re.sub(r"[,\"“”']", "", MARKERS.sub("", text)).lower().split())
+
+
+def identify(texts):
+    """原文里实际出现的许可证。"""
+    found = set()
+    for text in map(plain, texts):
+        held = {name for name, marks in DATA_LICENSES.items() if all(mark in text for mark in marks)}
+        # 两种 BSD 的条件相同，差别只在有没有不得用于背书的一条。一份文件里可能两种都有。
+        terms, endorsement = (text.count(mark) for mark in LICENSES["BSD-3-Clause"])
+        found |= held - ({"BSD-2-Clause"} if terms <= endorsement else set())
+    return found
+
+
+def covered(expression, found):
+    """SPDX 表达式要求的原文是否齐全：AND 的每一项都要有，OR 有其中一项即可。"""
+    tokens = re.findall(r"[()/]|[^\s()/]+", expression)
+
+    def either():
+        held = every()
+        while tokens and tokens[0] in ("OR", "/"):
+            tokens.pop(0)
+            held = every() or held
+        return held
+
+    def every():
+        held = single()
+        while tokens and tokens[0] in ("AND", "WITH"):
+            tokens.pop(0)
+            held = single() and held
+        return held
+
+    def single():
+        token = tokens.pop(0) if tokens else ""
+        if token != "(":
+            return token in found
+        held = either()
+        return bool(tokens) and tokens.pop(0) == ")" and held
+
+    return either() and not tokens
+
+
+def files(directory):
+    for folder, children, names in os.walk(directory):
+        children[:] = sorted(set(children) - SKIPPED)
+        yield from (Path(folder) / name for name in sorted(names))
+
+
+def documents(directory):
+    """单独成文件的许可证、版权和声明，包括夹带的上游组件自己的那份。"""
+    found = {}
+    for path in files(directory):
+        name = path.relative_to(directory).as_posix()
+        if path.suffix not in COMMENTS and name not in UNUSED and NOTICE.search(name):
+            text = decode(path.read_bytes())
+            if text.strip():
+                found[name] = text
+    return found
+
+
+def comments(paths, texts):
+    """只写在源码注释里的许可和版权声明。texts 已有的不重复。另返回注释里写明适用的许可证。"""
+    known = " ".join(map(plain, texts))
+    grants, lines, claims = {}, {}, set()
+    for path in paths:
+        if path.suffix not in COMMENTS:
+            continue
+        data = path.read_bytes()
+        if not any(hint in data for hint in BYTE_HINTS):
+            continue
+        for block in BLOCKS[COMMENTS[path.suffix]].findall(decode(data)):
+            if not any(hint in block for hint in HINTS):
+                continue
+            words, text = plain(block), MARKERS.sub("", block)
+            claims.update(re.findall(r"SPDX-License-Identifier:[ \t]*(.*\S)", text))
+            if "licensed under the apache license" in words:
+                claims.add("Apache-2.0 OR MIT" if "mit license" in words else "Apache-2.0")
+            if "governed by a bsd-style license" in words:
+                claims.add("BSD-2-Clause OR BSD-3-Clause")
+            if GRANTS.search(words) or RESTRICTIONS.search(words):
+                if words not in known:
+                    grants.setdefault(words, "\n".join(line.rstrip() for line in text.strip("\n").split("\n")))
+                continue
+            for line in map(str.strip, text.split("\n")):
+                if COPYRIGHT.search(line) and plain(line) not in known:
+                    lines.setdefault(plain(line), line)
+    return "\n\n".join([*grants.values(), *(["\n".join(lines.values())] if lines else [])]), claims
+
+
+def label(license, claims, texts):
+    """组件声明的许可证，补上原文里出现、或源码注释写明适用而声明没有包含的。"""
+    found = identify(texts)
+    parts = [license] if license else []
+    parts += sorted(found - set(re.findall(r"[^\s()/]+", license or "")))
+    parts += [claim for claim in sorted(claims) if not covered(claim, found)]
+    # 只有最外层是 OR 时才需要括号。
+    optional = [re.search(r" OR |/", re.sub(r"\([^()]*\)", "", part)) for part in parts]
+    return " AND ".join(f"({part})" if len(parts) > 1 and choice else part for part, choice in zip(parts, optional))
+
+
+def collect(texts, paths, license=None):
+    """在 texts 之外补上 paths 的注释里另有的声明，返回组件的许可证和全部原文。"""
+    inline, claims = comments(paths, texts.values())
+    if inline:
+        texts = {**texts, "源码注释": inline}
+    return label(license, claims, texts.values()), texts
+
+
+def restrictions(texts):
+    return {match for text in texts for match in RESTRICTIONS.findall(plain(text))}

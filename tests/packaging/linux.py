@@ -15,15 +15,17 @@ import tarfile
 import tempfile
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
+PACKAGING = Path(__file__).resolve().parents[2] / "packaging"
+sys.path[:0] = [str(Path(__file__).resolve().parents[1] / "support"), str(PACKAGING / "licenses")]
+import notices
 from tunnel import address, authenticated, data, exact, receive
 
-RUNTIME = Path(__file__).resolve().parents[2] / "packaging/runtime"
+RUNTIME = PACKAGING / "runtime"
 LOCK = json.loads((RUNTIME / "lock.json").read_text())
 EXECUTABLES = {"bin/wataru", "bin/uu-host", "bin/cloudflared", "bin/wataru-tun", "lib/wataru-identity"}
 FILES = EXECUTABLES | {
     "bin/wataru-tun-network", "systemd/wataru.service", "examples/cloudflared.yml",
-    "VERSION", "README.md", "linux-tun.md", "uu-host-LICENSE",
+    "VERSION", "README.md", "linux-tun.md", "uu-host-LICENSE", notices.NAME,
 }
 
 
@@ -100,6 +102,7 @@ def verify(bundle, directory):
         with (root / name).open("rb") as binary:
             header = binary.read(20)
             assert header[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", header, 18)[0] == machine, name
+    notices.check(root)
     return root
 
 
