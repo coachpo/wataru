@@ -329,8 +329,10 @@ async fn protocol_upgrades_are_answered_as_ordinary_requests() {
     let upgrade =
         format!("GET {} HTTP/1.1\r\nHost: h\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", origin.url("/ws"));
     app.send(upgrade + &origin.get("/next")).await;
-    let (mut first, head) = origin.request().await;
-    let (mut second, _) = origin.request().await;
+    // 两条请求并行转发，到达源站的先后不固定。
+    let mut arrived = [origin.request().await, origin.request().await];
+    arrived.sort_by_key(|(_, head)| !head.starts_with(&format!("GET {} ", origin.url("/ws"))));
+    let [(mut first, head), (mut second, _)] = arrived;
     assert!(!head.contains("pgrade"), "{head}");
     first.send(answer("plain")).await;
     second.send(answer("next")).await;

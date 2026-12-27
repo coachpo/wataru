@@ -14,9 +14,9 @@ fn request(method: &str, extra: &str) -> String {
     format!("{method} http://h.test:8080/ HTTP/1.1\r\nHost: h\r\n{extra}\r\n")
 }
 
-/// 出口接通目标后读完请求头，返回它的长度。
-async fn granted(gateway: &mut Gateway) -> (Session, usize) {
-    let mut session = gateway.next().await;
+/// 出口接通 `path` 对应的主机后读完请求头，返回它的长度。
+async fn granted(gateway: &mut Gateway, path: &str) -> (Session, usize) {
+    let mut session = gateway.to(path).await;
     session.grant();
     let head = session.until("\r\n\r\n").await;
     (session, head.len())
@@ -42,8 +42,8 @@ async fn every_request_is_counted_as_its_own_tunnel() {
     let mut lab = patient(gateway.address);
     let mut app = App::open(&lab).await;
     app.send(request("GET", "").repeat(2)).await;
-    let (first, sent) = granted(&mut gateway).await;
-    let (second, _) = granted(&mut gateway).await;
+    let (first, sent) = granted(&mut gateway, "/").await;
+    let (second, _) = granted(&mut gateway, "/").await;
     let live = sample(&lab);
     let rows = live["tunnels"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
@@ -80,9 +80,9 @@ async fn a_queued_response_keeps_its_row_until_it_is_written() {
     let mut gateway = Gateway::start(LONG).await;
     let mut lab = patient(gateway.address);
     let mut app = App::open(&lab).await;
-    app.send(request("GET", "").repeat(2)).await;
-    let (first, _) = granted(&mut gateway).await;
-    let (second, _) = granted(&mut gateway).await;
+    app.send(request("GET", "") + &request("GET", "").replace("h.test", &host("/queued"))).await;
+    let (first, _) = granted(&mut gateway, "/").await;
+    let (second, _) = granted(&mut gateway, "/queued").await;
     let response = answer("ok");
     second.reply(&response).await;
     app.quiet().await;
@@ -110,7 +110,7 @@ async fn leaving_an_idle_connection_is_not_a_rejection() {
     let mut lab = patient(gateway.address);
     let mut app = App::open(&lab).await;
     app.send(request("GET", "")).await;
-    let (session, _) = granted(&mut gateway).await;
+    let (session, _) = granted(&mut gateway, "/").await;
     session.reply(answer("ok")).await;
     app.expect(&answered("ok")).await;
     assert_eq!(kinds(&lab.events_until("tunnel.closed").await), ["tunnel.opened", "tunnel.closed"]);
@@ -145,7 +145,7 @@ async fn each_ending_keeps_its_first_reason() {
         let uploading = matches!(mode, Mode::CancelledWhileUploading | Mode::AnsweredEarly);
         app.send(request("POST", if uploading { "Content-Length: 2\r\n" } else { "Content-Length: 1\r\n" }) + "A")
             .await;
-        let (mut session, _) = granted(&mut gateway).await;
+        let (mut session, _) = granted(&mut gateway, "/").await;
         assert_eq!(session.take(1).await, b"A");
         let early = "HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n";
         let partial = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nA";
@@ -200,7 +200,7 @@ async fn early_data_behind_a_waiting_request_survives_unless_the_application_lea
             let mut lab = patient(gateway.address);
             let mut app = App::open(&lab).await;
             app.send(request("GET", "")).await;
-            let (first, _) = granted(&mut gateway).await;
+            let (first, _) = granted(&mut gateway, "/").await;
             let connections = gateway.connections();
             app.send(if connect {
                 "CONNECT h.test:443 HTTP/1.1\r\n\r\n".to_owned()
@@ -259,7 +259,7 @@ async fn leaving_behind_a_blocked_response_cancels_the_next_opening() {
     let mut lab = patient(gateway.address);
     let mut app = App::open(&lab).await;
     app.send(request("GET", "")).await;
-    let (first, _) = granted(&mut gateway).await;
+    let (first, _) = granted(&mut gateway, "/").await;
     let large = pattern(16 << 20);
     first.send(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", large.len()));
     first.send(&large);

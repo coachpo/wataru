@@ -361,10 +361,17 @@ pub fn direct() -> TestEntry {
     lab
 }
 
+/// 路径各自对应一个目标主机。并行建立的隧道到达出口的先后不固定，接通之前只能靠主机分辨是哪条请求。
+pub fn host(path: &str) -> String {
+    format!("h{}.test", &path[1..])
+}
+
 /// 由测试逐条控制的出口。
 pub struct Gateway {
     pub address: SocketAddr,
     sessions: mpsc::UnboundedReceiver<Session>,
+    /// 已经到达、还没有被 [`Gateway::to`] 要到的隧道。
+    waiting: Vec<Session>,
     connections: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
@@ -401,11 +408,24 @@ impl Gateway {
                 });
             }
         });
-        Self { address, sessions, connections, task }
+        Self { address, sessions, waiting: Vec::new(), connections, task }
     }
 
+    /// 下一条到达的隧道。
     pub async fn next(&mut self) -> Session {
+        assert!(self.waiting.is_empty(), "还有没认领的隧道");
         soon(self.sessions.recv()).await.unwrap()
+    }
+
+    /// 为 `path` 这条请求建立的隧道，与到达的先后无关。
+    pub async fn to(&mut self, path: &str) -> Session {
+        let host = host(path);
+        loop {
+            if let Some(at) = self.waiting.iter().position(|session| session.target.host == host) {
+                return self.waiting.remove(at);
+            }
+            self.waiting.push(soon(self.sessions.recv()).await.unwrap());
+        }
     }
 
     /// 已接受的连接数，包括还没完成认证的。

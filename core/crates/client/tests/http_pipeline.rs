@@ -9,9 +9,10 @@ use lab::*;
 use std::time::Duration;
 use support::*;
 
-/// 向 `host` 发送的请求，配合逐条控制的出口使用。
+/// 向 [`host`] 发送的请求，配合逐条控制的出口使用。
 fn request(method: &str, path: &str, extra: &str) -> String {
-    format!("{method} http://h.test{path} HTTP/1.1\r\nHost: h.test\r\n{extra}\r\n")
+    let host = host(path);
+    format!("{method} http://{host}{path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n")
 }
 
 fn get(path: &str) -> String {
@@ -20,11 +21,11 @@ fn get(path: &str) -> String {
 
 /// 出口接通目标后读完请求头，核对方法与路径。
 async fn granted(gateway: &mut Gateway, line: &str) -> Session {
-    let mut session = gateway.next().await;
+    let (method, path) = line.split_once(' ').unwrap();
+    let mut session = gateway.to(path).await;
     session.grant();
     let head = session.until("\r\n\r\n").await;
-    let (method, path) = line.split_once(' ').unwrap();
-    assert!(head.starts_with(&format!("{method} http://h.test{path} HTTP/1.1\r\n")), "{head}");
+    assert!(head.starts_with(&format!("{method} http://{}{path} HTTP/1.1\r\n", host(path))), "{head}");
     session
 }
 
@@ -38,7 +39,7 @@ async fn safe_requests_run_together_and_are_answered_in_order() {
         let rest = [("HEAD", "/second"), ("OPTIONS", "/third"), ("TRACE", "/fourth")];
         app.send(get("/first") + "\r\n\r\n" + &rest.map(|(method, path)| request(method, path, "")).concat()).await;
         // 第一条还在等目标应答，后面的照常送达并先得到响应。
-        let mut first = gateway.next().await;
+        let mut first = gateway.to("/first").await;
         let second = granted(&mut gateway, "HEAD /second").await;
         let third = granted(&mut gateway, "OPTIONS /third").await;
         granted(&mut gateway, "TRACE /fourth").await.reply(answer("fourth")).await;
@@ -368,7 +369,7 @@ async fn a_refused_target_does_not_disturb_the_response_before_it() {
         let mut app = App::open(&lab).await;
         app.send(get("/first") + &get("/refused") + &get("/third")).await;
         let first = granted(&mut gateway, "GET /first").await;
-        let second = gateway.next().await;
+        let second = gateway.to("/refused").await;
         let third = granted(&mut gateway, "GET /third").await;
         second.refuse(status).await;
         // 第三条不会再得到应答，立即取消。
@@ -410,7 +411,7 @@ async fn a_response_delimited_by_close_is_the_last_one() {
     let mut gateway = Gateway::start(LONG).await;
     let mut lab = patient(gateway.address);
     let mut app = App::open(&lab).await;
-    let old = |path: &str| format!("GET http://h.test{path} HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+    let old = |path: &str| format!("GET http://{}{path} HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", host(path));
     app.send(old("/first") + &old("/second") + &old("/third")).await;
     let first = granted(&mut gateway, "GET /first").await;
     let second = granted(&mut gateway, "GET /second").await;

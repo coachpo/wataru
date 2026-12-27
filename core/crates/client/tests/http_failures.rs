@@ -20,15 +20,17 @@ fn oversized() -> String {
 }
 
 fn request(method: &str, path: &str, extra: &str) -> String {
-    format!("{method} http://h.test{path} HTTP/1.1\r\nHost: h.test\r\n{extra}\r\n")
+    let host = host(path);
+    format!("{method} http://{host}{path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n")
 }
 
 fn get(path: &str) -> String {
     request("GET", path, "")
 }
 
-async fn granted(gateway: &mut Gateway) -> Session {
-    let mut session = gateway.next().await;
+/// 出口接通 `path` 这条请求的目标后读完请求头。
+async fn granted(gateway: &mut Gateway, path: &str) -> Session {
+    let mut session = gateway.to(path).await;
     session.grant();
     session.until("\r\n\r\n").await;
     session
@@ -91,7 +93,7 @@ async fn an_unreadable_follow_up_never_leaks_into_the_previous_response() {
                 let mut lab = patient(gateway.address);
                 let mut app = App::with_cut(&lab, cut).await;
                 app.send(get("/first")).await;
-                let first = granted(&mut gateway).await;
+                let first = granted(&mut gateway, "/first").await;
                 if started {
                     // 声明的长度恰好能装下整段 400。
                     first.send(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\nprefix", 6 + BAD.len()));
@@ -135,7 +137,7 @@ async fn a_broken_upload_is_never_completed() {
             let mut lab = patient(gateway.address);
             let mut app = App::with_cut(&lab, cut).await;
             app.send(request("POST", "/", framing) + &body[..body.find("half").unwrap() + 4]).await;
-            let mut session = granted(&mut gateway).await;
+            let mut session = granted(&mut gateway, "/").await;
             session.until("f").await;
             app.try_send(&body[body.find("half").unwrap() + 4..]).await;
             if code.is_none() {
@@ -199,7 +201,7 @@ async fn an_invalid_chunk_from_the_origin_resets_after_the_prefix() {
         let lab = patient(gateway.address);
         let mut app = App::open(&lab).await;
         app.send(get("/")).await;
-        let session = granted(&mut gateway).await;
+        let session = granted(&mut gateway, "/").await;
         session.send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n");
         app.until("\r\n\r\n4\r\ngood\r\n").await;
         session.send(bad);
@@ -222,7 +224,7 @@ async fn a_lost_tunnel_is_not_the_end_of_a_response() {
             if half_closed {
                 app.finish().await;
             }
-            let session = granted(&mut gateway).await;
+            let session = granted(&mut gateway, "/").await;
             session.send("HTTP/1.0 200 OK\r\n\r\nvalid-prefix");
             app.until("valid-prefix").await;
             if complete {
@@ -252,8 +254,8 @@ async fn a_tunnel_lost_after_the_end_does_not_truncate_the_response() {
     let mut app = App::open(&lab).await;
     let upload = request("GET", "/second", "Transfer-Encoding: chunked\r\n");
     app.send(get("/first") + &upload + "4\r\npart\r\n").await;
-    let first = granted(&mut gateway).await;
-    let mut second = granted(&mut gateway).await;
+    let first = granted(&mut gateway, "/first").await;
+    let mut second = granted(&mut gateway, "/second").await;
     second.until("part\r\n").await;
     // 比排队的缓冲大，入口还没有读到结尾。
     let body = "x".repeat(200_000);
@@ -270,7 +272,7 @@ async fn a_tunnel_lost_after_the_end_does_not_truncate_the_response() {
     let received = app.until("\r\n0\r\n\r\n").await;
     assert_eq!(received.matches('x').count(), body.len());
     app.send(get("/third")).await;
-    granted(&mut gateway).await.reply(answer("third")).await;
+    granted(&mut gateway, "/third").await.reply(answer("third")).await;
     app.expect(&answered("third")).await;
     app.leave().await;
 }
@@ -283,7 +285,7 @@ async fn bytes_after_a_complete_response_are_dropped() {
     let mut app = App::open(&lab).await;
     for (method, extra) in [("GET", "surplus"), ("HEAD", "body")] {
         app.send(request(method, "/", "")).await;
-        let session = granted(&mut gateway).await;
+        let session = granted(&mut gateway, "/").await;
         let head = "HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: 4\r\n\r\n";
         let body = if method == "GET" { "body" } else { "" };
         session.reply(format!("{head}{body}{extra}")).await;
@@ -302,9 +304,9 @@ async fn a_failed_response_waits_for_its_turn() {
         let lab = patient(gateway.address);
         let mut app = App::open(&lab).await;
         app.send(get("/first") + &get("/second") + &get("/third")).await;
-        let first = granted(&mut gateway).await;
-        let second = granted(&mut gateway).await;
-        let third = granted(&mut gateway).await;
+        let first = granted(&mut gateway, "/first").await;
+        let second = granted(&mut gateway, "/second").await;
+        let third = granted(&mut gateway, "/third").await;
         first.send("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: 10\r\n\r\nfirst");
         app.until("\r\n\r\nfirst").await;
         if partial {
@@ -339,8 +341,8 @@ async fn a_reset_does_not_cut_off_the_response_before_it() {
             let lab = impatient(&gateway, ROOMY);
             let mut app = App::open(&lab).await;
             app.send(get("/complete") + &get("/truncated")).await;
-            let first = granted(&mut gateway).await;
-            let second = granted(&mut gateway).await;
+            let first = granted(&mut gateway, "/complete").await;
+            let second = granted(&mut gateway, "/truncated").await;
             second.send("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: 10\r\n\r\nhalf");
             second.tunnel.finish();
             first.send(format!("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: {size}\r\n\r\n"));
@@ -369,9 +371,9 @@ async fn an_application_reset_cancels_everything() {
         let mut lab = patient(gateway.address);
         let mut app = App::open(&lab).await;
         app.send(get("/one") + &get("/two") + &queued).await;
-        let first = granted(&mut gateway).await;
+        let first = granted(&mut gateway, "/one").await;
         // 第二条还在等目标应答。
-        let second = gateway.next().await;
+        let second = gateway.to("/two").await;
         app.quiet().await;
         let connections = gateway.connections();
         app.leave().await;
@@ -425,7 +427,7 @@ async fn a_reset_cancels_the_last_request_at_once() {
         } else {
             app.send(request("GET", "/", "Connection: close\r\n") + "ignored").await;
         }
-        let session = granted(&mut gateway).await;
+        let session = granted(&mut gateway, "/").await;
         app.quiet().await;
         app.leave().await;
         session.cancelled().await;
@@ -461,7 +463,7 @@ async fn a_reset_is_noticed_while_the_upload_is_blocked() {
     let mut app = App::open(&lab).await;
     let body = pattern(24 << 20);
     app.send(request("POST", "/", &format!("Content-Length: {}\r\n", body.len()))).await;
-    let session = granted(&mut gateway).await;
+    let session = granted(&mut gateway, "/").await;
     assert!(app.fill_up(&body).await < body.len());
     let started = Instant::now();
     app.leave().await;
@@ -599,7 +601,7 @@ async fn silent_origins_run_into_the_stall_limit() {
         let mut app = App::open(&lab).await;
         let started = Instant::now();
         app.send(get("/")).await;
-        let session = granted(&mut gateway).await;
+        let session = granted(&mut gateway, "/").await;
         session.send(sent);
         match prefix {
             None => {
@@ -628,7 +630,7 @@ async fn any_progress_restarts_the_stall_limit() {
     let mut app = App::open(&lab).await;
     let started = Instant::now();
     app.send(request("POST", "/", "Content-Length: 3\r\n")).await;
-    let mut session = granted(&mut gateway).await;
+    let mut session = granted(&mut gateway, "/").await;
     for _ in 0..3 {
         tokio::time::sleep(ROOMY / 3).await;
         app.send("u").await;
@@ -652,9 +654,9 @@ async fn only_its_own_progress_keeps_a_request_alive() {
     let lab = impatient(&gateway, stall);
     let mut app = App::open(&lab).await;
     app.send(get("/stream") + &get("/ready") + &get("/silent")).await;
-    let stream = granted(&mut gateway).await;
-    let ready = granted(&mut gateway).await;
-    let silent = granted(&mut gateway).await;
+    let stream = granted(&mut gateway, "/stream").await;
+    let ready = granted(&mut gateway, "/ready").await;
+    let silent = granted(&mut gateway, "/silent").await;
     ready.reply(answer("ready")).await;
     stream.send("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: 100\r\n\r\n");
     let mut written = 0;
@@ -691,8 +693,8 @@ async fn a_stalled_response_behind_a_live_one_fails_in_turn() {
     let mut lab = impatient(&gateway, ROOMY);
     let mut app = App::open(&lab).await;
     app.send(get("/stream") + &get("/partial")).await;
-    let stream = granted(&mut gateway).await;
-    let partial = granted(&mut gateway).await;
+    let stream = granted(&mut gateway, "/stream").await;
+    let partial = granted(&mut gateway, "/partial").await;
     partial.send("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: 10\r\n\r\nhalf");
     stream.send("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: 10\r\n\r\n");
     for _ in 0..9 {
@@ -718,7 +720,7 @@ async fn a_blocked_upload_is_bounded() {
         let lab = impatient(&gateway, ROOMY);
         let mut app = App::open(&lab).await;
         app.send(request("PUT", "/", &format!("Content-Length: {}\r\n", body.len()))).await;
-        let mut session = granted(&mut gateway).await;
+        let mut session = granted(&mut gateway, "/").await;
         let (mut input, mut output) = app.stream.split();
         let uploading = output.write_all(&body);
         if resumes {
@@ -754,7 +756,7 @@ async fn a_blocked_download_is_bounded() {
         let mut lab = impatient(&gateway, ROOMY);
         let mut app = App::open(&lab).await;
         app.send(get("/large")).await;
-        let session = granted(&mut gateway).await;
+        let session = granted(&mut gateway, "/large").await;
         session.send(format!("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: {}\r\n\r\n", body.len()));
         session.send(&body);
         if resumes {
@@ -809,7 +811,7 @@ async fn an_abandoned_upload_is_bounded() {
     let mut lab = impatient(&gateway, ROOMY);
     let mut app = App::open(&lab).await;
     app.send(request("POST", "/", "Content-Length: 1000\r\n") + "x").await;
-    let session = granted(&mut gateway).await;
+    let session = granted(&mut gateway, "/").await;
     session.reply("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\n\r\n").await;
     app.expect("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n").await;
     for _ in 0..4 {
@@ -830,7 +832,7 @@ async fn idle_connections_are_closed_quietly() {
     let mut lab = impatient(&gateway, ROOMY);
     let mut app = App::open(&lab).await;
     app.send(get("/")).await;
-    granted(&mut gateway).await.reply(answer("ok")).await;
+    granted(&mut gateway, "/").await.reply(answer("ok")).await;
     app.expect(&answered("ok")).await;
     // 陆续到达的部分请求头会重新计时。
     let started = Instant::now();
