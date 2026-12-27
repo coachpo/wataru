@@ -1,6 +1,6 @@
 //! 绑定单一目标的 UDP 会话。出口和系统扩展的直连共用。
 
-use super::{Framer, TARGET_DNS, payloads, protocol};
+use super::{Framer, TARGET_DNS, payloads, protocol, relay_device};
 use crate::{link::Tunnel, meter::Meter};
 use bytes::{BufMut, BytesMut};
 use std::{
@@ -59,24 +59,23 @@ pub async fn connect(target: &Target, lookup: &impl Lookup, signal: &Abort) -> R
 /// 转发到任一方结束。`wire` 上是带长度前缀的报文流，结束写侧的一方不再等待回包。
 /// `meter` 只统计 UDP 载荷。
 pub async fn relay(wire: Tunnel, socket: UdpSocket, stall: Duration, meter: &Meter) -> Result<()> {
-    let outcome = tokio::select! {
-        biased;
-        result = send(&wire, &socket, meter) => result,
-        fault = receive(&wire, &socket, stall, meter) => Err(fault),
+    let forwarding = async {
+        let result = tokio::select! {
+            biased;
+            result = send(&wire, &socket, stall, meter) => result,
+            fault = receive(&wire, &socket, stall, meter) => Err(fault),
+        };
+        drop(socket);
+        meter.end_read();
+        meter.end_write();
+        result
     };
-    drop(socket);
-    meter.end_read();
-    meter.end_write();
-    match outcome {
-        Ok(()) => wire.finish(),
-        Err(fault) => wire.destroy(fault),
-    }
-    let result = wire.closed().await;
+    let result = relay_device(&wire, stall, forwarding).await;
     meter.close();
     result
 }
 
-async fn send(wire: &Tunnel, socket: &UdpSocket, meter: &Meter) -> Result<()> {
+async fn send(wire: &Tunnel, socket: &UdpSocket, stall: Duration, meter: &Meter) -> Result<()> {
     let limit = if socket.peer_addr()?.is_ipv4() { MAX_IPV4 } else { usize::MAX };
     let mut framer = Framer::udp();
     while let Some(chunk) = wire.take(usize::MAX).await? {
@@ -85,7 +84,7 @@ async fn send(wire: &Tunnel, socket: &UdpSocket, meter: &Meter) -> Result<()> {
             if payload.len() > limit {
                 return Err(protocol("IPv4 UDP 数据报过长"));
             }
-            persist(|| socket.send(&payload)).await?;
+            persist(stall, wire.failed(), || socket.send(&payload)).await?;
             meter.add_up(payload.len());
         }
     }
@@ -95,13 +94,25 @@ async fn send(wire: &Tunnel, socket: &UdpSocket, meter: &Meter) -> Result<()> {
 /// 发送一个数据报。
 ///
 /// 网卡正被流控时，macOS 对已连接的套接字返回 `ENOBUFS`。它与发送缓冲已满是同一回事，稍后重试即可，
-/// 不能因此结束会话；等待期间不再取新的数据，背压由隧道传回来源。
-async fn persist<F: Future<Output = io::Result<usize>>>(mut send: impl FnMut() -> F) -> io::Result<usize> {
-    loop {
-        match send().await {
-            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => sleep(CONGESTED).await,
-            result => return result,
+/// 不能因此结束会话；同一报文的重试不算进展，不能重置排空期限。
+async fn persist<F: Future<Output = io::Result<usize>>>(
+    stall: Duration,
+    failed: impl Future<Output = Fault>,
+    mut send: impl FnMut() -> F,
+) -> Result<usize> {
+    let sending = async {
+        loop {
+            match send().await {
+                Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) => sleep(CONGESTED).await,
+                result => return result.map_err(Fault::from),
+            }
         }
+    };
+    tokio::select! {
+        biased;
+        fault = failed => Err(fault),
+        result = sending => result,
+        () = sleep(stall) => Err(Fault::timed_out("UDP 发送排空超时")),
     }
 }
 
@@ -176,15 +187,45 @@ async fn next(socket: &UdpSocket) -> io::Result<BytesMut> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::future::ready;
+    use std::future::{pending, ready};
+
+    const STALL: Duration = Duration::from_secs(1);
 
     #[tokio::test]
     async fn congestion_delays_a_datagram_but_other_errors_end_the_session() {
         let failure = io::Error::from_raw_os_error;
         let mut attempts = vec![Ok(7), Err(failure(libc::ENOBUFS)), Err(failure(libc::ENOBUFS))];
-        assert_eq!(persist(|| ready(attempts.pop().unwrap())).await.unwrap(), 7);
+        assert_eq!(persist(STALL, pending(), || ready(attempts.pop().unwrap())).await.unwrap(), 7);
         assert!(attempts.is_empty());
-        let refused = persist(|| ready(Err(failure(libc::ECONNREFUSED)))).await;
-        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        let refused = persist(STALL, pending(), || ready(Err(failure(libc::ECONNREFUSED)))).await;
+        assert_eq!(refused.unwrap_err().code(), "ECONNREFUSED");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_send_including_all_retries_has_one_deadline() {
+        let limit = Duration::from_millis(15);
+        let blocked = persist(limit, pending(), || ready(Err(io::Error::from_raw_os_error(libc::ENOBUFS))));
+        let stuck = persist(limit, pending(), pending);
+        let started = wataru_base::clock::Tick::now();
+        let (blocked, stuck) = within(STALL, async { tokio::join!(blocked, stuck) }).await.unwrap();
+        assert_eq!(blocked.unwrap_err().code(), TIMED_OUT);
+        assert_eq!(stuck.unwrap_err().code(), TIMED_OUT);
+        assert_eq!(started.elapsed(), limit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_interrupts_a_congested_send_before_retrying() {
+        let failed = async {
+            sleep(CONGESTED).await;
+            Fault::aborted("离开")
+        };
+        let mut attempts = 0;
+        let result = persist(STALL, failed, || {
+            attempts += 1;
+            ready(Err(io::Error::from_raw_os_error(libc::ENOBUFS)))
+        })
+        .await;
+        assert_eq!(result, Err(Fault::aborted("离开")));
+        assert_eq!(attempts, 1);
     }
 }

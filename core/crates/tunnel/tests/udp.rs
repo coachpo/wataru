@@ -5,10 +5,11 @@ mod support;
 use bytes::Bytes;
 use std::time::Duration;
 use support::*;
-use tokio::net::UdpSocket;
+use tokio::{io::AsyncWriteExt, net::UdpSocket};
 use wataru_base::{Abort, Fault, Result, Target, resolve::Resolver};
 use wataru_tunnel::{
     Protocol, Tunnel,
+    frame::{END_FRAME, HEARTBEAT_FRAME},
     meter::Meter,
     packet::{Framer, payloads, udp},
 };
@@ -144,6 +145,34 @@ async fn a_blocked_downstream_is_bounded() {
         tokio::task::yield_now().await;
     }
     assert_eq!(soon(task).await.unwrap().unwrap_err().to_string(), "UDP 回包排空超时");
+}
+
+#[tokio::test]
+async fn end_bounds_pending_replies_even_while_the_client_keeps_sending_heartbeats() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(target.local_addr().unwrap()).await.unwrap();
+    let (wire, mut peer) = against_raw(Protocol::Packet, PATIENCE).await;
+    wire.monitor();
+    // 排满下行队列再送 END。本地写入已结束，但驱动要先发完排队的回包，才能发出自己的 END。
+    let reply = Bytes::from(framed(&[7; 60_000]));
+    soon(async {
+        while let Ok(result) = tokio::time::timeout(Duration::from_millis(100), wire.write(reply.clone())).await {
+            result.unwrap();
+        }
+    })
+    .await;
+    peer.write_all(&END_FRAME).await.unwrap();
+    peer.flush().await.unwrap();
+    soon(wire.ended()).await;
+    let beating = tokio::spawn(async move {
+        while peer.write_all(&HEARTBEAT_FRAME).await.is_ok() && peer.flush().await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let result = soon(udp::relay(wire, socket, Duration::from_millis(200), &Meter::default())).await;
+    assert_eq!(result.unwrap_err().to_string(), "等待数据报会话结束超时");
+    soon(beating).await.unwrap();
 }
 
 #[tokio::test]
