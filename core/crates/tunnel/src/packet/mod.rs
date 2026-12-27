@@ -9,7 +9,7 @@ pub mod udp;
 use crate::proto::{CAPABILITY, Exact, TARGET, encode_target, read_target, status};
 pub use framer::{Framer, payload_length, payloads};
 use serde::Serialize;
-pub use session::relay;
+pub use session::{relay, relay_device};
 use wataru_base::{Fault, Result, Target};
 
 pub const DEFAULT_MTU: u16 = 1280;

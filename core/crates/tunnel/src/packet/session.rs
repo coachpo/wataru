@@ -3,7 +3,34 @@
 use super::{Framer, Request, payload_length};
 use crate::{link::Tunnel, meter::Meter};
 use std::{pin::pin, time::Duration};
-use wataru_base::{Fault, Result, clock::within};
+use wataru_base::{
+    Fault, Result,
+    clock::{sleep, within},
+};
+
+/// 设备侧收到 END 后，剩余输入、设备排空、发送 END 和等待 TLS 关闭共用一个期限。
+/// `forward` 在设备正常排空后返回，不负责结束隧道。
+pub async fn relay_device(tunnel: &Tunnel, stall: Duration, forward: impl Future<Output = Result<()>>) -> Result<()> {
+    let deadline = async {
+        tunnel.ended().await;
+        sleep(stall).await;
+    };
+    let session = async {
+        forward.await?;
+        tunnel.finish();
+        tunnel.closed().await
+    };
+    let outcome = tokio::select! {
+        biased;
+        fault = tunnel.failed() => Err(fault),
+        result = session => result,
+        () = deadline => Err(Fault::timed_out("等待数据报会话结束超时")),
+    };
+    if let Err(fault) = outcome {
+        tunnel.destroy(fault);
+    }
+    tunnel.closed().await
+}
 
 /// 双向逐包校验并转发，任一方结束即结束整个会话。`meter` 只统计完整报文的载荷。
 ///

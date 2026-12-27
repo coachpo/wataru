@@ -16,7 +16,7 @@ use tokio::{
 use wataru_base::{Fault, Result, clock::within, sock::LINGER};
 use wataru_tunnel::{
     Tunnel,
-    packet::{Framer, TUN_DEVICE},
+    packet::{Framer, TUN_DEVICE, relay_device},
 };
 
 pub struct Tun {
@@ -56,24 +56,19 @@ impl Tun {
     pub async fn relay(self, tunnel: Tunnel, stall: Duration) -> Result<()> {
         let Self { mut child, input, output, mtu } = self;
         let ended = AtomicBool::new(false);
-        let outcome = async {
+        let forwarding = async {
             tokio::try_join!(
                 to_device(&tunnel, input, mtu, stall, &ended),
                 from_device(output, &tunnel, mtu, stall, &ended)
             )?;
-            let status =
-                within(stall, child.wait()).await.ok_or_else(|| Fault::timed_out("等待数据报会话结束超时"))??;
+            let status = child.wait().await?;
             if status.success() { Ok(()) } else { Err(failed("TUN 组件未正常完成转发")) }
+        };
+        let outcome = relay_device(&tunnel, stall, forwarding).await;
+        if outcome.is_err() {
+            stop(child).await;
         }
-        .await;
-        match outcome {
-            Ok(()) => tunnel.finish(),
-            Err(fault) => {
-                tunnel.destroy(fault);
-                stop(child).await;
-            }
-        }
-        tunnel.closed().await
+        outcome
     }
 }
 
@@ -94,13 +89,8 @@ async fn to_device(
     let mut framer = Framer::ip(mtu);
     while let Some(chunk) = tunnel.take(usize::MAX).await? {
         let batch = framer.accept(chunk)?;
-        tokio::select! {
-            biased;
-            written = within(stall, input.write_all(&batch)) => {
-                written.ok_or_else(|| Fault::timed_out("数据报排空超时"))??;
-            }
-            fault = tunnel.failed() => return Err(fault),
-        }
+        let written = within(stall, input.write_all(&batch)).await;
+        written.ok_or_else(|| Fault::timed_out("数据报排空超时"))??;
     }
     framer.finish()?;
     ended.store(true, Relaxed);
@@ -118,11 +108,7 @@ async fn from_device(
     let mut buffer = BytesMut::new();
     loop {
         buffer.reserve(64 * 1024);
-        let count = tokio::select! {
-            biased;
-            count = output.read_buf(&mut buffer) => count?,
-            fault = tunnel.failed() => return Err(fault),
-        };
+        let count = output.read_buf(&mut buffer).await?;
         if count == 0 {
             // 写入虚拟接口失败也会让组件关闭输出。对端尚未结束时只能是异常。
             return if ended.load(Relaxed) { framer.finish() } else { Err(failed("TUN 组件意外退出")) };

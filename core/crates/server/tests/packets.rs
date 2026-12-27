@@ -178,6 +178,17 @@ async fn an_interface_that_fails_while_draining_is_not_a_clean_end() {
 }
 
 #[tokio::test]
+async fn an_interface_holding_stdout_open_after_end_is_released() {
+    let helper = Helper::new("printf '\\000\\000'; cat >/dev/null; exec sleep 60");
+    let exit = TestExit::start(&[&helper.argument(), "--stall-timeout=150"]).await;
+    let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();
+    tunnel.finish();
+    assert_eq!(soon(tunnel.failed()).await.code(), "ERR_PACKET_CANCELLED");
+    exit.drained().await;
+    helper.gone().await;
+}
+
+#[tokio::test]
 async fn invalid_packets_and_lost_clients_release_the_interface() {
     let mut wrong = ipv4(40);
     wrong[3] = 41;
