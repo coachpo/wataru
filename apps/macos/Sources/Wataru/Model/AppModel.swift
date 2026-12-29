@@ -3,7 +3,7 @@ import Observation
 
 enum Page: String, CaseIterable {
     case overview = "概览", routes = "出口与线路", policy = "分流规则", connections = "连接"
-    case diagnostics = "诊断", logs = "日志", settings = "设置"
+    case diagnostics = "诊断", logs = "日志", sharing = "提供网络出口", settings = "设置"
 
     var symbol: String {
         switch self {
@@ -13,6 +13,7 @@ enum Page: String, CaseIterable {
         case .connections: "arrow.left.arrow.right"
         case .diagnostics: "waveform.path.ecg"
         case .logs: "doc.text"
+        case .sharing: "dot.radiowaves.left.and.right"
         case .settings: "gearshape"
         }
     }

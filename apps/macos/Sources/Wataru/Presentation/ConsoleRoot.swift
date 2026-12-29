@@ -118,7 +118,7 @@ struct ConsoleRoot: View {
                 EntrySwitcher(collection: entries).padding(.horizontal, 10).padding(.bottom, 6)
             }
             ForEach(Page.allCases, id: \.self) { item in
-                if item == .settings { Spacer(minLength: 4) }
+                if item == .sharing { Spacer(minLength: 4) }
                 navigationRow(item)
             }
         }
@@ -162,6 +162,7 @@ struct ConsoleRoot: View {
         case .connections: ConnectionsView()
         case .diagnostics: DiagnosticsView()
         case .logs: LogsView()
+        case .sharing: SharingView().id(model.formResetID)
         case .settings: SettingsView().id(model.formResetID)
         }
     }

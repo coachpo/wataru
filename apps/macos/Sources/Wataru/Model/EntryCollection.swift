@@ -18,8 +18,10 @@ final class EntryCollection {
     let center = ConnectionCenter()
     let subscriptions: SubscriptionStore
     let recommended = RecommendedStore()
+    /// 这台 Mac 提供的网络出口。它不属于任何入口，也不随工作区切换。
+    let sharing: ExitModel
     var primary: AppModel { entries[0].model }
-    var hasBackground: Bool { entries.contains { $0.model.snapshot.instance != nil } }
+    var hasBackground: Bool { sharing.isRunning || entries.contains { $0.model.snapshot.instance != nil } }
     @ObservationIgnored private let makeModel: (ConfigStore) -> AppModel
     @ObservationIgnored private var monitors: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var onQuit: () -> Void = {}
@@ -32,9 +34,10 @@ final class EntryCollection {
     private(set) var workspaceIssue: String?
 
     init(store: ConfigStore, localTun: LocalTunRuntime = LocalTunRuntime(),
-         subscriptions: SubscriptionStore = SubscriptionStore(),
+         subscriptions: SubscriptionStore = SubscriptionStore(), sharing: ExitModel? = nil,
          makeModel: @escaping (ConfigStore) -> AppModel = { AppModel(store: $0) }) {
         base = store
+        self.sharing = sharing ?? ExitModel(store)
         self.localTun = localTun
         self.subscriptions = subscriptions
         self.makeModel = makeModel
@@ -60,6 +63,26 @@ final class EntryCollection {
         }
         if let workspaceIssue { first.model.issue = workspaceIssue }
         else { activatePolicies() }
+        self.sharing.conflict = { [weak self] in self?.conflict(with: $0) }
+        self.sharing.isTunneled = { [weak self] in
+            self?.entries.contains { $0.model.participants.contains { $0.configuration.capture.mode == .tun } } == true
+        }
+    }
+
+    /// 出口与各入口不能争用同一个监听地址。线路拨向这台 Mac 的出口是允许的。
+    private func conflict(with exit: ExitSettings) -> String? {
+        for entry in entries {
+            let model = entry.model
+            var listeners = [model.config, model.record.pending?.config, model.reservation?.configuration]
+                .compactMap { $0?.proxy }
+            if let address = model.snapshot.boundAddress, let port = model.snapshot.boundPort {
+                listeners.append(ProxyConfig(listenHost: address, listenPort: String(port)))
+            }
+            if listeners.contains(where: exit.listener.overlaps) {
+                return "监听端口与“\(entry.name)”冲突，请更换端口。"
+            }
+        }
+        return nil
     }
 
     private func activatePolicies() {
@@ -121,6 +144,7 @@ final class EntryCollection {
         try next.publish(base, replacing: workspace)
         let watched = !monitors.isEmpty
         endMonitoring()
+        if watched { sharing.startMonitoring() }
         for entry in entries { detach(entry) }
         workspace = next
         center.reset()
@@ -225,6 +249,9 @@ final class EntryCollection {
                 return "监听地址与“\(entry.name)”的线路互相占用。请分开本地代理端口和拨号端口。"
             }
         }
+        if sharing.isRunning || sharing.busy, proxy.overlaps(sharing.settings.listener) {
+            return "监听地址与正在提供的网络出口冲突，请更换端口。"
+        }
         return nil
     }
 
@@ -326,6 +353,7 @@ final class EntryCollection {
 
     func startMonitoring() {
         for entry in entries { monitor(entry) }
+        sharing.startMonitoring()
     }
 
     var isMonitoring: Bool { !monitors.isEmpty }
@@ -395,6 +423,7 @@ final class EntryCollection {
 
     func endMonitoring() {
         localTun.stop()
+        sharing.endMonitoring()
         subscriptions.deactivate()
         recommended.deactivate()
         for task in monitors.values { task.cancel() }
@@ -438,9 +467,10 @@ final class EntryCollection {
                 return
             }
             let active = self.entries.filter { $0.model.snapshot.state != .absent }
-            if active.isEmpty || keepRunning == true { self.finishQuit(); return }
+            let sharing = self.sharing.isRunning
+            if (active.isEmpty && !sharing) || keepRunning == true { self.finishQuit(); return }
             let owners = active.compactMap { item in item.model.snapshot.instance.map { (item, $0) } }
-            let names = active.map(\.name).joined(separator: "、")
+            let names = (active.map(\.name) + (sharing ? ["网络出口“\(self.sharing.name)”"] : [])).joined(separator: "、")
             guard owners.count == active.count else {
                 model.confirm(Confirmation(symbol: "questionmark.circle", title: "部分入口状态未知",
                     detail: "无法确认所有后台。仅退出控制台不会发送停止命令。",
@@ -530,6 +560,10 @@ final class EntryCollection {
                 return
             }
             guard quit else { return }
+            if sharing.isRunning, await !sharing.stopForExit() {
+                selected.model.issue = "未能停止网络出口：\(sharing.issue ?? "状态未知")"
+                return
+            }
             finishQuit()
         }
     }

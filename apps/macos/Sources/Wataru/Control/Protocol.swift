@@ -173,6 +173,8 @@ struct ControlRequest: Encodable, Sendable {
         case runtime, identity, preflight, start, snapshot, stop, probe, cancel, uu
         case policyPreview, updateRules, clearLearning, networkChanged, cloudflareLogin
         case apply, checkRoute
+        // 以下由网络出口的适配器处理。
+        case issue, verify
     }
 
     var requestID = UUID().uuidString
@@ -196,6 +198,9 @@ struct ControlRequest: Encodable, Sendable {
     var reload: Bool?
     /// 等候新线路可用的期限。
     var limitMs: Int?
+    var exit: ExitLaunch?
+    var serverName: String?
+    var directory: String?
 }
 
 /// 内置组件的一次性操作。

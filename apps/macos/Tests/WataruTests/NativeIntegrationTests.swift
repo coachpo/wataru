@@ -1147,6 +1147,102 @@ struct NativeIntegrationTests {
         }
     }
 
+    /// 绑定一次再释放，取得此刻空闲的回环端口。
+    private func freePort() throws -> Int {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, length) == 0 ? getsockname(fd, $0, &length) : -1
+            }
+        }
+        try #require(result == 0)
+        return Int(UInt16(bigEndian: address.sin_port))
+    }
+
+    @Test(.enabled(if: TestCore.isAvailable))
+    func thisMacServesClientsWithAnIdentityOfItsOwn() async throws {
+        try await withFixture { store, runtime, _, ports, _ in
+            let exits = ExitStore(store)
+            let exit = ExitModel(store: exits, runtime: runtime, control: CoreControl(store: store, target: .exit(exits)))
+            defer { exit.endMonitoring() }
+            @MainActor func settled() async throws {
+                await exit.operation?.value
+                let issue = exit.issue
+                try #require(issue == nil)
+            }
+            var settings = ExitSettings(name: "书房 Mac", serverName: "mac.test")
+            settings.port = String(try freePort())
+            exit.issueIdentity(for: settings)
+            try await settled()
+            exit.start()
+            try await settled()
+            let owner = try #require(exit.snapshot.instance)
+            do {
+                exit.verify()
+                try await settled()
+                #expect(exit.verification?.capabilities == .init(udp: false, ip: false), "macOS 出口不提供 IP 隧道")
+
+                let material = store.directory.appending(path: "material")
+                try exit.exportMaterial(to: material)
+                let good = Endpoint(name: "书房 Mac", serverName: "mac.test",
+                                    caFile: material.appending(path: "ca.pem").path,
+                                    tokenFile: material.appending(path: "client.token").path)
+                var bad = good
+                bad.id = UUID().uuidString
+                bad.name = "凭据不符"
+                bad.tokenFile = store.directory.appending(path: "wrong.token").path
+                let line = Route(name: "本机", endpointID: good.id, dialPort: settings.port)
+                let refused = Route(name: "不符", endpointID: bad.id, dialPort: settings.port)
+                var config = Configuration(runtime: runtime, proxy: .init(listenPort: "0"), endpoints: [good, bad],
+                                           routes: [line, refused], selectedRouteID: line.id)
+                config.policy.mode = .proxy
+                config.routePolicy = .locked
+                config.probes = ProbeOptions(connect: ProbeTarget(url: "https://127.0.0.1:\(ports.secure)/ok",
+                                                                  expectedText: "local-fixture"))
+                _ = try store.save(ConfigRecord(current: config))
+                let model = AppModel(store: store)
+                await model.bootstrap()
+                try await withRunningEntries([model]) {
+                    model.runCheck()
+                    try await wait(for: "经这台 Mac 的出口访问目标") { !model.probe.isRunning && !model.isRefreshing }
+                    try #require(model.probe.passed == true)
+                    exit.startMonitoring()
+                    try await wait(for: "出口一侧的计量") { (exit.snapshot.metrics?.totals.connections ?? 0) > 0 }
+                    let served = try #require(exit.snapshot.metrics?.totals)
+                    #expect(served.upBytes > 0 && served.downBytes > 0)
+                    #expect(exit.recent.contains { $0.kind == "exit.opened" && $0.target == "127.0.0.1:\(ports.secure)" })
+
+                    // 凭据不符时在认证阶段就被拒绝，出口没有替它连接任何目标。
+                    model.choose(.route(id: refused.id))
+                    await model.operation?.value
+                    #expect(model.issue != nil && model.config.outbound == .route(id: line.id))
+                    model.issue = nil
+                    let seen = exit.snapshot.metrics
+                    try await wait(for: "出口下一次采样") { exit.snapshot.metrics != nil && exit.snapshot.metrics?.active.isEmpty == true }
+                    #expect(exit.snapshot.metrics?.totals.connections == seen?.totals.connections)
+                }
+                // 停止本地代理不影响出口，两者的状态目录和进程互不相干。
+                #expect(model.snapshot.state == .absent && exit.snapshot.instance == owner)
+                #expect(exits.stateDirectory != store.stateDirectory)
+                exit.stop()
+                try await settled()
+                #expect(exit.snapshot.state == .absent)
+                #expect(!FileManager.default.fileExists(atPath: exits.stateDirectory.appending(path: "server.pid").path))
+            } catch {
+                exit.endMonitoring()
+                exit.stop()
+                await exit.operation?.value
+                throw error
+            }
+        }
+    }
+
     @Test(.enabled(if: TestCore.isAvailable))
     func wizardProbesBusinessSwitchAndReopen() async throws {
         try await withFixture(checkProxy)

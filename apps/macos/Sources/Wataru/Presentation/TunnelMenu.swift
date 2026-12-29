@@ -129,6 +129,11 @@ struct TunnelMenu: View {
             }
             Divider()
             VStack(spacing: 0) {
+                if let sharing = model.entries?.sharing, sharing.isConfigured {
+                    command([sharing.title, sharing.snapshot.metrics.map { "\($0.active.count) 条连接" }]
+                        .compactMap { $0 }.joined(separator: " · "), "dot.radiowaves.left.and.right") { open(.sharing) }
+                        .disabled(!model.canNavigate)
+                }
                 if model.serviceConfig.proxy.isFixed {
                     command("复制本地映射地址", "doc.on.doc") { model.copyProxy(.address) }
                         .disabled(model.address == nil)
@@ -146,7 +151,8 @@ struct TunnelMenu: View {
                             model.requestQuit(keepRunning: true)
                         }
                     }
-                    command((model.entries?.entries.count ?? 1) > 1 ? "停止全部服务并退出…" : "停止服务并退出…", "stop.circle") {
+                    command((model.entries?.entries.count ?? 1) > 1 || model.entries?.sharing.isRunning == true
+                            ? "停止全部服务并退出…" : "停止服务并退出…", "stop.circle") {
                         dismiss()
                         model.requestQuit(keepRunning: false)
                     }

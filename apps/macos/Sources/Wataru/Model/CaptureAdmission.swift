@@ -113,6 +113,9 @@ extension AppModel {
         if mode.usesNetworkExtension, let issue = entries?.workspaceIssue {
             return TCPUpstreamReview(blocker: issue)
         }
+        if mode == .tun, let sharing = entries?.sharing, sharing.isRunning || sharing.busy {
+            return TCPUpstreamReview(blocker: "远端 IP 隧道会让这台 Mac 提供的网络出口改从远端出去。请先停止网络出口。")
+        }
         var review = TCPUpstreamReview()
         var checkOwn = mode.usesNetworkExtension
         for entry in entries?.entries ?? [] where entry.model !== self {

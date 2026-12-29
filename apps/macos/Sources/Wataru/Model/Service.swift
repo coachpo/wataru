@@ -310,7 +310,7 @@ extension AppModel {
     }
 
     func requestQuit(keepRunning: Bool? = nil) {
-        if let entries, entries.entries.count > 1 || entries.localTun.ownsCapture {
+        if let entries, entries.entries.count > 1 || entries.localTun.ownsCapture || entries.sharing.isRunning {
             entries.requestQuit(keepRunning: keepRunning)
             return
         }

@@ -11,6 +11,18 @@ extension ControlRequest {
         uu?.stateDir = store.uuDirectory.path
         cloudflare?.helper = cloudflared.path
         cloudflare?.stateDir = store.cloudflareDirectory.path
+        exit?.connector?.helper = cloudflared.path
+    }
+}
+
+/// 一个适配器管理的后台：本地入口或网络出口。两者的状态目录、进程和日志互不相干。
+struct ControlTarget: Sendable {
+    let stateDirectory: URL
+    var arguments: [String] = []
+
+    static func entry(_ store: ConfigStore) -> Self { Self(stateDirectory: store.stateDirectory) }
+    static func exit(_ store: ExitStore) -> Self {
+        Self(stateDirectory: store.stateDirectory, arguments: ["--role", "server"])
     }
 }
 
@@ -18,13 +30,16 @@ extension ControlRequest {
 @MainActor
 final class CoreControl: DesktopControlling {
     private let store: ConfigStore
+    private let target: ControlTarget
     private let helper: URL
     private let cloudflared: URL
     private var channel: ControlChannel?
 
-    init(store: ConfigStore, helper: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/uu-client"),
+    init(store: ConfigStore, target: ControlTarget? = nil,
+         helper: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/uu-client"),
          cloudflared: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/cloudflared")) {
         self.store = store
+        self.target = target ?? .entry(store)
         self.helper = helper
         self.cloudflared = cloudflared
     }
@@ -47,7 +62,7 @@ final class CoreControl: DesktopControlling {
         guard FileManager.default.isExecutableFile(atPath: runtime.corePath) else {
             throw DesktopError(code: "ERR_CORE", message: "找不到内置内核，请重新安装 Wataru。", field: "corePath")
         }
-        let fresh = try ControlChannel(runtime: runtime, stateDirectory: store.stateDirectory)
+        let fresh = try ControlChannel(runtime: runtime, target: target)
         let result: T = try await fresh.send(request, progress: progress)
         if request.action == .start || ([.snapshot, .policyPreview].contains(request.action) && channel === previous) {
             channel = fresh
@@ -111,8 +126,9 @@ private final class ControlChannel {
     private let writer = DispatchQueue(label: "Wataru.commands")
     private(set) var connected = true
 
-    init(runtime: RuntimeConfig, stateDirectory: URL) throws {
+    init(runtime: RuntimeConfig, target: ControlTarget) throws {
         self.runtime = runtime
+        let stateDirectory = target.stateDirectory
         try FileManager.default.createDirectory(
             at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let inbound = Pipe()
@@ -120,7 +136,7 @@ private final class ControlChannel {
         input = outbound.fileHandleForWriting
         process.executableURL = URL(fileURLWithPath: runtime.corePath)
         process.currentDirectoryURL = stateDirectory
-        process.arguments = ["desktop", "--state-dir", stateDirectory.path]
+        process.arguments = ["desktop", "--state-dir", stateDirectory.path] + target.arguments
         // 不继承终端中的代理、动态库注入、信任覆盖或 TUNNEL_* 配置。
         process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
         process.standardInput = outbound
