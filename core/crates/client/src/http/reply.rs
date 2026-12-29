@@ -48,6 +48,13 @@ struct State {
     moved: Tick,
 }
 
+impl State {
+    /// 已收全、排满或等待应用收到 100 Continue，只有等前面的响应写完才能继续。
+    fn waiting_for_turn(&self) -> bool {
+        !self.current && (self.awaiting_upload || self.end.is_some() || self.pending.len() >= BUFFER)
+    }
+}
+
 impl Reply {
     pub fn new() -> Self {
         let state = State {
@@ -156,18 +163,13 @@ impl Reply {
     }
 
     /// 持续 `limit` 没有进展时返回。
-    ///
-    /// 还没轮到写出时，已收全或排满的响应只能等待。应用等着 100 Continue 才开始的上传也一样。
     pub async fn stalled(&self, limit: Duration) {
         let mut timer = Timer::after(limit);
         loop {
             timer.expired().await;
             let left = {
-                let mut state = self.state();
-                if !state.current && (state.awaiting_upload || state.end.is_some() || state.pending.len() >= BUFFER) {
-                    state.moved = Tick::now();
-                }
-                limit.saturating_sub(state.moved.elapsed())
+                let state = self.state();
+                if state.waiting_for_turn() { limit } else { limit.saturating_sub(state.moved.elapsed()) }
             };
             if left.is_zero() {
                 return;
@@ -176,9 +178,17 @@ impl Reply {
         }
     }
 
+    fn take_turn(&self) {
+        let mut state = self.state();
+        if state.waiting_for_turn() {
+            state.moved = Tick::now();
+        }
+        state.current = true;
+    }
+
     /// 前面的响应都已写完，把这一条写给应用。
     pub async fn write_to(&self, tcp: &Tcp) -> Result<End> {
-        self.update(|state| state.current = true);
+        self.take_turn();
         loop {
             let next = self.until(|state| match state.end {
                 _ if !state.pending.is_empty() => Some(Ok(mem::take(&mut state.pending))),
@@ -263,7 +273,7 @@ mod tests {
                     let reply = Reply::new();
                     reply.push(|out| out.resize(if blocked { BUFFER } else { BUFFER - 1 }, 0));
                     if !waiting {
-                        reply.update(|state| state.current = true);
+                        reply.take_turn();
                     }
                     let expired = tokio::time::timeout(LIMIT * 20, reply.stalled(LIMIT)).await.is_ok();
                     assert_eq!(expired, !(waiting && blocked));
@@ -271,7 +281,7 @@ mod tests {
                         // 轮到它之后重新计满一个期限。
                         let turn = async {
                             tokio::time::sleep(LIMIT * 5 / 2).await;
-                            reply.update(|state| state.current = true);
+                            reply.take_turn();
                         };
                         assert_eq!(tokio::join!(expiry(&reply), turn).0, LIMIT * 7 / 2);
                     }

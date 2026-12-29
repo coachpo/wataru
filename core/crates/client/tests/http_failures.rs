@@ -707,6 +707,33 @@ async fn only_its_own_progress_keeps_a_request_alive() {
     app.released().await;
 }
 
+/// 后一条请求没有待写的内容，前一条写完不算它的进展。
+#[tokio::test]
+async fn reaching_the_front_of_the_queue_does_not_extend_a_silent_request() {
+    let mut gateway = Gateway::start(LONG).await;
+    let lab = impatient(&gateway, ROOMY);
+    let mut app = App::open(&lab).await;
+    app.send(get("/first") + &get("/silent")).await;
+    let first = granted(&mut gateway, "/first").await;
+    let silent = granted(&mut gateway, "/silent").await;
+    let advance = async || {
+        tokio::time::pause();
+        tokio::time::advance(ROOMY * 2 / 3).await;
+        tokio::time::resume();
+    };
+    advance().await;
+    first.reply(answer("first")).await;
+    app.expect(&answered("first")).await;
+    advance().await;
+    // 静默已超过一个期限，距前一条写完还不到一个期限。
+    tokio::time::timeout(ROOMY / 6, app.expect(&refusal("504 Gateway Timeout")))
+        .await
+        .expect("静默请求不应因轮到它写出而续期");
+    app.ends(Ended::Fin).await;
+    silent.cancelled().await;
+    app.released().await;
+}
+
 /// 排队的响应在收全之前停住：前面的响应照常送达，轮到它时才复位。
 #[tokio::test]
 async fn a_stalled_response_behind_a_live_one_fails_in_turn() {

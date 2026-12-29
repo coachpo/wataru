@@ -27,7 +27,7 @@ use std::{
     task::Poll,
 };
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, watch},
+    sync::{Semaphore, mpsc, watch},
     task::coop::consume_budget,
 };
 use wataru_base::{
@@ -118,16 +118,14 @@ struct Session<'a> {
     check: Option<&'a Arc<Check>>,
     /// 安全方法占一个名额，其他方法占全部名额。
     slots: Semaphore,
-    /// 最后一条还能得到应答的请求。后面的不再开始，已经开始的取消。
+    /// 最后一条还能得到应答的请求。后面的不再开始，已经开始的取消。收发中置零表示立即复位。
     last: watch::Sender<u64>,
-    /// 正在写出的响应无法继续，必须立即复位连接。
-    broken: Notify,
 }
 
 impl<'a> Session<'a> {
     fn new(entry: &'a Entry, peer: &'a str, ends: Option<Ends>, check: Option<&'a Arc<Check>>) -> Self {
         let (slots, last) = (Semaphore::new(MAX_ACTIVE as usize), watch::Sender::new(u64::MAX));
-        Self { entry, peer, ends, check, slots, last, broken: Notify::new() }
+        Self { entry, peer, ends, check, slots, last }
     }
 
     fn reject(&self, protocol: Option<Protocol>, code: &str) {
@@ -149,15 +147,11 @@ impl<'a> Session<'a> {
         Fault::aborted("应用已取消请求")
     }
 
-    /// 等到已经确定不再开始新请求。
-    async fn closing(&self) {
-        let _ = self.last.subscribe().wait_for(|last| *last < u64::MAX).await;
-    }
-
     /// 收发普通请求，直到连接应当关闭或改作隧道。返回时未完成的请求仍留在 `exchanges` 中。
     async fn converse<'s>(&'s self, tcp: &Tcp, exchanges: &mut Exchanges<'s>) -> Ending {
         let (start, mut started) = mpsc::unbounded_channel();
         let (line, replies) = mpsc::unbounded_channel();
+        let mut limit = self.last.subscribe();
         let mut intake = pin!(self.read_requests(tcp, start, line));
         let mut output = pin!(write_replies(tcp, replies));
         let mut leftover = pin!(discard(tcp));
@@ -169,17 +163,20 @@ impl<'a> Session<'a> {
             let stop = tokio::select! {
                 biased;
                 fault = &mut gone => Stop::Gone(fault),
-                () = self.broken.notified() => return Ending::Reset,
                 () = exchanges.finish(), if !exchanges.is_empty() => continue,
+                // 写出超时和归还名额可能发生在同一次轮询中。先判断连接能否继续，才能让出名额给 CONNECT。
+                Ok(last) = limit.wait_for(|&last| last == 0 || (reading && last < u64::MAX)) => {
+                    if *last == 0 {
+                        return Ending::Reset;
+                    }
+                    reading = false;
+                    continue;
+                }
                 Some(request) = started.recv() => {
                     greeted = true;
                     if request.sequence <= *self.last.borrow() {
                         exchanges.push(self.exchange(request));
                     }
-                    continue;
-                }
-                () = self.closing(), if reading => {
-                    reading = false;
                     continue;
                 }
                 Err(stop) = &mut intake, if reading => stop,

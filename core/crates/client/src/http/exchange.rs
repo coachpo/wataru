@@ -77,7 +77,7 @@ impl Session<'_> {
                 self.refuse(sequence, &reply, status);
                 // 应答很短，但前面的响应可能还堵在发送缓冲里，等待同样要有期限。
                 if let Err(Failure::Stalled) = self.drive(sequence, &reply, pin!(delivered(&reply, &mut body))).await {
-                    self.broken.notify_one();
+                    self.stop_after(0);
                 }
                 return;
             }
@@ -109,7 +109,7 @@ impl Session<'_> {
             Err(Failure::Stalled) => {
                 stalled();
                 if reply.is_exposed() {
-                    self.broken.notify_one();
+                    self.stop_after(0);
                 } else {
                     self.refuse(sequence, &reply, 504);
                 }
@@ -120,16 +120,16 @@ impl Session<'_> {
         // 释放上游与写出响应互不等待。
         tokio::join!(release(channel, complete, &flow, &route), async {
             let outcome = self.drive(sequence, &reply, pin!(delivered(&reply, &mut body))).await;
-            drop(permit);
             match outcome {
                 Err(Failure::Stalled) => {
                     stalled();
-                    self.broken.notify_one();
+                    self.stop_after(0);
                 }
                 // 响应已经写完，只是不再等剩余的上传，不算取消。
                 Err(_) if !reply.is_written() => flow.response_failed(ABORTED),
                 _ => {}
             }
+            drop(permit);
         });
     }
 

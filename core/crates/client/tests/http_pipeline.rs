@@ -330,6 +330,34 @@ async fn connect_waits_until_earlier_responses_are_written() {
     }
 }
 
+/// 响应已收全，但写给应用时超时。即便上游仍在收尾，也不能把名额交给后面的请求。
+/// macOS 会持续扩大缓冲，无法让这么短的响应写不出去。
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn a_failed_write_never_starts_a_waiting_request() {
+    let mut gateway = Gateway::start(LONG).await;
+    for (method, queued) in [
+        ("GET", "CONNECT queued.test:443 HTTP/1.1\r\n\r\nearly".to_owned()),
+        ("GET", request("PUT", "/queued", "")),
+        ("POST", get("/queued")),
+    ] {
+        let before = gateway.connections();
+        let lab = TestEntry::with(gateway.address, TOKEN, None, LONG, Duration::from_millis(50));
+        let mut app = App::blocked(&lab).await;
+        app.send(request(method, "/first", "") + &queued).await;
+        let first = granted(&mut gateway, &format!("{method} /first")).await;
+        // 等到入口开始排空隧道，出口暂不回 END。
+        first.send(answer("first"));
+        assert_eq!(soon(first.tunnel.read()).await, Ok(None));
+        tokio::select! {
+            next = gateway.next() => panic!("前一条响应未写完就访问了 {}", next.target),
+            () = app.until_reset() => {}
+        }
+        app.released().await;
+        assert_eq!(gateway.connections(), before + 1);
+    }
+}
+
 /// 应用暂时不读响应时，排在后面的请求和 CONNECT 不能与它相互等待。
 #[tokio::test]
 async fn a_blocked_response_does_not_hold_up_the_queue() {
