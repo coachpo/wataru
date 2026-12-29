@@ -157,16 +157,14 @@ struct Supervisor {
     leave: Option<Timer>,
 }
 
-/// 监管直到停止，返回进程退出码。
-pub async fn supervise(
+fn prepare(
     kernel: Kernel,
     config: Config,
-    instance: Instance,
+    channel: Channel,
     desktop: Option<Desktop>,
     parent: Option<Parent>,
-) -> i32 {
-    let Instance { channel, mut interrupt, mut terminate } = instance;
-    let (events, mut inbox) = mpsc::channel(QUEUE);
+) -> (Supervisor, mpsc::Receiver<Event>) {
+    let (events, inbox) = mpsc::channel(QUEUE);
     let mut pool = None;
     let session = desktop.map(|Desktop { owner, network }| {
         let needed = network.as_ref().is_some_and(Network::needs_routes);
@@ -184,7 +182,7 @@ pub async fn supervise(
         config.identity.entry,
         config.identity.pid_file.display()
     ));
-    let mut this = Supervisor {
+    let supervisor = Supervisor {
         kernel,
         events,
         channel: Some(channel),
@@ -205,6 +203,19 @@ pub async fn supervise(
         connections: JoinSet::new(),
         leave: None,
     };
+    (supervisor, inbox)
+}
+
+/// 监管直到停止，返回进程退出码。
+pub async fn supervise(
+    kernel: Kernel,
+    config: Config,
+    instance: Instance,
+    desktop: Option<Desktop>,
+    parent: Option<Parent>,
+) -> i32 {
+    let Instance { channel, mut interrupt, mut terminate } = instance;
+    let (mut this, mut inbox) = prepare(kernel, config, channel, desktop, parent);
     this.start();
     while !this.finished() {
         select! {
@@ -351,6 +362,15 @@ impl Supervisor {
     }
 
     fn receive(&mut self, message: FromWorker) {
+        // 退出后仍要读完失败原因和事件，但积压的监听和采样不再代表当前状态。
+        if matches!(message, FromWorker::Listening(_) | FromWorker::Metrics { .. })
+            && !self.worker.as_ref().is_some_and(Worker::is_alive)
+        {
+            if self.handoff.is_some() {
+                self.shutdown(Signal::TERM);
+            }
+            return;
+        }
         match (message, &self.handoff) {
             (FromWorker::Listening(listening), _) => self.listening(listening),
             (
@@ -404,10 +424,6 @@ impl Supervisor {
         if self.stopping {
             return;
         }
-        // 入口的消息可能在它退出之后才轮到处理。报告给启动方的成功无法收回，只为此刻仍然存活的入口作出。
-        if self.handoff.is_some() && !self.worker.as_ref().is_some_and(Worker::is_alive) {
-            return self.shutdown(Signal::TERM);
-        }
         self.ready = Some(format!("运行中 监听 {}", Target::new(listening.host.clone(), listening.port)));
         if let Some(session) = &mut self.session {
             session.listening(listening);
@@ -429,9 +445,15 @@ impl Supervisor {
 
     /// 入口的进程或通道有一方结束。两者都结束才处理退出。
     fn settle(&mut self) {
-        if let Some(exit) = self.worker.as_ref().and_then(Worker::finished) {
+        let worker = self.worker.as_ref().expect("通道读尽且进程退出之前入口不会移除");
+        if let Some(exit) = worker.finished() {
             self.worker = None;
             self.closed(exit);
+        } else if worker.pid().is_none() {
+            self.ready = None;
+            if let Some(session) = &mut self.session {
+                session.draining();
+            }
         }
     }
 
@@ -546,6 +568,100 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Directory;
+    use serde_json::json;
+
+    /// 入口立即退出，测试在回收进程后逐条交付积压的事件，最后才通知通道读尽。
+    fn restarting(directory: &Directory) -> Supervisor {
+        let kernel = Kernel { program: "true".into(), directory: "/core".into(), identity: || Value::Null };
+        let identity = Identity::desktop(&kernel, directory.path()).unwrap();
+        let owner = Owner {
+            request_id: "start".into(),
+            route_id: "route".into(),
+            config_revision: "v1".into(),
+            supervisor_id: "supervisor".into(),
+        };
+        let channel = Channel::open(&identity.pid_file).unwrap();
+        let base = Duration::from_secs(1);
+        let config = Config { identity, args: vec![], restart_delay: base, max_delay: base };
+        let desktop = Desktop { owner, network: None };
+        let (mut supervisor, _) = prepare(kernel, config, channel, Some(desktop), None);
+        supervisor.ended();
+        supervisor.start();
+        supervisor
+    }
+
+    fn listening() -> Event {
+        Event::Worker(FromWorker::Listening(Listening {
+            host: "127.0.0.1".into(),
+            port: 57724,
+            bound_address: "127.0.0.1".into(),
+            bound_family: "IPv4".into(),
+        }))
+    }
+
+    fn snapshot(supervisor: &mut Supervisor) -> mpsc::UnboundedReceiver<String> {
+        let identity = &supervisor.config.identity;
+        let request = json!({"entry": identity.entry, "pidFile": identity.pid_file, "action": "snapshot"});
+        let (caller, replies) = Caller::observed("sample");
+        supervisor.request(&format!("{request}\n"), caller);
+        replies
+    }
+
+    #[tokio::test]
+    async fn a_restarted_worker_cannot_announce_listening_after_exit() {
+        let directory = Directory::new("late-listen");
+        let mut supervisor = restarting(&directory);
+        exited(&mut supervisor.worker).await;
+        supervisor.settle();
+        supervisor.handle(listening());
+        assert!(!supervisor.status().contains("运行中"));
+        supervisor.handle(Event::Worker(FromWorker::StartupError { code: "EADDRINUSE".into() }));
+        supervisor.handle(Event::Drained);
+        let answer: Value = serde_json::from_str(&snapshot(&mut supervisor).try_recv().unwrap()).unwrap();
+        let state = &answer["data"];
+        assert_eq!(state["state"], "backoff");
+        let events = state["events"].as_array().unwrap();
+        assert!(!events.iter().any(|e| e["kind"] == "service.listening"));
+        assert!(events.iter().any(|e| e["kind"] == "service.failed" && e["code"] == "EADDRINUSE"));
+    }
+
+    #[tokio::test]
+    async fn a_late_sample_waits_for_exit_diagnostics_and_retry() {
+        let directory = Directory::new("late-sample");
+        let mut supervisor = restarting(&directory);
+        supervisor.handle(listening());
+        let mut replies = snapshot(&mut supervisor);
+        exited(&mut supervisor.worker).await;
+        supervisor.settle();
+        supervisor.handle(Event::Worker(FromWorker::Metrics { id: "sample".into(), metrics: json!({"seq": 1}) }));
+        assert!(matches!(replies.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let event = json!({"kind": "tunnel.interrupted", "code": "ECONNRESET"});
+        supervisor.handle(Event::Worker(FromWorker::Event { event: serde_json::from_value(event).unwrap() }));
+        supervisor.handle(Event::Drained);
+        let answer: Value = serde_json::from_str(&replies.try_recv().unwrap()).unwrap();
+        let state = &answer["data"];
+        assert_eq!(state["state"], "backoff");
+        assert!(state.get("metrics").is_none() && state.get("boundPort").is_none());
+        assert!(state["events"].as_array().unwrap().iter().any(|e| e["code"] == "ECONNRESET"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sample_timeout_during_exit_cannot_report_a_dead_listener() {
+        let directory = Directory::new("late-timeout");
+        let mut supervisor = restarting(&directory);
+        supervisor.handle(listening());
+        let mut replies = snapshot(&mut supervisor);
+        exited(&mut supervisor.worker).await;
+        supervisor.settle();
+        let waiting = run(&mut supervisor.session);
+        assert!(wataru_base::clock::within(Duration::from_secs(4), waiting).await.is_none());
+        assert!(matches!(replies.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        supervisor.shutdown(Signal::TERM);
+        supervisor.handle(Event::Drained);
+        let answer: Value = serde_json::from_str(&replies.try_recv().unwrap()).unwrap();
+        assert_eq!(answer["data"]["state"], "absent");
+    }
 
     #[test]
     fn repeated_fast_exits_double_the_delay_until_a_long_run_resets_it() {

@@ -88,8 +88,7 @@ pub enum ToWorker<'a> {
     },
     Probe {
         id: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        probe: Option<&'a Value>,
+        probe: &'a Report,
     },
     CancelProbe {
         id: &'a str,
@@ -182,7 +181,10 @@ mod tests {
             (ToWorker::Routes { states: &[] }, json!({"type": "routes", "states": []})),
             (ToWorker::Outside { states: &[] }, json!({"type": "outside", "states": []})),
             (ToWorker::Sample { id: "1" }, json!({"type": "sample", "id": "1"})),
-            (ToWorker::Probe { id: "1", probe: Some(&probe) }, json!({"type": "probe", "id": "1", "probe": probe})),
+            (
+                ToWorker::Probe { id: "1", probe: probe.as_object().unwrap() },
+                json!({"type": "probe", "id": "1", "probe": probe}),
+            ),
             (ToWorker::CancelProbe { id: "1" }, json!({"type": "cancelProbe", "id": "1"})),
             (
                 ToWorker::NetworkChanged { id: "1", network_id: Some("wifi/1") },

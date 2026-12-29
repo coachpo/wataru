@@ -355,13 +355,18 @@ impl Session {
         self.note(json!({"kind": "service.listening", "message": "本地监听已启动"}));
     }
 
+    /// 入口已退出，保留本代归属，等通道中最后的诊断事件读尽。
+    pub fn draining(&mut self) {
+        self.bound = None;
+        self.worker = None;
+    }
+
     pub fn exited(&mut self, exit: Exit) {
+        self.draining();
         self.last_exit = Some(LastExit { code: exit.code, signal: exit.signal, at: iso_now() });
         if self.state != State::Stopping {
             self.note(json!({"kind": "service.exited", "level": "ERROR", "message": "客户端异常退出"}));
         }
-        self.bound = None;
-        self.worker = None;
     }
 
     pub fn retry(&mut self, delay: Duration, restart_count: u64) {
@@ -534,15 +539,17 @@ impl Session {
         {
             return Poll::Ready(Some(update));
         }
-        let mut expired = self.journal.poll_due(cx).is_ready();
-        for pending in &mut self.pending {
-            expired |= pending.limit.poll_expired(cx).is_ready();
+        if self.journal.poll_due(cx).is_ready() {
+            self.journal.flush();
         }
-        if expired { Poll::Ready(None) } else { Poll::Pending }
+        // 入口已退出时由退避或停机结束请求，不能因采样超时而仍报告监听中。
+        if self.worker.is_some() && self.pending.iter_mut().any(|pending| pending.limit.poll_expired(cx).is_ready()) {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
     }
 
     fn expire(&mut self) {
-        self.journal.flush();
         let now = Tick::now();
         while let Some(index) = self.pending.iter().position(|pending| pending.limit.deadline() <= now) {
             let Pending { caller, kind, .. } = self.pending.remove(index);
@@ -592,9 +599,13 @@ impl Session {
         match action {
             "stop" => return Some(Stop { caller, cursor }),
             "probe" => {
+                let Some(probe) = request["probe"].as_object() else {
+                    caller.fail(&Fault::new("ERR_PROBE_CONFIG", "无法执行链路检查"));
+                    return None;
+                };
                 // 纯直连的配置平时不启动线路，检查时才需要。
                 self.start_routes();
-                self.forward(caller, Kind::Action, &ToWorker::Probe { id: &id, probe: request.get("probe") });
+                self.forward(caller, Kind::Action, &ToWorker::Probe { id: &id, probe });
             }
             "networkChanged" | "clearLearning" | "reloadRules" if self.managed.is_some() => {
                 let network_id = request["networkID"].as_str();
@@ -623,6 +634,7 @@ impl Session {
             && expected["configRevision"] == owner.config_revision
             && expected["runID"].as_str() == self.run_id.as_deref()
             && expected["state"] == json!(self.state)
+            && (action == "stop" || self.worker.is_some())
             && (self.state == State::Listening || (action == "stop" && retrying))
     }
 
@@ -710,17 +722,16 @@ mod tests {
             inbox
         }
 
-        fn request(&mut self, action: &str, expected: &Value) -> (Option<Stop>, Replies) {
-            let request = json!({
-                "entry": "/core/client.js", "pidFile": self.session.pid_file, "action": action, "expected": expected,
-            });
-            let (caller, replies) = Caller::observed(action);
+        fn request(&mut self, mut request: Value) -> (Option<Stop>, Replies) {
+            request["entry"] = json!("/core/client.js");
+            request["pidFile"] = json!(self.session.pid_file);
+            let (caller, replies) = Caller::observed(request["action"].as_str().unwrap());
             (self.session.request(&format!("{request}\n"), caller), Replies(replies))
         }
 
         /// 停止请求是否被接受，否则返回错误码。
         fn stop(&mut self, expected: &Value) -> Result<(), String> {
-            match self.request("stop", expected) {
+            match self.request(json!({"action": "stop", "expected": expected})) {
                 (Some(_), _) => Ok(()),
                 (None, mut replies) => Err(replies.next().unwrap()["error"]["code"].as_str().unwrap().into()),
             }
@@ -756,8 +767,31 @@ mod tests {
         assert_eq!(restarting["state"], "starting");
         assert_eq!(stage.stop(&restarting), Ok(()));
         // 其他动作始终要等监听成功。
-        let (_, mut replies) = stage.request("probe", &restarting);
+        let (_, mut replies) = stage.request(json!({"action": "probe", "expected": restarting}));
         assert_eq!(replies.next().unwrap()["error"]["code"], "ERR_CONFLICT");
+    }
+
+    fn probe(expected: &Value) -> Value {
+        json!({"action": "probe", "expected": expected, "probe": {
+            "probeID": "check", "mode": "fixed", "cases": [{"caseID": "fixed", "protocol": "TCP"}],
+        }})
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_null_probe_is_refused_before_starting_routes() {
+        let mut stage = Stage::with(Some(tcp_route()));
+        let mut inbox = stage.listen();
+        assert_eq!(inbox.next().await["type"], "network");
+        let live = stage.session.snapshot(None, None);
+        let missing = json!({"action": "probe", "expected": live});
+        for request in [missing, json!({"action": "probe", "expected": live, "probe": null})] {
+            let (_, mut replies) = stage.request(request);
+            let refused = json!({"error": {"code": "ERR_PROBE_CONFIG", "message": "无法执行链路检查"}});
+            assert_eq!(replies.next(), Some(refused));
+            assert_eq!(stage.session.snapshot(None, None)["outside"], json!([]));
+        }
+        let _sample = stage.request(json!({"action": "snapshot"}));
+        assert_eq!(inbox.next().await["type"], "sample", "没有检查可转发");
     }
 
     #[tokio::test(start_paused = true)]
@@ -765,7 +799,7 @@ mod tests {
         let mut stage = Stage::new();
         let mut inbox = stage.listen();
         let live = stage.session.snapshot(None, None);
-        let (_, mut sample) = stage.request("snapshot", &Value::Null);
+        let (_, mut sample) = stage.request(json!({"action": "snapshot"}));
         assert_eq!(inbox.next().await, json!({"type": "sample", "id": "snapshot"}));
         stage.pass(SAMPLE_LIMIT - Duration::from_millis(1)).await;
         assert_eq!(sample.next(), None);
@@ -773,8 +807,9 @@ mod tests {
         let snapshot = &sample.next().unwrap()["data"];
         assert_eq!((&snapshot["state"], snapshot.get("metrics")), (&json!("listening"), None));
 
-        let (_, mut probe) = stage.request("probe", &live);
-        assert_eq!(inbox.next().await, json!({"type": "probe", "id": "probe"}));
+        let request = probe(&live);
+        let (_, mut probe) = stage.request(request.clone());
+        assert_eq!(inbox.next().await, json!({"type": "probe", "id": "probe", "probe": request["probe"]}));
         stage.pass(ACTION_LIMIT).await;
         // 不应答而直接断开，同时撤销检查。
         assert_eq!(probe.0.recv().await, None);
@@ -785,7 +820,7 @@ mod tests {
     async fn a_sample_that_races_with_a_stop_carries_no_stale_counts() {
         let mut stage = Stage::new();
         let _inbox = stage.listen();
-        let (_, mut replies) = stage.request("snapshot", &Value::Null);
+        let (_, mut replies) = stage.request(json!({"action": "snapshot"}));
         stage.session.stopping();
         stage.session.receive(FromWorker::Metrics { id: "snapshot".into(), metrics: json!({"seq": 1}) });
         let snapshot = &replies.next().unwrap()["data"];
@@ -891,7 +926,7 @@ mod tests {
         while stage.session.send(&ToWorker::Sample { id: "" }) {
             tokio::task::yield_now().await;
         }
-        let (_, mut replies) = stage.request("probe", &live);
+        let (_, mut replies) = stage.request(probe(&live));
         let refused = json!({"error": {"code": "ERR_WORKER_IPC", "message": "无法联系客户端", "unknown": true}});
         assert_eq!(replies.next(), Some(refused));
     }
