@@ -1,12 +1,16 @@
 //! 直连域名的解析，上游是本机上的替身。
 
-use super::{super::resolver::lookup, *};
+use super::{
+    super::{handle::DEADLINE, resolver::lookup},
+    *,
+};
 use futures::future::join_all;
 use std::{collections::HashSet, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
     task::spawn_local,
+    time::{sleep, timeout},
 };
 use wataru_base::clock::Tick;
 
@@ -29,6 +33,10 @@ impl Upstream {
 
 /// `tcp` 为空时不监听 TCP。TCP 上发完全部报文就关闭连接。
 async fn upstream(udp: React, tcp: Option<React>) -> Upstream {
+    delayed(udp, tcp, Duration::ZERO).await
+}
+
+async fn delayed(udp: React, tcp: Option<React>, delay: Duration) -> Upstream {
     let (socket, listener) = loop {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         if let Ok(listener) = TcpListener::bind(socket.local_addr().unwrap()).await {
@@ -42,6 +50,9 @@ async fn upstream(udp: React, tcp: Option<React>) -> Upstream {
         let mut buffer = [0; 512];
         while let Ok((size, client)) = socket.recv_from(&mut buffer).await {
             log.borrow_mut().push(buffer[..size].to_vec());
+            if !delay.is_zero() {
+                sleep(delay).await;
+            }
             for reply in udp(&buffer[..size]) {
                 socket.send_to(&reply, client).await.unwrap();
             }
@@ -53,6 +64,9 @@ async fn upstream(udp: React, tcp: Option<React>) -> Upstream {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut query = vec![0; stream.read_u16().await.unwrap().into()];
                 stream.read_exact(&mut query).await.unwrap();
+                if !delay.is_zero() {
+                    sleep(delay).await;
+                }
                 for reply in tcp(&query) {
                     stream.write_u16(reply.len() as u16).await.unwrap();
                     stream.write_all(&reply).await.unwrap();
@@ -361,6 +375,43 @@ async fn a_closed_port_is_skipped_at_once() {
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(lookup("www.app.test", Family::V4, &[closed]).await, None);
     assert_eq!(lookup("www.app.test", Family::V4, &[]).await, None);
+}
+
+/// 只把实际发包的地址换成回环替身，经过分域解析和完整的虚拟 DNS 应答。
+async fn after_seven_silent_servers(last: Upstream) -> Vec<u8> {
+    let mut servers = join_all((0..7).map(|_| upstream(silent, None))).await;
+    servers.push(last);
+    let addresses: Vec<_> = servers.iter().map(|server| server.address).collect();
+    let name = "www.app.test";
+    let config = plan(json!({
+        "dns": { "mode": "custom", "upstreams": vec!["203.0.113.53"; 8], "exclude": [name] },
+        "profile": { "rules": [rule("domain", name, "direct")] }
+    }));
+    let lab = Lab::with(config, |host| {
+        host.resolve = Rc::new(move |name, family, upstreams| {
+            assert_eq!(upstreams.len(), addresses.len());
+            let addresses = addresses.clone();
+            async move { lookup(&name, family, &addresses).await }.boxed_local()
+        });
+    });
+    let reply = timeout(DEADLINE, lab.exchange(name, A, 1)).await.expect("请求超时").unwrap();
+    assert!(servers.iter().all(|server| server.calls().0 == 1));
+    reply
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn the_last_server_can_answer_before_the_request_expires() {
+    for (udp, tcp) in [(good as React, None), (truncated, Some(good as React))] {
+        let last = delayed(udp, tcp, Duration::from_millis(1200)).await;
+        let reply = after_seven_silent_servers(last).await;
+        assert_eq!((code(&reply), address(&reply).as_deref()), (0, Some("198.51.100.7")));
+    }
+}
+
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn eight_silent_servers_return_servfail_before_the_request_expires() {
+    let reply = after_seven_silent_servers(upstream(silent, None).await).await;
+    assert_eq!((code(&reply), address(&reply)), (2, None));
 }
 
 /// 冒充服务器的报文即使事务号和问题都对，来源不符也收不到。
