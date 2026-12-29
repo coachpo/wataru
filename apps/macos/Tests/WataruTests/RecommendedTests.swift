@@ -211,6 +211,38 @@ struct RecommendedTests {
         }
     }
 
+    @Test func switchingRecommendedGroupsKeepsProbeSequenceWithinOneCapture() async throws {
+        try await fixtures { store, collection, managed, _ in
+            struct Published: Decodable {
+                let id: String
+                let seq: Int
+            }
+            let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"))
+            try config.save(to: store, replacing: .init())
+            let health = collection.localTun.health
+            defer { health.stop() }
+            let file = store.directory.appending(path: "health.json")
+            let settings = LocalTunSettings(defaultEntry: "primary", fakeIP: true, domains: ["site.test"])
+            let plan = try managed.plan(for: settings, in: collection)
+            let auto = RecommendedGroups.target(.auto)
+            let stable = RecommendedGroups.target(.stable)
+            let entries = try plan.settings.resolve(in: collection, additionalTargets: [auto])
+            let changes: [(Set<String>, Int?)] = [([auto], 1), ([stable], 2), ([], nil), ([auto], 3)]
+            for (targets, sequence) in changes {
+                let selected = plan.healthSettings(additionalTargets: targets)
+                try health.activate(settings: selected, in: collection, file: file, entries: entries)
+                await health.round?.value
+                let samples = try JSONDecoder().decode([Published].self, from: Data(contentsOf: file))
+                if let sequence {
+                    #expect(Set(samples.map(\.id)) == Set(entries.map(\.id)))
+                    #expect(samples.allSatisfy { $0.seq == sequence })
+                } else {
+                    #expect(!health.periodic && samples.isEmpty)
+                }
+            }
+        }
+    }
+
     @Test(arguments: [false, true])
     func tcpMappingsKeepEntryOrderRegardlessOfName(reverse: Bool) async throws {
         let routes = [Route(name: "Cloudflare", dialPort: "57725"), Route(name: "UU 远程", dialPort: "40512")]

@@ -20,30 +20,35 @@ final class LocalTunHealth {
 
     func activate(settings: LocalTunSettings, in collection: EntryCollection, file: URL,
                   entries: [LocalTunEntry]) throws {
-        stop()
+        reset(for: file)
         workspace = collection.primary.store.directory
-        sequence = 0
         let config = try LocalTunHealthConfig.load(from: collection.primary.store)
         let ids = Set(settings.groups.filter(\.enabled).flatMap(\.members))
         members = entries.filter { ids.contains($0.id) }
-        guard config.enabled, !members.isEmpty else { return }
+        guard config.enabled else { return }
+        try LocalTunFiles.publish(Data("[]".utf8), to: file)
+        guard !members.isEmpty else { return }
         for entry in collection.entries where ids.contains(entry.localTunID) {
             owners[entry.localTunID] = entry.model.snapshot.instance
         }
         self.config = config
-        self.file = file
-        try LocalTunFiles.publish(Data("[]".utf8), to: file)
         periodic = true
         startRound(in: collection)
     }
 
     func stop() {
+        reset(for: nil)
+    }
+
+    private func reset(for file: URL?) {
         generation = UUID()
         timer?.cancel()
         round?.cancel()
         timer = nil
         round = nil
-        file = nil
+        // 每次接管独占一个文件。切换组或暂时没有组员时，运行中的选路引擎仍记得各入口的上次序号。
+        if self.file != file { sequence = 0 }
+        self.file = file
         periodic = false
         checking = false
         members = []
