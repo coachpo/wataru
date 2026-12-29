@@ -49,6 +49,7 @@ fn replies(messages: &Value, id: &Value) -> Vec<Value> {
 /// - `fail`：不监听，报告这个启动错误后退出；
 /// - `mute`：一直不报告监听；
 /// - `exitOnSample`：收到首个采样请求时发出 `lastWords` 中的消息，再以这个退出码退出；
+/// - `sampleGate`：等待指定文件出现后才应答采样；
 /// - `samples`：最多应答这么多次采样；
 /// - `stubborn`：忽略停止信号。
 pub fn worker(args: &[String]) -> ! {
@@ -121,6 +122,9 @@ pub fn worker(args: &[String]) -> ! {
             let id = &message["id"];
             match message["type"].as_str().unwrap() {
                 "sample" => {
+                    if let Some(gate) = behave["sampleGate"].as_str() {
+                        crate::support::eventually("允许采样", async || Path::new(gate).exists().then_some(())).await;
+                    }
                     if let Some(code) = behave["exitOnSample"].as_i64() {
                         replies(&behave["lastWords"], id).iter().for_each(|reply| _ = channel.send(reply));
                         channel.flushed().await;

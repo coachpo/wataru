@@ -201,7 +201,7 @@ impl Context {
             "policyPreview" => self.preview(request),
             "updateRules" => self.update_rules(signal).await,
             "networkChanged" | "clearLearning" | "snapshot" | "stop" | "probe" => {
-                command(&self.kernel, self.command(request, &request.action), signal, progress).await
+                command(&self.kernel, self.command(request), signal, progress).await
             }
             _ => Err(Fault::plain("未知控制操作")),
         }
@@ -211,10 +211,10 @@ impl Context {
         self.state_dir.join("rules.json")
     }
 
-    fn command(&self, request: &Request, action: &str) -> Command {
+    fn command(&self, request: &Request) -> Command {
         Command {
             state_dir: self.state_dir.clone(),
-            action: action.to_owned(),
+            action: request.action.clone(),
             expected: request.value("expected"),
             probe: request.value("probe"),
             cursor: request.value("cursor"),
@@ -251,12 +251,9 @@ impl Context {
             args: prepared.args,
             network: Some(prepared.network),
         };
-        let snapshot = launch(&self.kernel, settings, signal).await?;
-        let Some(reason) = signal.reason() else { return Ok(snapshot) };
-        // 交接与取消同时发生：已经接管的实例由本次请求负责停止。
-        let stop = Command { expected: Some(snapshot), ..self.command(request, "stop") };
-        command(&self.kernel, stop, &Abort::new(), |_| {}).await?;
-        Err(reason)
+        // launch 持有本次监管进程，在交接前裁决取消。此后直到应答入队、注销请求，适配器
+        // 不再让出主线程；交接后的取消由控制台按实际归属处理。
+        launch(&self.kernel, settings, signal).await
     }
 
     fn preview(&self, request: &Request) -> Result<Value> {

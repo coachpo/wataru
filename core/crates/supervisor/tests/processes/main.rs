@@ -72,6 +72,7 @@ tests! {
         a_failed_first_listen_keeps_its_code_and_is_not_retried
         a_start_is_refused_before_anything_is_created
         a_cancelled_or_abandoned_start_leaves_nothing
+        cancellation_wins_over_a_buffered_launch_reply
         a_lost_worker_or_a_wrong_claim_is_never_published
         a_worker_lost_after_the_claim_is_reported_as_unknown
         a_supervisor_killed_during_the_handoff_is_reported_as_unknown

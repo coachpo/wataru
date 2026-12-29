@@ -473,6 +473,44 @@ pub async fn a_cancelled_or_abandoned_start_leaves_nothing() {
     fixture.finish().await;
 }
 
+/// 启动方还没读取最终回执时，监管者已经可能在重拉入口，甚至已被另一启动请求替换。
+pub async fn cancellation_wins_over_a_buffered_launch_reply() {
+    for replace in [false, true] {
+        let fixture = Fixture::new();
+        let gate = fixture.root.join("sample");
+        let (kernel, signal) = (kernel(), Abort::new());
+        let start = fixture.start(json!({"sampleGate": gate}));
+        let mut pending = std::pin::pin!(launch(&kernel, start, &signal));
+        tokio::select! {
+            reply = &mut pending => panic!("首次采样前就得到了回执：{reply:?}"),
+            _ = eventually("首次采样", async || fixture.received("sample").pop()) => {}
+        }
+        // 暂停轮询启动 future，让监管者独立交接并送出最终回执。
+        fs::write(gate, "").unwrap();
+        let first = fixture.until("完成交接", |now| now["state"] == "listening").await;
+        let next = if replace {
+            fixture.stop(&first).await.unwrap();
+            let other = Launch { request_id: "other".into(), ..fixture.start(json!({})) };
+            launch(&kernel, other, &Abort::new()).await.unwrap()
+        } else {
+            kill(first["childPID"].as_u64().unwrap());
+            fixture.until("自动重启", |now| now["state"] == "listening" && now["runID"] != first["runID"]).await
+        };
+        assert_eq!(next["supervisorID"] != first["supervisorID"], replace);
+        signal.abort(Fault::aborted("用户取消"));
+        let cancelled = pending.await.unwrap_err();
+        assert_eq!((cancelled.code(), cancelled.unknown), ("ABORT_ERR", false));
+        let current = fixture.snapshot().await;
+        if replace {
+            assert_eq!(current["runID"], next["runID"], "不能停止别的启动请求");
+            fixture.stop(&next).await.unwrap();
+        } else {
+            assert_eq!(current["state"], "absent", "取消回执前必须收回自动重启的一代");
+        }
+        fixture.finish().await;
+    }
+}
+
 pub async fn a_lost_worker_or_a_wrong_claim_is_never_published() {
     for lost in [true, false] {
         let fixture = Fixture::new();

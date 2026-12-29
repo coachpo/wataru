@@ -102,6 +102,9 @@ pub async fn launch(kernel: &Kernel, launch: Launch, signal: &Abort) -> Result<V
                     cause = Some(refusal(code, unknown));
                     continue;
                 }
+                // 取消和认领或最终回执同时就绪时，仍能直接收回自有监管进程。
+                // 快照到达前入口可能已换代，不能放弃进程句柄再按旧快照停止。
+                Some(_) if signal.is_aborted() => cancelled(),
                 Some(LaunchReply::Offer(claim)) if offer.is_none() && claim.request_id == start.request_id => {
                     sender.send(&Accept { accept: claim.clone() });
                     offer = Some(claim);
