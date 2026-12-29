@@ -196,6 +196,21 @@ class NoticeTests(unittest.TestCase):
                     self.crate("linked", source=f"{prefix}// {clause}\n")
                     self.rejects(notices.write, "linked 1.0.0: 原文提到")
 
+    def test_abbreviated_terms_in_text_and_comments_are_checked(self):
+        for term in ("GPL", "GPL-2.0-only", "GPLv2", "GPLv3", "LGPL-2.1", "AGPLv3", "MPL", "MPL-2.0"):
+            statement = f"Licensed under {term}.\n"
+            for case in ({"source": "// " + statement}, {"text": MIT + statement}):
+                with self.subTest(term=term, source="source" in case):
+                    self.crate("linked", **case)
+                    self.rejects(notices.write, "linked 1.0.0: 原文提到")
+
+    def test_known_references_do_not_hide_an_additional_term(self):
+        _, _, rust = notices.registered("rust.txt")
+        llvm = next(text for files in rust.values() for text in files.values()
+                    if "LLVM Exceptions to the Apache 2.0 License" in text)
+        self.crate("linked", text=MIT + llvm + "\nLicensed under GPLv2.\n")
+        self.rejects(notices.write, "linked 1.0.0: 原文提到 gplv2")
+
     def test_one_usable_alternative_is_enough(self):
         for license in ("MIT OR MPL-2.0", "MPL-2.0/MIT", "(MPL-2.0 AND ISC) OR MIT"):
             with self.subTest(license):

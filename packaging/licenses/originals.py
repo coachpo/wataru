@@ -42,12 +42,16 @@ DATA_LICENSES = {
 }
 # 出现这些字样的组件必须先人工核对。它们可能是 copyleft，也可能在宽松许可证上附加了限制。
 RESTRICTIONS = re.compile(
+    r"\b(?:[al]?gpl|mpl)(?:v?\d+)?\b|"
     "general public license|mozilla public license|eclipse public license|common development and distribution"
     "|server side public license|business source license|commons clause|noncommercial"
     "|good not evil|all advertising materials")
 NOTICE = re.compile(r"licen[cs]e|copying|copyright|notice|patents", re.I)
 # zstd 可在 BSD 与 GPL-2.0 之间任选，zstd-sys 声明采用 BSD，不附带另一份。
 UNUSED = {"zstd/COPYING"}
+ZSTD_CHOICE = ("this source code is licensed under both the bsd-style license "
+               "(found in the license file in the root directory of this source tree) "
+               "and the gplv2 (found in the copying file in the root directory of this source tree).")
 SKIPPED = {"test", "tests", "benches", "examples", "fuzz", "target"}
 # 各种源文件的行注释。块注释都是 /* */。
 COMMENTS = {
@@ -136,6 +140,15 @@ def documents(directory):
     return found
 
 
+def restricted_terms(words):
+    # 已登记的 LLVM-exception 正文两次提到与之组合的其他软件。仅排除这两处引用，
+    # 不豁免同一文件中另附的条款。
+    if "gplv2" in words and all(mark in words for mark in LICENSES["LLVM-exception"]):
+        words = words.replace("with software that is licensed under the gplv2 (combined software)", " ")
+        words = words.replace("conflicts with the conditions of the gplv2 you may retroactively", " ")
+    return RESTRICTIONS.findall(words)
+
+
 def comments(paths, texts):
     """只写在源码注释里的许可和版权声明。texts 已有的不重复。另返回注释里写明适用的许可证。"""
     known = " ".join(map(plain, texts))
@@ -152,7 +165,9 @@ def comments(paths, texts):
                 claims.add("Apache-2.0 OR MIT" if "mit license" in words else "Apache-2.0")
             if "governed by a bsd-style license" in words:
                 claims.add("BSD-2-Clause OR BSD-3-Clause")
-            if GRANTS.search(words) or RESTRICTIONS.search(words):
+            # 与 UNUSED 的选择一致，只略过指向那份 COPYING 的固定注释。
+            terms = words.replace(ZSTD_CHOICE, " ") if "gplv2" in words and "zstd" in path.parts else words
+            if GRANTS.search(words) or restricted_terms(terms):
                 if words not in known:
                     grants.setdefault(words, "\n".join(line.rstrip() for line in text.strip("\n").split("\n")))
                 continue
@@ -182,4 +197,4 @@ def collect(texts, paths, license=None):
 
 
 def restrictions(texts):
-    return {match for text in texts for match in RESTRICTIONS.findall(plain(text))}
+    return {match for text in texts for match in restricted_terms(plain(text))}
