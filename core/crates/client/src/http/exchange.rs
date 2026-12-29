@@ -274,16 +274,22 @@ impl Transfer<'_> {
         }
         let mut body = BodyReader::new(head.framing, None);
         loop {
+            // 只在确实还要读或排入更多正文时等余量。最后一段恰好填满队列，也得先认出 End 才能排空上传。
             let item = match body.next(&mut input)? {
                 Some(item) => item,
-                None if self.fill(&mut input).await? => continue,
-                None => body.finish()?,
+                None => {
+                    self.reply.room().await;
+                    if self.fill(&mut input).await? {
+                        continue;
+                    }
+                    body.finish()?
+                }
             };
             match item {
                 Body::Data(data) => {
                     for part in data.chunks(BUFFER) {
-                        self.reply.push(|out| encode(writer, part, out));
                         self.reply.room().await;
+                        self.reply.push(|out| encode(writer, part, out));
                     }
                 }
                 Body::End(trailers) => {

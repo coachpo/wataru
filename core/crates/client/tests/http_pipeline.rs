@@ -189,6 +189,32 @@ async fn a_large_refusal_reaches_an_application_that_finishes_uploading_before_r
     app.leave().await;
 }
 
+/// 前序请求还没有应答，第二条的最后一段恰好填满响应队列。此时应用和源站都不再读对方的数据。
+#[tokio::test]
+async fn a_full_final_segment_still_releases_a_blocked_upload() {
+    let mut gateway = Gateway::start(LONG).await;
+    let lab = patient(gateway.address);
+    let mut app = App::open(&lab).await;
+    let upload = pattern(24 << 20);
+    app.send(get("/slow") + &request("GET", "/upload", &format!("Content-Length: {}\r\n", upload.len()))).await;
+    let first = granted(&mut gateway, "GET /slow").await;
+    let second = granted(&mut gateway, "GET /upload").await;
+    let sent = app.fill_up(&upload).await;
+    assert!(sent < upload.len(), "上传应当已经堵住");
+    let mut body = "r".repeat(64 * 1024);
+    let header = answered(&body).len() - body.len();
+    body.truncate(body.len() - header);
+    assert_eq!(answered(&body).len(), 64 * 1024);
+    second.send(answer(&body));
+    tokio::time::timeout(LONG, app.send(&upload[sent..])).await.expect("响应收全后必须继续接收上传");
+    app.send(get("/next")).await;
+    granted(&mut gateway, "GET /next").await.reply(answer("next")).await;
+    first.reply(answer("first")).await;
+    app.expect(&(answered("first") + &answered(&body) + &answered("next"))).await;
+    assert_eq!(gateway.connections(), 3);
+    app.leave().await;
+}
+
 /// 源站可以边读边写，连错误详情也可能取决于剩余的上传。
 #[tokio::test]
 async fn a_response_can_stream_while_the_upload_continues() {
