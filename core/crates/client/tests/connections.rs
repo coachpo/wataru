@@ -13,6 +13,7 @@ use rustls::{
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
+    os::fd::AsFd,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -22,7 +23,7 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use wataru_base::{Fault, Target, config::Common, ipc, resolve::Resolver, service::listen};
+use wataru_base::{Fault, Target, config::Common, ipc, resolve::Resolver, service::listen, sock};
 use wataru_client::{
     bridge,
     connection::Local,
@@ -250,6 +251,47 @@ async fn departure_during_the_final_poll_neither_opens_nor_teaches_a_path() {
 #[tokio::test]
 async fn a_network_change_during_the_final_poll_cancels_the_unclaimed_connection() {
     interrupted_handoff(true).await;
+}
+
+/// HTTP 外层刚检查完应用，正在同一次轮询内推进其中一条建链。扣住线路确认，
+/// 直到应用复位确已到达，不能把缓存的 POST 交给已接通的出口。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_rechecks_the_application_at_the_actual_handoff() {
+    let mut gateway = Gateway::start(LONG).await;
+    let mut lab = patient(gateway.address);
+    let (mut app, local) = local().await;
+    let witness = local.tcp.stream().as_fd().try_clone_to_owned().unwrap();
+    let witness = TcpStream::from_std(witness.into()).unwrap();
+    let (notify, connected) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let gate = Mutex::new(Some((notify, resume)));
+    let notify = Box::new(move |_: &str, _| {
+        let (notify, resume) = gate.lock().unwrap().take().unwrap();
+        notify.send(()).unwrap();
+        resume.recv_timeout(LONG).expect("未等到复位");
+    });
+    let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
+    let network = network("auto", gateway.address, &lab.entry.common, resolver, Some(notify));
+    Arc::get_mut(&mut lab.entry).unwrap().egress = Egress::Network(network.clone());
+    let serving = tokio::spawn(http::serve(lab.entry.clone(), local));
+    app.write_all(b"POST http://unreachable.test/ HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nonce").await.unwrap();
+    let session = gateway.next().await;
+    session.grant();
+    soon(connected).await.unwrap();
+    sock::reset(app, false);
+    // 不取走套接字错误，让入口决定交接结果。
+    soon(sock::broken(&witness)).await;
+    drop(witness);
+    release.send(()).unwrap();
+    soon(serving).await.unwrap();
+    let event = lab.event().await;
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ABORT_ERR")));
+    assert!(soon(session.tunnel.read()).await.is_err(), "应用复位后仍提交了请求");
+    assert_eq!(network.sample()["learned"], json!([]));
+    let total = sample(lab.entry.metrics.as_ref().unwrap());
+    assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
+    assert_eq!(total["recentClosed"], json!([]));
+    assert_eq!(gateway.connections(), 1);
 }
 
 /// 交给代理的名称只由出口解析。本机哪怕多查一次，用户访问的域名就会泄漏给当地的解析器。

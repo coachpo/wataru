@@ -23,7 +23,7 @@ use std::{
     convert::Infallible,
     future::{pending, poll_fn},
     pin::{Pin, pin},
-    sync::Arc,
+    sync::{Arc, Weak},
     task::Poll,
 };
 use tokio::{
@@ -51,11 +51,13 @@ const BAD_TARGET: &str = "ERR_HTTP_TARGET";
 /// 接管一条已判定为 HTTP 的本地连接，返回时连接与全部上游都已释放。
 pub async fn serve(entry: Arc<Entry>, local: Local) {
     let Local { tcp, peer, check } = local;
-    let session = Session::new(&entry, &peer, ends(&tcp), check.as_ref());
+    let tcp = Arc::new(tcp);
+    let session = Session::new(&entry, &peer, &tcp, check.as_ref());
     let mut exchanges = Exchanges::default();
     let ending = session.converse(&tcp, &mut exchanges).await;
     // 普通请求到此为止，仍在途的全部取消。关闭连接不必等它们收尾。
     session.stop_after(0);
+    let tcp = Arc::into_inner(tcp).expect("请求只在同步核对复位时借用应用连接");
     let closing = async {
         match ending {
             Ending::Close(last) => close(tcp, last).await,
@@ -114,6 +116,8 @@ impl From<Fault> for Stop {
 struct Session<'a> {
     entry: &'a Entry,
     peer: &'a str,
+    /// 上游的收尾可能晚于本地关闭或 CONNECT 接管，不延长应用套接字的寿命。
+    client: Weak<Tcp>,
     ends: Option<Ends>,
     check: Option<&'a Arc<Check>>,
     /// 安全方法占一个名额，其他方法占全部名额。
@@ -123,9 +127,9 @@ struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    fn new(entry: &'a Entry, peer: &'a str, ends: Option<Ends>, check: Option<&'a Arc<Check>>) -> Self {
+    fn new(entry: &'a Entry, peer: &'a str, tcp: &Arc<Tcp>, check: Option<&'a Arc<Check>>) -> Self {
         let (slots, last) = (Semaphore::new(MAX_ACTIVE as usize), watch::Sender::new(u64::MAX));
-        Self { entry, peer, ends, check, slots, last }
+        Self { entry, peer, client: Arc::downgrade(tcp), ends: ends(tcp), check, slots, last }
     }
 
     fn reject(&self, protocol: Option<Protocol>, code: &str) {
@@ -145,6 +149,22 @@ impl<'a> Session<'a> {
     async fn cancelled(&self, sequence: u64) -> Fault {
         let _ = self.last.subscribe().wait_for(|last| *last < sequence).await;
         Fault::aborted("应用已取消请求")
+    }
+
+    /// 外层负责监听复位，但一次轮询内可以有多条建链完成。交接前还要核对套接字：
+    /// 若这里先取走系统错误，必须同步撤销全部请求，不能让下一次读取把它当作 FIN。
+    async fn opening_cancelled(&self, sequence: u64) -> Fault {
+        let mut cancelled = pin!(self.cancelled(sequence));
+        poll_fn(|cx| {
+            if let Some(tcp) = self.client.upgrade()
+                && let Err(fault) = sock::check_connected(tcp.stream())
+            {
+                self.stop_after(0);
+                return Poll::Ready(fault);
+            }
+            cancelled.as_mut().poll(cx)
+        })
+        .await
     }
 
     /// 收发普通请求，直到连接应当关闭或改作隧道。返回时未完成的请求仍留在 `exchanges` 中。

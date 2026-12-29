@@ -158,7 +158,7 @@ impl Session<'_> {
         };
         let route = format!("{} → {target}", self.peer);
         let origin = Origin { peer: self.peer, ends: self.ends, check: self.check, protocol: Protocol::Http };
-        let opened = open(self.entry, origin, &target.into(), self.cancelled(sequence)).await;
+        let opened = open(self.entry, origin, &target.into(), self.opening_cancelled(sequence)).await;
         let Opened { channel, flow } = opened.map_err(|refused| gateway_status(refused.status))?;
         log(format_args!("隧道 [HTTP] {route}"));
         Ok(Upstream { channel, flow, route, host })
