@@ -542,6 +542,7 @@ async fn ip_end_before_confirmation_refuses_the_bridge_without_waiting_for_outsi
 
 #[tokio::test]
 async fn ip_end_after_confirmation_delivers_the_final_packet_before_closing() {
+    use std::io::ErrorKind;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let (mut extension, mut ip, tunnel, id) = pending_ip().await;
@@ -559,16 +560,28 @@ async fn ip_end_after_confirmation_delivers_the_final_packet_before_closing() {
     packet[..6].copy_from_slice(&[0, 20, 0x45, 0, 0, 20]);
     tunnel.push(packet.clone()).unwrap();
     tunnel.finish();
+    // 扣住扩展的数据读取，直到出口已释放。此时订阅断开会触发 PacketTunnelProvider
+    // 撤销同代 IP 通道，即使包已经到达本机套接字也无法交付。
+    assert_eq!(soon(tunnel.read()).await.unwrap(), None);
+    soon(tunnel.closed()).await.unwrap();
+    tokio::time::pause();
+    let disconnected = tokio::time::timeout(LONG / 2, routes.read_u8()).await;
+    tokio::time::resume();
+    if let Ok(result) = disconnected {
+        drop(ip);
+        panic!("IP 尾包尚未交付，路由订阅已中断或仍在推送: {result:?}");
+    }
     let mut received = Vec::new();
     soon(ip.read_to_end(&mut received)).await.unwrap();
     assert_eq!(received, packet);
-    assert_eq!(soon(tunnel.read()).await.unwrap(), None);
-    soon(tunnel.closed()).await.unwrap();
     assert_eq!(sample(&extension.metrics)["activeCount"], 1);
     ip.shutdown().await.unwrap();
+    let closed = soon(routes.read_u8()).await.unwrap_err();
+    assert!(matches!(closed.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset), "{closed}");
     assert_eq!(extension.event().await["kind"], "tunnel.closed");
     let metrics = sample(&extension.metrics);
     assert_eq!((&metrics["activeCount"], &metrics["downBytes"]), (&json!(0), &json!(20)));
+    assert_eq!((&metrics["upBytes"], &metrics["recentClosed"][0]["downBytes"]), (&json!(0), &json!(20)));
 }
 
 /// 桥上看到的是扩展自己的连接，不是应用的，拿它的端口会查到错误的来源进程。数据报会话两样都不给出。

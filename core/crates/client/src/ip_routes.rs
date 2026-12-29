@@ -55,6 +55,7 @@ struct Session {
     peer: IpAddr,
     mtu: u16,
     tunnel: Observer,
+    local: Observer,
 }
 
 struct Active {
@@ -64,8 +65,8 @@ struct Active {
 }
 
 impl Session {
-    fn new(tunnel: &Tunnel, mtu: u16) -> Self {
-        Self { peer: tunnel.peer().ip().to_canonical(), mtu, tunnel: tunnel.observer() }
+    fn active(&self) -> bool {
+        self.tunnel.packet_active() && self.local.packet_active()
     }
 }
 
@@ -92,32 +93,31 @@ impl IpRoutes {
 
     /// 传输连接已经建立、路由尚未安装，此时核对一次真实外层地址。
     pub async fn prepare(&self, tunnel: &Tunnel, mtu: u16) -> Result<Plan> {
-        let session = Session::new(tunnel, mtu);
         let prepare = async {
             self.desktop.refresh_outside(tunnel).await?;
-            self.plan(&session, &mut self.network.changes()).await
+            self.plan(tunnel.peer().ip(), mtu, &mut self.network.changes()).await
         };
         while_active(tunnel, prepare).await
     }
 
     /// 仅在扩展的首份确认已完整写出后开放订阅。
-    pub fn activate(&self, tunnel: &Tunnel, mtu: u16) {
-        let session = Session::new(tunnel, mtu);
+    pub fn activate(&self, tunnel: &Tunnel, extension: &Tunnel, mtu: u16) {
+        let session = Session { peer: tunnel.peer().ip(), mtu, tunnel: tunnel.observer(), local: extension.observer() };
         let mut active = self.active.lock().expect("IP 会话锁");
-        if session.tunnel.packet_active() {
+        if session.active() {
             *active = Some(Active { session, subscriber: None });
         }
     }
 
     /// 首份投影和订阅更新都不能交付解析期间失效的快照。换代立即重算，但不续期。
-    async fn plan(&self, session: &Session, changes: &mut watch::Receiver<u64>) -> Result<Plan> {
+    async fn plan(&self, peer: IpAddr, mtu: u16, changes: &mut watch::Receiver<u64>) -> Result<Plan> {
         let deadline = Tick::now() + self.names.budget;
         loop {
             changes.borrow_and_update();
             tokio::select! {
                 biased;
                 _ = changes.changed() => {}
-                plan = self.project(session, deadline) => {
+                plan = self.project(peer, mtu, deadline) => {
                     if !changes.has_changed().unwrap_or_default() {
                         return plan;
                     }
@@ -129,10 +129,10 @@ impl IpRoutes {
         }
     }
 
-    async fn project(&self, session: &Session, deadline: Tick) -> Result<Plan> {
+    async fn project(&self, peer: IpAddr, mtu: u16, deadline: Tick) -> Result<Plan> {
         let profile = self.network.profile();
         let mut outside: BTreeSet<String> = profile.bypass.iter().flatten().cloned().collect();
-        outside.insert(ip_text(session.peer));
+        outside.insert(ip_text(peer.to_canonical()));
         if profile.capture.dns_proxy {
             outside.extend(system_resolvers().into_iter().map(ip_text));
         }
@@ -151,7 +151,7 @@ impl IpRoutes {
             return Err(Fault::new("ERR_POLICY", "当前策略无法投影为 IP 路由"));
         }
         Ok(Plan {
-            mtu: session.mtu,
+            mtu,
             included_routes: projection.included,
             excluded_routes: projection.excluded,
             dns_servers: self.network.resolvers().to_vec(),
@@ -163,18 +163,18 @@ impl IpRoutes {
         let (sender, replaced) = oneshot::channel();
         let session = {
             let mut active = self.active.lock().expect("IP 会话锁");
-            let active = active.as_mut().filter(|active| active.session.tunnel.packet_active()).ok_or_else(closed)?;
+            let active = active.as_mut().filter(|active| active.session.active()).ok_or_else(closed)?;
             active.subscriber = Some(sender);
             active.session.clone()
         };
-        let mut changes = self.network.changes();
         let updates = async {
+            let mut changes = self.network.changes();
             extension.write("{\"ok\":true}\n").await?;
             loop {
-                let plan = self.plan(&session, &mut changes).await?;
+                let plan = self.plan(session.peer, session.mtu, &mut changes).await?;
                 let mut line = serde_json::to_vec(&with_ok(&plan)).expect("路由都可序列化");
                 line.push(b'\n');
-                if !session.tunnel.packet_active() {
+                if !session.active() {
                     return Ok(());
                 }
                 // 两次投影之间可能长期没有变化，不能等下一次写入才能察觉停读。
@@ -192,13 +192,24 @@ impl IpRoutes {
                 let _ = changes.changed().await;
             }
         };
+        let subscription = async {
+            tokio::select! {
+                biased;
+                () = session.tunnel.packet_stopped() => {}
+                () = session.local.packet_stopped() => {}
+                result = updates => result?,
+            }
+            // 扩展看到订阅断开就会撤销数据通道。END 只停止投影，已有订阅要等本机
+            // 数据通道排空；期限与故障收尾由报文转发统一负责。
+            session.local.closed().await;
+            Ok(())
+        };
         tokio::select! {
             biased;
-            () = session.tunnel.packet_stopped() => Ok(()),
             _ = replaced => Ok(()),
             // 扩展在订阅连接上不发送任何内容，结束或发送都表示不再需要。
             _ = extension.read() => Ok(()),
-            result = updates => result,
+            result = subscription => result,
         }
     }
 }
@@ -241,7 +252,7 @@ pub fn with_ok(plan: &Plan) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::support::channel;
+    use crate::bridge::support::{against_raw, channel};
     use serde_json::Value;
     use std::{net::SocketAddr, sync::mpsc};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -372,15 +383,21 @@ mod tests {
         drop(release);
     }
 
+    async fn bridge_channel() -> (Tunnel, TlsStream) {
+        let (provider, tls) = channel(Protocol::Bridge).await;
+        let extension = Tunnel::start(tls, &[], Framing::Raw, Lifetime { own: LIMIT, peer: LIMIT }).unwrap();
+        (extension, provider)
+    }
+
     #[tokio::test]
-    async fn ip_end_stops_new_and_existing_subscriptions_before_tls_close() {
+    async fn ip_end_stops_projections_and_new_subscriptions_before_tls_close() {
         for remote in [true, false] {
             let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(Vec::new()));
             let (routes, tunnel, mut peer) = session(resolver).await;
             let plan = routes.prepare(&tunnel, 1280).await.unwrap();
-            routes.activate(&tunnel, plan.mtu);
-            let (provider, tls) = channel(Protocol::Bridge).await;
-            let extension = Tunnel::start(tls, &[], Framing::Raw, Lifetime { own: LIMIT, peer: LIMIT }).unwrap();
+            let (local, mut data) = bridge_channel().await;
+            routes.activate(&tunnel, &local, plan.mtu);
+            let (extension, provider) = bridge_channel().await;
             let mut reader = BufReader::new(provider);
             let mut subscription = std::pin::pin!(routes.watch(&extension));
             let initial = async {
@@ -403,13 +420,42 @@ mod tests {
             }
             assert!(!tunnel.observer().is_closed());
             routes.network.update(vec![status(&["192.0.2.9"])]);
-            within(Duration::ZERO, subscription).await.expect("排空期间仍在订阅").unwrap();
+            assert!(within(Duration::ZERO, &mut subscription).await.is_none(), "本机排空前已断开订阅");
             let refused = within(Duration::ZERO, routes.watch(&extension)).await.expect("排空期间仍允许订阅");
             assert_eq!(refused.unwrap_err().code(), "ERR_TUNNEL_CLOSED");
+            local.finish();
+            data.shutdown().await.unwrap();
+            within(LIMIT, local.closed()).await.unwrap().unwrap();
+            assert!(!tunnel.observer().is_closed());
+            within(Duration::ZERO, subscription).await.expect("本机排空后仍在订阅").unwrap();
             extension.finish();
             let mut updates = Vec::new();
             within(LIMIT, reader.read_to_end(&mut updates)).await.unwrap().unwrap();
             assert!(updates.is_empty(), "排空期间仍交付了路由: {updates:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_or_abandoned_subscription_does_not_wait_for_ip_drain() {
+        for replace in [true, false] {
+            let (routes, tunnel, _peer, _, _) = pending(Resolver::new(Duration::ZERO)).await;
+            let (local, _data) = bridge_channel().await;
+            routes.activate(&tunnel, &local, 1280);
+            let (extension, mut provider) = bridge_channel().await;
+            let mut subscription = std::pin::pin!(routes.watch(&extension));
+            assert!(within(Duration::ZERO, &mut subscription).await.is_none());
+            tunnel.finish();
+            assert!(within(Duration::ZERO, &mut subscription).await.is_none());
+            if replace {
+                let (next, _peer) = against_raw(Protocol::Packet, LIMIT).await;
+                let (next_local, _data) = bridge_channel().await;
+                routes.activate(&next, &next_local, 1280);
+            } else {
+                provider.shutdown().await.unwrap();
+                within(LIMIT, extension.ended()).await.unwrap();
+            }
+            assert!(!local.observer().is_closed());
+            within(Duration::ZERO, subscription).await.expect("订阅撤销仍在等待 IP 排空").unwrap();
         }
     }
 

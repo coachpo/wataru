@@ -294,7 +294,7 @@ impl Bridge {
                     return release_pending(tunnel, &fault).await;
                 }
             };
-            self.routes.activate(tunnel, grant.mtu);
+            self.routes.activate(tunnel, &extension, grant.mtu);
             (trace.hand_over(&meter, Addresses::default()), Ok(extension))
         } else {
             let flow = trace.hand_over(&meter, Addresses::default());
