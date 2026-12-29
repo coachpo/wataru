@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::watch, task::JoinSet};
+use tokio::{sync::oneshot, task::JoinSet};
 use wataru_base::{
     Abort, Fault, Result,
     addr::{ip_text, is_ip, split_zone},
@@ -35,12 +35,17 @@ pub struct Plan {
 pub struct IpRoutes {
     network: Arc<Network>,
     desktop: Arc<Desktop>,
-    /// 名称解析可占用的时间。
-    budget: Duration,
+    names: OuterNames,
     stall: Duration,
     session: Mutex<Option<Session>>,
-    /// 每次有新的订阅者时递增，旧的订阅随即结束。
-    subscriber: watch::Sender<u64>,
+    /// 替换发送端即通知上一个订阅结束，登记和订阅之间没有空窗。
+    subscriber: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+/// 只共享系统查询名额，不缓存线路地址。上次投影放弃的系统查询可能还没有退出。
+struct OuterNames {
+    resolver: Resolver,
+    budget: Duration,
 }
 
 #[derive(Clone)]
@@ -52,9 +57,9 @@ struct Session {
 
 impl IpRoutes {
     pub fn new(network: Arc<Network>, desktop: Arc<Desktop>, connect: Duration, stall: Duration) -> Arc<Self> {
-        let subscriber = watch::channel(0).0;
         // 离线的备选线路可能一直解析不出来，只能占用建链预算的一部分。
-        Arc::new(Self { network, desktop, budget: connect / 2, stall, session: Mutex::default(), subscriber })
+        let names = OuterNames { resolver: Resolver::new(Duration::ZERO), budget: connect / 2 };
+        Arc::new(Self { network, desktop, names, stall, session: Mutex::default(), subscriber: Mutex::default() })
     }
 
     /// 登记刚建立的 IP 会话并返回初始投影。传输连接已经建立、路由尚未安装，此时核对一次真实外层地址。
@@ -62,6 +67,9 @@ impl IpRoutes {
         self.desktop.refresh_outside().await?;
         let session = Session { peer: tunnel.peer().ip().to_canonical(), mtu, tunnel: tunnel.observer() };
         let plan = self.plan(&session).await?;
+        if let Some(fault) = tunnel.failure() {
+            return Err(fault);
+        }
         if session.tunnel.is_closed() {
             return Err(Fault::new("ERR_TUNNEL_CLOSED", "IP 隧道已关闭"));
         }
@@ -85,7 +93,7 @@ impl IpRoutes {
                 names.insert(host);
             }
         }
-        outside.extend(addresses(&Resolver::new(Duration::ZERO), names, self.budget).await);
+        outside.extend(self.names.addresses(names).await);
         let projection = self.network.routes(&outside.into_iter().collect::<Vec<_>>())?;
         if !projection.unsupported.is_empty() {
             return Err(Fault::new("ERR_POLICY", "当前策略无法投影为 IP 路由"));
@@ -102,8 +110,8 @@ impl IpRoutes {
     pub async fn watch(&self, extension: &Tunnel) -> Result<()> {
         let session = self.session.lock().expect("IP 会话锁").clone().filter(|session| !session.tunnel.is_closed());
         let session = session.ok_or_else(|| Fault::new("ERR_TUNNEL_CLOSED", "没有活动 IP 会话"))?;
-        self.subscriber.send_modify(|count| *count += 1);
-        let mut replaced = self.subscriber.subscribe();
+        let (sender, replaced) = oneshot::channel();
+        *self.subscriber.lock().expect("路由订阅锁") = Some(sender);
         let mut changes = self.network.changes();
         extension.write("{\"ok\":true}\n").await?;
         let updates = async {
@@ -113,8 +121,18 @@ impl IpRoutes {
                 if !changes.has_changed().unwrap_or_default() {
                     let mut line = serde_json::to_vec(&with_ok(&plan)).expect("路由都可序列化");
                     line.push(b'\n');
-                    let written = within(self.stall, extension.write(line)).await;
-                    written.unwrap_or_else(|| Err(Fault::timed_out("路由更新未被接收")))?;
+                    // 两次投影之间可能长期没有变化，不能等下一次写入才能察觉停读。
+                    let send = async {
+                        extension.write(line).await?;
+                        extension.flush().await
+                    };
+                    if let Some(result) = within(self.stall, send).await {
+                        result?;
+                    } else {
+                        let fault = Fault::timed_out("路由更新未被接收");
+                        extension.destroy(fault.clone());
+                        return Err(fault);
+                    }
                     let _ = changes.changed().await;
                 }
             }
@@ -122,27 +140,36 @@ impl IpRoutes {
         tokio::select! {
             result = updates => result,
             () = session.tunnel.closed() => Ok(()),
-            _ = replaced.changed() => Ok(()),
+            _ = replaced => Ok(()),
             // 扩展在订阅连接上不发送任何内容，结束或发送都表示不再需要。
             _ = extension.read() => Ok(()),
         }
     }
 }
 
-/// 并行解析名称，最多等 `budget`。解析失败和超时的忽略，迟到的结果随任务一起丢弃。
-async fn addresses(resolver: &Resolver, names: BTreeSet<String>, budget: Duration) -> Vec<String> {
-    let mut lookups = JoinSet::new();
-    for name in names {
-        let resolver = resolver.clone();
-        lookups.spawn(async move { resolver.lookup(&name, false, &Abort::new()).await });
+impl OuterNames {
+    /// 离线线路的查询失败和超时不阻塞其他线路；期限过后不再启动排队中的查询。
+    async fn addresses(&self, names: BTreeSet<String>) -> Vec<String> {
+        let signal = Abort::new();
+        let mut lookups = JoinSet::new();
+        for name in names {
+            let resolver = self.resolver.clone();
+            let pending = signal.clone();
+            lookups.spawn(async move { resolver.lookup(&name, false, &pending).await });
+        }
+        let mut found = Vec::new();
+        let deadline = Tick::now() + self.budget;
+        while !lookups.is_empty() {
+            let Some(result) = within(deadline.saturating_since(Tick::now()), lookups.join_next()).await else {
+                signal.abort(Fault::timed_out("外层地址解析超时"));
+                break;
+            };
+            if let Some(Ok(Ok(addresses))) = result {
+                found.extend(addresses.into_iter().map(|address| ip_text(address.ip())));
+            }
+        }
+        found
     }
-    let mut found = Vec::new();
-    let deadline = Tick::now() + budget;
-    while let Some(Some(result)) = within(deadline.saturating_since(Tick::now()), lookups.join_next()).await {
-        let addresses = result.ok().and_then(Result::ok).unwrap_or_default();
-        found.extend(addresses.into_iter().map(|address| ip_text(address.ip())));
-    }
-    found
 }
 
 pub fn with_ok(plan: &Plan) -> serde_json::Value {
@@ -175,10 +202,33 @@ mod tests {
         });
         let names = ["first.test", "missing.test", "second.test", "stuck.test"].map(str::to_owned).into();
         let (started, budget) = (Tick::now(), Duration::from_millis(500));
-        let mut found = addresses(&resolver, names, budget).await;
+        let mut found = OuterNames { resolver, budget }.addresses(names).await;
         assert!((budget..budget * 10).contains(&started.elapsed()), "{:?}", started.elapsed());
         found.sort();
         assert_eq!(found, ["192.0.2.7", "192.0.2.8"]);
         drop(release);
+    }
+
+    #[tokio::test]
+    async fn new_projections_do_not_restart_blocked_queries() {
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let (submitted, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let resolver = Resolver::with_lookup(Duration::ZERO, move |name, _| {
+            submitted.send(name.to_owned()).unwrap();
+            let _ = gate.lock().unwrap().recv();
+            Ok(Vec::new())
+        });
+        let names = OuterNames { resolver, budget: Duration::from_secs(10) };
+        let first = (0..4).map(|id| format!("route-{id}.test")).collect();
+        tokio::select! {
+            _ = names.addresses(first) => panic!("系统查询尚未结束"),
+            () = async { for _ in 0..4 { seen.recv().await.unwrap(); } } => {}
+        }
+        tokio::time::pause();
+        assert!(names.addresses(["next.test".to_owned()].into()).await.is_empty());
+        drop(names);
+        drop(release);
+        assert_eq!(seen.recv().await, None);
     }
 }

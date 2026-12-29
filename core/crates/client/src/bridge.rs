@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 use wataru_base::{
@@ -226,7 +226,10 @@ impl Bridge {
             }
         };
         // 系统的 TLS 连接不能用普通 FIN 单独关闭一侧，沿用 DATA / END 表达业务半关闭。
-        let Ok(extension) = self.accept(tls, Framing::Frames, ACCEPTED, slot).await else { return };
+        let extension = match self.accept(tls, Framing::Frames, ACCEPTED, slot).await {
+            Ok(extension) => extension,
+            Err(fault) => return flow.interrupted(&fault),
+        };
         let stall = Stall { limit: self.entry.common.stall, tunnels: true };
         if let Err(fault) = relay(channel, Channel::Tunnel(extension), stall).await {
             flow.interrupted(&fault);
@@ -266,7 +269,10 @@ impl Bridge {
         let flow = trace.hand_over(&meter, Addresses::default());
         let accepted = plan.map_or_else(|| ACCEPTED.to_owned(), |plan| format!("{}\n", with_ok(&plan)));
         // IP 和 UDP 只有完整数据报，不采用 TCP 的独立半关闭，直接使用 TLS 明文。
-        let Ok(extension) = self.accept(tls, Framing::Raw, &accepted, slot).await else { return };
+        let extension = match self.accept(tls, Framing::Raw, &accepted, slot).await {
+            Ok(extension) => extension,
+            Err(fault) => return flow.interrupted(&fault),
+        };
         self.forward(opened, extension, &request, &meter, &flow).await;
     }
 
@@ -295,8 +301,7 @@ impl Bridge {
 
     /// 告诉扩展可以开始发送业务数据，并接管连接。名额随这条连接归还。
     async fn accept(&self, mut tls: TlsStream, framing: Framing, message: &str, slot: Slot) -> Result<Tunnel> {
-        tls.write_all(message.as_bytes()).await?;
-        tls.flush().await?;
+        confirm(&mut tls, message, self.entry.common.stall).await?;
         let extension = Tunnel::start(tls, &[], framing, self.lifetime())?;
         extension.hold(slot);
         Ok(extension)
@@ -306,6 +311,16 @@ impl Bridge {
         let heartbeat = self.entry.common.heartbeat;
         Lifetime { own: heartbeat, peer: heartbeat }
     }
+}
+
+/// IP 首次确认包含完整路由表，可能超过本机套接字的发送缓冲区。超时后不可追加第二份应答。
+async fn confirm(out: &mut (impl AsyncWrite + Unpin), message: &str, stall: Duration) -> Result<()> {
+    let send = async {
+        out.write_all(message.as_bytes()).await?;
+        out.flush().await
+    };
+    within(stall, send).await.ok_or_else(|| Fault::timed_out("扩展未接收建链应答"))??;
+    Ok(())
 }
 
 /// 数据报会话的路径事件要补上来源应用与接入方式。
@@ -393,6 +408,19 @@ fn destination(hello: &Hello) -> Result<Destination> {
 mod tests {
     use super::*;
     use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_stops_reading_the_initial_routes_releases_the_session() {
+        let (mut bridge, mut provider) = tokio::io::duplex(8);
+        let stall = Duration::from_secs(2);
+        let sending = confirm(&mut bridge, "{\"ok\":true,\"excludedRoutes\":[]}\n", stall);
+        let fault = within(stall * 2, sending).await.expect("确认写入没有期限").unwrap_err();
+        assert_eq!(fault.code(), "ETIMEDOUT");
+        drop(bridge);
+        let mut bytes = vec![];
+        provider.read_to_end(&mut bytes).await.unwrap();
+        assert!(!bytes.is_empty() && !bytes.contains(&b'\n'));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn quiet_sessions_end_within_a_quarter_after_the_limit() {
