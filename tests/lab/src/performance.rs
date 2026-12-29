@@ -8,7 +8,7 @@ use wataru_lab::{
     role::{Core, Role},
     route::{Limits, Model, Route},
     soon,
-    stats::{Resources, latency},
+    stats::{Resources, established_to, latency, sockets_drained},
     target::Tcp,
     until,
 };
@@ -17,7 +17,7 @@ const BLOCK: usize = 128 * 1024;
 const ROUNDS: usize = 256;
 
 pub async fn run(policy: bool) {
-    let rules = concat!(env!("CARGO_MANIFEST_DIR"), "/../network/performance-policy.json");
+    let rules = "tests/network/performance-policy.json";
     let args = if policy { vec!["--policy-file".to_owned(), rules.to_owned()] } else { Vec::new() };
     for model in Model::ALL {
         measure(model, &args, policy).await;
@@ -49,10 +49,14 @@ async fn measure(model: Model, args: &[String], policy: bool) {
         app.finish().await;
     }
 
+    // 排除上一批短连接尚未完全释放造成的误计。入口和出口同在一个网络空间，直连也能收到回声。
+    idle(&route, &echo).await;
     let mut apps = Vec::new();
     for proxy in [Proxy::Socks5, Proxy::Connect, Proxy::Socks5, Proxy::Connect] {
         apps.push(App::open(entry, proxy, echo.site()).await.expect("建立隧道"));
     }
+    until("目标接入全部并发流", Duration::from_secs(5), || echo.open() == apps.len()).await;
+    verify_path(&route, &echo, apps.len());
     let mut echoes = Vec::new();
     for _ in 0..200 {
         let start = Instant::now();
@@ -82,6 +86,7 @@ async fn measure(model: Model, args: &[String], policy: bool) {
         }
         let elapsed = start.elapsed();
         let used = resources(&route);
+        verify_path(&route, &echo, apps.len());
         samples.push(json!({
             "bytes": bytes, "elapsedMs": elapsed.as_millis() as u64,
             "mbit": (bytes as f64 * 8.0 / elapsed.as_secs_f64() / 1e6).round(),
@@ -106,6 +111,14 @@ async fn measure(model: Model, args: &[String], policy: bool) {
     soon(route.stop()).await;
 }
 
+fn verify_path(route: &Route, echo: &Tcp, flows: usize) {
+    for (index, hop) in route.hops.iter().enumerate() {
+        assert_eq!(hop.connections(), flows, "并发流未全部经过转发段 {index}");
+    }
+    assert_eq!(echo.open(), flows, "目标上的并发连接数不符");
+    assert_eq!(established_to(route.exit.pid(), echo.port), flows, "并发流未全部由出口拨号");
+}
+
 fn resources(route: &Route) -> [Resources; 2] {
     [&route.client, &route.exit].map(Role::resources)
 }
@@ -114,7 +127,9 @@ fn resources(route: &Route) -> [Resources; 2] {
 async fn idle(route: &Route, echo: &Tcp) -> [Resources; 2] {
     route.drained().await;
     until("连接全部释放", Duration::from_secs(5), || {
-        echo.open() == 0 && resources(route).iter().all(|role| role.connections == 0)
+        echo.open() == 0
+            && route.connections() == 0
+            && [&route.client, &route.exit].iter().all(|role| sockets_drained(role.pid()))
     })
     .await;
     resources(route)

@@ -22,7 +22,7 @@ pub async fn exercise(exit: &Exit, kind: &str, version: u8, dns: &Value) -> Valu
         assert_eq!(grant.mtu, 1280);
     }
     let before = Resources::of(std::process::id());
-    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../network/quic.py");
+    let script = "tests/network/quic.py";
     let report = std::env::temp_dir().join(format!("quic-{}.json", std::process::id()));
     // 报告写入第三个描述符，标准输入输出只传送数据报。
     let mut tester = Command::new("bash")

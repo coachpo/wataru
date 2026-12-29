@@ -2,24 +2,25 @@
 # 仅在本次实验专用的无外网 Docker 网络空间运行。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ -f /.dockerenv && $(ls /sys/class/net) == lo ]] || {
-  echo '需要隔离的 Docker --network none' >&2
-  exit 1
-}
+source tests/lab/network.sh
 usage='用法: bin/test-network [--binaries 目录] [all|tcp|bridge|packet [秒数]|weak|outage|performance [policy|rules]|soak [秒数]|soak-udp [秒数]]'
+binaries=
 if [[ ${1:-} == --binaries ]]; then
   # 目录内已有同一源码构建的 wataru-core 与 wataru-lab，多项实验不必各自构建。
   binaries=$(realpath "${2:?$usage}")
   shift 2
-else
+fi
+case "${1:-all}" in
+  all|tcp|soak) require_exit_name ;;
+  performance) if [[ ${2:-} != rules ]]; then require_exit_name; fi ;;
+esac
+if [[ -z "$binaries" ]]; then
   target=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
   cargo build --locked --offline --release --manifest-path core/Cargo.toml --target-dir "$target" \
     -p wataru-app -p wataru-lab
   binaries="$target/release"
 fi
 export WATARU_CORE="$binaries/wataru-core" WATARU_LAB="$binaries/wataru-lab"
-# 只有出口需要解析的目标名称。它不是回环名称，分流规则会把它交给出口。
-grep -qw only-at-exit.test /etc/hosts || echo '127.0.0.1 only-at-exit.test' >> /etc/hosts
 case "${1:-all}" in
   all)
     for suite in tcp bridge packet weak outage performance; do bin/test-network --binaries "$binaries" "$suite"; done ;;

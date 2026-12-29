@@ -52,14 +52,44 @@ impl Resources {
 /// 进程已建立或正在关闭的 TCP 连接数，不含监听。
 #[cfg(target_os = "linux")]
 pub fn connections(pid: u32) -> usize {
+    tcp_sockets(pid, |row| row[3] != "0A")
+}
+
+/// 从 Linux 的 TCP 表和进程描述符交叉确认由该进程连到目标端口的已建连接数。
+pub fn established_to(pid: u32, port: u16) -> usize {
+    let suffix = format!(":{port:04X}");
+    tcp_sockets(pid, |row| row[3] == "01" && row[2].ends_with(&suffix))
+}
+
+fn socket_inodes(pid: u32) -> std::collections::HashSet<String> {
     let links = fs::read_dir(format!("/proc/{pid}/fd")).expect("进程仍在运行");
-    let sockets: Vec<_> = links.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok()).collect();
-    let owned: std::collections::HashSet<&str> =
-        sockets.iter().filter_map(|link| link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')).collect();
+    links
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .filter_map(|link| Some(link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?.to_owned()))
+        .collect()
+}
+
+/// 只剩监听与运行时的 Unix 套接字。连接可能已经离开 TCP 表，进程却还没关闭最后一个描述符。
+pub fn sockets_drained(pid: u32) -> bool {
+    let mut sockets = socket_inodes(pid);
+    for (table, column) in [("unix", 6), ("tcp", 9), ("tcp6", 9)] {
+        let rows = fs::read_to_string(format!("/proc/{pid}/net/{table}")).expect("进程仍在运行");
+        for line in rows.lines().skip(1) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            if table == "unix" || fields[3] == "0A" {
+                sockets.remove(fields[column]);
+            }
+        }
+    }
+    sockets.is_empty()
+}
+
+fn tcp_sockets(pid: u32, include: impl Fn(&[&str]) -> bool) -> usize {
+    let owned = socket_inodes(pid);
     let live = |table: &str| {
         let table = fs::read_to_string(format!("/proc/{pid}/net/{table}")).expect("进程仍在运行");
         let rows = table.lines().skip(1).map(|line| line.split_whitespace().collect::<Vec<_>>());
-        rows.filter(|row| row[3] != "0A" && owned.contains(row[9])).count()
+        rows.filter(|row| owned.contains(row[9]) && include(row)).count()
     };
     live("tcp") + live("tcp6")
 }
@@ -76,4 +106,29 @@ pub fn connections(pid: u32) -> usize {
 pub fn latency(times: &mut [Duration]) -> [u64; 2] {
     times.sort_unstable();
     [50, 95].map(|percent| times[(times.len() * percent).div_ceil(100) - 1].as_micros() as u64)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{
+        io::Read,
+        net::{Shutdown, TcpListener, TcpStream},
+    };
+
+    #[test]
+    fn receiving_both_fins_does_not_release_the_descriptor() {
+        let pid = std::process::id();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        drop(peer);
+        assert!(!sockets_drained(pid));
+        drop(client);
+        assert!(sockets_drained(pid));
+    }
 }

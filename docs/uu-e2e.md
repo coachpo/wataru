@@ -4,9 +4,9 @@
 
 按[UU 测试准备](../transports/uu/docs/testing.md)预取 UU 与[内核](../core/Cargo.toml)两份锁文件的依赖。运行时使用[隔离变量](../.github/scripts/isolated.env)、Python 3.11+、Bash 和可用的 IPv6 回环。只用回环服务描述、合成账号与测试身份，不继承 `WATARU_UU_SIGN_KEY` 或 `WATARU_UU_APPLICATION`。
 
-在 `--network none` 的专用容器中设置 `--sysctl net.ipv4.tcp_wmem="4096 16384 65536"`，使冻结的 TURN/TCP 场景可复现。从源码副本根目录运行 `bin/test-integration`。分离构建与测试时，使用 [CI](../.github/workflows/integration.yml) 的 `core` 阶段构建，把 `wataru-core`、`wataru-lab`、`uu-client`、`uu-host` 和 `relay-fixture` 放入同一目录，只读挂载到 `/bin-test`，改用 `bin/test-integration --binaries /bin-test`。
+启动专用容器时使用 `--network none --add-host only-at-exit.test:127.0.0.1`，并设置 `--sysctl net.ipv4.tcp_wmem="4096 16384 65536"`，使冻结的 TURN/TCP 场景可复现。从源码副本根目录运行 `bin/test-integration`。分离构建与测试时，使用 [CI](../.github/workflows/integration.yml) 的 `core` 阶段构建，把 `wataru-core`、`wataru-lab`、`uu-client`、`uu-host` 和 `relay-fixture` 放入同一目录，只读挂载到 `/bin-test`，仍从同一份源码的根目录运行 `bin/test-integration --binaries /bin-test`。
 
-完整的 IP 与 QUIC 检查需另按[网络实验](network-e2e.md#复现)配置 TUN、双栈转发和网络权限。保留上述发送缓冲设置，在该容器内运行：
+完整的 IP 与 QUIC 检查需另按[网络实验](network-e2e.md#复现)配置 TUN、双栈转发和网络权限。保留上述名称映射和发送缓冲设置，在该容器内运行：
 
 ```bash
 cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/wataru-tun
