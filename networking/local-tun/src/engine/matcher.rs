@@ -133,7 +133,8 @@ impl Table {
     /// 最先命中的条件。归属和地址只在轮到需要它们的条件时才查询。
     pub async fn find(&self, subject: &Subject<'_>) -> Decide<Option<usize>> {
         let name = subject.address.is_none().then_some(subject.host);
-        let facts = &mut Facts { subject, name, address: subject.address, process: None, checked: HashMap::new() };
+        let address = subject.known_address()?;
+        let facts = &mut Facts { subject, name, address, process: None, checked: HashMap::new() };
         facts.first(self, true).await
     }
 }

@@ -762,6 +762,31 @@ async fn subscriptions_resolve_only_with_consent_and_direct_uses_the_same_answer
 }
 
 #[tokio::test(flavor = "local")]
+async fn no_resolve_subscriptions_use_the_address_learned_by_a_missed_local_rule() {
+    let folder = Folder::new();
+    let rows = [
+        ("IP-CIDR", "203.0.113.0/24", "REJECT", true),
+        ("IP-CIDR6", "2001:db9::/32", "Service", true),
+        ("MATCH", "", "DIRECT", false),
+    ];
+    let mapping = json!({ "REJECT": "reject", "Service": "b", "DIRECT": "direct" });
+    let config = plan(json!({
+        "subscriptionsPath": subscribe(&folder, &rows, mapping, false),
+        "profile": rules(json!([rule("cidr", "198.51.100.0/24", "a")])),
+        "dns": { "matchAddresses": true },
+    }));
+    let mut calls = Lookups::default();
+    let lab = Lab::with(config, |host| calls = resolved(host, &["203.0.113.9", "2001:db9::9"]));
+    for (id, kind, expected) in [(1, A, Action::Reject), (2, AAAA, proxied(12002, "app.test"))] {
+        let address = lab.resolve("app.test", kind).await.unwrap();
+        assert_eq!(lab.open(id, &address).await, expected);
+        assert_eq!(lab.last()["sourceID"], SOURCE);
+        assert_eq!(lab.last()["ruleID"], id.to_string());
+        assert_eq!(calls.borrow().len(), id as usize);
+    }
+}
+
+#[tokio::test(flavor = "local")]
 async fn local_rules_subscriptions_and_recommendations_agree_in_preview_and_connections() {
     let folder = Folder::new();
     let path = subscribe(&folder, &[("DST-PORT", "8000", "Service", false)], json!({ "Service": "a" }), false);
