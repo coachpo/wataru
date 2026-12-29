@@ -40,7 +40,7 @@ install -m 755 "$CARGO_TARGET_DIR/$target/release/wataru-core" "$app/bin/wataru"
 ln -s wataru "$app/bin/wataru-server"
 (
   cd transports/uu
-  bash scripts/package.sh "$target"
+  bash scripts/package.sh "$target" "v$version"
 )
 install -m 755 "$CARGO_TARGET_DIR/release-host/$target/release/uu-host" "$app/bin/"
 install -m 644 transports/uu/LICENSE "$app/uu-host-LICENSE"

@@ -1,4 +1,4 @@
-"""不访问钥匙串和真实配置文件，只验证打包阶段对描述文件与产物的交叉检查。"""
+"""不访问钥匙串和真实配置文件，只验证打包阶段对描述文件和内置组件的检查。"""
 
 from copy import deepcopy
 from datetime import datetime
@@ -10,7 +10,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-check_profile = runpy.run_path(str(ROOT / "packaging/macos/verify.py"))["check_profile"]
+verify = runpy.run_path(str(ROOT / "packaging/macos/verify.py"))
+check_profile = verify["check_profile"]
 TEAM = "TESTTEAM01"
 PROVIDERS = "com.apple.developer.networking.networkextension"
 INSTALL = "com.apple.developer.system-extension.install"
@@ -39,6 +40,15 @@ def pair(app=True):
 
 
 class DistributionTests(unittest.TestCase):
+    def test_bundled_uu_matches_application_and_release(self):
+        version = (ROOT / "VERSION").read_text().strip()
+        for application in ("service", "loopback"):
+            uu = dict(name="uu-client", version=version, application=application)
+            verify["check_uu"](uu, application)
+            for change in (dict(version=version + "-dev"), dict(name="uu-host"), dict(application="other")):
+                with self.subTest(application=application, change=change), self.assertRaises(SystemExit):
+                    verify["check_uu"]({**uu, **change}, application)
+
     def test_allowed_leaf_need_not_be_first_and_profile_may_allow_more(self):
         for app in (True, False):
             case = pair(app)

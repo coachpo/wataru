@@ -13,6 +13,8 @@
 | `cloudflared` | Linux 使用官方二进制，macOS 从同版官方源码构建 |
 | `LocalTunService`、`LocalTunOwner` | [SwiftPM](../apps/macos/Package.swift)，前者是特权网络服务，后者以普通用户查询连接归属 |
 
+随包内核和 UU 组件的发行版本必须与仓库根目录的 [VERSION](../VERSION) 一致。升级时同步更新[内核](../core/Cargo.toml)和 [UU](../transports/uu/Cargo.toml) 工作区的版本及锁文件。运行时内核仍按 [`control` 机器接口版本](../transports/uu/docs/configuration.md)判断主控是否兼容。
+
 ## 内核
 
 - 使用 Rust 1.100.1，按 `core/Cargo.lock` 离线编译。[Mac 打包脚本](../bin/build-macos)会先按锁文件取得依赖，[Linux 打包脚本](../bin/build-linux)要求事先预取，见[构建说明](../CONTRIBUTING.md#gnu-linux-构建)。

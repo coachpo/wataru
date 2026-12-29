@@ -146,6 +146,11 @@ def preflight(core, helpers, work):
     require(reply and json.loads(reply)["outcome"] == "succeeded", f"内核未通过随包组件预检: {reply.strip()}")
 
 
+def check_uu(uu, application):
+    require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
+    require(uu["version"] == VERSION, f"uu-client 版本与 VERSION 不符: {uu['version']}")
+
+
 def inspect_helpers(contents, identifier, arch, team, application):
     helpers = contents / "Helpers"
     require({helper.name for helper in helpers.iterdir()} == set(HELPERS), "内置组件与清单不符")
@@ -172,7 +177,7 @@ def inspect_helpers(contents, identifier, arch, team, application):
                 f"cloudflared 版本不符: {cf}")
         run(helpers / "cloudflared", "access", "tcp", "--help")
         uu = json.loads(run(helpers / "uu-client", "--state-dir", work, "version", "--json"))["data"]
-        require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
+        check_uu(uu, application)
         preflight(helpers / "wataru-core", helpers, work)
         print(f"wataru-core {core} · {cf} · uu-client {uu['version']} ({application})")
 

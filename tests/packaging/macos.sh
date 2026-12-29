@@ -18,6 +18,7 @@ python3 -IB "$root/packaging/macos/verify.py" --native-arch >/dev/null
 target=aarch64-apple-darwin
 # 应用包检查只需要从源码构建充当出口的测试工具，内核一律取自应用包。
 build="${CARGO_TARGET_DIR:-$root/core/target}/macos-test"
+[[ "$build" == /* ]] || build="$PWD/$build"
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \
   --manifest-path "$root/core/Cargo.toml" -p wataru-lab
 lab="$build/$target/debug/wataru-lab"
