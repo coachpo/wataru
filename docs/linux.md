@@ -135,9 +135,12 @@ systemctl --user status wataru.service
 
 1. 用 `ldd --version` 确认 glibc 不低于 2.34。旧版出口在更旧的 glibc 上也能运行，本版不能。
 2. 用旧版停止服务：执行 `wataru stop`，由 systemd 管理时执行 `systemctl --user stop wataru.service`。
-3. 把新包解压到另一个目录并保留旧目录，两个软件包同名时换一个目录名。先在新目录执行 `bin/wataru doctor`，启用出口时核对 `checks.server` 中的身份和指纹。如果身份校验失败，保留原链接，用旧版恢复服务；通过后再执行 `bin/wataru install`。用户服务文件没有变化，不必重新安装。
-4. 使用 IP 出口时，在新目录重新授予 helper 权限，见 [Linux IP 出口](linux-tun.md)。
-5. 重新启动服务，用 `wataru doctor` 核对证书指纹、地址和能力，再从 Mac 检查链路。
+3. 把新包解压到另一个目录并保留旧目录，两个软件包同名时换一个目录名。在新目录执行 `bin/wataru doctor`，启用出口时比对 `checks.server.serverName` 和 `checks.server.fingerprint`。如果身份校验失败，保留原链接，用旧版恢复服务。
+
+   原配置已启用 IP 时，新目录的 helper 尚未授权，`doctor` 会返回 1。只有其余检查通过、`checks.ip.helperReady` 为 `false` 且 `checks.ip.helperError` 仅提示缺少 `CAP_NET_ADMIN` 时，才可把这项检查留到授权后重做。
+
+4. 预检通过后执行 `bin/wataru install`。用户服务文件没有变化，不必重新安装。使用 IP 出口时，按 [Linux IP 出口](linux-tun.md) 为新目录的 helper 重新授权并检查。
+5. 重新启动服务，确认 `wataru doctor` 返回 0，核对证书指纹、地址和能力，再从 Mac 检查链路。
 
 退回时，旧版的安装命令不认识本版目录，直接执行会报告 `无法核对原安装`。停止服务后先由本版撤销链接，再装回旧版：
 
