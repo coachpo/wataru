@@ -477,6 +477,95 @@ async fn a_reset_does_not_restart_the_tail_budget_while_draining() {
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
 }
 
+/// TCP 复位时已经有 DATA 写进 TLS，但窄窗口使最后一批还没有刷完。
+#[cfg(target_os = "linux")]
+async fn reset_during_tunnel_write(reverse: bool, length: usize, resumes: bool) {
+    use wataru_tunnel::{
+        frame::Decoder,
+        link::{Framing, Lifetime},
+    };
+
+    let (tls, mut peer) = narrow(Protocol::Tcp).await;
+    let lifetime = Lifetime { own: PATIENCE, peer: PATIENCE };
+    let sink = Tunnel::start(tls, &[], Framing::Frames, lifetime).unwrap();
+    let observer = sink.observer();
+    let (mut app, local) = sockets().await;
+    let (source, sink) = (Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink));
+    let (far, near) = if reverse { (source, sink) } else { (sink, source) };
+    let task = tokio::spawn(relay(far, near, PATIENT));
+    let body = pattern(length, 44);
+    app.write_all(&body).await.unwrap();
+    sock::drained(&app, PATIENCE).await;
+    let mut wire = vec![0; 4];
+    soon(peer.read_exact(&mut wire)).await.unwrap();
+
+    tokio::time::pause();
+    let started = Tick::now();
+    sock::reset(app, false);
+    if resumes {
+        tokio::time::sleep(SECOND / 2).await;
+        tokio::time::resume();
+        assert!(!observer.is_closed(), "尚有时间交付剩余数据：{length}");
+        soon(peer.read_to_end(&mut wire)).await.unwrap();
+    }
+    assert_eq!(soon(task).await.unwrap().unwrap_err().code(), "ECONNRESET");
+    assert!(observer.is_closed(), "返回前必须释放 TLS");
+    if !resumes {
+        let elapsed = started.elapsed();
+        tokio::time::resume();
+        assert!((SECOND..SECOND + Duration::from_millis(100)).contains(&elapsed), "{elapsed:?}");
+        assert!(soon(peer.read_to_end(&mut wire)).await.is_err());
+    }
+    let mut decoder = Decoder::new(false);
+    let mut received = Vec::new();
+    decoder.feed(&wire, |part| received.extend_from_slice(part)).unwrap();
+    assert!(!decoder.ended() && !received.is_empty() && body.starts_with(&received));
+    assert_eq!(received.len() == body.len(), resumes);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_reset_limits_the_tunnel_tail_to_one_second() {
+    for reverse in [false, true] {
+        // 小块已进 TLS；大块在等发送队列腾出余量时就耗尽尾部期限。
+        for length in [60_000, 220_000] {
+            reset_during_tunnel_write(reverse, length, false).await;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_reader_resuming_within_the_tail_receives_all_queued_data() {
+    for reverse in [false, true] {
+        for length in [60_000, 90_000] {
+            reset_during_tunnel_write(reverse, length, true).await;
+        }
+    }
+}
+
+/// 独立撤销仍按本端存活期限和通知上限的较小值等待，不使用 TCP 转发的尾部期限。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn standalone_cancellation_keeps_its_notice_budget() {
+    use wataru_tunnel::link::{Framing, Lifetime};
+
+    for (protocol, own) in [(Protocol::Tcp, PATIENCE), (Protocol::Packet, PATIENCE), (Protocol::Packet, SECOND / 2)] {
+        let (tls, _peer) = narrow(protocol).await;
+        let tunnel = Tunnel::start(tls, &[], Framing::Frames, Lifetime { own, peer: PATIENCE }).unwrap();
+        tunnel.push(vec![7; 60_000]).unwrap();
+        let observer = tunnel.observer();
+        tokio::time::pause();
+        let started = Tick::now();
+        Channel::Tunnel(tunnel).abort(wataru_base::Fault::aborted("主动取消")).await;
+        let elapsed = started.elapsed();
+        tokio::time::resume();
+        assert!(observer.is_closed());
+        let limit = own.min(sock::LINGER);
+        assert!((limit..limit + Duration::from_millis(100)).contains(&elapsed), "{protocol:?}: {elapsed:?}");
+    }
+}
+
 /// 本机桥两端都是隧道，任一侧写不动都要有期限。
 #[tokio::test]
 async fn bridged_tunnels_are_bounded_in_both_directions() {

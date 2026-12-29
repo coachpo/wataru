@@ -48,19 +48,22 @@ pub async fn relay(far: Channel, near: Channel, stall: Stall) -> Result<()> {
     match outcome {
         Ok(()) => tokio::try_join!(settled(far), settled(near)).map(drop),
         Err(fault) => {
-            let remaining = TAIL.saturating_sub(tail.get_or_init(Tick::now).elapsed());
-            tokio::join!(release(far, &fault, remaining), release(near, &fault, remaining));
+            let deadline = *tail.get_or_init(Tick::now) + TAIL;
+            tokio::join!(release(far, &fault, deadline), release(near, &fault, deadline));
             Err(fault)
         }
     }
 }
 
 /// 取消一端。TCP 要先等已经写出的数据送达，否则复位会把它们一起丢弃。
-async fn release(channel: Channel, fault: &Fault, remaining: Duration) {
-    if let Channel::Tcp(tcp) = &channel {
-        tcp.drained(remaining).await;
+async fn release(channel: Channel, fault: &Fault, deadline: Tick) {
+    match channel {
+        Channel::Tcp(tcp) => {
+            tcp.drained(deadline.saturating_since(Tick::now())).await;
+            tcp.reset();
+        }
+        Channel::Tunnel(tunnel) => tunnel.release(fault.clone(), deadline).await,
     }
-    channel.abort(fault.clone()).await;
 }
 
 async fn settled(channel: Channel) -> Result<()> {

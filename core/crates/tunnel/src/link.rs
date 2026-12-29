@@ -72,6 +72,13 @@ struct Shared {
     peer: SocketAddr,
 }
 
+#[derive(Clone, Copy)]
+enum Cancellation {
+    Ordinary,
+    /// 转发另一端失效，已送达前缀的交付期限包含 TLS 发送队列。
+    Tail(Tick),
+}
+
 #[derive(Default)]
 struct State {
     inbound: BytesMut,
@@ -90,7 +97,7 @@ struct State {
     write_limit: Option<(Duration, &'static str)>,
     monitoring: bool,
     /// 上层主动取消。
-    cancelled: bool,
+    cancellation: Option<Cancellation>,
     /// 上层已完成双向交接并离开，驱动不能再依赖上层的排空计时器。
     abandoned: bool,
     failure: Option<Fault>,
@@ -135,13 +142,13 @@ impl Shared {
         self.state.lock().expect("隧道状态锁")
     }
 
-    fn destroy(&self, reason: Fault) {
+    fn destroy(&self, reason: Fault, cancellation: Cancellation) {
         {
             let mut state = self.state();
             if state.closed || state.failure.is_some() {
                 return;
             }
-            state.cancelled = true;
+            state.cancellation = Some(cancellation);
             state.fail(reason);
             State::wake(&mut state.driver);
         }
@@ -230,7 +237,7 @@ impl Tunnel {
         let suffix = if negotiating { state.fragment.map_or(0, |(len, _)| len) } else { 0 };
         let available = state.inbound.len().saturating_sub(suffix);
         // 失败之前已经收到的数据仍然有效，先交付再报告失败。主动取消则不再交付。
-        if available == 0 || state.cancelled {
+        if available == 0 || state.cancellation.is_some() {
             if !state.cut {
                 state.check()?;
             }
@@ -338,7 +345,13 @@ impl Tunnel {
 
     /// 主动取消。已关闭或已失败时不起作用。
     pub fn destroy(&self, reason: Fault) {
-        self.shared.destroy(reason);
+        self.shared.destroy(reason, Cancellation::Ordinary);
+    }
+
+    /// 在转发剩余的尾部期限内送出排队的数据，等待驱动实际释放连接。
+    pub(crate) async fn release(self, reason: Fault, deadline: Tick) {
+        self.shared.destroy(reason, Cancellation::Tail(deadline));
+        let _ = self.closed().await;
     }
 
     pub fn failure(&self) -> Option<Fault> {
@@ -406,7 +419,7 @@ pub struct Observer(Arc<Shared>);
 impl Observer {
     /// 同 [`Tunnel::destroy`]。
     pub fn destroy(&self, reason: Fault) {
-        self.0.destroy(reason);
+        self.0.destroy(reason, Cancellation::Ordinary);
     }
 
     /// 等到隧道关闭，不论是否正常。
@@ -520,7 +533,7 @@ impl Driver {
     /// 登记唤醒并跟进上层的状态变化。
     fn follow(&mut self, cx: &Context<'_>) -> Result<()> {
         let mut state = self.shared.state();
-        if state.cancelled {
+        if state.cancellation.is_some() {
             return state.check();
         }
         State::wait(&mut state.driver, cx);
@@ -720,17 +733,26 @@ impl Driver {
     /// 异常结束。先让上层看到原因，再在期限内通知对端。
     ///
     /// 主动取消之前已经排队的数据照常送出：来源发完数据随即复位很常见，对端应当先收到完整的前缀，
-    /// 再看到中断。对端早已停读时不再等待，剩余的数据直接放弃。
+    /// 再看到中断。转发按剩余期限交付，独立取消遇到积压已满则不再等待。
     async fn leave(&mut self, fault: Fault) {
-        let blocked = self.unflushed >= RECORD_LIMIT;
-        let requested = {
+        let mut limit = self.own.min(LINGER);
+        let deliver = {
             let mut state = self.shared.state();
             state.fail(fault.clone());
-            if !state.cancelled || blocked {
+            let deliver = match state.cancellation {
+                Some(Cancellation::Tail(deadline)) if self.protocol != Protocol::Packet => {
+                    // 满一批并不说明对端已停读。只用原期限内的余量，不因部分刷出续期。
+                    limit = limit.min(deadline.saturating_since(Tick::now()));
+                    !limit.is_zero()
+                }
+                Some(_) => self.unflushed < RECORD_LIMIT,
+                None => false,
+            };
+            if !deliver {
                 state.outbound.clear();
                 state.queued = 0;
             }
-            state.cancelled
+            deliver
         };
         self.shared.changed.notify_waiters();
         if self.eof || self.shut || self.end == End::Encoded {
@@ -742,12 +764,12 @@ impl Driver {
             Protocol::Packet if self.decoder.is_some() && self.end == End::Open && !fault.is(CANCELLED) => {
                 Notice::Frame
             }
-            _ if !requested || blocked => return,
+            _ if !deliver => return,
             Protocol::Tcp => Notice::Close,
             Protocol::Packet | Protocol::Bridge => Notice::Nothing,
         };
         self.heartbeat = None;
-        within(self.own.min(LINGER), poll_fn(|cx| self.poll_notice(cx, &mut notice))).await;
+        within(limit, poll_fn(|cx| self.poll_notice(cx, &mut notice))).await;
         drain(self.tls.get_ref().0.tcp());
     }
 
