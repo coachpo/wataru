@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -158,6 +159,23 @@ def owners(target, table):
 def no_arrivals(*targets):
     ready, _, _ = select.select(targets, [], [], 0)
     assert not ready, f"目标收到额外连接或报文：{ready}"
+
+
+def joined_ack(lab):
+    """确认夹带应答时，独立扩展对端不能提交目标。"""
+    token = secrets.token_bytes(32)
+    settings = {"token": base64.b64encode(token).decode()}
+    client, peer = socket.socketpair()
+    with peer:
+        # 只替换已完成 TLS 的字节通道，预先放入与 joinedAck 相同的一批明文。
+        with client, patch("bridge.connect", return_value=client):
+            peer.sendall(b'\0{"ok":true}\n')
+            try:
+                Channel(settings, "tcp", host=SITE, port=80).close()
+            except AssertionError:
+                pass
+        assert exactly(peer, len(token)) == token
+        assert not peer.recv(1), "令牌确认夹带应答时仍发送了目标"
 
 
 def admission(lab):
@@ -521,7 +539,7 @@ def main():
     with site_address(), tempfile.TemporaryDirectory(prefix="wataru-bridge-") as work:
         lab = Lab(args.core, Path(work))
         with lab.console:
-            for check in (admission, applications, http_posts, abandoned, identity, ip_with_dns, names):
+            for check in (joined_ack, admission, applications, http_posts, abandoned, identity, ip_with_dns, names):
                 check(lab)
                 print("通过", check.__doc__.split("；")[0].split("。")[0], flush=True)
 
