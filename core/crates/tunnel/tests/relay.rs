@@ -566,6 +566,32 @@ async fn standalone_cancellation_keeps_its_notice_budget() {
     }
 }
 
+/// 双向数据已经交付，一侧的 TLS 收尾失败仍要终止另一侧，不能把驱动留到存活期限。
+#[tokio::test]
+async fn bridge_reclaims_both_drivers_if_a_peer_breaks_during_tls_shutdown() {
+    for break_far in [true, false] {
+        let (far, mut exit) = against_raw(Protocol::Tcp, PATIENCE).await;
+        let (near, mut extension) = against_raw(Protocol::Bridge, PATIENCE).await;
+        let observed = [far.observer(), near.observer()];
+        let stall = Stall { limit: PATIENCE, tunnels: true };
+        let task = tokio::spawn(relay(Channel::Tunnel(far), Channel::Tunnel(near), stall));
+        for peer in [&mut exit, &mut extension] {
+            peer.write_all(&END_FRAME).await.unwrap();
+            peer.flush().await.unwrap();
+        }
+        for peer in [&mut exit, &mut extension] {
+            assert_eq!(soon(read_all(peer)).await, (END_FRAME.to_vec(), true));
+        }
+        // 两边都收到了 close_notify，一个对端发送非法尾帧，另一个对端保持静默。
+        let broken = if break_far { &mut exit } else { &mut extension };
+        broken.write_all(&END_FRAME).await.unwrap();
+        broken.flush().await.unwrap();
+        let fault = tokio::time::timeout(SECOND, task).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(fault.to_string(), "应用 END 之后仍有数据");
+        assert!(observed.iter().all(|side| side.is_closed()), "还有一端没有释放 TLS");
+    }
+}
+
 /// 本机桥两端都是隧道，任一侧写不动都要有期限。
 #[tokio::test]
 async fn bridged_tunnels_are_bounded_in_both_directions() {

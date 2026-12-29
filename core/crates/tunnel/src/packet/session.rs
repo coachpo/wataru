@@ -77,9 +77,7 @@ pub async fn relay(
     }
     .await;
     if let Err(fault) = &outcome {
-        far.destroy(fault.clone());
-        near.destroy(fault.clone());
-        let _ = far.closed().await;
+        far.cancel_pair(&near, fault).await;
     }
     meter.close();
     outcome

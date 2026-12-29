@@ -117,6 +117,20 @@ async fn a_lost_extension_cancels_the_exit_session() {
     assert_eq!(soon(exit.failed()).await.code(), "ERR_PACKET_CANCELLED");
 }
 
+#[tokio::test]
+async fn an_already_failed_exit_still_waits_for_the_extension_to_be_released() {
+    let (far, mut exit) = against_raw(Protocol::Packet, SECOND).await;
+    let (local, _extension) = channel(Protocol::Bridge).await;
+    let near = Tunnel::start(local, &[], Framing::Raw, Lifetime { own: SECOND, peer: SECOND }).unwrap();
+    let observed = near.observer();
+    exit.write_all(&[0xff, 0, 0]).await.unwrap();
+    exit.flush().await.unwrap();
+    let failure = soon(far.closed()).await.unwrap_err();
+    let outcome = relay(far, near, &udp(), 0, SECOND, &Meter::default()).await;
+    assert_eq!(outcome, Err(failure));
+    assert!(observed.is_closed(), "扩展仍占用本机桥名额");
+}
+
 /// 出口已经结束，但不再接收上行。不能无限等待最后一批数据后面的 END。
 #[cfg(target_os = "linux")]
 #[tokio::test]

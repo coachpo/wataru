@@ -348,6 +348,13 @@ impl Tunnel {
         self.shared.destroy(reason, Cancellation::Ordinary);
     }
 
+    /// 一侧可能已经失败并结束，另一侧仍在等待 TLS 关闭。桥接会话到两端都释放才算结束。
+    pub(crate) async fn cancel_pair(&self, other: &Self, fault: &Fault) {
+        self.destroy(fault.clone());
+        other.destroy(fault.clone());
+        let _ = tokio::join!(self.closed(), other.closed());
+    }
+
     /// 在转发剩余的尾部期限内送出排队的数据，等待驱动实际释放连接。
     pub(crate) async fn release(self, reason: Fault, deadline: Tick) {
         self.shared.destroy(reason, Cancellation::Tail(deadline));
@@ -383,10 +390,11 @@ impl Tunnel {
         self.shared.settled(|state| state.closed.then(|| state.check())).await
     }
 
-    /// 结束写侧并丢弃剩余数据，等待关闭；到期改为取消。
+    /// 结束写侧并丢弃剩余数据，到期改为取消；两种情况都等到驱动释放连接。
     pub async fn settle(self, limit: Duration) {
         if within(limit, self.drain()).await.is_none() {
             self.destroy(Fault::plain("已取消隧道关闭等待"));
+            let _ = self.closed().await;
         }
     }
 

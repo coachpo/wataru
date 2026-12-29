@@ -46,7 +46,7 @@ pub async fn relay(far: Channel, near: Channel, stall: Stall) -> Result<()> {
         }
     };
     match outcome {
-        Ok(()) => tokio::try_join!(settled(far), settled(near)).map(drop),
+        Ok(()) => settled(far, near).await,
         Err(fault) => {
             let deadline = *tail.get_or_init(Tick::now) + TAIL;
             tokio::join!(release(far, &fault, deadline), release(near, &fault, deadline));
@@ -66,10 +66,20 @@ async fn release(channel: Channel, fault: &Fault, deadline: Tick) {
     }
 }
 
-async fn settled(channel: Channel) -> Result<()> {
-    match channel {
-        Channel::Tunnel(tunnel) => tunnel.closed().await,
-        Channel::Tcp(_) => Ok(()),
+async fn settled(far: Channel, near: Channel) -> Result<()> {
+    match (far, near) {
+        (Channel::Tunnel(far), Channel::Tunnel(near)) => {
+            let result = tokio::try_join!(far.closed(), near.closed()).map(drop);
+            if let Err(fault) = &result {
+                far.cancel_pair(&near, fault).await;
+            }
+            result
+        }
+        (Channel::Tunnel(tunnel), Channel::Tcp(tcp)) | (Channel::Tcp(tcp), Channel::Tunnel(tunnel)) => {
+            drop(tcp);
+            tunnel.closed().await
+        }
+        (Channel::Tcp(_), Channel::Tcp(_)) => Ok(()),
     }
 }
 

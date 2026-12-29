@@ -505,7 +505,9 @@ async fn settling_discards_input_but_not_forever() {
     let (tunnel, mut peer) = against_raw(Protocol::Tcp, Duration::from_secs(30)).await;
     peer.write_all(&data(b"ignored")).await.unwrap();
     peer.flush().await.unwrap();
+    let observer = tunnel.observer();
     soon(tunnel.settle(Duration::from_millis(50))).await;
+    assert!(observer.is_closed(), "归还名额之前必须释放 TLS");
     assert_eq!(soon(read_all(&mut peer)).await, (END_FRAME.to_vec(), true));
 }
 

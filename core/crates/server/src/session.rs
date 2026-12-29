@@ -189,9 +189,10 @@ enum Device {
 
 /// 发送最后的应答并等待会话收尾，超过 `limit` 就直接关闭。
 async fn answer(tunnel: Tunnel, reply: &[u8], limit: Duration) {
-    if tunnel.push(Bytes::copy_from_slice(reply)).is_ok() {
-        tunnel.settle(limit).await;
+    if tunnel.push(Bytes::copy_from_slice(reply)).is_err() {
+        return drop(tunnel.closed().await);
     }
+    tunnel.settle(limit).await;
 }
 
 /// 隧道失败，或对端已结束写侧。
