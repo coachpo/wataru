@@ -268,7 +268,7 @@ async fn a_network_change_during_the_final_poll_cancels_the_unclaimed_connection
 
 /// HTTP 外层刚检查完应用，正在同一次轮询内推进其中一条建链。扣住线路确认，
 /// 直到应用复位确已到达，不能把缓存的 POST 交给已接通的出口。
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn http_rechecks_the_application_at_the_actual_handoff() {
     let mut gateway = Gateway::start(LONG).await;
     let mut lab = patient(gateway.address);
@@ -280,8 +280,11 @@ async fn http_rechecks_the_application_at_the_actual_handoff() {
     let gate = Mutex::new(Some((notify, resume)));
     let notify = Box::new(move |_: &str, _| {
         let (notify, resume) = gate.lock().unwrap().take().unwrap();
-        notify.send(()).unwrap();
-        resume.recv_timeout(LONG).expect("未等到复位");
+        // 只扣住本次 HTTP 轮询；同一运行时的 I/O 驱动仍要能通知观察套接字复位。
+        tokio::task::block_in_place(|| {
+            notify.send(()).unwrap();
+            resume.recv_timeout(LONG).expect("未等到复位");
+        });
     });
     let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
     let network = network("auto", gateway.address, &lab.entry.common, resolver, Some(notify));
