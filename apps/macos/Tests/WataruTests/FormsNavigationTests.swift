@@ -308,11 +308,15 @@ struct FormsNavigationTests {
         }
     }
 
-    @Test func deletionDoesNotActivateAnAdjacentRouteOrDropItsSharedIdentity() throws {
+    @Test(arguments: [true, false])
+    func deletionPreservesSharedIdentityAndRespectsTheLineSelection(locked: Bool) throws {
         try withRoutes { model, first, second in
+            if locked { model.choose(.route(id: first.id)) }
             let identity = try #require(model.config.selectedEndpoint)
             model.deleteEndpoint(identity)
-            #expect(model.confirmation == nil)
+            #expect(model.confirmation?.detail.contains("2 条线路") == true)
+            model.confirmation = nil
+            #expect(try model.store.load().current.routes == [first, second])
             model.deleteRoute(first)
             model.confirmation = nil
             #expect(try model.store.load().current.selectedRouteID == first.id)
@@ -320,7 +324,8 @@ struct FormsNavigationTests {
             model.deleteRoute(first)
             try confirm(model)
             let after = try model.store.load().current
-            #expect(after.selectedRouteID == nil)
+            #expect(after.selectedRouteID == (locked ? nil : second.id))
+            #expect(after.outbound == (locked ? nil : Outbound.automatic(endpointID: identity.id)))
             #expect(after.routes == [second])
             #expect(after.endpoints == [identity])
             model.deleteRoute(second)

@@ -46,11 +46,11 @@ struct ControlRecoveryTests {
         }
         await model.bootstrap()
         model.start()
+        await model.operation?.value
         if mode.usesNetworkExtension {
             #expect(model.confirmation?.detail.contains(alternative.address) == true)
             try await LifecycleTests().confirm(model)
         }
-        await model.operation?.value
         await model.capture.finishReconciliation()
         try #require(model.snapshot.state == .listening && model.capture.issue == nil)
         try await body(model, control, system, ext)

@@ -231,6 +231,8 @@ struct LocalTunRuntimeTests {
             config.upsert(spare)
             config.upsert(captured)
             primary.record.current = config
+            // 与入口实际回执一致，只报告锁定的线路，未选中的线路不参与当前接管。
+            primary.snapshot.routeIDs = Participant(planned: config).routes.map(\.id)
             control.current = primary.snapshot
             let listener = try #require(primary.snapshot.instance)
             tun.start(original, in: collection)

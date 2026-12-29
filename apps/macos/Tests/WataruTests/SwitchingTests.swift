@@ -136,12 +136,8 @@ extension LifecycleTests {
             if outcome == "applied" { control.onApply = { throw DesktopError.offline } }
             else { control.applyError = .offline }
             if outcome == "undecided" {
-                // 应答中断时入口仍在准备，结果要等它自己给出。
-                control.onSnapshot = {
-                    guard let pending = model.record.pending else { return }
-                    control.current.switching = .init(requestID: pending.requestID, routeID: routes[2].id)
-                }
-                control.applyError = .offline
+                // 丢失回执后第一次复查无法核实状态，再次查询才看到入口正在准备。
+                control.onSnapshot = { throw DesktopError.conflict }
             }
             model.choose(.route(id: routes[2].id))
             await model.operation?.value
@@ -155,10 +151,13 @@ extension LifecycleTests {
                 #expect(try model.store.load().pending == nil && model.recovery == nil && model.issue != nil)
                 return
             }
-            await model.syncStatus()
             let pending = try #require(model.record.pending)
-            #expect(pending.phase == .applying && model.recovery == nil)
+            #expect(model.snapshot.state == .unknown)
             control.onSnapshot = nil
+            control.current.switching = .init(requestID: pending.requestID, routeID: routes[2].id)
+            await model.syncStatus()
+            #expect(model.snapshot.switching?.requestID == pending.requestID)
+            #expect(model.record.pending?.phase == .applying && model.recovery == nil)
             control.current.switching = nil
             control.current.requestID = pending.requestID
             control.current.routeID = routes[2].id

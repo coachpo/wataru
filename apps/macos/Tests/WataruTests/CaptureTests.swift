@@ -284,9 +284,11 @@ struct CaptureTests {
             candidate.capture.mode = mode
             ext.provisioned = duringConfirmation
             model.apply(candidate)
-            #expect(model.confirmation?.detail.contains("192.0.2.1:57725") == true)
-            try await LifecycleTests().confirm(model)
+            await model.operation?.value
             if duringConfirmation {
+                #expect(model.confirmation?.detail.contains("192.0.2.1:57725") == true)
+                try await LifecycleTests().confirm(model)
+                #expect(model.confirmation?.action == "保存并重启")
                 ext.provisioned = false
                 try await LifecycleTests().confirm(model)
             }
@@ -307,7 +309,7 @@ struct CaptureTests {
     }
 
     @Test(arguments: [CaptureMode.transparent, .tun])
-    func automaticStartNeedsDirectConfirmationBeforePreflightAndCannotUseAStalePrompt(_ mode: CaptureMode) async throws {
+    func automaticStartNeedsDirectConfirmationBeforeLaunchAndCannotUseAStalePrompt(_ mode: CaptureMode) async throws {
         try await isolated { directory, proxy, ext in
             let store = ConfigStore(directory: directory)
             let json = RouteJSON.config(selected: "u", port: "54001")
@@ -322,21 +324,25 @@ struct CaptureTests {
             let capture = controller(directory, proxy, ext)
             let model = AppModel(store: store, control: control, capture: capture)
             await model.bootstrap()
+            await model.operation?.value
             #expect(model.confirmation?.detail.contains("192.0.2.12:40512") == true)
-            #expect(control.actions == [.snapshot] && ext.activations == 0)
+            #expect(control.actions == [.snapshot, .preflight] && ext.activations == 0)
             model.confirmation = nil
             #expect(try store.load() == original)
 
             model.start()
+            await model.operation?.value
             model.ingest(ServiceSnapshot(state: .unknown))
             try await LifecycleTests().confirm(model)
-            #expect(control.actions == [.snapshot] && ext.activations == 0)
+            #expect(control.actions == [.snapshot, .preflight, .preflight] && ext.activations == 0)
             #expect(try store.load() == original)
             model.ingest(ServiceSnapshot(state: .absent))
             model.start()
+            await model.operation?.value
             try await LifecycleTests().confirm(model)
             await capture.finishReconciliation()
-            #expect(control.actions == [.snapshot, .preflight, .start, .snapshot, .snapshot, .snapshot])
+            #expect(control.actions == [.snapshot, .preflight, .preflight, .preflight, .preflight,
+                                        .start, .snapshot, .snapshot, .snapshot])
             #expect(ext.sessions.map(\.mode) == [mode])
             #expect(model.config == config && model.record.pending == nil)
             let live = try #require(model.snapshot.instance)
@@ -345,6 +351,7 @@ struct CaptureTests {
             var changed = config
             changed.routes[0].dialPort = "40519"
             model.apply(changed)
+            await model.operation?.value
             #expect(model.confirmation?.detail.contains("192.0.2.12:40519") == true)
             model.confirmation = nil
             #expect(model.snapshot.instance == live && model.config == config && ext.stopped.isEmpty)
@@ -370,13 +377,14 @@ struct CaptureTests {
             await model.operation?.value
             #expect(model.issue?.contains(mapping.address) == true)
             #expect(model.confirmation == nil && model.record.pending == nil)
-            #expect(control.actions == [.snapshot] && ext.activations == 0)
+            #expect(control.actions == [.snapshot, .preflight] && ext.activations == 0)
             model.wizard.route.dialHost = "direct.example.test"
             model.draftChanged(to: model.wizardCandidate)
             #expect(model.formErrors.isEmpty && model.wizard.canSubmit(check: true))
             model.launchWizard(check: true)
+            await model.operation?.value
             #expect(model.confirmation?.detail.contains("direct.example.test:57725") == true)
-            #expect(control.actions == [.snapshot] && ext.activations == 0)
+            #expect(control.actions == [.snapshot, .preflight, .preflight] && ext.activations == 0)
         }
     }
 

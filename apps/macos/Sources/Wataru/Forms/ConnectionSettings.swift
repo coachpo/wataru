@@ -1,5 +1,10 @@
 import SwiftUI
 
+private struct FormValues: Equatable {
+    let saved: Configuration
+    let candidate: Configuration
+}
+
 /// 一组设置的草稿。改动保存后才生效，离开前由模型提示。
 private struct DraftForm<Content: View, Extra: View>: View {
     @Environment(AppModel.self) private var model
@@ -28,9 +33,11 @@ private struct DraftForm<Content: View, Extra: View>: View {
                 Spacer()
             }
         }
-        .onChange(of: candidate) {
-            model.dirty = changed
-            model.draftChanged(to: candidate)
+        .onChange(of: FormValues(saved: model.config, candidate: candidate)) { previous, current in
+            // 写回会先更新配置，再同步各字段的草稿。不要把中间状态当作用户编辑。
+            guard previous.saved == current.saved else { return }
+            model.dirty = current.candidate != current.saved
+            model.draftChanged(to: current.candidate)
         }
     }
 }

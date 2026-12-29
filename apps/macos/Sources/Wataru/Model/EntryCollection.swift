@@ -386,6 +386,11 @@ final class EntryCollection {
             if deferReview && entry.isPrimary { continue }
             entry.model.start()
             if deferReview, let operation = entry.model.operation { starting.append(operation) }
+            // 主入口自身无需确认时，先完成透明接管。否则附加入口的临时预留也会让主入口弹出确认。
+            if entry.isPrimary && entry.model.config.capture.mode == .transparent &&
+                batch.dropFirst().contains(where: { requested($0) }) {
+                await entry.model.operation?.value
+            }
         }
         if deferReview {
             for operation in starting { await operation.value }
