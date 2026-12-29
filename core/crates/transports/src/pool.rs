@@ -78,8 +78,8 @@ struct State {
     round: u64,
     /// 已有 IP 会话取过外层地址。此后切网要先重新采集，再通知。
     packet_routes: bool,
-    /// 切网或有新的 IP 会话时，旧批次的等待者随同结果通道转到新批次。
-    collecting: Option<watch::Sender<Vec<RouteStatus>>>,
+    /// 切网或有新的 IP 会话时，旧批次的等待者随同完成通知转到新批次。
+    collecting: Option<watch::Sender<()>>,
 }
 
 /// 守卫返回的线路下标、组件代次和外层地址。
@@ -246,6 +246,17 @@ fn blank(route: &Route, component_generation: u64, state: RouteState) -> RouteSt
 }
 
 impl State {
+    /// 记住承载本次 IP 会话的守卫。采样期间即使端口被复用也不能认领新组件。
+    fn forwarder(&self, peer: SocketAddr) -> Option<(usize, u64)> {
+        self.entries.iter().enumerate().find_map(|(index, entry)| {
+            let status = &entry.status;
+            (status.kind == RouteKind::Cloudflare
+                && peer.ip().to_canonical() == Ipv4Addr::LOCALHOST
+                && status.dial_port == Some(peer.port()))
+            .then_some((index, status.component_generation))
+        })
+    }
+
     /// 报告经过线路当前这一代组件时，返回它的下标。已有业务结论的报告不再归因。
     fn trace(&self, route_id: &str, report: &Report) -> Option<usize> {
         let number = |key| report.get(key).and_then(Value::as_u64).unwrap_or_default();
@@ -352,36 +363,16 @@ impl Pool {
         Some(session)
     }
 
-    /// 切换网络后立即重试退避中的线路，并更新其余线路的状态。
-    pub async fn network_changed(&self) {
-        let shared = &self.0;
-        let (network, pending) = {
-            let mut state = shared.lock();
-            if !shared.is_running() {
-                return;
+    /// 调用时即切换网络并重试退避中的线路。返回的任务等待重新采集并通知最新状态。
+    pub fn network_changed(&self) -> impl Future<Output = ()> + use<> {
+        let shared = self.0.clone();
+        let network = shared.switch_network();
+        async move {
+            let Some(network) = network else { return };
+            // 期间又切换过网络时，由最新的一次通知。
+            if shared.after_sampling(|state| state.network == network).await {
+                shared.changed();
             }
-            state.network += 1;
-            let packet_routes = state.packet_routes;
-            for entry in &mut state.entries {
-                if let Some(early) = entry.early.take() {
-                    entry.begin(RouteState::Starting);
-                    let _ = early.send(());
-                } else if (!packet_routes || entry.status.state != RouteState::Ready)
-                    && let Some(Link::Uu(link)) = &entry.link
-                {
-                    link.ask_outside();
-                }
-            }
-            // 切网和启动新批次共用一次加锁，旧批次不能在两者之间发布地址。
-            (state.network, packet_routes.then(|| shared.collect(&mut state)))
-        };
-        if let Some(mut result) = pending {
-            result.changed().await.expect("采集任务总会交付结果");
-        }
-        // 期间又切换过网络时，由最新的一次通知。
-        let latest = shared.lock().network == network;
-        if latest {
-            shared.changed();
         }
     }
 
@@ -389,50 +380,45 @@ impl Pool {
     ///
     /// 采集期间网络又变化时，等到新网络的结果才返回，调用方不会带着已失效的地址装载路由。
     pub async fn refresh_outside(&self) -> Vec<RouteStatus> {
-        self.refresh(false).await
+        self.refresh(None).await.expect("未指定守卫时总有快照")
     }
 
-    /// 接管前核对 IP 会话实际使用的受管监听，不以首选线路代替。正在承载会话的 cloudflared
-    /// 必须在建链后确认活动对端；其他线路的单次采样失败只保留原排除项。
-    pub async fn refresh_for(&self, peer: SocketAddr) -> Option<Vec<RouteStatus>> {
-        let required = self.0.lock().entries.iter().enumerate().find_map(|(index, entry)| {
-            let status = &entry.status;
-            (status.kind == RouteKind::Cloudflare
-                && peer.ip().to_canonical() == Ipv4Addr::LOCALHOST
-                && status.dial_port == Some(peer.port()))
-            .then_some((index, status.component_generation))
-        });
-        self.refresh(required.is_some()).await;
-        // 采集结束到本任务恢复之间可能已经换代，交付前重新核对并取最新状态。
-        let state = self.0.lock();
-        if let Some((index, generation)) = required {
-            let entry = &state.entries[index];
-            if !self.0.is_running()
-                || entry.status.component_generation != generation
-                || entry.confirmed != state.round
-                || entry.outside.is_empty()
-            {
-                return None;
-            }
-        }
-        Some(self.0.snapshot(&state))
+    /// 调用时登记 IP 会话实际使用的受管监听并启动采集，交付时核对最新一批结果。正在承载会话的
+    /// cloudflared 必须在建链后确认活动对端；其他线路的单次采样失败只保留原排除项。
+    pub fn refresh_for(&self, peer: SocketAddr) -> impl Future<Output = Option<Vec<RouteStatus>>> + use<> {
+        self.refresh(Some(peer))
     }
 
-    async fn refresh(&self, fresh: bool) -> Vec<RouteStatus> {
-        let shared = &self.0;
-        let mut result = {
+    fn refresh(&self, peer: Option<SocketAddr>) -> impl Future<Output = Option<Vec<RouteStatus>>> + use<> {
+        let shared = self.0.clone();
+        let required = {
             let mut state = shared.lock();
-            if !shared.is_running() {
-                return shared.snapshot(&state);
+            let required = peer.and_then(|peer| state.forwarder(peer));
+            if shared.is_running() {
+                state.packet_routes = true;
+                if required.is_some() || state.collecting.is_none() {
+                    shared.collect(&mut state);
+                }
             }
-            state.packet_routes = true;
-            match &state.collecting {
-                Some(batch) if !fresh => batch.subscribe(),
-                _ => shared.collect(&mut state),
-            }
+            required
         };
-        result.changed().await.expect("采集任务总会交付结果");
-        result.borrow().clone()
+        async move {
+            shared
+                .after_sampling(|state| {
+                    if let Some((index, generation)) = required {
+                        let entry = &state.entries[index];
+                        if !shared.is_running()
+                            || entry.status.component_generation != generation
+                            || entry.confirmed != state.round
+                            || entry.outside.is_empty()
+                        {
+                            return None;
+                        }
+                    }
+                    Some(shared.snapshot(state))
+                })
+                .await
+        }
     }
 
     /// 经某条线路的本地端点真实建链成功，清除 cloudflared 留下的旧提示。端点已经更换时不生效。
@@ -692,8 +678,44 @@ impl Shared {
         self.changed();
     }
 
+    /// 切网和启动新批次共用一次加锁，旧批次不能在两者之间发布地址。
+    fn switch_network(self: &Arc<Self>) -> Option<u64> {
+        let mut state = self.lock();
+        if !self.is_running() {
+            return None;
+        }
+        state.network += 1;
+        let packet_routes = state.packet_routes;
+        for entry in &mut state.entries {
+            if let Some(early) = entry.early.take() {
+                entry.begin(RouteState::Starting);
+                let _ = early.send(());
+            } else if (!packet_routes || entry.status.state != RouteState::Ready)
+                && let Some(Link::Uu(link)) = &entry.link
+            {
+                link.ask_outside();
+            }
+        }
+        if packet_routes {
+            self.collect(&mut state);
+        }
+        Some(state.network)
+    }
+
+    /// 收到完成通知到任务恢复之间可能又开始采集。确认没有在途批次和读取结果必须在同一次加锁内。
+    async fn after_sampling<T>(&self, read: impl FnOnce(&State) -> T) -> T {
+        loop {
+            let mut pending = {
+                let state = self.lock();
+                let Some(batch) = &state.collecting else { return read(&state) };
+                batch.subscribe()
+            };
+            pending.changed().await.expect("采集任务总会交付结果");
+        }
+    }
+
     /// 按批次创建顺序发出 UU 索取，不能让异步任务的调度次序决定哪次索取属于新网络。
-    fn collect(self: &Arc<Self>, state: &mut State) -> watch::Receiver<Vec<RouteStatus>> {
+    fn collect(self: &Arc<Self>, state: &mut State) {
         state.round += 1;
         let round = state.round;
         let mut sampling = JoinSet::new();
@@ -717,7 +739,7 @@ impl Shared {
             }
         }
         tokio::spawn(self.clone().finish(round, sampling));
-        state.collecting.get_or_insert_with(|| watch::Sender::new(Vec::new())).subscribe()
+        state.collecting.get_or_insert_with(|| watch::Sender::new(()));
     }
 
     /// 全部返回后一次替换。失败的组件保留旧值，空集则清除旧值。
@@ -742,7 +764,7 @@ impl Shared {
                 entry.apply_uu_outside();
             }
         }
-        batch.send_replace(self.snapshot(&state));
+        batch.send_replace(());
     }
 }
 

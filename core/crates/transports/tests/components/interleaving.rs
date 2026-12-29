@@ -84,6 +84,37 @@ async fn only_the_forwarder_carrying_the_ip_session_requires_a_current_peer() {
 }
 
 #[tokio::test]
+async fn outside_waiters_resume_after_the_latest_network_sample() {
+    let stage = Stage::new();
+    let (run, _, mut first, mut second) = pair(&stage).await;
+    let forwarder = run.pool.refresh_for("127.0.0.1:57725".parse().unwrap());
+    let tcp = run.pool.refresh_for("192.0.2.1:1".parse().unwrap());
+    tokio::pin!(forwarder, tcp);
+    // 登记两种请求，等第一批完成后才让它们恢复。
+    tokio::select! {
+        biased;
+        _ = &mut forwarder => panic!("守卫尚未应答"),
+        _ = &mut tcp => panic!("守卫尚未应答"),
+        () = std::future::ready(()) => {}
+    }
+    let mut answer = async |round, address: &str| {
+        for guard in [&mut first, &mut second] {
+            sampled(guard, round).await;
+            guard.print(json!({"outside": [round, [address]]})).await;
+        }
+    };
+    let (old, ()) = tokio::join!(run.pool.refresh_outside(), answer(1, "192.0.2.1"));
+    assert_eq!(outside(&old)[0], ["first.example.test", "192.0.2.1"]);
+    // 两个请求恢复之前，切网已经启动第二批采集。
+    let ((), forwarder, tcp, ()) =
+        tokio::join!(biased; run.pool.network_changed(), forwarder, tcp, answer(2, "192.0.2.2"));
+    let current = run.pool.snapshot();
+    assert_eq!(outside(&current)[0], ["first.example.test", "192.0.2.2"]);
+    assert_eq!(forwarder.as_ref(), Some(&current), "不能因新批次尚未完成就拒绝接管");
+    assert_eq!(tcp.as_ref(), Some(&current), "其他线路也不能带着旧地址接管");
+}
+
+#[tokio::test]
 async fn a_new_network_replaces_all_addresses_at_once_and_ignores_late_samples() {
     let stage = Stage::new();
     let (run, _, mut first, mut second) = pair(&stage).await;

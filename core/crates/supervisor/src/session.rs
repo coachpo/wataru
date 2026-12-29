@@ -14,6 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     future::poll_fn,
+    pin::Pin,
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
@@ -45,18 +46,11 @@ pub struct Owner {
     pub supervisor_id: String,
 }
 
-/// 采集期间的线路通知仍含旧的外层地址。采集结果必须排在它们之后，并且只交还给发起采集的入口。
-enum RouteUpdate {
-    Changed(Vec<RouteStatus>),
-    Outside { messages: ipc::Sender, id: String, states: Option<Vec<RouteStatus>> },
-}
-
 /// 由监管者管理线路的会话才有的配置。
 pub struct Managed {
     profile: Network,
     pub pool: Pool,
-    updates: mpsc::UnboundedSender<RouteUpdate>,
-    changes: mpsc::UnboundedReceiver<RouteUpdate>,
+    changes: mpsc::UnboundedReceiver<Vec<RouteStatus>>,
     /// 本机桥身份，含私钥。监管者一生不变，入口换代沿用。
     identity: Option<Value>,
 }
@@ -66,13 +60,12 @@ impl Managed {
     pub fn new(kernel: &Kernel, profile: Network) -> Self {
         let guard = Program { path: kernel.program.clone(), args: vec!["cloudflared-guard".into()] };
         let (updates, changes) = mpsc::unbounded_channel();
-        let sender = updates.clone();
         let pool = Pool::new(profile.routes.clone(), guard, move |states| {
-            let _ = sender.send(RouteUpdate::Changed(states));
+            let _ = updates.send(states);
         });
         // 只为需要系统扩展的会话生成，也不分发给线路组件。
         let identity = profile.capture.uses_extension().then(kernel.identity);
-        Self { profile, pool, updates, changes, identity }
+        Self { profile, pool, changes, identity }
     }
 }
 
@@ -173,6 +166,8 @@ enum Kind {
 struct Current {
     pid: u32,
     messages: ipc::Sender,
+    /// 只在本代入口仍然存活时投递。排队的是等待采集的请求，不是可能已因切网失效的结果。
+    outside: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 pub struct Session {
@@ -340,7 +335,7 @@ impl Session {
                 bridge_identity: identity.as_ref(),
             });
         }
-        self.worker = Some(Current { pid, messages });
+        self.worker = Some(Current { pid, messages, outside: Vec::new() });
     }
 
     pub fn listening(&mut self, listening: Listening) {
@@ -408,14 +403,7 @@ impl Session {
         }
     }
 
-    fn route_update(&mut self, update: RouteUpdate) {
-        let states = match update {
-            RouteUpdate::Changed(states) => states,
-            RouteUpdate::Outside { messages, id, states } => {
-                messages.send(&ToWorker::Outside { id: &id, states: states.as_deref() });
-                return;
-            }
-        };
+    fn route_update(&mut self, states: Vec<RouteStatus>) {
         self.send(&ToWorker::Routes { states: &states });
         for route in &states {
             let old = self.routes.iter().find(|old| old.id == route.id);
@@ -450,13 +438,13 @@ impl Session {
                 }
             }
             FromWorker::RefreshOutside { id, peer } => {
-                if let (Some(managed), Some(worker)) = (&self.managed, &self.worker) {
-                    let (pool, messages) = (managed.pool.clone(), worker.messages.clone());
-                    let updates = managed.updates.clone();
-                    tokio::spawn(async move {
-                        let states = pool.refresh_for(peer).await;
-                        let _ = updates.send(RouteUpdate::Outside { messages, id, states });
-                    });
+                if let (Some(managed), Some(worker)) = (&self.managed, &mut self.worker) {
+                    let sample = managed.pool.refresh_for(peer);
+                    let messages = worker.messages.clone();
+                    worker.outside.push(Box::pin(async move {
+                        let states = sample.await;
+                        messages.send(&ToWorker::Outside { id: &id, states: states.as_deref() });
+                    }));
                 }
             }
             FromWorker::Event { event } => self.record(event),
@@ -528,11 +516,17 @@ impl Session {
     }
 
     /// 新的线路状态，或者有事项到期。
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<RouteUpdate>> {
-        if let Some(managed) = &mut self.managed
-            && let Poll::Ready(Some(update)) = managed.changes.poll_recv(cx)
-        {
-            return Poll::Ready(Some(update));
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<RouteStatus>>> {
+        if let Some(managed) = &mut self.managed {
+            if let Poll::Ready(Some(update)) = managed.changes.poll_recv(cx) {
+                return Poll::Ready(Some(update));
+            }
+            // 采集期间的线路通知仍含旧的排除项。先交完这些通知，再核对并投递采集结果。
+            if managed.changes.is_empty()
+                && let Some(worker) = &mut self.worker
+            {
+                worker.outside.retain_mut(|reply| reply.as_mut().poll(cx).is_pending());
+            }
         }
         if self.journal.poll_due(cx).is_ready() {
             self.journal.flush();
@@ -634,11 +628,12 @@ impl Session {
     }
 
     fn network_changed(&mut self, network_id: Option<&str>) {
+        self.absorb_routes();
         let managed = self.managed.as_mut().expect("只有管理线路的会话接受此动作");
         // 下一代入口沿用新的网络标识。
         managed.profile.network_id = network_id.map(str::to_owned);
-        let pool = managed.pool.clone();
-        tokio::spawn(async move { pool.network_changed().await });
+        // 通知入口之前就要使旧网络的采集失效，只有等待新采集完成可以异步进行。
+        tokio::spawn(managed.pool.network_changed());
     }
 
     /// 转给入口并等它答复。一次调用独占一条控制连接。
@@ -892,6 +887,62 @@ mod tests {
                 assert_eq!(message["id"], "request");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn outside_waiters_crossing_a_network_change_receive_only_the_new_batch() {
+        let directory = Directory::new("outside");
+        let guard = r#"
+            echo '{"port":57725}' >&0
+            read -r request && echo '{"outside":[1,["192.0.2.1"]]}' >&0
+            read -r request && echo '{"outside":[2,["192.0.2.2"]]}' >&0
+            read -r request && echo '{"done":null}' >&0
+        "#;
+        std::fs::write(directory.path().join("cloudflared-guard"), guard).unwrap();
+        let profile = serde_json::from_value(json!({
+            "routes": [{"id": "route-1", "endpointID": "exit", "kind": "cloudflare", "cloudflare": {
+                "hostname": "edge.test", "helper": "/bin/false", "stateDir": directory.path(),
+            }}],
+            "endpointID": "exit", "selectedRouteID": "route-1", "routePolicy": "automatic", "capture": {"mode": "tun"},
+        }));
+        let kernel = Kernel { program: "/bin/sh".into(), directory: "/core".into(), identity: || Value::Null };
+        let managed = Managed::new(&kernel, profile.unwrap());
+        let pool = managed.pool.clone();
+        let mut stage = Stage::with(Some(managed));
+        stage.session.start_routes();
+        let ready = stage.session.managed.as_mut().unwrap().changes.recv().await.unwrap();
+        stage.session.route_update(ready);
+        let mut inbox = stage.listen();
+        assert_eq!(inbox.next().await["states"][0]["dialPort"], 57_725);
+        let live = stage.session.snapshot(None, None);
+        let request = json!({"type": "refreshOutside", "id": "pending", "peer": "127.0.0.1:57725"});
+        stage.session.receive(serde_json::from_value(request).unwrap());
+        // 监管循环尚未投递，旧网络的采样已全部完成。
+        let sampled = async {
+            while pool.snapshot()[0].outside.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        };
+        within(Duration::from_secs(5), sampled).await.unwrap();
+        assert_eq!(pool.snapshot()[0].outside, ["edge.test", "192.0.2.1"]);
+        let _change = stage.request(json!({"action": "networkChanged", "expected": live}));
+        let read = async {
+            assert_eq!(inbox.next().await["type"], "networkChanged");
+            loop {
+                let message = inbox.next().await;
+                if message["type"] == "outside" {
+                    return message;
+                }
+            }
+        };
+        let reply = tokio::select! {
+            biased;
+            () = stage.session.until_expiry() => panic!("未收到外层地址"),
+            reply = within(Duration::from_secs(5), read) => reply.unwrap(),
+        };
+        pool.stop().await.unwrap();
+        assert_eq!(reply["id"], "pending");
+        assert_eq!(reply["states"][0]["outside"], json!(["edge.test", "192.0.2.2"]));
     }
 
     /// 本地 TUN 据此排除代理自己的流量。没有监听就没有需要排除的流量，过时的地址也不能再留在快照里。
