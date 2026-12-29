@@ -37,7 +37,7 @@ pub async fn run(helper: &str) {
     netem.change(Band::Transit, "loss 100%");
     let start = Instant::now();
     let lost = async |tunnel: &wataru_tunnel::Tunnel| {
-        assert_eq!(tunnel.failed().await.code(), "ETIMEDOUT");
+        assert_eq!(tunnel.closed().await.unwrap_err().code(), "ETIMEDOUT");
         start.elapsed().as_millis() as u64
     };
     let limit = Duration::from_secs(120);
