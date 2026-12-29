@@ -3,7 +3,7 @@
 > **读取时机**：改动 TCP 协议、首包交接、排空或 HTTP 调度之前
 > **适用路径**：`core/crates/tunnel/src/*.rs`、`core/crates/tls/**`、`core/crates/http1/**`、`core/crates/client/src/open.rs`、`core/crates/client/src/connection.rs`、`core/crates/client/src/fixed.rs`、`core/crates/client/src/socks5.rs`、`core/crates/client/src/http.rs`、`core/crates/client/src/http/**`、`core/crates/server/src/session.rs`、`core/crates/base/src/sock.rs`
 
-[内核边界](../ARCHITECTURE.md) · [运行手册](operations.md) · [安全边界](../../docs/security.md)
+[内核边界](../ARCHITECTURE.md) · [命令行运行](../../hosts/docs/operations.md) · [安全边界](../../docs/security.md)
 
 ## 线上协议
 
@@ -90,4 +90,4 @@ OPEN 和 RESULT 分别是两个方向 DATA 流的前缀，允许跨帧。OPEN �
 
 出口通过[系统解析](../crates/base/src/resolve.rs)解析域名，IP 字面量直接拨号。启用缓存时可以合并同类在途工作，但每次拨号有独立候选列表。取消只移除该等待者；无人等待的任务退出队列，已提交的系统查询实际返回后才释放名额，结果不能覆盖其他批次。
 
-入站名额包含握手中的连接。即使 TLS 已经关闭，仍在排空的上游也占用出口名额。名额用满时，新连接最多等 100 毫秒再断开：对端看到会话结束就可能立即再连，此时名额也许正在归还。期限、限制与故障定位见[运行手册](operations.md)。
+入站名额包含握手中的连接。即使 TLS 已经关闭，仍在排空的上游也占用出口名额。名额用满时，新连接最多等 100 毫秒再断开：对端看到会话结束就可能立即再连，此时名额也许正在归还。期限、限制与故障定位见[命令行运行](../../hosts/docs/operations.md)。

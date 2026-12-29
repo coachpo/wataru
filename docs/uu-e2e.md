@@ -2,7 +2,7 @@
 
 ## 一次跑完 UU 与内核互通
 
-按[UU 测试准备](../transports/uu/docs/testing.md)预取 UU 与[内核](../core/Cargo.toml)两份锁文件的依赖。运行时使用[隔离变量](../.github/scripts/isolated.env)、Python 3.11+、Bash 和可用的 IPv6 回环。只用回环服务描述、合成账号与测试身份，不继承 `WATARU_UU_SIGN_KEY` 或 `WATARU_UU_APPLICATION`。
+按[UU 测试准备](../transports/uu/docs/testing.md)预取 UU 与[内核宿主](../hosts/Cargo.toml)两份锁文件的依赖。运行时使用[隔离变量](../.github/scripts/isolated.env)、Python 3.11+、Bash 和可用的 IPv6 回环。只用回环服务描述、合成账号与测试身份，不继承 `WATARU_UU_SIGN_KEY` 或 `WATARU_UU_APPLICATION`。
 
 在 `--network none` 的专用容器中设置 `--sysctl net.ipv4.tcp_wmem="4096 16384 65536"`，使冻结的 TURN/TCP 场景可复现。从源码副本根目录运行 `bin/test-integration`。分离构建与测试时，使用 [CI](../.github/workflows/integration.yml) 的 `core` 阶段构建，把 `wataru-core`、`wataru-lab`、`uu-client`、`uu-host` 和 `relay-fixture` 放入同一目录，只读挂载到 `/bin-test`，改用 `bin/test-integration --binaries /bin-test`。
 

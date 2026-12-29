@@ -1,6 +1,6 @@
 # 手动管理外部 Cloudflare 转发器
 
-[文档导航](../ARCHITECTURE.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
+[文档导航](../README.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
 
 使用 [Wataru 内置 Cloudflare](../../docs/transports.md#cloudflare-与-access) 时，Mac 填写 Tunnel 主机名，Linux 按[出口管理](../../docs/linux.md#cloudflare)配置专属连接器，**不需要**手动启动下列转发器。若已有由其他程序维护的本机转发端口，请在 Mac 选择「通用 TCP」，不要重复启动它。
 
@@ -18,7 +18,7 @@
 
 ## 准备两台电脑
 
-- 两端都按[源码入口](../README.md#从源码运行-tcp-代理)构建内核，并安装 [cloudflared](https://developers.cloudflare.com/tunnel/downloads/)。运行内核的终端先从仓库根执行 `cd core`。用 `target/release/wataru-core version` 和 `cloudflared --version` 检查环境。
+- 两端都按[源码入口](../README.md#从源码运行-tcp-代理)构建内核，并安装 [cloudflared](https://developers.cloudflare.com/tunnel/downloads/)。运行内核的终端先从仓库根执行 `cd hosts`。用 `target/release/wataru-core version` 和 `cloudflared --version` 检查环境。
 - 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例用私有 CA 和证书身份 `exit.wataru.test`。使用自己的证书时替换该值，使用公共 CA 签发的证书时省略 `--ca-file`。
 - 准备由 Cloudflare 管理的可用域名和远程管理的 Tunnel。将下文的 `tunnel.example.com` 替换为自己的路由主机名。确认两端能访问对应服务，出口能解析并连接目标。
 

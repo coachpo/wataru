@@ -4,11 +4,17 @@
 
 ## 工作区和环境
 
-从仓库根执行命令。内核、UU 组件和 Linux 身份工具使用 Rust 1.100.1，是三个各有 Cargo.lock 的工作区：[core](core/Cargo.toml)、[transports/uu](transports/uu/Cargo.toml) 和 [packaging/linux/identity](packaging/linux/identity/Cargo.toml)。内核工作区还包含 `networking/` 下的分流、解析、选路、[本地 TUN](networking/local-tun/) 和[规则订阅](networking/rule-sources/)、[Linux 管理命令](packaging/linux/manager/)和只供测试的 [tests/lab](tests/lab/)；UU 组件以 GPL 授权，代码不得链接进内核。Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
+从仓库根执行命令。Rust 代码使用 1.100.1，分为三个各有 Cargo.lock 的工作区：
+
+- [core](core/Cargo.toml)：代理内核，只引用自己目录内的内容，可以[单独构建和使用](core/README.md)。
+- [hosts](hosts/Cargo.toml)：可执行文件、后台监管、传输组件和控制台适配器，还包含[本地 TUN](networking/local-tun/)、[规则订阅](networking/rule-sources/)、[Linux 管理命令](packaging/linux/manager/)和只供测试的 [tests/lab](tests/lab/)。它依赖内核，反过来不成立。
+- [transports/uu](transports/uu/Cargo.toml)：UU 组件，以 GPL 授权，代码不得链接进前两者。
+
+Mac 应用与系统扩展使用 Swift 6 / SwiftPM，最低部署版本为 macOS 14。构建脚本和集成检查还使用 Bash、Python 3 和 C 工具链。
 
 使用专属一次性容器、只读源码挂载或源码副本，临时产物和缓存不要写回工作区。装有 OrbStack 时显式使用 `docker --context orbstack`，否则沿用当前 context。依赖准备与实际断网检查分离。只用 `core/test/fixtures/` 和各模块 `tests/fixtures/` 里的公开测试材料，以及测试时生成的身份；不得挂载私人配置、真实 `tunnel.env`、账号目录或服务凭据。测试时隔离 HOME、XDG_STATE_HOME、TUNNEL_ENV、TUNNEL_STATE_DIR 等位置。网络故障、TUN 和路由只在独立 Linux 网络空间实验。检查完成清理本次创建的容器、临时卷和镜像。
 
-随包的 cloudflared 由 [lock.json](packaging/runtime/lock.json) 锁定版本和摘要。只构建和验证本机架构：macOS 仅限 arm64，GNU Linux 支持 arm64 和 amd64。不能用转译或交叉编译代验。产品和自有组件统一以 [VERSION](VERSION) 为准，改动时同步 [core/Cargo.toml](core/Cargo.toml)、[transports/uu/Cargo.toml](transports/uu/Cargo.toml) 和锁文件，打包会核对。协议与线路能力分别协商。
+随包的 cloudflared 由 [lock.json](packaging/runtime/lock.json) 锁定版本和摘要。只构建和验证本机架构：macOS 仅限 arm64，GNU Linux 支持 arm64 和 amd64。不能用转译或交叉编译代验。产品和自有组件统一以 [VERSION](VERSION) 为准，改动时同步 [core/Cargo.toml](core/Cargo.toml)、[hosts/Cargo.toml](hosts/Cargo.toml)、[transports/uu/Cargo.toml](transports/uu/Cargo.toml) 和锁文件，打包会核对。协议与线路能力分别协商。
 
 ## 设计与实现
 
@@ -33,22 +39,24 @@
 
 ### 跨单元约束
 
-- 接管、目标识别、分流、线路和出口身份分别维护。入口策略由 [networking/policy](networking/policy/) 解释；[本地 TUN 适配](networking/local-tun/)复用已有匹配、分类和 DNS 组件，规则预览须走相同的决策逻辑，不能在 Swift 再实现一套。固定 TCP 目标始终由 Linux 出口解析和拨号，线路端点和诊断不走普通业务分流。
+- 接管、目标识别、分流、默认出口、线路和出口身份分别维护。入口策略由 [policy](core/crates/policy/) 解释，配置怎样运行由 [config](core/crates/config/) 得出；[本地 TUN 适配](networking/local-tun/)复用已有匹配、分类和 DNS 组件，规则预览须走相同的决策逻辑，不能在 Swift 再实现一套规则或运行计划。固定 TCP 目标始终由出口解析和拨号，线路端点和诊断不走普通业务分流。
+- 更换默认出口、线路和规则不重启入口，不迁移已有连接，也不重放请求。候选先完成认证再发布，失败时原来的路径不变；只有入口确认之后，监管者和控制台才更换各自记录的配置。本机直连是用户的选择，不是代理失败后的去处。见[选路与切换](docs/routing.md)。
+- [Mac 网络出口](apps/macos/docs/exit.md)与本地代理有各自的身份、监听、监管者、状态和日志，启停互不影响。服务器私钥只留在出口的身份目录里，不进入备份、导出、应答和日志。
 - [TCP](core/docs/tcp.md#线上协议) 和[数据报](docs/packet.md)使用 TLS 1.3、`TLS_CHACHA20_POLY1305_SHA256` 和 AUTH `0x01`。按用途只提出 `wataru/tcp-1` 或 `wataru/packet-1`，不得降级。变更套件时核对记录用量和 KeyUpdate 支持。
 - 校验证书链、预期服务器身份和 ALPN 后才能发送独立客户端凭据。服务器仅在认证成功且完整解析 OPEN 后访问目标。服务端不用 mTLS，TLS 握手完成不代表客户端已通过应用认证。本机桥使用独立 `wataru/local-1`；核对本代证书后再提交令牌，收到单字节确认前不发目标信息。变更本机桥要验证独立 Swift 进程，不能只依赖 SwiftPM 测试宿主。
 - 内置 UU 只提供本机回环上的 TCP 字节流。组件不得获得隧道凭据或私钥，断线由组件自己恢复，进程退出由监管者恢复，不另建重连循环。UU 会话、路径和本地端口的变化不改变配置版本。
 - 远端 IP 隧道在接管之前配置系统路由，接管后的包只送往真实出口；不能用 Packet Tunnel 做本地代理、内容过滤或 DNS 拦截器。透明代理和 DNS 是独立 Provider。禁止在未授权的主机上启用扩展或改动系统网络。
 - [本地 TUN](docs/local-tun.md)与现行系统接管互斥。系统服务只管理已核验的临时接口、限域路由与 DNS；传输、订阅、规则执行和应用识别不提权。不得向服务开放命令或用户自选路径。只在已确认的同代代理监听上交付业务，缺少身份、归属或权限时不能猜测、直连或借用其他入口。
-- 入口内部自动换线限同一身份、新建连接且无业务数据交接，证书、认证、目标和 HTTP 错误不得视为传输故障。锁定和强制规则不能被故障处理或临时学习绕过。跨入口选择仅限用户明确绑定的目标和组；外部规则不能修改组成员、接管范围、账号或更新权限。控制、检查、代理与 TUN 统计按[计量边界](apps/macos/docs/connections.md#统计边界)区分。
+- 自动换线限同一身份、新建连接且无业务数据交接，证书、认证、目标和 HTTP 错误不得视为传输故障。更换出口只能由用户发起，或由写明出口的规则决定。锁定和强制规则不能被故障处理或临时学习绕过。跨入口选择仅限用户明确绑定的目标和组；外部规则不能修改组成员、接管范围、账号或更新权限。控制、检查、代理与 TUN 统计按[计量边界](apps/macos/docs/connections.md#统计边界)区分。
 - [入口与线路](docs/transports.md)分开验证：按入口核对监听、实例和实际流量。UU 远程和 Cloudflare 的内置组件由所属入口监管；通用 TCP 只拨指定地址，不接管外部进程。直连出口与复用已有映射须分别验证，不按名称、地址或端口推断提供方或上游。验证同设备切换时先释放原主控；不要用另一条线路成功代替目标线路成功。
-- 内核的交接、背压与半关闭按[内核贡献指南](core/CONTRIBUTING.md#内核不变量)核对。进程归属、状态版本、未确认操作及计量遵守[控制契约](docs/control.md)；按[安全边界](docs/security.md)隔离配置、授权、签名材料和诊断数据。
+- 内核的交接、背压与半关闭按[内核贡献指南](core/CONTRIBUTING.md#内核不变量)核对。进程归属、状态版本、未确认操作及计量遵守[控制契约](docs/control.md)；按[安全边界](docs/security.md)隔离配置、授权、签名材料和诊断数据。引擎不得改变宿主进程，进程和组件的约束见[宿主贡献指南](hosts/CONTRIBUTING.md#宿主不变量)。
 
 ## 兼容与迁移
 
 - 默认不保留向后兼容性。仅在用户明确要求或经验证仍需支持的调用方、升级、恢复或其他契约确实依赖时，保留兼容层、别名、回退、双路径或格式转换。
 - 获准替换实现时，同步更新受影响的调用方、配置、派生契约、测试和文档，在授权范围内移除过时实现，只保留一个当前实现。
 
-升级不会停止仍在运行的旧后台，新版要能查询和停止它。因此[监管者](core/crates/supervisor/src/lib.rs)的入口标识沿用 `client.js` 和 `server.js`，[系统扩展的放行名单](apps/macos/Extensions/FlowTransfer.swift)和[来源识别](apps/macos/Sources/LocalTunOwner/ProcessIdentity.swift)保留旧内核的 `.node`。它们只是标识，不对应包内的文件。
+升级不会停止仍在运行的旧后台，新版要能查询和停止它，旧版也要能停止新版启动的后台，回退才走得通。因此[监管者](hosts/supervisor/src/lib.rs)的入口标识沿用 `client.js` 和 `server.js`，[系统扩展的放行名单](apps/macos/Extensions/FlowTransfer.swift)和[来源识别](apps/macos/Sources/LocalTunOwner/ProcessIdentity.swift)保留旧内核的 `.node`。它们只是标识，不对应包内的文件。旧监管者不认识运行中切换，以 `ERR_ACTION` 回应，控制台随后询问是否重启。
 
 ### 数据迁移
 
@@ -58,7 +66,7 @@
 - 出现新的生产部署配置、部署作业、生产环境文件或其他实质性证据时，重新核对迁移基线的适用条件。
 - 已有生产部署时，不改写或合并已发布的迁移。本地数据可丢弃不构成删除迁移历史的依据。部署事实的更新本身不改变现行迁移政策。
 
-用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用只恢复[完整配置备份](apps/macos/docs/backup.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。验证[托管身份迁移](apps/macos/docs/migration.md#解除对外部身份文件的依赖)时同时核对当前、待处理和回退配置，原件不可用后须用新连接复验。
+用户保存的配置、身份、UU 授权与运行归属是不同的数据。更新软件包不得覆盖用户身份或接管未归属的进程。应用的配置格式带版本号，旧格式在首次改写前保留原件，更高的版本拒绝载入而不覆盖，见[配置格式](apps/macos/docs/migration.md#配置格式)。应用只恢复[完整配置备份](apps/macos/docs/backup.md)，不迁入程序路径、登录项注册和未完成事务；保留原始资料及回退途径。验证[托管身份迁移](apps/macos/docs/migration.md#解除对外部身份文件的依赖)时同时核对当前、待处理和回退配置，原件不可用后须用新连接复验。
 
 ## 验证改动
 
@@ -102,9 +110,12 @@ run_core() {
 run_core bin/test-core
 run_core bin/test-policy
 run_core bin/test-dns
+run_core bin/test-sdk
 ```
 
-内核跨模块回归为 `bin/test-core`：检查格式、Clippy 和除分流规则、DNS 外的全部测试，再用[独立的 Python 协议实现](tests/integration/wire.py)双向核对线上字节。给出参数时只运行 `cargo test`，例如 `bin/test-core -p wataru-tunnel`。窄范围命令见[内核回归表](core/CONTRIBUTING.md#按改动选择检查)。
+跨模块回归为 `bin/test-core`：检查内核与宿主的格式、Clippy、锁文件是否一致和除分流规则、DNS 外的全部测试，再用[独立的 Python 协议实现](tests/integration/wire.py)双向核对线上字节。给出参数时只运行 `cargo test`，按包名选择工作区，例如 `bin/test-core -p wataru-tunnel`。窄范围命令见[内核回归表](core/CONTRIBUTING.md#按改动选择检查)和[宿主回归表](hosts/CONTRIBUTING.md#按改动选择检查)。
+
+`bin/test-sdk` 检查内核能否脱离本仓库使用：只复制 `core/`，在空目录里构建、测试、运行示例，再由工作区之外的工程收发真实流量。
 
 `bin/test-policy` 验证规则、双栈投影、数据库和在线更新；`bin/test-dns` 验证 DNS 报文、应答缓存和直连解析。按策略选择解析位置属于选路，由 `bin/test-core` 覆盖。独立进程检查见[协议复现](docs/protocol-e2e.md#复现)和 [DNS 复现](docs/dns-e2e.md#复现)。Git 工作区另查 `git diff --check`、`git diff --cached --check`。
 
@@ -115,7 +126,7 @@ run_core bin/test-dns
 协议栈另用真实 IP 帧检查：测试经私有数据报套接字充当虚拟网卡，不创建设备，也不改网络设置。在同一断网容器内执行：
 
 ```bash
-cargo build --locked --manifest-path core/Cargo.toml -p wataru-app
+cargo build --locked --manifest-path hosts/Cargo.toml -p wataru-app
 python3 -IB networking/local-tun/tests/utun.py "$CARGO_TARGET_DIR/debug/wataru-core"
 python3 -IB networking/local-tun/tests/streams.py "$CARGO_TARGET_DIR/debug/wataru-core"
 ```
@@ -139,7 +150,7 @@ cargo clippy --locked --manifest-path transports/uu/Cargo.toml --workspace --all
 cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-targets
 ```
 
-它还会构建内核和[测试对端](tests/lab/)，须一并预取 `core/Cargo.toml` 的锁文件依赖。若测试容器不带 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。UU 源码默认的应用描述只连接本地实验环境；发行包不用于合成账号登录。官方主控连接自建主机与内置主控连接官方被控端是两个互通方向。[独立浏览器和自建主机](transports/uu/docs/testing.md)的检查不能替代[官方被控端现场验收](transports/uu/docs/official-macos.md)。
+它还会构建内核和[测试对端](tests/lab/)，须一并预取 `hosts/Cargo.toml` 的锁文件依赖。若测试容器不带 Rust，使用 [integration.yml](.github/workflows/integration.yml) 的 `--binaries` 输入。加入 `--tun-helper` 和 `--quic` 必须先具备专用设备、网络权限和相应依赖。UU 源码默认的应用描述只连接本地实验环境；发行包不用于合成账号登录。官方主控连接自建主机与内置主控连接官方被控端是两个互通方向。[独立浏览器和自建主机](transports/uu/docs/testing.md)的检查不能替代[官方被控端现场验收](transports/uu/docs/official-macos.md)。
 
 ### 网络、恢复和资源
 
@@ -154,9 +165,8 @@ cargo test --locked --manifest-path transports/uu/Cargo.toml --workspace --all-t
 
 ```bash
 target=aarch64-unknown-linux-gnu
-cargo fetch --locked --target "$target" --manifest-path core/Cargo.toml
+cargo fetch --locked --target "$target" --manifest-path hosts/Cargo.toml
 cargo fetch --locked --target "$target" --manifest-path transports/uu/Cargo.toml
-cargo fetch --locked --target "$target" --manifest-path packaging/linux/identity/Cargo.toml
 WATARU_RUNTIME_CACHE=/cache python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/preflight
 ```
 
@@ -173,7 +183,7 @@ bin/build-linux arm64
 
 仅在明确获准的 Apple 芯片 Mac 上运行。Linux 容器不能验证 Apple SDK、SwiftUI、签名或系统服务。使用临时用户目录、源码副本和公开测试材料。
 
-在获准环境按锁文件取得内核依赖后，从根运行 `bin/test-macos`，可用 `--filter CaptureTests` 窄测。按 [Mac 贡献指南](apps/macos/CONTRIBUTING.md#验证边界)分别构建普通及 Loopback 版本，覆盖独立 Swift 进程的握手。构建普通包后用 `bin/test-macos --with-local-tun --filter LocalTunRuntimeTests` 验证应用与实栈交接；不要将伪接口、离屏视图或匿名 XPC 结果标为真实特权接管。再按[跨包检查](docs/native-pair-e2e.md)验证包内 Mac 后台与真实 Linux TUN 的互通。系统接管、正式签名、公证与远程发布不属于离线包测。
+在获准环境按锁文件取得内核与宿主的依赖后，从根运行 `bin/test-macos`，可用 `--filter CaptureTests` 窄测。按 [Mac 贡献指南](apps/macos/CONTRIBUTING.md#验证边界)分别构建普通及 Loopback 版本，覆盖独立 Swift 进程的握手。构建普通包后用 `bin/test-macos --with-local-tun --filter LocalTunRuntimeTests` 验证应用与实栈交接；不要将伪接口、离屏视图或匿名 XPC 结果标为真实特权接管。再按[跨包检查](docs/native-pair-e2e.md)验证包内 Mac 后台与真实 Linux TUN 的互通。系统接管、正式签名、公证与远程发布不属于离线包测。
 
 ## 文档
 

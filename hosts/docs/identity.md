@@ -1,6 +1,6 @@
 # 身份与凭据
 
-[文档导航](../ARCHITECTURE.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
+[文档导航](../README.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
 
 同一出口的各条线路共用一套端到端身份。下文用于手动管理内核，使用 `exit.wataru.test` 作为证书的 DNS 身份。这个名称只需与证书的 SAN 匹配，使用本地转发端口时无需解析它。转发工具的公网主机名和本地拨号地址各自独立。
 

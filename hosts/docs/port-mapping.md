@@ -1,6 +1,6 @@
 # 通过端口映射工具部署
 
-[文档导航](../ARCHITECTURE.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
+[文档导航](../README.md) · [身份与凭据](identity.md) · [运行手册](operations.md)
 
 入口是 Mac、出口是运行 `uu-host` 的 Linux 时，[内置 UU 远程](../../docs/transports.md#uu-远程)会自动建立这条通路，不需要按本文手动建立映射。本文用于命令行入口，以及由 UU 官方客户端或其他工具建立映射的情况。Mac 控制台连接已有映射时选「通用 TCP」。
 
@@ -18,7 +18,7 @@
 
 ## 准备两台电脑
 
-- 两端均按[源码入口](../README.md#从源码运行-tcp-代理)构建内核。运行内核的终端先从仓库根执行 `cd core`，用 `target/release/wataru-core version` 检查。
+- 两端均按[源码入口](../README.md#从源码运行-tcp-代理)构建内核。运行内核的终端先从仓库根执行 `cd hosts`，用 `target/release/wataru-core version` 检查。
 - 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例使用私有 CA 和 `exit.wataru.test`。使用自己的证书时替换预期身份，使用公共 CA 签发的证书时省略 `--ca-file`。
 - 选好三个端口。示例值可以独立替换，入口两个端口必须彼此不同且可用。出口电脑需要能访问应用的目标。
 
@@ -116,7 +116,7 @@ target/release/wataru-core client --host 127.0.0.1 --port 18080 --target 127.0.0
   --ca-file "$D/ca.pem" --token-file "$D/client.token" --connect-timeout 45000
 ```
 
-也可在 [Mac 控制台](../../apps/macos/docs/operations.md#入口与分流)选择「固定 TCP 映射」。配合「UU 远程」线路时，把出口端点设为 `127.0.0.1:39821` 即可，不需要上面的转发层命令。两种方式选一种。固定目标不参加业务分流，不启用系统代理、透明代理或 TUN。客户端固定目标只控制本入口如何发送 OPEN，不能替代[服务端的目标限制](../../docs/security.md#身份与授权)。
+也可在 [Mac 控制台](../../apps/macos/docs/operations.md#接管与分流)选择「固定 TCP 映射」。配合「UU 远程」线路时，把出口端点设为 `127.0.0.1:39821` 即可，不需要上面的转发层命令。两种方式选一种。固定目标不参加业务分流，不启用系统代理、透明代理或 TUN。客户端固定目标只控制本入口如何发送 OPEN，不能替代[服务端的目标限制](../../docs/security.md#身份与授权)。
 
 **验收**：以下假设目标测试服务的 `/probe/<标识>` 会回显请求标识及当前实例标识，并记录请求。先在 Linux 本机确认服务及实例标识，再在 Mac 上使用每次不同的标识：
 

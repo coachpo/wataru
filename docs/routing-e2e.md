@@ -5,16 +5,18 @@
 ```bash
 bin/test-policy
 bin/test-dns
-bin/test-core -p wataru-routing -p wataru-transports -p wataru-app
+bin/test-core -p wataru-config -p wataru-routing -p wataru-client -p wataru-transports -p wataru-supervisor -p wataru-app
 ```
 
 按应用分流的检查属于 `bin/test-network bridge`，需要[网络实验容器](network-e2e.md#复现)。
 
 ## 可观察的路径
 
-- [业务入口](../networking/routing/tests/routing/)：用同一端口上的三个回环目标区分直连和不同出口。HTTP 503 或响应中途断开时，POST 只到达一次。固定 TCP 目标始终由出口拨号。
+- [业务入口](../core/crates/routing/tests/routing/)：用同一端口上的三个回环目标区分直连和不同出口。HTTP 503 或响应中途断开时，POST 只到达一次。固定 TCP 目标始终由出口拨号。
+- [运行中切换](../core/crates/client/tests/engine.rs)：两个出口各有身份、凭据和解析器，同一个监听先后使用本机直连和两个出口。每次更换后核对目标、解析器和另一个出口的计数：新请求只到达新出口，旧长连接仍能收发，已提交的 POST 只到达一次，候选失败、取消和连续切换都不影响原来的路径。
+- [同机出口](../hosts/app/tests/exits.rs)：用完整可执行文件签发身份、启动出口和入口。分别停止一方，另一方不受影响；凭据或 CA 属于另一个出口时，目标收不到任何连接。
 - [应用分流](../tests/integration/bridge.py)：给同一目标传入不同应用标识，同时检查 TCP 与 UDP。强制线路不可用时，本机和其他出口均不得新增目标访问或解析。
-- [选择器](../networking/routing/src/)：控制认证时延、抖动、故障和恢复。切网取消失效候选，迟到结果不能越过新的锁定范围；备用线路波动不能取消无关直连 DNS。
-- [传输池](../core/crates/transports/tests/components/)：只重启崩溃组件，不改变入口实例和监听。分别验证 UU、Cloudflare 及通用 TCP 的进程归属；[双组件互通](uu-e2e.md#真实双组件离线双线路)另用真实程序复验。
+- [选择器](../core/crates/routing/src/)：控制认证时延、抖动、故障和恢复。切网取消失效候选，迟到结果不能越过新的锁定范围；备用线路波动不能取消无关直连 DNS。
+- [线路池](../hosts/transports/tests/components/)：只重启崩溃组件，不改变入口实例和监听；没有变化的线路沿用组件，不再使用的等连接结束后停止，正在使用的 UU 登录不被抢占。[监管者](../hosts/supervisor/tests/processes/switching.rs)另查切换回执、进程退出和迟到请求。分别验证 UU、Cloudflare 及通用 TCP 的进程归属；[双组件互通](uu-e2e.md#真实双组件离线双线路)另用真实程序复验。
 
 [系统接管](live-e2e.md)另行验证。合成应用标识、受控认证时延和模拟线路故障不能代替系统元数据、实网 RTT 或实际切网。

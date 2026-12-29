@@ -1,22 +1,22 @@
 # 内置组件与构建来源
 
 > **读取时机**：变更内置 cloudflared、下载校验、内核构建参数、构建目标、Rust 依赖或随包的许可证声明之前
-> **适用路径**：`packaging/runtime/**`、`packaging/licenses/**`、`packaging/macos/build-core.sh`、`core/Cargo.toml`、`core/Cargo.lock`、`transports/uu/Cargo.lock`、`packaging/linux/identity/Cargo.lock`、`rules/database.json`、`tests/packaging/runtime.py`、`tests/packaging/licenses.py`、`bin/build-macos`、`bin/build-linux`
+> **适用路径**：`packaging/runtime/**`、`packaging/licenses/**`、`packaging/macos/build-core.sh`、`core/Cargo.toml`、`core/Cargo.lock`、`hosts/Cargo.toml`、`hosts/Cargo.lock`、`transports/uu/Cargo.lock`、`core/resources/rules/database.json`、`tests/packaging/runtime.py`、`tests/packaging/licenses.py`、`bin/build-macos`、`bin/build-linux`
 
 应用和 Linux 软件包自带运行所需的程序，最终用户不必安装构建工具。只有 cloudflared 取自外部发行，由 [lock.json](../packaging/runtime/lock.json) 锁定，其余都从仓库源码构建。
 
 | 程序 | 来源 |
 |---|---|
-| 内核。应用内为 `wataru-core`，Linux 包内为 `bin/wataru` 和指向它的 `bin/wataru-server` | [core/Cargo.toml](../core/Cargo.toml) 工作区的 `wataru-app` |
+| 内核。应用内为 `wataru-core`，Linux 包内为 `bin/wataru` 和指向它的 `bin/wataru-server` | [hosts/Cargo.toml](../hosts/Cargo.toml) 工作区的 `wataru-app`，链接 [core](../core/Cargo.toml) 的各个库 |
 | `uu-client`、`uu-host` | [UU 工作区](../transports/uu/README.md) |
-| `wataru-identity`、`wataru-tun` | [身份工具](../packaging/linux/identity/Cargo.toml)、[TUN 组件](../networking/packet/linux/tun.c) |
+| `wataru-tun` | [TUN 组件](../networking/packet/linux/tun.c) |
 | `cloudflared` | Linux 使用官方二进制，macOS 从同版官方源码构建 |
 | `LocalTunService`、`LocalTunOwner` | [SwiftPM](../apps/macos/Package.swift)，前者是特权网络服务，后者以普通用户查询连接归属 |
 
 ## 内核
 
-- 使用 Rust 1.100.1，按 `core/Cargo.lock` 离线编译。[Mac 打包脚本](../bin/build-macos)会先按锁文件取得依赖，[Linux 打包脚本](../bin/build-linux)要求事先预取，见[构建说明](../CONTRIBUTING.md#gnu-linux-构建)。
-- 公共根证书来自锁文件中的 `webpki-roots`，[内置规则快照](../rules/database.json)也在编译时嵌入。更新其中任何一项都要重新构建，不会随系统信任库变化。
+- 使用 Rust 1.100.1，按 `hosts/Cargo.lock` 离线编译。`core/Cargo.lock` 只用于单独构建和测试内核，两份锁文件里进入成品的依赖须一致，由 [bin/test-core](../bin/test-core) 核对。[Mac 打包脚本](../bin/build-macos)会先按锁文件取得依赖，[Linux 打包脚本](../bin/build-linux)要求事先预取，见[构建说明](../CONTRIBUTING.md#gnu-linux-构建)。
+- 公共根证书来自锁文件中的 `webpki-roots`，[内置规则快照](../core/resources/rules/database.json)也在编译时嵌入。更新其中任何一项都要重新构建，不会随系统信任库变化。
 - Linux 成品在 Debian Bookworm 的[构建镜像](../.github/scripts/ci.Dockerfile)中产出，动态依赖只有 glibc 和 `libgcc_s`，要求 glibc 2.34 及以上。改用更新的镜像可能抬高这个下限，须用 `readelf -V` 核对包内全部程序，并同步[安装手册](linux.md)。
 - macOS 版内核由 [build-core.sh](../packaging/macos/build-core.sh) 构建，最低系统版本为 14.0。签名标识为 `<应用标识>.wataru-core`，[系统扩展](../apps/macos/Extensions/FlowTransfer.swift)按它排除 Wataru 自己的流量，改名须两边同步。[验包脚本](../packaging/macos/verify.py)拒绝任何放宽强化运行时的内置程序。
 - 本地 TUN 协议栈与选路、规则订阅和推荐方案都是内核的角色，以普通用户运行，不要给它们授予网络管理权限。
@@ -50,7 +50,7 @@ python3 -IB packaging/runtime/fetch.py linux arm64 /tmp/helpers
 - 本版官方 Darwin 预编译文件要求 macOS 15.0，不符合应用的 14.0 最低版本。使用[同一发布提交](https://github.com/cloudflare/cloudflared/tree/73fc76dfd2d2af8e9714d0b31fbb81b95e4f40df)的未修改源码和其 `go.mod` 指定的 [Go 1.27.5](https://go.dev/dl/) 构建；Go 1.27 [支持 macOS 13 及以上](https://go.dev/doc/go1.27#darwin)。不修改 Mach-O 的系统版本字段。打包时的签名独立于本步骤。
 - Darwin 缓存未命中时校验下载的源码和 Go 归档，通过 `GOPROXY`（默认 `https://proxy.golang.org`，也可使用完整的 `file://` 模块镜像）获取上游 `go.sum` 固定的依赖，在临时目录用纯 Go 内部链接。关闭自动切换工具链和工作区继承。版本及包管理标记采用上游 [Makefile](https://github.com/cloudflare/cloudflared/blob/73fc76dfd2d2af8e9714d0b31fbb81b95e4f40df/Makefile) 的参数；产物的签名前 SHA256 也必须与清单一致。缓存命中后不再调用 Go。
 
-升级时同步核对 cloudflared 的 CLI 参数、日志文本、Go 工具链版本、最低系统版本和[许可证声明](#第三方许可证声明)。cloudflared 没有机器接口：[Mac 守卫](../core/crates/transports/src/cloudflare/guard.rs)按输出文本识别登录提示和连接失败，[Linux 连接器管理](../packaging/linux/manager/src/cloudflared.rs)按日志文本和 `/ready` 应答判断就绪，文本变化后这些状态就无法识别。分别核对上游文件摘要、在 arm64 上复现 Darwin 构建并更新签名前摘要，不能把校验失败时打印的值直接当作可信更新。验证脚本必须在对应系统和 CPU 上运行；它会检查缓存缺失、篡改、输出目录冲突、ELF 或 Mach-O 架构及 macOS 最低版本，并实际运行 `cloudflared --version`。此检查不能替代真实线路验收。
+升级时同步核对 cloudflared 的 CLI 参数、日志文本、Go 工具链版本、最低系统版本和[许可证声明](#第三方许可证声明)。cloudflared 没有机器接口：[Mac 守卫](../hosts/transports/src/cloudflare/guard.rs)按输出文本识别登录提示和连接失败，[Linux 连接器管理](../packaging/linux/manager/src/cloudflared.rs)按日志文本和 `/ready` 应答判断就绪，文本变化后这些状态就无法识别。分别核对上游文件摘要、在 arm64 上复现 Darwin 构建并更新签名前摘要，不能把校验失败时打印的值直接当作可信更新。验证脚本必须在对应系统和 CPU 上运行；它会检查缓存缺失、篡改、输出目录冲突、ELF 或 Mach-O 架构及 macOS 最低版本，并实际运行 `cloudflared --version`。此检查不能替代真实线路验收。
 
 ## 第三方许可证声明
 

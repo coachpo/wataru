@@ -1,8 +1,8 @@
 # 内核命令行运行手册
 
-[文档导航](../ARCHITECTURE.md) · [身份与凭据](identity.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
+[文档导航](../README.md) · [身份与凭据](identity.md) · [Cloudflare Tunnel](cloudflare.md) · [TCP 端口映射](port-mapping.md)
 
-先按[源码入口](../README.md#从源码运行-tcp-代理)构建 `wataru-core`，各终端再从 Wataru 仓库根执行 `cd core`，然后执行本文命令。示例使用 Bash 语法。分机部署时，入口电脑只运行 client，出口电脑只运行 server。使用外部转发器时由其原管理程序维持。
+先按[源码入口](../README.md#从源码运行-tcp-代理)构建 `wataru-core`，各终端再从 Wataru 仓库根执行 `cd hosts`，然后执行本文命令。示例使用 Bash 语法。分机部署时，入口电脑只运行 client，出口电脑只运行 server。使用外部转发器时由其原管理程序维持。
 
 使用 [Wataru.app](../../apps/macos/docs/operations.md) 或 [Linux 软件包](../../docs/linux.md)时，无需另启相同角色。两者各自维护配置和状态，不执行本文快捷脚本的环境文件。不要让不同的管理器占用同一端口。`bin/tunnel up` 仅用于同机启动双端，不是 Linux 出口管理命令。
 
@@ -40,7 +40,7 @@ target/release/wataru-core client --host 127.0.0.1 --port 57724 --server 127.0.0
 }
 ```
 
-在上面的 `client` 命令末尾追加 `--policy-file "$HOME/.wataru/policy.json"` 后启动。此例强制 `example.com` 经出口，其他目标使用[智能分流](../../docs/policy.md)，未知目标按允许的建链失败条件决定是否转代理。策略文件在启动时读取，修改后重启。离线规则库编译在内核里，更换 `rules/database.json` 后须重新构建。文件不提供其他线路或凭据，桌面导出的策略若引用特定出口、线路或来源应用，不能直接假设在此入口也能匹配。
+在上面的 `client` 命令末尾追加 `--policy-file "$HOME/.wataru/policy.json"` 后启动。此例强制 `example.com` 经出口，其他目标使用[智能分流](../../docs/policy.md)，未知目标按允许的建链失败条件决定是否转代理。策略文件在启动时读取，修改后重启。离线规则库编译在内核里，更换 `core/resources/rules/database.json` 后须重新构建。文件不提供其他线路或凭据，桌面导出的策略若引用特定出口、线路或来源应用，不能直接假设在此入口也能匹配。
 
 命令行入口只有 `--server` 这一条外层线路。即使走直连，也须为客户端配置有效格式的出口身份和凭据。固定 TCP 目标始终交给出口，不受业务分流影响。需要同一出口多线路、网络类型策略和自动换线时使用[桌面端](../../docs/routing.md)。
 
@@ -48,7 +48,7 @@ target/release/wataru-core client --host 127.0.0.1 --port 57724 --server 127.0.0
 
 `target/release/wataru-core server --help` 和 `target/release/wataru-core client --help` 可查看入口说明。值参数可写作 `--flag value` 或 `--flag=value`。优先级依次为命令行、环境变量、默认值。直接运行角色不加载 Bash 配置文件。
 
-可用参数、环境变量和默认值分别以[入口参数](../crates/client/src/config.rs)、[出口参数](../crates/server/src/config.rs)和[共享配置](../crates/base/src/config.rs)为准。服务端需要证书链和匹配私钥；客户端经转发器拨号时，需明确指定出口证书身份。省略 CA 时只信任内置的公共根证书，不读取系统信任库。独立凭据优先使用指定文件；没有指定文件才使用环境值。监听端口 `0` 表示由系统分配，连接上限 `0` 表示取消该限制，出口 DNS TTL `0` 同时禁用正负缓存和在途合并。
+可用参数、环境变量和默认值分别以[入口参数](../roles/src/client/config.rs)、[出口参数](../roles/src/server.rs)和[共享配置](../roles/src/config.rs)为准。服务端需要证书链和匹配私钥；客户端经转发器拨号时，需明确指定出口证书身份。省略 CA 时只信任内置的公共根证书，不读取系统信任库。独立凭据优先使用指定文件；没有指定文件才使用环境值。监听端口 `0` 表示由系统分配，连接上限 `0` 表示取消该限制，出口 DNS TTL `0` 同时禁用正负缓存和在途合并。
 
 端口、超时、连接上限和 DNS TTL 使用完整十进制整数。监听端口范围 0 至 65535，连接目标端口范围 1 至 65535。超时范围 1 至 2147483647 毫秒。凭据文件只忽略末尾的一个 LF 或 CRLF。格式和签发步骤见[身份与凭据](identity.md)。
 
@@ -70,20 +70,20 @@ target/release/wataru-core client --host 127.0.0.1 --port 57724 --server 127.0.0
 
 这些值是定时器预算，进程挂起会推迟处理。Mac 睡眠的时间计入期限，唤醒后已经到期的连接随即结束。需要较长的静默上传、等待响应或慢读时，按对应阶段调整参数。全双工字节流中，隧道对端存活无法判断远端业务是否卡住，应用仍应设置自己的请求期限。
 
-TCP keepalive 首探延迟为 30 秒，只作用于当前一跳。出口对不存在的名称做短时负缓存，其他解析错误不缓存，详见[出口 DNS](../crates/base/src/resolve.rs)。系统查询提交后不能撤销，出口同时最多提交 4 个；若底层解析器持续不返回，其他依赖域名的请求也会等到期限。
+TCP keepalive 首探延迟为 30 秒，只作用于当前一跳。出口对不存在的名称做短时负缓存，其他解析错误不缓存，详见[出口 DNS](../../core/crates/base/src/resolve.rs)。系统查询提交后不能撤销，出口同时最多提交 4 个；若底层解析器持续不返回，其他依赖域名的请求也会等到期限。
 
 连接上限包含出口仍在排空的上游。普通 HTTP 每个本地连接最多同时处理 4 个安全请求。请求头预算 16 KiB，正文流式转发。上游响应允许较大的头部，不能套用入口请求的预算。接入上限、流的高水位和解析配置都不能保证进程内存硬上界。
 
 ## 快捷脚本
 
-`bin/tunnel` 需要 Bash、常用命令行工具和内核可执行文件，默认使用 `core/target/release/wataru-core`，可用环境变量 `WATARU_CORE` 指定其他位置。它通过环境变量启动基本 TCP 角色，不接收 `--policy-file`、`--udp`、`--tun-helper` 或 `--mtu`；这些参数可直接传给角色，或用 [daemon 角色](#长期运行)转交。先根据 [tunnel.env.example](../tunnel.env.example) 在两台电脑分别写好角色配置。只为出口配置服务器私钥。下面假设两台电脑各自使用 `$HOME/.wataru/role.env`。
+`bin/tunnel` 需要 Bash、常用命令行工具和内核可执行文件，默认使用 `hosts/target/release/wataru-core`，可用环境变量 `WATARU_CORE` 指定其他位置。它通过环境变量启动基本 TCP 角色，不接收 `--policy-file`、`--udp`、`--tun-helper` 或 `--mtu`；这些参数可直接传给角色，或用 [daemon 角色](#长期运行)转交。先根据 [tunnel.env.example](../tunnel.env.example) 在两台电脑分别写好角色配置。只为出口配置服务器私钥。下面假设两台电脑各自使用 `$HOME/.wataru/role.env`。
 
 ```bash
 export TUNNEL_ENV="$HOME/.wataru/role.env"
 export TUNNEL_STATE_DIR="$HOME/.wataru/state"
 ```
 
-在执行各命令的终端保持这两个路径一致。脚本首先按调用方环境确定状态目录、配置路径和内核位置，写进配置文件不起作用。状态目录默认 `$HOME/.wataru`，配置文件默认仓库下的 `core/tunnel.env`。脚本依次用 Bash 加载存在的 `$TUNNEL_STATE_DIR/env` 和 `$TUNNEL_ENV`，自动导出赋值。后加载的赋值可以覆盖调用方环境。不要加载不受信任的文件。
+在执行各命令的终端保持这两个路径一致。脚本首先按调用方环境确定状态目录、配置路径和内核位置，写进配置文件不起作用。状态目录默认 `$HOME/.wataru`，配置文件默认仓库下的 `hosts/tunnel.env`。脚本依次用 Bash 加载存在的 `$TUNNEL_STATE_DIR/env` 和 `$TUNNEL_ENV`，自动导出赋值。后加载的赋值可以覆盖调用方环境。不要加载不受信任的文件。
 
 | 脚本设置 | 用途和默认值 |
 | --- | --- |
@@ -116,7 +116,7 @@ bin/tunnel status client
 - `start` 启动后台监管并等待首次监听确认。已在运行时返回当前状态，修改配置后用 `restart`。首次启动失败或等待超过 15 秒时检查日志。前台使用 `bin/tunnel fg server` 或 `bin/tunnel fg client`，直接运行角色。
 - `status` 查询监管通道，不建立业务 TCP 连接。单角色已就绪返回 0，启动中、退避中或通信失败返回 1，未运行返回 3。就绪只表示角色已报告监听。服务端、客户端及转发链路的完整检查仍需应用请求。
 - `logs` 跟踪最后 40 行和后续输出，Ctrl+C 只退出跟踪。状态目录中的 `server.pid`、`client.pid` 记录监管进程 PID，`server.log`、`client.log` 为各自的追加日志。
-- PID 只定位[控制通道](../crates/base/src/instance.rs)。停止前核对入口和 PID 文件，不直接向这个号码发信号；失效记录也必须在独占和复核归属后才回收，避免进程复用造成误停。通信超时、权限失败、入口不匹配或并发更改时先重新查询，不能先删记录。
+- PID 只定位[控制通道](../process/src/instance.rs)。停止前核对入口和 PID 文件，不直接向这个号码发信号；失效记录也必须在独占和复核归属后才回收，避免进程复用造成误停。通信超时、权限失败、入口不匹配或并发更改时先重新查询，不能先删记录。
 - 同机使用 `bin/tunnel up` 依次启动两个角色，`bin/tunnel down` 依次停止 client、server。若 client 启动失败，server 继续运行。省略角色的 `status`、`logs` 用于两端同机，任一端未就绪时总状态为非零。无参数等同 `status`。分机请使用单角色命令。
 
 ## 长期运行
@@ -139,7 +139,7 @@ target/release/wataru-core daemon --entry server --pid-file "$S/server.pid" --st
 
 - `--` 后原样传角色。监管参数 `--entry` 只接受 `server`（默认）、`client`，或以 `server.js`、`client.js` 结尾的路径，`--pid-file` 默认 `/tmp/wataru-daemon.pid`，`--log` 默认 `/tmp/wataru.log`，只用于后台输出。多实例使用不同路径。`--status`、`--stop` 和 `--detach` 互斥。
 - 控制命令需使用相同入口和 PID 文件。入口按路径字符串核对，文件不必存在：角色名等同于可执行文件所在目录下的 `server.js` 或 `client.js`，`bin/tunnel` 则使用 `core/` 下的同名路径，两者启动的实例不能互相查询或停止。移动过可执行文件时，用 `--entry` 写明原来的路径。
-- 不加 `--detach` 时前台监管，初次子进程退出也会重试。后台模式等角色第一次监听，此前子进程退出或等待超过 15 秒都算启动失败，不留下监管者。就绪后子进程退出均重启，包括退出码 0。快速退出按[监管退避策略](../crates/supervisor/src/supervisor.rs)延后重试；`--max-delay` 不得小于 `--restart-delay`。
+- 不加 `--detach` 时前台监管，初次子进程退出也会重试。后台模式等角色第一次监听，此前子进程退出或等待超过 15 秒都算启动失败，不留下监管者。就绪后子进程退出均重启，包括退出码 0。快速退出按[监管退避策略](../supervisor/src/supervisor.rs)延后重试；`--max-delay` 不得小于 `--restart-delay`。
 - 停止监管使用 `--stop` 或向监管进程发送 SIGINT / SIGTERM。监管者停止重启并转发信号，5 秒未退出则结束子进程。角色与监管者的 IPC 断开时退出。
 - 后台日志持续追加，没有内建轮转。长期运行时交给宿主日志服务管理，或采用适用于持续打开文件描述符的外部轮转方式。检查可用磁盘、证书期限、设备在线和映射状态。仅重命名日志文件不会让在运行的进程重新打开路径。
 
@@ -182,7 +182,7 @@ curl --noproxy "" -fsS --max-time 75 -x "http://$P" https://example.com/
 | `session connected`、`next attempt in` | 来自受管 UU 组件的会话或重连状态，不是目标请求结果。核对[线路状态](../../docs/transports.md#状态和恢复)和 [macOS 诊断](../../apps/macos/docs/operations.md#观察与排障) |
 | `隧道`、`隧道 [HTTP]` 等 | 表示目标 TCP 接通或代理开始转发。入口的此类文本不证明请求已走出口或业务已结束，须核对实际路径与目标记录 |
 | `ERR_TUNNEL_CAPABILITY`、`ERR_TUN_DEVICE` | 前者检查出口 UDP/IP 开关；后者检查 Linux 虚拟接口占用、权限及双栈转发 |
-| SOCKS5 非零 REP、HTTP 400 / 502 / 504 | 查[结果码](tcp.md#目标与结果)。400 表示本地 HTTP 输入问题。建链超时或普通请求无进展可返回 504。其他网关故障包括已建隧道失联可返回 502。响应已开始时可能直接重置连接 |
+| SOCKS5 非零 REP、HTTP 400 / 502 / 504 | 查[结果码](../../core/docs/tcp.md#目标与结果)。400 表示本地 HTTP 输入问题。建链超时或普通请求无进展可返回 504。其他网关故障包括已建隧道失联可返回 502。响应已开始时可能直接重置连接 |
 | `中断`、`请求无进展` | 区分隧道收不到对端数据、TCP 写入积压、半关闭后无数据、普通 HTTP 无进展或等待 TLS 关闭。检查两端日志、应用读写和目标状态，确认新请求能否成功 |
 | `连接数已达上限` | 10 秒内拒绝的连接数。检查未完成握手和停滞连接、系统文件描述符和转发器状态 |
 | `日志输出恢复` | 输出管道背压期间跳过的日志条数。管道断开时进程停止向该输出写日志，代理继续运行 |

@@ -1,41 +1,33 @@
 # Wataru 代理内核
 
-本目录提供手动代理、固定 TCP 入口、TLS 隧道两端和桌面监管。日常使用建议安装 [Wataru.app](../apps/macos/docs/operations.md) 和 [Linux 出口包](../docs/linux.md)，不必单独运行以下程序。出口默认提供 TCP 转发和能力探测，[单目标 UDP 和 IP 隧道](../docs/packet.md)需分别启用。
+本目录是一组 Rust 库，在你自己的程序里运行本地代理入口或远端出口。入口在一个端口上接受 SOCKS5、HTTP 和 CONNECT，运行中可以更换出口，监听地址和已有连接不变；出口验证客户端凭据后替它访问目标，默认提供 TCP 转发和能力探测，[单目标 UDP 与 IP 隧道](../docs/packet.md)分别启用。
 
-## 从源码运行 TCP 代理
+它只引用目录内的源码和资源，可以单独复制、构建和测试。命令行程序、后台监管和 UU、Cloudflare 组件在[宿主](../hosts/README.md)一侧。日常使用请安装 [Wataru.app](../apps/macos/docs/operations.md) 和 [Linux 出口包](../docs/linux.md)。
 
-1. 在完整的 Wataru 工作树中，用 [Rust](Cargo.toml) 1.100 或更高版本和 C 编译器从仓库根构建内核：
+## 作为依赖使用
 
-   ```bash
-   cargo build --locked --release --manifest-path core/Cargo.toml -p wataru-app
-   ```
+需要 Rust 1.100 或更高版本和 C 编译器。在 `Cargo.toml` 中引用：
 
-   入口和出口是同一个可执行文件 `core/target/release/wataru-core` 的不同角色。下文两个终端均先从仓库根执行 `cd core`。
-
-2. 按[身份与凭据](docs/identity.md)准备出口证书、可信 CA 和独立客户端凭据。示例用私有 CA、证书 DNS 名 `exit.wataru.test` 和同机回环。不要使用仓库中的公开测试材料部署服务。
-3. 分机运行时，请先确认[传输线路](../docs/transports.md)能把入口端的 TCP 连接送到出口监听点。已有[端口映射](docs/port-mapping.md)或[外部 Cloudflare 转发器](docs/cloudflare.md)时，将下方 `--server` 改成入口实际拨号地址；`--server-name` 则必须匹配出口证书。
-
-出口终端：
-
-```bash
-D="$HOME/.wataru/identity"
-target/release/wataru-core server --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem" --token-file "$D/client.token"
+```toml
+[dependencies]
+wataru-sdk = { path = "/path/to/core/crates/sdk" }
 ```
 
-入口终端：
+默认同时启用入口和出口。只需要一端时关闭默认特性，再选 `client` 或 `server`，两者互不带入对方的依赖。
+
+- **本地入口**：没有任何远端出口也能启动，由本机直接访问目标。[最小示例](crates/sdk/examples/entry.rs)用 `cargo run -p wataru-sdk --example entry -- 127.0.0.1:57724` 运行。
+- **多个出口**：[外部工程](tests/consumer/src/main.rs)在一个进程里运行两个身份不同的出口和一个入口，演示签发身份、收发、运行中切换、规则判断和释放。
+- **业务配置**：[`Configuration`](crates/config/src/lib.rs) 可以从 JSON 读取，不含凭据和本机路径以外的运行状态。引擎不读取其中的身份文件，由调用方加载后放进 `Settings::identities`，缺少会用到的身份时启动失败。
+
+接口约定写在 [`wataru-sdk`](crates/sdk/src/lib.rs) 的模块文档里，`cargo doc -p wataru-sdk --no-deps --open` 可以查看。引擎不登记信号、不派生程序、不改系统设置，停止后监听、连接和任务都已释放。唯一的例外是出口的 IP 隧道：宿主给出虚拟网卡组件的路径后，每个 IP 会话启动一次该组件。
+
+## 构建与测试
+
+在本目录执行，不需要仓库的其他部分：
 
 ```bash
-D="$HOME/.wataru/identity"
-target/release/wataru-core client --server 127.0.0.1:57723 --server-name exit.wataru.test --ca-file "$D/ca.pem" --token-file "$D/client.token"
+cargo build --locked
+cargo test --locked
 ```
 
-应用连接 `127.0.0.1:57724` 即可使用 SOCKS5、普通 HTTP 或 HTTPS CONNECT。用 `curl --noproxy "" --socks5-hostname 127.0.0.1:57724 https://example.com/` 传递域名，再对照出口目标记录和响应。更多检查、后台启停和超时设置见[运行手册](docs/operations.md)。
-
-## 入口与路径
-
-- **手动代理**：未指定 `--policy-file` 时，`client` 角色将目标交给出口解析和连接。要对普通代理请求按[分流规则](../docs/policy.md)选择直连或代理，追加 `--policy-file /absolute/path/policy.json`。此命令只配置一条 TCP 线路，不管理 UU 或 Cloudflare 进程；[多线路选择](../docs/routing.md)由桌面端配置。
-- **固定 TCP**：指定 `--target 127.0.0.1:8080` 后，本地端口不再接受代理协商；目标是**出口机**上的服务，任何分流策略都不会将其改为本机直连。客户端选定目标不能代替服务端的 `--allow-target`。见[完整示例](docs/port-mapping.md#固定-tcp-映射)。
-- 两种入口默认只绑定回环，不验证本地使用者。SOCKS5 只接受 TCP CONNECT，不实现 BIND 或 UDP ASSOCIATE。每条 SOCKS5、CONNECT 和固定 TCP 连接、每个普通 HTTP 请求独立建链；不重放已经交接的业务。
-- [系统代理、透明代理和 TUN](../apps/macos/docs/capture.md)不是命令行监听开关。透明流使用系统提供的目标与应用信息；Packet Tunnel 按系统目的路由决定接管范围，已接管的 IP 包送往真实 [Linux IP 出口](../docs/linux-tun.md)。各方式的解析位置详见 [DNS](../docs/dns.md)。
-
-[模块与文档入口](ARCHITECTURE.md) · [TCP 协议](docs/tcp.md) · [安全边界](../docs/security.md) · [内核回归](CONTRIBUTING.md) · [全仓贡献](../CONTRIBUTING.md)
+[模块与边界](ARCHITECTURE.md) · [贡献与不变量](CONTRIBUTING.md) · [TCP 协议](docs/tcp.md) · [安全边界](../docs/security.md)
