@@ -1,12 +1,14 @@
 //! 异常退出、监管者消失与启动交接。
 
-use crate::support::{User, eventually, gone, kill, pid, soon};
+use crate::support::{User, eventually, gone, kill, pid, script, soon};
 use rustix::process::Signal;
 use serde_json::{Value, json};
 use std::{fs, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
+    process::Child,
+    time::timeout,
 };
 
 #[tokio::test]
@@ -151,6 +153,53 @@ async fn answer(mut stream: UnixStream) -> Value {
     let mut answer = Vec::new();
     soon("应答", stream.read_to_end(&mut answer)).await.unwrap();
     serde_json::from_slice(&answer).unwrap()
+}
+
+/// 等到监管者已经启动出口，正在等待永不应答的 UU 配置检查。
+async fn stuck_check(user: &User) -> (Child, u32, u32) {
+    let checker = user.root.join("bin/uu-host");
+    script(&checker, "[ \"$1\" = check-config ] || exit 2\ntrap '' TERM\necho $$ > \"$0.pid\"\nexec sleep 60");
+    let start = user.command(&["start"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let checking = eventually("UU 配置检查", async || {
+        fs::read_to_string(checker.with_extension("pid")).ok()?.trim().parse().ok()
+    })
+    .await;
+    let manager = fs::read_to_string(user.pid_file()).unwrap().trim().parse().unwrap();
+    (start, manager, checking)
+}
+
+#[tokio::test]
+async fn a_stuck_check_cannot_block_a_queued_stop() {
+    let user = User::configured(&["--uu"]).await;
+    let (start, manager, checking) = stuck_check(&user).await;
+    let stop = user.submit(manager, "stop").await;
+    let output = timeout(Duration::from_secs(10), start.wait_with_output()).await.expect("配置检查未结束").unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["manager"], manager);
+    assert_eq!(report["components"]["server"]["state"], "listening");
+    assert_eq!(report["components"]["uu"]["state"], "failed");
+    assert_eq!(report["errors"], json!(["检查 uu-host 配置超时（5000ms）"]));
+    let stopped = answer(stop).await;
+    assert_eq!(stopped["manager"], Value::Null);
+    assert_eq!(stopped["errors"], json!([]));
+    assert_eq!(stopped["components"]["server"]["state"], "stopped");
+    gone(checking).await;
+    gone(manager).await;
+    assert!(!user.pid_file().exists());
+    assert_eq!(user.log("uu"), "");
+}
+
+#[tokio::test]
+async fn a_stuck_check_does_not_outlive_its_manager() {
+    let user = User::configured(&["--uu"]).await;
+    let (start, manager, checking) = stuck_check(&user).await;
+    kill(manager, Signal::KILL);
+    let output = soon("启动命令退出", start.wait_with_output()).await.unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("监管启动失败"));
+    timeout(Duration::from_secs(5), gone(checking)).await.expect("监管者退出后仍有配置检查进程");
 }
 
 #[tokio::test]
