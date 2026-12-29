@@ -12,6 +12,7 @@ use tokio::{
 use wataru_base::{Abort, Fault, Target, resolve::Resolver};
 use wataru_tls::{ClientTls, ServerTls, Trust};
 use wataru_tunnel::{
+    Protocol,
     frame::{CANCEL_FRAME, END_FRAME, HEARTBEAT_FRAME, data_header},
     open::{Exit, Identity, open_packet, open_tcp},
     packet::Request,
@@ -19,11 +20,43 @@ use wataru_tunnel::{
 
 const FIXTURES: &str = "../../test/fixtures";
 
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{FIXTURES}/{name}")).unwrap()
+}
+
+async fn listener() -> (Exit, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let identity = Identity {
+        name: "localhost".into(),
+        tls: ClientTls::new(&Trust::from_pem(&fixture("tls-ca.pem"))),
+        token: token(3),
+    };
+    let server = Target::new(address.ip().to_string(), address.port());
+    let resolver = Resolver::new(Duration::ZERO);
+    let heartbeat = Duration::from_secs(5);
+    (Exit { server, identity, resolver, avoid: None, connect: PATIENCE, heartbeat, stall: PATIENCE }, listener)
+}
+
+#[tokio::test]
+async fn zero_port_is_rejected_before_dialing() {
+    let (exit, _listener) = listener().await;
+    let target = Target::new("a.test", 0);
+    let signal = Abort::new();
+    let watch = |stage| panic!("端口为 0 不应开始建链：{stage}");
+    let tcp = open_tcp(&exit, &target, &signal, &watch).await.err().unwrap();
+    let udp = open_packet(&exit, &Request::Udp(target), &signal, &watch).await.err().unwrap();
+    assert_eq!(tcp, Fault::plain("目标端口为 0"));
+    assert_eq!(udp, tcp);
+}
+
 /// 应答之后的行为。
 #[derive(Clone, Copy, PartialEq)]
 enum Then {
     /// 立即关闭 TLS，不等客户端的 END。
     Close,
+    /// 保持连接，避免后续 TLS EOF 掩盖帧错误。
+    Wait,
     /// 不断发送心跳，始终不结束。
     Beat,
     /// 不发任何数据，等待客户端的 CANCEL。
@@ -32,10 +65,8 @@ enum Then {
 
 /// 只接待一条连接的出口：认证通过后等到 OPEN，写出 `reply`。
 async fn scripted_exit(reply: Vec<u8>, then: Then) -> (Exit, JoinHandle<()>) {
-    let read = |name: &str| std::fs::read(format!("{FIXTURES}/{name}")).unwrap();
-    let tls = ServerTls::new(&read("tls-server.pem"), &read("tls-server-key.pem")).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let tls = ServerTls::new(&fixture("tls-server.pem"), &fixture("tls-server-key.pem")).unwrap();
+    let (exit, listener) = listener().await;
     let serving = tokio::spawn(async move {
         let (mut peer, _) = tls.accept(listener.accept().await.unwrap().0).await.unwrap();
         peer.read_exact(&mut [0; 37]).await.unwrap();
@@ -58,18 +89,12 @@ async fn scripted_exit(reply: Vec<u8>, then: Then) -> (Exit, JoinHandle<()>) {
         while then == Then::Beat && peer.write_all(&HEARTBEAT_FRAME).await.is_ok() && peer.flush().await.is_ok() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let _ = peer.shutdown().await;
+        if then != Then::Wait {
+            let _ = peer.shutdown().await;
+        }
         let _ = peer.read_to_end(&mut Vec::new()).await;
     });
-    let identity = Identity {
-        name: "localhost".into(),
-        tls: ClientTls::new(&Trust::from_pem(&read("tls-ca.pem"))),
-        token: token(3),
-    };
-    let server = Target::new(address.ip().to_string(), address.port());
-    let resolver = Resolver::new(Duration::ZERO);
-    let heartbeat = Duration::from_secs(5);
-    (Exit { server, identity, resolver, avoid: None, connect: PATIENCE, heartbeat, stall: PATIENCE }, serving)
+    (exit, serving)
 }
 
 /// 只完成协商，不启动转发。空闲的客户端也要发送心跳，并自行发现出口失联。
@@ -104,10 +129,10 @@ fn message(payload: &[u8], tail: &[u8]) -> Vec<u8> {
     [&data_header(payload.len())[..], payload, tail].concat()
 }
 
-async fn tcp(reply: Vec<u8>) -> Fault {
-    let (exit, serving) = scripted_exit(reply, Then::Close).await;
+async fn tcp(reply: Vec<u8>, then: Then) -> Fault {
+    let (exit, serving) = scripted_exit(reply, then).await;
     let target = Target::new("a.test", 80);
-    let fault = soon(open_tcp(&exit, &target, &Abort::new(), &|_| {})).await.err().unwrap();
+    let fault = soon(open_tcp(&exit, &target, &Abort::new(), &|_| {})).await.err().expect("不应交付隧道");
     soon(serving).await.unwrap();
     fault
 }
@@ -115,7 +140,7 @@ async fn tcp(reply: Vec<u8>) -> Fault {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_is_reported_even_if_the_exit_closes_at_once() {
     for code in [1, 2, 5] {
-        let fault = tcp(message(&[code], &END_FRAME)).await;
+        let fault = tcp(message(&[code], &END_FRAME), Then::Close).await;
         assert_eq!(
             (fault.code(), fault.status, fault.stage.as_deref()),
             ("ERR_TARGET", Some(code), Some("OPEN/RESULT"))
@@ -159,8 +184,32 @@ async fn a_delivered_packet_session_must_end_even_if_the_peer_only_sends_heartbe
 /// 成功状态与非法字节同批到达时，隧道已经不可信，不能当成已接通。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn success_followed_by_invalid_bytes_is_not_a_connection() {
-    for tail in [vec![9, 0, 0], [&END_FRAME[..], &data_header(1), &[1]].concat()] {
-        let fault = tcp(message(&[0], &tail)).await;
-        assert_eq!((fault.code(), fault.status), ("", None), "{tail:?}: {fault}");
+    for (tail, then, expected) in [
+        (vec![9, 0, 0], Then::Close, "未知帧类型 0x9"),
+        (vec![9], Then::Wait, "未知帧类型 0x9"),
+        (vec![2, 1], Then::Wait, "心跳帧的载荷必须为空"),
+        ([&END_FRAME[..], &data_header(1), &[1]].concat(), Then::Close, "应用 END 之后仍有数据"),
+    ] {
+        let fault = tcp(message(&[0], &tail), then).await;
+        assert_eq!(fault, Fault::plain(expected).at("OPEN/RESULT"), "{tail:?}");
     }
+}
+
+#[tokio::test]
+async fn an_invalid_cancel_prefix_prevents_packet_handover() {
+    let reply = message(&[0, 1, 0, 0], &[3, 1]);
+    let (exit, serving) = scripted_exit(reply, Then::WaitForCancel { expect_heartbeat: false }).await;
+    let request = Request::Udp(Target::new("a.test", 53));
+    let fault = soon(open_packet(&exit, &request, &Abort::new(), &|_| {})).await.err().expect("不应交付会话");
+    assert_eq!(fault, Fault::plain("会话取消帧的载荷必须为空").at("OPEN/RESULT"));
+    soon(serving).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_invalid_heartbeat_prefix_in_the_same_batch_prevents_eof() {
+    let (tunnel, mut peer) = against_raw(Protocol::Tcp, PATIENCE).await;
+    peer.write_all(&[&END_FRAME[..], &[2, 1]].concat()).await.unwrap();
+    peer.flush().await.unwrap();
+    assert_eq!(soon(tunnel.read()).await.unwrap_err().to_string(), "心跳帧的载荷必须为空");
+    assert!(!tunnel.received_end());
 }

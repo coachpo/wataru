@@ -112,10 +112,11 @@ async fn authenticate(exit: &Exit, protocol: Protocol, signal: &Abort, steps: &S
 
 /// 建立一条 TCP 隧道。返回时目标已接通，存活检测已启动。
 pub async fn open_tcp(exit: &Exit, target: &Target, signal: &Abort, observer: Observer<'_>) -> Result<Tunnel> {
+    let hello = encode_target(target)?;
     let steps = Steps::new(observer);
     let work = async {
         let tunnel = authenticate(exit, Protocol::Tcp, signal, &steps).await?;
-        tunnel.push(encode_target(target)?)?;
+        tunnel.push(hello)?;
         let code = tunnel.read_exact(1).await?[0];
         if code != status::OK {
             let label = status::label(code).map_or_else(|| format!("0x{code:x}"), str::to_owned);

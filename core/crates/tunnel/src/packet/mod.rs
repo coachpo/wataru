@@ -142,6 +142,7 @@ mod tests {
         assert_eq!(Request::Ip { mtu: 1280 }.encode().unwrap(), [2, 5, 0]);
         let udp = Request::Udp(Target::new("127.0.0.1", 53));
         assert_eq!(udp.encode().unwrap(), [1, 0, 0, 1, 127, 0, 0, 1, 0, 53]);
+        assert!(Request::Udp(Target::new("127.0.0.1", 0)).encode().is_err());
         for mtu in [0, 1279, 9001] {
             assert_eq!(Request::Ip { mtu }.encode().unwrap_err().code(), PROTOCOL);
         }

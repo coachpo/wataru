@@ -59,9 +59,14 @@ const IPV4: u8 = 1;
 const DOMAIN: u8 = 3;
 const IPV6: u8 = 4;
 
-/// OPEN 的地址部分，沿用 SOCKS5 编码。
+fn target_port(port: u16) -> Result<u16> {
+    if port == 0 { Err(Fault::plain("目标端口为 0")) } else { Ok(port) }
+}
+
+/// OPEN 的地址部分，沿用 SOCKS5 编码，端口必须非零。
 pub fn encode_target(target: &Target) -> Result<Vec<u8>> {
     let Target { host, port } = target;
+    let port = target_port(*port)?;
     let mut bytes = Vec::with_capacity(host.len() + 4);
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         bytes.push(IPV4);
@@ -165,10 +170,8 @@ pub async fn read_target(source: &impl Exact) -> Result<Target> {
     if host.is_empty() {
         return Err(Fault::plain("目标域名为空"));
     }
-    match read_port(source).await? {
-        0 => Err(Fault::plain("目标端口为 0")),
-        port => Ok(Target { host, port }),
-    }
+    let port = target_port(read_port(source).await?)?;
+    Ok(Target { host, port })
 }
 
 #[cfg(test)]
@@ -203,10 +206,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_hosts_the_exit_cannot_interpret() {
+    fn refuses_targets_the_exit_cannot_interpret() {
         for host in ["", "fe80::1%en0", "::ffff:192.0.2.1", &"a".repeat(256)] {
             assert!(encode_target(&Target::new(host, 80)).is_err(), "{host}");
         }
+        assert!(encode_target(&Target::new("127.0.0.1", 0)).is_err());
     }
 
     /// 逐字节到达的慢速对端可以用完任意长的总时间，沉默则不能超过期限。
