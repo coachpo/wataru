@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 use wataru_base::{Fault, Result, clock::within, sock::LINGER};
@@ -94,11 +94,22 @@ async fn to_device(
     let mut framer = Framer::ip(mtu);
     while let Some(chunk) = tunnel.take(usize::MAX).await? {
         let batch = framer.accept(chunk)?;
-        let written = within(stall, input.write_all(&batch)).await;
-        written.ok_or_else(|| Fault::timed_out("数据报排空超时"))??;
+        write_batch(&mut input, &batch, stall).await?;
     }
     framer.finish()?;
     ended.store(true, Relaxed);
+    Ok(())
+}
+
+/// 一批可能远大于管道容量。只有连续写不进去才算停滞，END 后总期限由 relay_device 负责。
+async fn write_batch(input: &mut (impl AsyncWrite + Unpin), mut batch: &[u8], stall: Duration) -> Result<()> {
+    while !batch.is_empty() {
+        let written = within(stall, input.write(batch)).await.ok_or_else(|| Fault::timed_out("数据报排空超时"))??;
+        if written == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+        }
+        batch = &batch[written..];
+    }
     Ok(())
 }
 
@@ -120,6 +131,27 @@ async fn from_device(mut output: ChildStdout, tunnel: &Tunnel, mtu: u16, ended: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_device_may_take_several_idle_limits_to_consume_one_batch() {
+        let (mut input, mut device) = tokio::io::duplex(16 * 1024);
+        let batch: Vec<_> = (0..256 * 1024).map(|i| (i / 1024) as u8).collect();
+        let stall = Duration::from_secs(1);
+        let transfer = async {
+            write_batch(&mut input, &batch, stall).await.unwrap();
+            input.shutdown().await.unwrap();
+        };
+        let consume = async {
+            for expected in batch.chunks(16 * 1024) {
+                tokio::time::sleep(stall / 3).await;
+                let mut part = vec![0; expected.len()];
+                device.read_exact(&mut part).await.unwrap();
+                assert_eq!(part, expected);
+            }
+            assert_eq!(device.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::join!(transfer, consume);
+    }
 
     #[tokio::test]
     async fn a_ready_marker_from_an_exited_helper_refuses_the_handoff() {
