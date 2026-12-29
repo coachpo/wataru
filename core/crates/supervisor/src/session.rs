@@ -13,7 +13,6 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    convert::Infallible,
     future::poll_fn,
     task::{Context, Poll},
     time::{Duration, SystemTime},
@@ -521,13 +520,10 @@ impl Session {
         }
     }
 
-    /// 持续处理线路变化、事件落盘和请求到期，从不返回。每一步都同步完成，可以随时丢弃再重来。
-    pub async fn run(&mut self) -> Infallible {
-        loop {
-            match poll_fn(|cx| self.poll_next(cx)).await {
-                Some(update) => self.route_update(update),
-                None => self.expire(),
-            }
+    /// 持续处理线路变化和事件落盘，直到请求到期。应答前由监管循环核实入口仍然存活。
+    pub async fn until_expiry(&mut self) {
+        while let Some(update) = poll_fn(|cx| self.poll_next(cx)).await {
+            self.route_update(update);
         }
     }
 
@@ -548,7 +544,7 @@ impl Session {
         Poll::Pending
     }
 
-    fn expire(&mut self) {
+    pub fn expire(&mut self) {
         let now = Tick::now();
         while let Some(index) = self.pending.iter().position(|pending| pending.limit.deadline() <= now) {
             let Pending { caller, kind, .. } = self.pending.remove(index);
@@ -737,7 +733,13 @@ mod tests {
         }
 
         async fn pass(&mut self, time: Duration) {
-            assert!(within(time, self.session.run()).await.is_none());
+            let run = async {
+                loop {
+                    self.session.until_expiry().await;
+                    self.session.expire();
+                }
+            };
+            assert!(within(time, run).await.is_none());
         }
     }
 

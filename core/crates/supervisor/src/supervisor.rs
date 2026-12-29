@@ -14,7 +14,7 @@ use crate::{
 };
 use rustix::process::Signal;
 use serde_json::Value;
-use std::{convert::Infallible, fmt, future::pending, time::Duration};
+use std::{fmt, future::pending, time::Duration};
 use tokio::{net::UnixStream, select, sync::mpsc, task::JoinSet};
 use uuid::Uuid;
 use wataru_base::{
@@ -236,7 +236,7 @@ pub async fn supervise(
             () = expired(&mut this.force) => this.kill(),
             Some(_) = this.connections.join_next() => {}
             () = expired(&mut this.leave) => break,
-            never = run(&mut this.session) => match never {},
+            () = requests_due(&mut this.session) => this.expire_requests(),
         }
     }
     this.exit_code
@@ -278,9 +278,9 @@ async fn expired(timer: &mut Option<Timer>) {
     }
 }
 
-async fn run(session: &mut Option<Session>) -> Infallible {
+async fn requests_due(session: &mut Option<Session>) {
     match session {
-        Some(session) => session.run().await,
+        Some(session) => session.until_expiry().await,
         None => pending().await,
     }
 }
@@ -323,6 +323,7 @@ impl Supervisor {
     }
 
     fn request(&mut self, text: &str, caller: Caller) {
+        self.check_worker();
         let is = |action| text == self.config.identity.request(action);
         if is("--status") {
             caller.status(self.ready.is_some(), &self.status());
@@ -366,14 +367,39 @@ impl Supervisor {
         }
     }
 
+    /// select! 可能先选中消息或期限。采用监听状态前同步核实退出，不能只看本地发送队列。
+    fn check_worker(&mut self) -> bool {
+        if self.worker.as_mut().is_some_and(Worker::try_wait) {
+            self.settle();
+        }
+        self.worker.as_ref().and_then(Worker::pid).is_some()
+    }
+
+    fn expire_requests(&mut self) {
+        if self.check_worker()
+            && let Some(session) = &mut self.session
+        {
+            session.expire();
+        }
+    }
+
+    fn can_sample(&mut self) -> bool {
+        if !self.check_worker() {
+            return false;
+        }
+        if self.worker.as_ref().is_some_and(|worker| worker.messages.is_open()) {
+            return true;
+        }
+        // 进程还在，但启动交接已无法完成。
+        if self.handoff.is_some() {
+            self.shutdown(Signal::TERM);
+        }
+        false
+    }
+
     fn receive(&mut self, message: FromWorker) {
         // 退出后仍要读完失败原因和事件，但积压的监听和采样不再代表当前状态。
-        if matches!(message, FromWorker::Listening(_) | FromWorker::Metrics { .. })
-            && !self.worker.as_ref().is_some_and(Worker::is_alive)
-        {
-            if self.handoff.is_some() {
-                self.shutdown(Signal::TERM);
-            }
+        if matches!(message, FromWorker::Listening(_) | FromWorker::Metrics { .. }) && !self.can_sample() {
             return;
         }
         match (message, &self.handoff) {
@@ -422,6 +448,9 @@ impl Supervisor {
                 return;
             }
         };
+        if !self.can_sample() {
+            return;
+        }
         let (Some(session), Some(worker), Some(handoff)) = (&self.session, &self.worker, &mut self.handoff) else {
             return;
         };
@@ -602,10 +631,12 @@ impl Supervisor {
 mod tests {
     use super::*;
     use crate::testing::Directory;
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     use serde_json::json;
 
     fn prepared(directory: &Directory, parent: Option<Parent>) -> Supervisor {
-        let kernel = Kernel { program: "true".into(), directory: "/core".into(), identity: || Value::Null };
+        // `grep client` 会一直读标准输入，由用例决定入口何时退出。
+        let kernel = Kernel { program: "grep".into(), directory: "/core".into(), identity: || Value::Null };
         let identity = Identity::desktop(&kernel, directory.path()).unwrap();
         let owner = Owner {
             request_id: "start".into(),
@@ -620,12 +651,20 @@ mod tests {
         prepare(kernel, config, channel, Some(desktop), parent).0
     }
 
-    /// 入口立即退出，测试在回收进程后逐条交付积压的事件，最后才通知通道读尽。
+    /// 用例逐条交付积压的事件，最后才通知通道读尽。
     fn restarting(directory: &Directory) -> Supervisor {
         let mut supervisor = prepared(directory, None);
         supervisor.ended();
         supervisor.start();
         supervisor
+    }
+
+    /// 确认进程已经退出，但不替监管循环回收。模拟 select! 先选中消息或期限。
+    fn exit_without_reaping(supervisor: &Supervisor) {
+        let worker = supervisor.worker.as_ref().unwrap();
+        let pid = Pid::from_raw(worker.pid().unwrap().cast_signed()).unwrap();
+        worker.signal(Signal::KILL);
+        waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT).unwrap();
     }
 
     fn listening() -> Event {
@@ -714,11 +753,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unreaped_worker_cannot_complete_the_handoff() {
+        let directory = Directory::new("late-claim");
+        let ((_sender, mut replies), child) = ipc::pair().unwrap();
+        let (sender, receiver) = ipc::adopt(child).unwrap();
+        let mut supervisor = prepared(&directory, Some(Parent { sender, receiver }));
+        supervisor.start();
+        supervisor.handle(listening());
+        let Some(LaunchReply::Offer(offer)) = replies.recv().await else { panic!("没有提议") };
+        supervisor.claimed(Some(LaunchCommand::Accept(offer)));
+        let Some(Stage::Sampling(_, id)) = &supervisor.handoff else { panic!("没有请求首份采样") };
+        let sample = Event::Worker(FromWorker::Metrics { id: id.clone(), metrics: json!({"seq": 1}) });
+        supervisor.worker.as_ref().unwrap().messages.flushed().await;
+        exit_without_reaping(&supervisor);
+        supervisor.handle(sample);
+        supervisor.handle(Event::Worker(FromWorker::StartupError { code: "EADDRINUSE".into() }));
+        supervisor.handle(Event::Drained);
+        let answer = replies.recv::<Value>().await;
+        assert_eq!(answer, Some(json!({"error": {"code": "EADDRINUSE", "unknown": false}})));
+        assert_eq!(supervisor.exit_code, 1);
+        let answer: Value = serde_json::from_str(&snapshot(&mut supervisor).try_recv().unwrap()).unwrap();
+        assert_eq!(answer["data"]["state"], "absent");
+        let events = answer["data"]["events"].as_array().unwrap();
+        assert!(!events.iter().any(|e| e["kind"] == "service.listening" || e["kind"] == "service.restarting"));
+    }
+
+    #[tokio::test]
+    async fn status_cannot_report_an_unreaped_listener_as_running() {
+        let directory = Directory::new("late-status");
+        let mut supervisor = restarting(&directory);
+        supervisor.handle(listening());
+        let (caller, mut replies) = Caller::observed("status");
+        exit_without_reaping(&supervisor);
+        supervisor.request(&supervisor.config.identity.request("--status"), caller);
+        assert!(replies.try_recv().unwrap().starts_with("1 尚未监听"));
+        supervisor.handle(Event::Drained);
+    }
+
+    #[tokio::test]
     async fn a_restarted_worker_cannot_announce_listening_after_exit() {
         let directory = Directory::new("late-listen");
         let mut supervisor = restarting(&directory);
-        exited(&mut supervisor.worker).await;
-        supervisor.settle();
+        exit_without_reaping(&supervisor);
         supervisor.handle(listening());
         assert!(!supervisor.status().contains("运行中"));
         supervisor.handle(Event::Worker(FromWorker::StartupError { code: "EADDRINUSE".into() }));
@@ -737,6 +813,7 @@ mod tests {
         let mut supervisor = restarting(&directory);
         supervisor.handle(listening());
         let mut replies = snapshot(&mut supervisor);
+        exit_without_reaping(&supervisor);
         exited(&mut supervisor.worker).await;
         supervisor.settle();
         supervisor.handle(Event::Worker(FromWorker::Metrics { id: "sample".into(), metrics: json!({"seq": 1}) }));
@@ -757,9 +834,13 @@ mod tests {
         let mut supervisor = restarting(&directory);
         supervisor.handle(listening());
         let mut replies = snapshot(&mut supervisor);
-        exited(&mut supervisor.worker).await;
-        supervisor.settle();
-        let waiting = run(&mut supervisor.session);
+        exit_without_reaping(&supervisor);
+        let waiting = async {
+            loop {
+                requests_due(&mut supervisor.session).await;
+                supervisor.expire_requests();
+            }
+        };
         assert!(wataru_base::clock::within(Duration::from_secs(4), waiting).await.is_none());
         assert!(matches!(replies.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         supervisor.shutdown(Signal::TERM);

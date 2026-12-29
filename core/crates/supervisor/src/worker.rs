@@ -62,10 +62,6 @@ impl Worker {
         self.child.id()
     }
 
-    pub fn is_alive(&self) -> bool {
-        self.status.is_none() && self.messages.is_open()
-    }
-
     pub fn signal(&self, signal: Signal) {
         send_signal(&self.child, signal);
     }
@@ -75,13 +71,29 @@ impl Worker {
         self.exited.clone()
     }
 
+    fn record_exit(&mut self, status: ExitStatus) {
+        self.status = Some(status);
+        self.exited.abort(Fault::aborted("入口已退出"));
+    }
+
+    /// 仅在本次检查回收了入口时返回 true，与 wait 共用一次退出通知。
+    pub fn try_wait(&mut self) -> bool {
+        if self.status.is_none()
+            && let Some(status) = self.child.try_wait().expect("入口只在监管循环里回收")
+        {
+            self.record_exit(status);
+            return true;
+        }
+        false
+    }
+
     /// 等到进程退出。已经报告过退出之后一直等待。
     pub async fn wait(&mut self) {
         if self.status.is_some() {
             return std::future::pending().await;
         }
-        self.status = Some(self.child.wait().await.expect("入口只在监管循环里回收"));
-        self.exited.abort(Fault::aborted("入口已退出"));
+        let status = self.child.wait().await.expect("入口只在监管循环里回收");
+        self.record_exit(status);
     }
 
     /// 通道已读尽。
