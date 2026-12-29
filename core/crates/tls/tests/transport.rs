@@ -314,7 +314,7 @@ async fn one_deadline_covers_resolution_connection_and_handshake() {
 async fn an_answer_at_the_tls_deadline_cannot_start_tcp() {
     struct Late;
     impl Lookup for Late {
-        async fn resolve(&self, _: &str, _: &Abort) -> Result<Addresses> {
+        async fn resolve(&self, _: &str, _: &Abort, _: wataru_base::clock::Tick) -> Result<Addresses> {
             sleep(LIMIT).await;
             Ok(vec!["127.0.0.1:0".parse().unwrap()])
         }

@@ -216,7 +216,7 @@ struct System;
 struct Resolved(Addresses);
 
 impl Lookup for Resolved {
-    async fn resolve(&self, _: &str, _: &Abort) -> Result<Addresses> {
+    async fn resolve(&self, _: &str, _: &Abort, _: Tick) -> Result<Addresses> {
         Ok(self.0.clone())
     }
 }
@@ -327,7 +327,7 @@ impl<C: Connect> Network<C> {
             None => {
                 // 不按本机的地址族删减结果，否则会漏掉其中的内网地址。
                 check_deadline(deadline)?;
-                let found = self.resolver.lookup(host, false, &Abort::new()).await?;
+                let found = self.resolver.lookup(host, false, &Abort::new(), Some(deadline)).await?;
                 if !found.iter().all(|address| is_public(address.ip())) {
                     return Err(Failure::Shown(NOT_PUBLIC));
                 }

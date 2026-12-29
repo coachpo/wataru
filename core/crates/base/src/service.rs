@@ -60,7 +60,7 @@ pub async fn listen(host: &str, port: u16) -> Result<Listening> {
     let mut address = match literal(host) {
         Some(address) => address,
         None => {
-            let found = Resolver::new(Duration::ZERO).lookup(host, false, &Abort::new()).await?;
+            let found = Resolver::new(Duration::ZERO).lookup(host, false, &Abort::new(), None).await?;
             let usable = found.iter().find(|address| match address {
                 SocketAddr::V4(_) => true,
                 SocketAddr::V6(address) => !address.ip().is_unicast_link_local(),

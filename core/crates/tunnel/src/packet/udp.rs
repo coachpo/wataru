@@ -43,10 +43,11 @@ pub async fn connect(target: &Target, lookup: &impl UdpLookup, signal: &Abort, d
         Some(address) => address,
         None => {
             check()?;
-            let found = lookup.resolve_udp(&target.host, signal).await;
+            let found = lookup.resolve_udp(&target.host, signal, deadline).await;
             let found = found.map_err(|fault| match signal.reason() {
                 Some(reason) if reason.is(TIMED_OUT) => Fault::new(TARGET_DNS, "UDP 目标解析超时"),
                 Some(reason) => reason,
+                None if fault.is(TIMED_OUT) => Fault::new(TARGET_DNS, "UDP 目标解析超时"),
                 None => Fault::new(TARGET_DNS, fault.to_string()),
             })?;
             signal.check()?;

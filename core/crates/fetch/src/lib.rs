@@ -216,7 +216,7 @@ mod tests {
         assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         // 等同一次查询完成，但直到期限过去才恢复下载任务。
         release.send(()).unwrap();
-        resolver.lookup("late.test", true, &signal).await.unwrap();
+        resolver.lookup("late.test", true, &signal, None).await.unwrap();
         tokio::time::pause();
         tokio::time::advance(HEAD_LIMIT.min(limit)).await;
         assert_eq!(request.await.err(), Some(no_response()));

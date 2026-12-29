@@ -55,7 +55,11 @@ impl<L: Lookup> Dial<'_, L> {
                 if Tick::now() >= deadline {
                     return Ok(None);
                 }
-                let found = self.resolver.resolve(&self.target.host, self.signal).await?;
+                let found = match self.resolver.resolve(&self.target.host, self.signal, deadline).await {
+                    // 排队耗尽的仍是本次拨号的预算，沿用调用方的阶段和超时错误。
+                    Err(fault) if fault.is(crate::fault::TIMED_OUT) && Tick::now() >= deadline => return Ok(None),
+                    result => result?,
+                };
                 match self.avoid {
                     Some(listener) => without_listener(listener, found)?,
                     None => found,
@@ -197,7 +201,7 @@ mod tests {
             cancel: bool,
         }
         impl Lookup for Late {
-            async fn resolve(&self, _: &str, signal: &Abort) -> Result<Addresses> {
+            async fn resolve(&self, _: &str, signal: &Abort, _: Tick) -> Result<Addresses> {
                 crate::clock::sleep(ATTEMPT).await;
                 if self.cancel {
                     signal.abort(Fault::aborted("cancelled during lookup"));

@@ -215,7 +215,7 @@ async fn udp_uses_the_unfiltered_first_address_even_after_tcp_cached_another_fam
     });
     let signal = Abort::new();
     for _ in 0..2 {
-        let tcp = resolver.resolve(&endpoint.host, &signal).await.unwrap();
+        let tcp = resolver.resolve(&endpoint.host, &signal, Tick::now() + PATIENCE).await.unwrap();
         assert!(tcp[0].is_ipv4());
         let socket = udp::connect(&endpoint, &resolver, &signal, Tick::now() + PATIENCE).await.unwrap();
         assert_eq!(socket.peer_addr().unwrap(), address);
@@ -249,7 +249,7 @@ async fn cancelling_a_lookup_opens_no_socket() {
 async fn a_udp_answer_at_expiry_does_not_bind_a_socket() {
     struct Late;
     impl UdpLookup for Late {
-        async fn resolve_udp(&self, _: &str, _: &Abort) -> Result<Addresses> {
+        async fn resolve_udp(&self, _: &str, _: &Abort, _: Tick) -> Result<Addresses> {
             wataru_base::clock::sleep(SECOND).await;
             Ok(vec!["127.0.0.1:0".parse().unwrap()])
         }

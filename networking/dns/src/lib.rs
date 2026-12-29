@@ -20,7 +20,7 @@ use std::{
 };
 use wataru_base::{
     Abort, Fault, Result,
-    clock::within,
+    clock::{Tick, within},
     resolve::{Addresses, Lookup, Resolver, UdpLookup},
 };
 
@@ -144,15 +144,17 @@ impl<D: Clone + Eq + Hash> Dns<D> {
 }
 
 impl<D: Clone + Eq + Hash + Send + Sync> Lookup for Dns<D> {
-    async fn resolve(&self, host: &str, signal: &Abort) -> Result<Addresses> {
+    async fn resolve(&self, host: &str, signal: &Abort, deadline: Tick) -> Result<Addresses> {
         let current = self.scope(signal);
-        self.lookup(&current, pin!(self.resolver.resolve(host, &current))).await
+        let deadline = deadline.min(Tick::now() + self.timeout);
+        self.lookup(&current, pin!(self.resolver.resolve(host, &current, deadline))).await
     }
 }
 
 impl<D: Clone + Eq + Hash + Send + Sync> UdpLookup for Dns<D> {
-    async fn resolve_udp(&self, host: &str, signal: &Abort) -> Result<Addresses> {
+    async fn resolve_udp(&self, host: &str, signal: &Abort, deadline: Tick) -> Result<Addresses> {
         let current = self.scope(signal);
-        self.lookup(&current, pin!(self.resolver.resolve_udp(host, &current))).await
+        let deadline = deadline.min(Tick::now() + self.timeout);
+        self.lookup(&current, pin!(self.resolver.resolve_udp(host, &current, deadline))).await
     }
 }

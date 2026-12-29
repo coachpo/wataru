@@ -180,7 +180,7 @@ impl OuterNames {
         for name in names {
             let resolver = self.resolver.clone();
             let pending = signal.clone();
-            lookups.spawn(async move { resolver.lookup(&name, false, &pending).await });
+            lookups.spawn(async move { resolver.lookup(&name, false, &pending, Some(deadline)).await });
         }
         let mut found = Vec::new();
         while !lookups.is_empty() {

@@ -30,9 +30,9 @@ fn held(timeout: Duration) -> (Dns<()>, mpsc::Sender<Result<Addresses>>) {
 #[tokio::test]
 async fn names_are_resolved_by_the_system_by_default() {
     let (dns, signal) = (Dns::<()>::new(LIMIT), Abort::new());
-    let found = dns.resolve("localhost", &signal).await.unwrap();
+    let found = dns.resolve("localhost", &signal, Tick::now() + LIMIT).await.unwrap();
     assert!(found.iter().all(|address| address.ip().is_loopback()));
-    let udp = dns.resolve_udp("localhost", &signal).await.unwrap();
+    let udp = dns.resolve_udp("localhost", &signal, Tick::now() + LIMIT).await.unwrap();
     assert!(udp.iter().any(|address| address.is_ipv6() && address.ip().is_loopback()));
 }
 
@@ -41,7 +41,7 @@ async fn system_results_keep_every_address_in_order() {
     let (dns, release) = held(LIMIT);
     let both: Addresses = ["[::1]:0", "127.0.0.1:0"].map(|address| address.parse::<SocketAddr>().unwrap()).into();
     release.send(Ok(both.clone())).unwrap();
-    assert_eq!(dns.resolve("lan.test", &Abort::new()).await, Ok(both));
+    assert_eq!(dns.resolve("lan.test", &Abort::new(), Tick::now() + LIMIT).await, Ok(both));
 }
 
 /// 阶段决定自动模式能否改走代理：名称解析失败不是建链失败。
@@ -61,14 +61,14 @@ async fn failures_are_always_attributed_to_resolution() {
 async fn waiting_ends_at_the_limit_on_invalidation_or_when_the_caller_leaves() {
     let (dns, _release) = held(Duration::from_millis(30));
     let (signal, started) = (Abort::new(), Tick::now());
-    let fault = dns.resolve("lan.test", &signal).await.unwrap_err();
+    let fault = dns.resolve("lan.test", &signal, Tick::now() + LIMIT).await.unwrap_err();
     assert_eq!(started.elapsed(), Duration::from_millis(30));
     assert_eq!((fault.code(), fault.stage.as_deref()), ("ETIMEDOUT", Some("DNS")));
     assert_eq!(fault.to_string(), "DNS 解析超时");
 
     let (stale, udp, ()) = tokio::join!(biased;
-        dns.resolve("lan.test", &signal),
-        dns.resolve_udp("lan.test", &signal),
+        dns.resolve("lan.test", &signal, Tick::now() + LIMIT),
+        dns.resolve_udp("lan.test", &signal, Tick::now() + LIMIT),
         async { dns.invalidate() },
     );
     assert_eq!(udp, stale);
@@ -77,16 +77,16 @@ async fn waiting_ends_at_the_limit_on_invalidation_or_when_the_caller_leaves() {
 
     let left = Fault::aborted("应用已断开");
     let leave = async { signal.abort(left.clone()) };
-    let (cancelled, ()) = tokio::join!(biased; dns.resolve("lan.test", &signal), leave);
+    let (cancelled, ()) = tokio::join!(biased; dns.resolve("lan.test", &signal, Tick::now() + LIMIT), leave);
     assert_eq!(cancelled, Err(left.clone()));
-    assert_eq!(dns.resolve("lan.test", &signal).await, Err(left));
+    assert_eq!(dns.resolve("lan.test", &signal, Tick::now() + LIMIT).await, Err(left));
 }
 
 #[tokio::test]
 async fn a_later_caller_cancellation_does_not_replace_invalidation() {
     let (dns, _release) = held(LIMIT);
     let signal = Abort::new();
-    let (result, ()) = tokio::join!(biased; dns.resolve("lan.test", &signal), async {
+    let (result, ()) = tokio::join!(biased; dns.resolve("lan.test", &signal, Tick::now() + LIMIT), async {
         dns.invalidate();
         signal.abort(Fault::aborted("应用已断开"));
     });

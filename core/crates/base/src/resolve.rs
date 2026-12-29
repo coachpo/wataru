@@ -7,6 +7,7 @@
 use crate::{
     abort::Abort,
     addr::{ascii_name, is_ip},
+    clock::Tick,
     fault::{Fault, Result, errno_name},
 };
 use std::{
@@ -106,24 +107,26 @@ pub fn literal(host: &str) -> Option<SocketAddr> {
 }
 
 /// TCP 拨号使用的解析方式。系统解析只返回本机已配置的地址族。
+/// 调用方负责等待期限；解析器不得在该期限之后才向系统提交排队中的查询。
 pub trait Lookup: Send + Sync {
-    fn resolve(&self, host: &str, signal: &Abort) -> impl Future<Output = Result<Addresses>> + Send;
+    fn resolve(&self, host: &str, signal: &Abort, deadline: Tick) -> impl Future<Output = Result<Addresses>> + Send;
 }
 
 /// UDP 使用系统返回的首个地址，不按本机配置筛选。仅回环上可用的 IPv6 地址也能作为对端。
 pub trait UdpLookup: Send + Sync {
-    fn resolve_udp(&self, host: &str, signal: &Abort) -> impl Future<Output = Result<Addresses>> + Send;
+    fn resolve_udp(&self, host: &str, signal: &Abort, deadline: Tick)
+    -> impl Future<Output = Result<Addresses>> + Send;
 }
 
 impl Lookup for Resolver {
-    async fn resolve(&self, host: &str, signal: &Abort) -> Result<Addresses> {
-        self.lookup(host, true, signal).await
+    async fn resolve(&self, host: &str, signal: &Abort, deadline: Tick) -> Result<Addresses> {
+        self.lookup(host, true, signal, Some(deadline)).await
     }
 }
 
 impl UdpLookup for Resolver {
-    async fn resolve_udp(&self, host: &str, signal: &Abort) -> Result<Addresses> {
-        self.lookup(host, false, signal).await
+    async fn resolve_udp(&self, host: &str, signal: &Abort, deadline: Tick) -> Result<Addresses> {
+        self.lookup(host, false, signal, Some(deadline)).await
     }
 }
 
@@ -158,6 +161,7 @@ struct Job {
 struct Waiter {
     id: u64,
     signal: Abort,
+    deadline: Option<Tick>,
     done: oneshot::Sender<Result<Addresses>>,
 }
 
@@ -175,7 +179,14 @@ impl Resolver {
     }
 
     /// 取消只移除本次等待。最后一人离开即放弃该批次：尚未提交的不再提交，已提交的结果不写缓存。
-    pub async fn lookup(&self, host: &str, configured: bool, signal: &Abort) -> Result<Addresses> {
+    /// `deadline` 限制向系统提交查询的时间；已在执行的工作仍由调用方的定时器决定何时放弃。
+    pub async fn lookup(
+        &self,
+        host: &str,
+        configured: bool,
+        signal: &Abort,
+        deadline: Option<Tick>,
+    ) -> Result<Addresses> {
         let key = (host.to_owned(), configured);
         let (wait, _ticket) = {
             let mut state = self.state.lock().expect("解析队列锁");
@@ -198,7 +209,7 @@ impl Resolver {
             let waiter = state.next;
             let (done, wait) = oneshot::channel();
             let waiters = &mut state.jobs.get_mut(&job).expect("刚登记的查询").waiters;
-            waiters.push(Waiter { id: waiter, signal: signal.clone(), done });
+            waiters.push(Waiter { id: waiter, signal: signal.clone(), deadline, done });
             (wait, Ticket { resolver: self.clone(), job, waiter })
         };
         self.pump();
@@ -254,6 +265,14 @@ impl State {
     fn retain_job(&mut self, id: u64, departing: Option<u64>) -> bool {
         let Some(job) = self.jobs.get_mut(&id) else { return false };
         job.waiters.retain(|waiter| Some(waiter.id) != departing && !waiter.signal.is_aborted());
+        // 系统线程可能在调用方恢复轮询之前补位。合并查询的各个等待者有各自的期限，
+        // 不能因第一个人已超时而跳过仍有人需要的查询，也不能丢弃已完成的结果。
+        if !job.started {
+            let now = Tick::now();
+            for waiter in job.waiters.extract_if(.., |w| w.deadline.is_some_and(|deadline| deadline <= now)) {
+                let _ = waiter.done.send(Err(Fault::timed_out("DNS 解析超时")));
+            }
+        }
         if !job.waiters.is_empty() {
             return true;
         }
@@ -328,7 +347,7 @@ mod tests {
         host: &'a str,
         signal: &'a Abort,
     ) -> impl Future<Output = Result<Addresses>> + 'a {
-        let mut query = Box::pin(resolver.lookup(host, true, signal));
+        let mut query = Box::pin(resolver.lookup(host, true, signal, None));
         assert_eq!(query.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Pending, "{host}");
         query
     }
@@ -364,16 +383,19 @@ mod tests {
         ] {
             let host = format!("h{repeats}{}", result.is_ok());
             // 三者按书写次序首次推进，放行时两个查询都已登记。
-            let (first, second, ()) =
-                tokio::join!(resolver.lookup(&host, true, &signal), resolver.lookup(&host, true, &signal), async {
+            let (first, second, ()) = tokio::join!(
+                resolver.lookup(&host, true, &signal, None),
+                resolver.lookup(&host, true, &signal, None),
+                async {
                     release.send(result.clone()).unwrap();
-                });
+                }
+            );
             assert_eq!((&first, &second), (&result, &result));
             assert_eq!(seen.recv().unwrap(), host);
             if repeats {
                 release.send(result.clone()).unwrap();
             }
-            assert_eq!(resolver.lookup(&host, true, &signal).await, result);
+            assert_eq!(resolver.lookup(&host, true, &signal, None).await, result);
             assert_eq!(seen.try_recv().is_ok(), repeats);
         }
     }
@@ -393,10 +415,10 @@ mod tests {
             [(missing, NEGATIVE_TTL), (Ok(address(1)), Duration::from_secs(60)), (Ok(address(2)), Duration::ZERO)]
         {
             release.send(result.clone()).unwrap();
-            assert_eq!(resolver.lookup("origin.test", true, &signal).await, result);
+            assert_eq!(resolver.lookup("origin.test", true, &signal, None).await, result);
             assert_eq!(seen.recv().unwrap(), "origin.test");
             pass(keep.saturating_sub(Duration::from_secs(2)));
-            assert_eq!(resolver.lookup("origin.test", true, &signal).await, result);
+            assert_eq!(resolver.lookup("origin.test", true, &signal, None).await, result);
             assert!(seen.try_recv().is_err(), "有效期内不再提交");
             pass(Duration::from_secs(2));
         }
@@ -407,7 +429,7 @@ mod tests {
         let (resolver, seen, release) = gated(Duration::ZERO);
         let signal = Abort::new();
         for result in [Ok(address(1)), Err(Fault::new("ENOTFOUND", "x"))] {
-            let lookup = || resolver.lookup("origin.test", true, &signal);
+            let lookup = || resolver.lookup("origin.test", true, &signal, None);
             let (first, second, ()) = tokio::join!(lookup(), lookup(), async {
                 for _ in 0..2 {
                     release.send(result.clone()).unwrap();
@@ -460,6 +482,66 @@ mod tests {
         for lookup in running {
             assert_eq!(lookup.await, Err(Fault::aborted("离开")));
         }
+    }
+
+    /// 系统线程会自行补充空出的名额，不应等到任务再次轮询、丢弃 Ticket 才发现拨号已过期。
+    #[tokio::test]
+    async fn queued_dials_cannot_start_a_system_query_after_the_deadline() {
+        use crate::{Target, clock::Timer, dial::Dial};
+
+        let (resolver, seen, release) = gated(Duration::ZERO);
+        let signal = Abort::new();
+        let hosts: Vec<_> = (0..CONCURRENCY).map(|index| format!("busy{index}")).collect();
+        let busy: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &signal)).collect();
+        for _ in 0..CONCURRENCY {
+            seen.recv().unwrap();
+        }
+        let target = Target::new("expired.test", 443);
+        let timeout = Duration::from_millis(50);
+        let dial = Dial { target: &target, timeout, resolver: &resolver, avoid: None, signal: &signal };
+        let mut expired = std::pin::pin!(dial.connect());
+        assert!(expired.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        let live = register(&resolver, "live.test", &signal);
+        Timer::after(timeout).expired().await;
+        release.send(Ok(address(1))).unwrap();
+        let first = seen.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..CONCURRENCY {
+            release.send(Ok(address(1))).unwrap();
+        }
+        assert_eq!(first, "live.test", "不应提交过期的查询");
+        let fault = expired.await.unwrap_err();
+        assert_eq!((fault.code(), fault.stage.as_deref()), ("ETIMEDOUT", Some("DNS")));
+        assert_eq!(live.await, Ok(address(1)));
+        for lookup in busy {
+            assert_eq!(lookup.await, Ok(address(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_waiter_does_not_cancel_a_shared_lookup_with_time_left() {
+        let (resolver, seen, release) = gated(Duration::from_secs(60));
+        let signal = Abort::new();
+        let hosts: Vec<_> = (0..CONCURRENCY).map(|index| format!("busy{index}")).collect();
+        let busy: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &signal)).collect();
+        for _ in 0..CONCURRENCY {
+            seen.recv().unwrap();
+        }
+        let mut limit = crate::clock::Timer::after(Duration::from_millis(50));
+        let mut first = std::pin::pin!(resolver.resolve("shared", &signal, limit.deadline()));
+        assert!(first.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        let second = register(&resolver, "shared", &signal);
+        limit.expired().await;
+        release.send(Ok(address(1))).unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(3)).unwrap(), "shared");
+        for _ in 0..CONCURRENCY {
+            release.send(Ok(address(1))).unwrap();
+        }
+        assert_eq!(first.await.unwrap_err().code(), "ETIMEDOUT");
+        assert_eq!(second.await, Ok(address(1)));
+        for lookup in busy {
+            assert_eq!(lookup.await, Ok(address(1)));
+        }
+        assert!(seen.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -515,7 +597,7 @@ mod tests {
         let start = |host: String| {
             let (resolver, signal) = (resolver.clone(), Abort::new());
             let own = signal.clone();
-            (signal, tokio::spawn(async move { resolver.lookup(&host, true, &own).await }))
+            (signal, tokio::spawn(async move { resolver.lookup(&host, true, &own, None).await }))
         };
         let running: Vec<_> = (0..CONCURRENCY).map(|index| start(format!("busy{index}"))).collect();
         while submitted.lock().unwrap().len() < CONCURRENCY {
