@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{
     runtime::Builder,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{Duration, timeout},
 };
@@ -46,6 +46,7 @@ enum Question {
 pub struct Engine {
     queue: mpsc::Sender<Request>,
     next: Arc<AtomicU64>,
+    _attached: watch::Sender<()>,
 }
 
 /// 引擎线程的状态。发送的一方直接丢弃也算通知：`ready` 是没能就绪，`stopped` 是线程已经结束。
@@ -60,6 +61,7 @@ impl Engine {
     /// 在独立的线程上启动引擎。`events` 在那个线程上调用。
     pub fn start(config: Config, events: impl Fn(Value) + Send + 'static) -> io::Result<(Self, Thread)> {
         let (queue, requests) = mpsc::channel(QUEUE);
+        let (attached, detached) = watch::channel(());
         let (announce, ready) = oneshot::channel();
         let (alive, stopped) = oneshot::channel::<()>();
         thread::Builder::new().name("engine".into()).spawn(move || {
@@ -68,9 +70,10 @@ impl Engine {
             let Ok(runtime) = Builder::new_current_thread().enable_all().build_local(Default::default()) else {
                 return;
             };
-            runtime.block_on(run(config, Rc::new(events), requests, announce));
+            runtime.block_on(run(config, Rc::new(events), requests, detached, announce));
         })?;
-        Ok((Self { queue, next: Arc::new(AtomicU64::new(1)) }, Thread { ready, stopped }))
+        let engine = Self { queue, next: Arc::new(AtomicU64::new(1)), _attached: attached };
+        Ok((engine, Thread { ready, stopped }))
     }
 
     /// 判定一条新连接。同时返回请求号，报告拨号结果时使用。
@@ -106,7 +109,13 @@ impl Engine {
     }
 }
 
-async fn run(config: Config, emit: Emit, mut requests: mpsc::Receiver<Request>, announce: oneshot::Sender<()>) {
+async fn run(
+    config: Config,
+    emit: Emit,
+    mut requests: mpsc::Receiver<Request>,
+    mut detached: watch::Receiver<()>,
+    announce: oneshot::Sender<()>,
+) {
     let Ok(decider) = Decider::new(&config, Host::system(&config), emit) else { return };
     let decider = Rc::new(decider);
     drop(config);
@@ -114,8 +123,11 @@ async fn run(config: Config, emit: Emit, mut requests: mpsc::Receiver<Request>, 
     let _ = announce.send(());
     let mut running = JoinSet::new();
     loop {
+        let full = running.len() == CONCURRENCY;
         tokio::select! {
-            request = requests.recv(), if running.len() < CONCURRENCY => match request {
+            // 满载时不读请求队列，必须另行监听最后一个句柄的释放，不能等归属助手超时。
+            _ = detached.changed(), if full => return,
+            request = requests.recv(), if !full => match request {
                 Some(Request::Report(report)) => decider.report(&report),
                 Some(Request::Ask(question)) => _ = running.spawn_local(question.answer(decider.clone())),
                 None => return,

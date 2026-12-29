@@ -319,6 +319,8 @@ def refusals(args):
             "malformed": write("malformed", "{"),
             "invalid rules": write("rules", dict(settings, defaultEntry="missing")),
             "invalid proof": write("proof", dict(settings, workerProof=None)),
+            "revoked lease": write("revoked", dict(settings, leasePath=str(root / "absent-lease"))),
+            "empty lease": write("empty", dict(settings, leasePath=str(write("empty-lease", "")))),
             "lease readable by others": write(
                 "leased", dict(settings, leasePath=str(write("lease", "one", 0o644)))),
         }.items():

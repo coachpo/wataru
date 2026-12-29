@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{
     sync::mpsc::unbounded_channel,
-    time::{Instant, resume, sleep},
+    time::{Instant, resume, sleep, timeout},
 };
 
 fn start(config: Value, events: impl Fn(Value) + Send + 'static) -> (Engine, Thread) {
@@ -145,6 +145,39 @@ async fn dropping_every_handle_ends_the_thread_and_the_helper() {
     assert!(poll!(&mut stopped).is_pending(), "还有一个句柄在使用");
     drop(another);
     let _ = stopped.await;
+    assert_helper_stopped(&folder).await;
+}
+
+/// 归属助手读满所有并发名额后挂起，不再读管道，也不响应 EOF。
+#[tokio::test]
+async fn a_full_engine_stops_before_the_stack_exits() {
+    let folder = Folder::new();
+    let helper = folder.helper(&format!(
+        r#"n=$((n + 1))
+        if [ "$n" = {CONCURRENCY} ]; then
+            echo $$ > "$0.pid"
+            exec sleep 1000
+        fi"#
+    ));
+    let rules = json!({ "rules": [rule("process", "Demo", "b")] });
+    let (engine, thread) = start(plan(json!({ "ownerHelper": helper, "profile": rules })), |_| {});
+    thread.ready.await.unwrap();
+    let full = async {
+        while !fs::metadata(folder.file("helper.pid")).is_ok_and(|meta| meta.len() > 0) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = join_all((0..=CONCURRENCY).map(|_| engine.tcp(from(52000), target()))) => panic!("助手未收到全部查询"),
+        () = full => {}
+    }
+    drop(engine);
+    let ended = timeout(Duration::from_secs(1), thread.stopped).await.is_ok();
+    assert_helper_stopped(&folder).await;
+    assert!(ended, "引擎线程在协议栈退出时仍在等待助手");
+}
+
+async fn assert_helper_stopped(folder: &Folder) {
     let pid = fs::read_to_string(folder.file("helper.pid")).unwrap().trim().parse().unwrap();
     // 收回时没有结果说明仍在运行；其他运行时可能已经代为收回。
     let running = || matches!(waitpid(Pid::from_raw(pid), WaitOptions::NOHANG), Ok(None));
