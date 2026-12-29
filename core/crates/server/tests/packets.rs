@@ -112,16 +112,59 @@ async fn leaving_during_a_udp_lookup_opens_no_socket() {
     let exit = TestExit::start(&["--udp=1"]).await;
     let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     exit.names.hold();
-    let (view, request, cancel) = (exit.exit(), udp("target.test", site.local_addr().unwrap().port()), signal());
+    let (hop, view) = mapping(exit.address.port()).await;
+    let (request, cancel) = (udp("target.test", site.local_addr().unwrap().port()), signal());
     let (opened, ()) = soon(async {
         tokio::join!(open_packet(&view, &request, &cancel, &quiet), async {
             exit.names.wait_asked().await;
             cancel.abort(Fault::aborted("离开"));
+            released_without_fin(&hop, exit.drained()).await;
         })
     })
     .await;
-    assert_eq!(opened.err().unwrap().to_string(), "离开");
-    exit.drained().await;
+    assert_eq!(opened.err().unwrap(), Fault::aborted("离开"));
+    exit.names.answer_pending().await;
+}
+
+/// 客户端还持有隧道，映射不会传递 FIN。仅靠撤销信号释放出口的套接字或组件。
+#[tokio::test]
+async fn cancellation_without_fin_releases_the_udp_port_and_ip_helper() {
+    let helper = Helper::new(ECHO);
+    let exit = TestExit::start(&["--udp=1", &helper.argument(), "--max-connections=1"]).await;
+    let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let datagram = udp("127.0.0.1", site.local_addr().unwrap().port());
+    for request in [datagram, Request::Ip { mtu: 1280 }] {
+        let (hop, view) = mapping(exit.address.port()).await;
+        let cancel = signal();
+        let (tunnel, _) = soon(open_packet(&view, &request, &cancel, &quiet)).await.unwrap();
+        let peer = if matches!(request, Request::Udp(_)) {
+            tunnel.write(framed(b"hello")).await.unwrap();
+            let mut packet = [0; 16];
+            let (length, peer) = soon(site.recv_from(&mut packet)).await.unwrap();
+            assert_eq!(&packet[..length], b"hello");
+            assert_eq!(UdpSocket::bind(peer).await.unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+            Some(peer)
+        } else {
+            let packet = ipv4(20);
+            tunnel.write(framed(&packet)).await.unwrap();
+            assert_eq!(next(&tunnel, &mut Framer::ip(1280)).await, packet);
+            assert_eq!(helper.opened(), ["1280"]);
+            None
+        };
+        assert_eq!(exit.sessions(), 1);
+        let reason = Fault::aborted("撤销会话");
+        cancel.abort(reason.clone());
+        released_without_fin(&hop, async {
+            assert_eq!(tunnel.closed().await, Err(reason));
+            exit.drained().await;
+            if let Some(peer) = peer {
+                UdpSocket::bind(peer).await.expect("UDP 端口应当已归还");
+            } else {
+                helper.gone().await;
+            }
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

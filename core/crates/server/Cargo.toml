@@ -21,3 +21,4 @@ wataru-tunnel.workspace = true
 [dev-dependencies]
 socket2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+wataru-lab.workspace = true

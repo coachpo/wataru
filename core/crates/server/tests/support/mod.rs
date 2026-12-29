@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -24,6 +24,10 @@ use wataru_base::{
     resolve::Resolver,
     service::{Slots, listen, serve},
 };
+use wataru_lab::{
+    HOST, datagram,
+    route::{Direction, Hop},
+};
 use wataru_server::{Config, Server};
 use wataru_tls::{ClientTls, TlsDial, TlsStream, Trust};
 use wataru_tunnel::open::{Exit, Identity};
@@ -37,6 +41,22 @@ pub async fn soon<T>(work: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), work).await.expect("等待超时")
 }
 
+/// 只转发字节，两段 TCP 独立关闭。
+pub async fn mapping(port: u16) -> (Hop, Exit) {
+    let hop = Hop::start(port, 0).await;
+    hop.hide_closing(&[Direction::Out, Direction::In]);
+    let view = datagram::exit(HOST, hop.port);
+    (hop, view)
+}
+
+/// 早于目标建链和存活期限，且两端都已自行关闭，不能靠丢弃映射释放。
+pub async fn released_without_fin(hop: &Hop, release: impl Future<Output = ()>) {
+    let limit = SECOND * 5;
+    tokio::time::timeout(limit, release).await.expect("撤销通知未及时释放对端");
+    wataru_lab::until("映射两端自行关闭", limit, || hop.connections() == 0).await;
+    assert_eq!(hop.hidden_closes(), 2);
+}
+
 /// 由测试控制何时返回的名称解析，并记录被查询的名称。
 #[derive(Clone, Default)]
 pub struct Names(Arc<Gate>);
@@ -46,6 +66,7 @@ struct Gate {
     held: Mutex<bool>,
     released: Condvar,
     asked: Mutex<Vec<String>>,
+    answered: AtomicUsize,
 }
 
 impl Names {
@@ -55,6 +76,7 @@ impl Names {
         Resolver::with_lookup(Duration::ZERO, move |host, _| {
             gate.asked.lock().unwrap().push(host.to_owned());
             drop(gate.released.wait_while(gate.held.lock().unwrap(), |held| *held).unwrap());
+            gate.answered.fetch_add(1, Ordering::Relaxed);
             if host == "missing.test" {
                 return Err(wataru_base::Fault::new("ENOTFOUND", "getaddrinfo ENOTFOUND missing.test"));
             }
@@ -69,6 +91,12 @@ impl Names {
     pub fn release(&self) {
         *self.0.held.lock().unwrap() = false;
         self.0.released.notify_all();
+    }
+
+    pub async fn answer_pending(&self) {
+        let pending = self.asked().len();
+        self.release();
+        wataru_lab::until("迟到的解析返回", SECOND * 5, || self.0.answered.load(Ordering::Relaxed) == pending).await;
     }
 
     pub fn asked(&self) -> Vec<String> {

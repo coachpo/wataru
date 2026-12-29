@@ -1598,6 +1598,7 @@ dependencies = [
  "socket2",
  "tokio",
  "wataru-base",
+ "wataru-lab",
  "wataru-tls",
  "wataru-tunnel",
 ]

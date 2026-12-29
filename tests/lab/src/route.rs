@@ -29,6 +29,23 @@ pub enum Direction {
     In = 2,
 }
 
+impl Direction {
+    fn active(self, mask: &AtomicU8) -> bool {
+        mask.load(Relaxed) & self as u8 != 0
+    }
+
+    fn reverse(self) -> Self {
+        match self {
+            Self::Out => Self::In,
+            Self::In => Self::Out,
+        }
+    }
+
+    fn hidden(self, shared: &Shared, closed: &AtomicU8) -> bool {
+        self.active(closed) || self.active(&shared.unclosed) || self.active(&shared.swallowed)
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     connections: AtomicUsize,
@@ -36,6 +53,7 @@ struct Shared {
     slowed: AtomicU8,
     unclosed: AtomicU8,
     lost: AtomicUsize,
+    hidden: AtomicUsize,
 }
 
 /// 一段转发，丢弃时停止接入。
@@ -98,6 +116,11 @@ impl Hop {
         self.shared.unclosed.store(mask(directions), Relaxed);
     }
 
+    /// 至今未向另一端传播的 FIN 或复位次数。
+    pub fn hidden_closes(&self) -> usize {
+        self.shared.hidden.load(Relaxed)
+    }
+
     /// 至今吞掉的字节数。
     pub fn lost(&self) -> usize {
         self.shared.lost.load(Relaxed)
@@ -135,7 +158,11 @@ async fn connect(
         stream.set_nodelay(true)?;
     }
     let carrying = async {
-        tokio::try_join!(carry(&near, &far, Direction::Out, shared), carry(&far, &near, Direction::In, shared))
+        let closed = AtomicU8::default();
+        tokio::try_join!(
+            carry(&near, &far, Direction::Out, shared, &closed),
+            carry(&far, &near, Direction::In, shared, &closed)
+        )
     };
     tokio::select! {
         result = carrying => result.map(|_| ()),
@@ -148,45 +175,54 @@ async fn connect(
     }
 }
 
-async fn carry(from: &TcpStream, to: &TcpStream, direction: Direction, shared: &Shared) -> io::Result<()> {
-    let applies = |mask: &AtomicU8| mask.load(Relaxed) & direction as u8 != 0;
+async fn carry(
+    from: &TcpStream,
+    to: &TcpStream,
+    direction: Direction,
+    shared: &Shared,
+    closed: &AtomicU8,
+) -> io::Result<()> {
+    let reverse = direction.reverse();
     let mut buffer = vec![0; 64 * 1024];
     let mut broken = false;
     loop {
         from.readable().await?;
         let count = match from.try_read(&mut buffer) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(_) if applies(&shared.unclosed) => 0,
+            Err(_) if broken || direction.hidden(shared, closed) => 0,
             other => other?,
         };
-        broken |= applies(&shared.swallowed);
+        broken |= direction.active(&shared.swallowed);
         if count == 0 {
-            // 不传播关闭时，只结束发来它的这一段。
-            let hidden = broken || applies(&shared.unclosed);
+            // 隐藏关闭时只结束发来关闭的这一段。另一段继续读空，直到它自己关闭。
+            let hidden = broken || direction.hidden(shared, closed);
+            if hidden {
+                closed.fetch_or(direction as u8, Relaxed);
+                shared.hidden.fetch_add(1, Relaxed);
+            }
             let _ = SockRef::from(if hidden { from } else { to }).shutdown(Shutdown::Write);
             return Ok(());
         }
-        if broken {
-            shared.lost.fetch_add(count, Relaxed);
-        } else {
-            write_all(to, &buffer[..count]).await?;
+        let mut data = &buffer[..count];
+        while !data.is_empty() && !broken && !reverse.active(closed) {
+            to.writable().await?;
+            match to.try_write(data) {
+                Ok(count) => data = &data[count..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                // 复位可能先被写侧察觉，或等待可写期间另一方向刚刚结束。
+                Err(_) if reverse.hidden(shared, closed) => {
+                    closed.fetch_or(reverse as u8, Relaxed);
+                }
+                Err(error) => return Err(error),
+            }
         }
-        if applies(&shared.slowed) {
+        if !data.is_empty() {
+            shared.lost.fetch_add(data.len(), Relaxed);
+        }
+        if direction.active(&shared.slowed) {
             sleep(Duration::from_millis(100)).await;
         }
     }
-}
-
-async fn write_all(stream: &TcpStream, mut data: &[u8]) -> io::Result<()> {
-    while !data.is_empty() {
-        stream.writable().await?;
-        match stream.try_write(data) {
-            Ok(count) => data = &data[count..],
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
 }
 
 /// 用户部署外层转发的两种形态。

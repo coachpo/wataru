@@ -9,9 +9,13 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
 };
-use wataru_base::{Target, config::Token};
+use wataru_base::{Fault, Target, config::Token};
+use wataru_lab::route::Direction;
+use wataru_tls::{Protocol, ServerTls};
 use wataru_tunnel::{
     frame::{CANCEL_FRAME, END_FRAME, data_header},
+    handshake::admit,
+    open::{open_packet, open_tcp, stage},
     packet::Request,
     proto::encode_target,
 };
@@ -38,6 +42,48 @@ async fn exchange(exit: &TestExit, packet: bool, bytes: &[u8]) -> Vec<u8> {
 }
 
 const WRONG: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+
+/// 出口已验证 AUTH，但成功应答尚未到达入口。撤销只能发送 TLS 关闭通知，不能提交 OPEN。
+#[tokio::test]
+async fn cancelling_auth_without_fin_closes_tls_without_sending_open() {
+    let tls = ServerTls::new(
+        include_bytes!("../../../test/fixtures/tls-server.pem"),
+        include_bytes!("../../../test/fixtures/tls-server-key.pem"),
+    )
+    .unwrap();
+    let peer = Site::start().await;
+    for protocol in [Protocol::Tcp, Protocol::Packet] {
+        let (hop, view) = mapping(peer.port).await;
+        let cancel = signal();
+        let target = Target::new("target.test", 53);
+        let opening = async {
+            let watch = |stage| assert_ne!(stage, stage::OPEN);
+            if protocol == Protocol::Tcp {
+                open_tcp(&view, &target, &cancel, &watch).await.err().unwrap()
+            } else {
+                open_packet(&view, &Request::Udp(target), &cancel, &watch).await.err().unwrap()
+            }
+        };
+        let accepting = async {
+            let (stream, negotiated) = tls.accept(peer.accept().await).await.unwrap();
+            assert_eq!(negotiated, protocol);
+            hop.swallow(&[Direction::In]);
+            let tunnel = admit(stream, &view.identity.token, view.heartbeat, view.connect).await.unwrap();
+            wataru_lab::until("扣住 AUTH 应答", view.connect, || hop.lost() > 0).await;
+            cancel.abort(Fault::aborted("撤销认证"));
+            released_without_fin(&hop, async {
+                let fault = tunnel.read().await.unwrap_err();
+                assert_eq!(fault.to_string(), "隧道被截断：双向应用 END 完成前 TLS 已结束");
+                assert!(!tunnel.received_end());
+                assert_eq!(tunnel.closed().await, Err(fault));
+            })
+            .await;
+        };
+        let (fault, ()) = soon(async { tokio::join!(opening, accepting) }).await;
+        let reason = Fault::aborted("撤销认证");
+        assert_eq!(fault, if protocol == Protocol::Tcp { reason.at(stage::AUTH) } else { reason });
+    }
+}
 
 #[tokio::test]
 async fn a_request_sent_with_an_invalid_login_is_never_acted_upon() {
