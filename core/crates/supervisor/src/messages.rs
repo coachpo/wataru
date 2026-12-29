@@ -5,7 +5,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::net::SocketAddr;
-use wataru_base::profile::{Network, RouteStatus};
+use wataru_base::{
+    Fault,
+    profile::{Network, RouteStatus},
+};
 pub use wataru_transports::Report;
 
 /// 入口实际监听的地址。`host` 是请求监听的主机，其余来自系统。
@@ -124,10 +127,12 @@ pub struct Claim {
     pub run_id: String,
 }
 
-/// 启动方对提议的答复。
+/// 启动方对提议的答复。撤销在准备期间、提议之后和最终应答未读时都有效。
 #[derive(Serialize, Deserialize)]
-pub struct Accept {
-    pub accept: Claim,
+#[serde(rename_all = "lowercase")]
+pub enum LaunchCommand {
+    Accept(Claim),
+    Withdraw,
 }
 
 /// 监管者在交接期间发给启动方的消息。
@@ -139,11 +144,45 @@ pub enum LaunchReply {
     Data(Value),
     /// 命令行后台启动的最终应答：状态文字。
     Status(String),
-    Error {
-        code: String,
-        /// 没有查明具体原因，调用方只能按结果未知处理。
-        unknown: bool,
-    },
+    Error(LaunchError),
+}
+
+/// 启动拒绝只传错误码。清理失败另带已脱敏的原因和实际失败的线路。
+#[derive(Serialize, Deserialize)]
+pub struct LaunchError {
+    code: String,
+    unknown: bool,
+    #[serde(rename = "routeID", skip_serializing_if = "Option::is_none")]
+    route_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl LaunchError {
+    pub fn startup(code: &str, unknown: bool) -> Self {
+        Self { code: code.to_owned(), unknown, route_id: None, message: None }
+    }
+
+    pub fn cleanup(fault: &Fault) -> Self {
+        Self {
+            code: fault.code().to_owned(),
+            unknown: true,
+            route_id: fault.route_id.clone(),
+            message: Some(fault.to_string()),
+        }
+    }
+
+    pub fn into_fault(self) -> Fault {
+        let message = self.message.unwrap_or_else(|| match self.code.as_str() {
+            "EADDRINUSE" => "本地监听端口已被占用".into(),
+            _ => "后台启动失败，请查看日志".into(),
+        });
+        let mut fault = Fault::new(self.code, message);
+        if let Some(id) = self.route_id {
+            fault = fault.with_route(id);
+        }
+        if self.unknown { fault.unknown() } else { fault }
+    }
 }
 
 #[cfg(test)]

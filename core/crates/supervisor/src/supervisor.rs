@@ -8,12 +8,11 @@ use crate::{
     attribution::{Attribution, relay},
     channel::{self, Caller},
     instance::{Identity, Instance},
-    messages::{Accept, FromWorker, LaunchReply, Listening, ToWorker},
+    messages::{FromWorker, LaunchCommand, LaunchError, LaunchReply, Listening, ToWorker},
     session::{Managed, Owner, Session, Stop},
     worker::{Exit, Worker},
 };
 use rustix::process::Signal;
-use serde::de::IgnoredAny;
 use serde_json::Value;
 use std::{convert::Infallible, fmt, future::pending, time::Duration};
 use tokio::{net::UnixStream, select, sync::mpsc, task::JoinSet};
@@ -64,12 +63,15 @@ impl Parent {
         Ok(ipc::inherited().transpose()?.map(|(sender, receiver)| Self { sender, receiver }))
     }
 
-    /// 启动方断开时放弃尚未完成的准备工作。
-    pub async fn attempt<T>(&mut self, work: impl Future<Output = Result<T>>) -> Result<T> {
+    /// 准备期间也能撤销。显式撤销时尚未持有实例，可以正常退出。
+    pub async fn acquire(&mut self, identity: &Identity) -> Result<Option<Instance>> {
         select! {
             biased;
-            result = work => result,
-            None = self.receiver.recv::<IgnoredAny>() => Err(Fault::plain("监管启动已撤销")),
+            message = self.receiver.recv() => match message {
+                Some(LaunchCommand::Withdraw) => Ok(None),
+                _ => Err(Fault::plain("监管启动已撤销")),
+            },
+            result = Instance::acquire(identity) => result.map(Some),
         }
     }
 }
@@ -91,11 +93,6 @@ pub enum Event {
 }
 
 /// 尚未完成的启动交接。交接之前的任何失败都收回整个实例，不自动重启。
-struct Handoff {
-    parent: Parent,
-    stage: Stage,
-}
-
 enum Stage {
     /// 等入口首次监听。
     Starting,
@@ -103,6 +100,8 @@ enum Stage {
     Offered(Listening),
     /// 已认领，等同一代入口交出首个样本。先前的监听消息不能证明它此刻仍然存活。
     Sampling(Listening, String),
+    /// 等入口退出并读完最后的诊断，再区分正常撤销与启动失败。
+    Withdrawing,
 }
 
 /// 等全部子进程退出后才应答的停止请求。
@@ -139,7 +138,9 @@ struct Supervisor {
     worker: Option<Worker>,
     /// 组件全部停止后清空。
     pool: Option<Pool>,
-    handoff: Option<Handoff>,
+    /// 最终应答可能还在缓冲区。启动方读完并断开之前仍可撤销，也要能报告清理失败。
+    parent: Option<Parent>,
+    handoff: Option<Stage>,
     /// 监听成功后的状态文字。
     ready: Option<String>,
     /// 当前一代的拉起时间。
@@ -190,7 +191,8 @@ fn prepare(
         session,
         worker: None,
         pool,
-        handoff: parent.map(|parent| Handoff { parent, stage: Stage::Starting }),
+        handoff: parent.as_ref().map(|_| Stage::Starting),
+        parent,
         ready: None,
         started: Tick::now(),
         backoff: Backoff { base: config.restart_delay, limit: config.max_delay, steps: 0 },
@@ -227,7 +229,7 @@ pub async fn supervise(
             }
             Some(event) = inbox.recv() => this.handle(event),
             () = exited(&mut this.worker) => this.settle(),
-            message = claimed(&mut this.handoff) => this.claimed(message),
+            message = claimed(&mut this.parent) => this.claimed(message),
             _ = interrupt.recv() => this.shutdown(Signal::INT),
             _ = terminate.recv() => this.shutdown(Signal::TERM),
             () = expired(&mut this.restart) => this.start(),
@@ -261,10 +263,10 @@ async fn exited(worker: &mut Option<Worker>) {
     }
 }
 
-/// 启动方的认领，断开时为 `None`。
-async fn claimed(handoff: &mut Option<Handoff>) -> Option<Accept> {
-    match handoff {
-        Some(handoff) => handoff.parent.receiver.recv().await,
+/// 启动方的认领或撤销，断开时为 `None`。
+async fn claimed(parent: &mut Option<Parent>) -> Option<LaunchCommand> {
+    match parent {
+        Some(parent) => parent.receiver.recv().await,
         None => pending().await,
     }
 }
@@ -376,10 +378,7 @@ impl Supervisor {
         }
         match (message, &self.handoff) {
             (FromWorker::Listening(listening), _) => self.listening(listening),
-            (
-                FromWorker::Metrics { id, metrics },
-                Some(Handoff { stage: Stage::Sampling(listening, expected), .. }),
-            ) if id == *expected => {
+            (FromWorker::Metrics { id, metrics }, Some(Stage::Sampling(listening, expected))) if id == *expected => {
                 self.publish(listening.clone(), Some(metrics));
             }
             (message, _) => {
@@ -394,32 +393,45 @@ impl Supervisor {
         if self.stopping {
             return;
         }
-        match (&self.session, &mut self.handoff) {
+        match (&self.session, &mut self.handoff, &self.parent) {
             // 认领之前仍是启动中，外部查询看不到监听地址。
-            (Some(session), Some(handoff)) => {
-                handoff.parent.sender.send(&LaunchReply::Offer(session.claim()));
-                handoff.stage = Stage::Offered(listening);
+            (Some(session), Some(handoff), Some(parent)) => {
+                parent.sender.send(&LaunchReply::Offer(session.claim()));
+                *handoff = Stage::Offered(listening);
             }
             _ => self.publish(listening, None),
         }
     }
 
-    /// 启动方认领了提议的一代，或者已经离开。
-    fn claimed(&mut self, message: Option<Accept>) {
-        let Some(Accept { accept }) = message else {
-            self.handoff = None;
-            return self.shutdown(Signal::TERM);
+    fn claimed(&mut self, message: Option<LaunchCommand>) {
+        let accept = match message {
+            Some(LaunchCommand::Accept(accept)) => accept,
+            Some(LaunchCommand::Withdraw) => {
+                if !self.stopping
+                    && let Some(stage) = &mut self.handoff
+                {
+                    *stage = Stage::Withdrawing;
+                }
+                return self.shutdown(Signal::TERM);
+            }
+            None => {
+                self.parent = None;
+                if self.handoff.take().is_some() {
+                    self.shutdown(Signal::TERM);
+                }
+                return;
+            }
         };
         let (Some(session), Some(worker), Some(handoff)) = (&self.session, &self.worker, &mut self.handoff) else {
             return;
         };
-        let Stage::Offered(listening) = &handoff.stage else { return };
+        let Stage::Offered(listening) = handoff else { return };
         if accept != session.claim() {
             return self.shutdown(Signal::TERM);
         }
         let id = Uuid::new_v4().to_string();
         worker.messages.send(&ToWorker::Sample { id: &id });
-        handoff.stage = Stage::Sampling(listening.clone(), id);
+        *handoff = Stage::Sampling(listening.clone(), id);
     }
 
     /// 入口已就绪。首次启动到此完成交接，之后独立于启动方运行。
@@ -431,16 +443,19 @@ impl Supervisor {
         if let Some(session) = &mut self.session {
             session.listening(listening);
         }
-        let Some(Handoff { parent, .. }) = self.handoff.take() else { return };
-        parent.sender.send(&match &mut self.session {
+        if self.handoff.take().is_none() {
+            return;
+        }
+        let sender = self.parent.as_ref().expect("交接需要启动通道").sender.clone();
+        sender.send(&match &mut self.session {
             Some(session) => LaunchReply::Data(session.snapshot(None, metrics)),
             None => LaunchReply::Status(self.status()),
         });
         let events = self.events.clone();
         self.connections.spawn(async move {
-            parent.sender.flushed().await;
+            sender.flushed().await;
             // 没有人知道这个实例的存在，不能让它继续运行。
-            if !parent.sender.is_open() {
+            if !sender.is_open() {
                 let _ = events.send(Event::Undelivered).await;
             }
         });
@@ -463,6 +478,9 @@ impl Supervisor {
     fn closed(&mut self, exit: Exit) {
         self.ready = None;
         self.exit_code = exit.code.unwrap_or(0);
+        if matches!(self.handoff, Some(Stage::Withdrawing)) && self.exit_code == 0 {
+            self.handoff = None;
+        }
         say(format_args!(
             "子进程退出（code={} signal={} 存活 {:.1}s）",
             exit.code.map_or("null".into(), |code| code.to_string()),
@@ -547,11 +565,14 @@ impl Supervisor {
             session.stopped();
         }
         if let Some(Err(fault)) = self.channel.take().map(Channel::close) {
-            self.cleanup_error.get_or_insert_with(|| fault.or_code("ERR_CONTROL").unknown());
+            // 文件错误可能带有状态目录的绝对路径，对外只保留具体错误码。
+            self.cleanup_error.get_or_insert_with(|| {
+                fault.or_code("ERR_CONTROL").with_message("无法确认监管记录和控制通道已清理。").unknown()
+            });
         }
         if let Some(fault) = &self.cleanup_error {
             self.exit_code = 1;
-            say(format_args!("无法确认清理完成: {fault}"));
+            say(format_args!("无法确认清理完成: {} {fault}", fault.code()));
         }
         match (self.stop_reply.take(), &self.cleanup_error) {
             (Some(StopReply::Command(caller)), Some(fault)) => caller.status(false, &fault.to_string()),
@@ -563,16 +584,13 @@ impl Supervisor {
             }
             (None, _) => {}
         }
-        if let Some(Handoff { parent, .. }) = self.handoff.take() {
-            if let Some(session) = &self.session {
-                let failure = match &self.cleanup_error {
-                    Some(fault) => LaunchReply::Error { code: fault.code().to_owned(), unknown: true },
-                    None => {
-                        let known = session.startup_error();
-                        LaunchReply::Error { code: known.unwrap_or("ERR_STARTUP").to_owned(), unknown: known.is_none() }
-                    }
-                };
-                parent.sender.send(&failure);
+        if let Some(parent) = self.parent.take() {
+            if let Some(fault) = &self.cleanup_error {
+                parent.sender.send(&LaunchReply::Error(LaunchError::cleanup(fault)));
+            } else if let (Some(_), Some(session)) = (self.handoff.take(), &self.session) {
+                let known = session.startup_error();
+                let error = LaunchError::startup(known.unwrap_or("ERR_STARTUP"), known.is_none());
+                parent.sender.send(&LaunchReply::Error(error));
             }
             self.connections.spawn(async move { parent.sender.flushed().await });
         }
@@ -586,8 +604,7 @@ mod tests {
     use crate::testing::Directory;
     use serde_json::json;
 
-    /// 入口立即退出，测试在回收进程后逐条交付积压的事件，最后才通知通道读尽。
-    fn restarting(directory: &Directory) -> Supervisor {
+    fn prepared(directory: &Directory, parent: Option<Parent>) -> Supervisor {
         let kernel = Kernel { program: "true".into(), directory: "/core".into(), identity: || Value::Null };
         let identity = Identity::desktop(&kernel, directory.path()).unwrap();
         let owner = Owner {
@@ -600,7 +617,12 @@ mod tests {
         let base = Duration::from_secs(1);
         let config = Config { identity, args: vec![], restart_delay: base, max_delay: base };
         let desktop = Desktop { owner, network: None };
-        let (mut supervisor, _) = prepare(kernel, config, channel, Some(desktop), None);
+        prepare(kernel, config, channel, Some(desktop), parent).0
+    }
+
+    /// 入口立即退出，测试在回收进程后逐条交付积压的事件，最后才通知通道读尽。
+    fn restarting(directory: &Directory) -> Supervisor {
+        let mut supervisor = prepared(directory, None);
         supervisor.ended();
         supervisor.start();
         supervisor
@@ -621,6 +643,45 @@ mod tests {
         let (caller, replies) = Caller::observed("sample");
         supervisor.request(&format!("{request}\n"), caller);
         replies
+    }
+
+    #[tokio::test]
+    async fn withdrawal_does_not_turn_a_known_startup_failure_into_an_unknown_exit() {
+        let directory = Directory::new("launch-refusal");
+        let ((_sender, mut replies), child) = ipc::pair().unwrap();
+        let (sender, receiver) = ipc::adopt(child).unwrap();
+        let mut supervisor = prepared(&directory, Some(Parent { sender, receiver }));
+        supervisor.kernel.program = "false".into();
+        supervisor.start();
+        exited(&mut supervisor.worker).await;
+        // 入口已退出，但末条诊断还在队列里。
+        supervisor.claimed(Some(LaunchCommand::Withdraw));
+        supervisor.handle(Event::Worker(FromWorker::StartupError { code: "EADDRINUSE".into() }));
+        supervisor.handle(Event::Drained);
+        assert_eq!(supervisor.exit_code, 1);
+        let answer = replies.recv::<Value>().await;
+        assert_eq!(answer, Some(json!({"error": {"code": "EADDRINUSE", "unknown": false}})));
+    }
+
+    #[tokio::test]
+    async fn a_launch_cleanup_failure_identifies_the_actual_route() {
+        let directory = Directory::new("launch-cleanup");
+        let ((_sender, mut replies), child) = ipc::pair().unwrap();
+        let (sender, receiver) = ipc::adopt(child).unwrap();
+        let mut supervisor = prepared(&directory, Some(Parent { sender, receiver }));
+        supervisor.start();
+        supervisor.shutdown(Signal::TERM);
+        let message = "无法确认内置 cloudflared 已全部退出。";
+        let fault = Fault::new("ERR_CLOUDFLARE_CLEANUP", message).with_route("cf").unknown();
+        supervisor.handle(Event::PoolStopped(Err(fault)));
+        exited(&mut supervisor.worker).await;
+        supervisor.handle(Event::Drained);
+        assert_ne!(supervisor.exit_code, 0);
+        let answer = replies.recv::<Value>().await.unwrap();
+        assert_eq!(answer["error"]["unknown"], true);
+        assert_eq!(answer["error"]["code"], "ERR_CLOUDFLARE_CLEANUP");
+        assert_eq!(answer["error"]["routeID"], "cf");
+        assert_eq!(answer["error"]["message"], message);
     }
 
     #[tokio::test]

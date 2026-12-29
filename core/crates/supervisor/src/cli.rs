@@ -3,18 +3,22 @@
 use crate::{
     Kernel, Role,
     instance::{Answer, Identity, Instance, resolve},
+    launch::{Failure, reclaim},
     messages::LaunchReply,
     supervisor::{Config, Parent, supervise},
-    worker::send_signal,
 };
-use rustix::process::{Signal, setsid};
+use rustix::process::setsid;
 use std::{
     fs::OpenOptions,
     io::{self, Write},
     path::PathBuf,
     time::Duration,
 };
-use tokio::{process::Command, select};
+use tokio::{
+    process::Command,
+    select,
+    signal::unix::{SignalKind, signal},
+};
 use wataru_base::{Fault, Result, cli::parse_timeout, clock::Timer, config::file_fault, instance::read_pid, ipc};
 
 /// 等待后台实例完成首次监听的期限。
@@ -142,7 +146,7 @@ pub async fn run(kernel: Kernel, args: Vec<String>) -> Result<i32> {
             // 由启动器派生。启动器可能在查询旧实例期间离开，不能因此把自己当成启动器再派生一次。
             Some(mut parent) => {
                 setsid().map_err(io::Error::from)?;
-                let instance = parent.attempt(Instance::acquire(identity)).await?;
+                let Some(instance) = parent.acquire(identity).await? else { return Ok(0) };
                 Ok(supervise(kernel, config, instance, None, Some(parent)).await)
             }
         },
@@ -171,8 +175,9 @@ async fn manage(identity: &Identity, action: &str, missing: i32) -> Result<i32> 
 /// 用相同参数在后台再启动一份自己，等它完成首次监听。
 async fn detach(kernel: &Kernel, role: Role, args: &[String], log_file: &str) -> Result<i32> {
     let log = OpenOptions::new().append(true).create(true).open(log_file).map_err(|e| file_fault(&e, log_file))?;
-    // 发送端要一直持有：它一关闭，后台进程就会撤销启动。
-    let ((_sender, mut receiver), channel) = ipc::pair()?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let ((sender, mut receiver), channel) = ipc::pair()?;
     let mut child = Command::new(&kernel.program)
         .arg("daemon")
         .args(args)
@@ -183,38 +188,80 @@ async fn detach(kernel: &Kernel, role: Role, args: &[String], log_file: &str) ->
         .spawn()
         .map_err(|error| Fault::plain(format!("spawn {} {}", kernel.program.display(), Fault::from(error))))?;
     let mut limit = Timer::after(STARTUP_LIMIT);
-    let mut late = false;
-    loop {
-        select! {
-            biased;
-            message = receiver.recv() => match message {
-                Some(LaunchReply::Status(status)) if !late => {
-                    print(&format!("{} 已转入后台: {status}\n日志: {log_file}\n", role.name()));
-                    return Ok(0);
-                }
-                Some(_) => {}
-                None => break,
-            },
-            () = limit.expired(), if !late => {
-                late = true;
-                let _ = writeln!(io::stderr(), "等待后台启动超过 {}ms", STARTUP_LIMIT.as_millis());
-                send_signal(&child, Signal::TERM);
-            }
+    let reply = select! {
+        biased;
+        _ = interrupt.recv() => None,
+        _ = terminate.recv() => None,
+        reply = receiver.recv() => reply,
+        () = limit.expired() => {
+            let _ = writeln!(io::stderr(), "等待后台启动超过 {}ms", STARTUP_LIMIT.as_millis());
+            None
         }
-    }
-    let _ = child.wait().await;
-    Err(Fault::plain(format!("后台启动失败，详见 {log_file}")))
+    };
+    let cause = match reply {
+        Some(LaunchReply::Status(status)) if matches!(child.try_wait(), Ok(None)) => {
+            print(&format!("{} 已转入后台: {status}\n日志: {log_file}\n", role.name()));
+            return Ok(0);
+        }
+        Some(LaunchReply::Error(error)) => Failure::Reported(error),
+        _ => Failure::Withdraw(Fault::plain("后台启动失败")),
+    };
+    Err(reclaim(child, sender, receiver, cause).await.with_message(format!("后台启动失败，详见 {log_file}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::Directory;
+    use rustix::process::{Pid, test_kill_process};
     use serde_json::Value;
-    use std::path::Path;
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
     fn parse(args: &[&str]) -> Result<Options> {
         let kernel = Kernel { program: "/core/program".into(), directory: "/core".into(), identity: || Value::Null };
         Options::parse(&kernel, &args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
+    #[tokio::test]
+    async fn detach_reaps_a_stalled_supervisor_even_after_eof() {
+        for close in ["", "exec 0<&-"] {
+            let directory = Directory::new("frozen");
+            let path = directory.path();
+            let program = path.join("daemon");
+            let record = path.join("child");
+            let script = format!("#!/bin/sh\ntrap '' TERM\n{close}\necho $$ > \"$2\"\nexec sleep 8\n");
+            fs::write(&program, script).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+            let kernel = Kernel { program, directory: path.to_owned(), identity: || Value::Null };
+            let args = [record.to_string_lossy().into_owned()];
+            let log = path.join("log");
+            let mut start = std::pin::pin!(detach(&kernel, Role::Client, &args, log.to_str().unwrap()));
+            let started = async {
+                loop {
+                    if let Ok(Some(pid)) = read_pid(&record) {
+                        break Pid::from_raw(pid.cast_signed()).unwrap();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let pid = select! {
+                result = &mut start => panic!("没有等监管者退出：{result:?}"),
+                pid = started => pid,
+            };
+            // 推进本进程中的启动与回收期限，替身仍按真实时间运行。
+            tokio::time::pause();
+            for secs in [15, 24] {
+                select! {
+                    biased;
+                    result = &mut start => panic!("提前报告退出：{result:?}"),
+                    () = tokio::time::advance(Duration::from_secs(secs)) => {}
+                }
+            }
+            tokio::time::resume();
+            let result = wataru_base::clock::within(Duration::from_secs(3), start).await.expect("没有强制结束");
+            assert!(result.is_err());
+            assert!(test_kill_process(pid).is_err(), "命令返回前必须回收监管者");
+        }
     }
 
     #[test]

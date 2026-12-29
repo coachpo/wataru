@@ -4,7 +4,7 @@ use crate::{
     kernel,
     support::{Fixture, alive, eventually, kill, recorded_pid, running},
 };
-use rustix::process::{Pid, test_kill_process};
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -18,7 +18,7 @@ use tokio::{
     net::{TcpListener, UnixStream},
     process::{Child, Command},
 };
-use wataru_base::{Abort, Fault, instance, ipc};
+use wataru_base::{Abort, Fault, clock::within, instance, ipc};
 use wataru_supervisor::{Command as Control, Launch, command, launch};
 
 fn kinds(snapshot: &Value) -> Vec<&str> {
@@ -473,25 +473,39 @@ pub async fn a_cancelled_or_abandoned_start_leaves_nothing() {
     fixture.finish().await;
 }
 
+/// 首次采样后暂停轮询启动 future。按需让监管者独立交接，把最终回执留在缓冲区。
+async fn pause_launch(
+    fixture: &Fixture,
+    signal: &Abort,
+    buffered: bool,
+) -> (impl Future<Output = Result<Value, Fault>>, Value) {
+    let gate = fixture.root.join("sample");
+    let signal = signal.clone();
+    let start = fixture.start(if buffered { json!({"sampleGate": gate}) } else { json!({"samples": 0}) });
+    let mut pending = Box::pin(async move { launch(&kernel(), start, &signal).await });
+    tokio::select! {
+        reply = &mut pending => panic!("首次采样前就得到了回执：{reply:?}"),
+        _ = eventually("首次采样", async || fixture.received("sample").pop()) => {}
+    }
+    let current = if buffered {
+        fs::write(gate, "").unwrap();
+        fixture.until("完成交接", |now| now["state"] == "listening").await
+    } else {
+        fixture.snapshot().await
+    };
+    (pending, current)
+}
+
 /// 启动方还没读取最终回执时，监管者已经可能在重拉入口，甚至已被另一启动请求替换。
 pub async fn cancellation_wins_over_a_buffered_launch_reply() {
     for replace in [false, true] {
         let fixture = Fixture::new();
-        let gate = fixture.root.join("sample");
-        let (kernel, signal) = (kernel(), Abort::new());
-        let start = fixture.start(json!({"sampleGate": gate}));
-        let mut pending = std::pin::pin!(launch(&kernel, start, &signal));
-        tokio::select! {
-            reply = &mut pending => panic!("首次采样前就得到了回执：{reply:?}"),
-            _ = eventually("首次采样", async || fixture.received("sample").pop()) => {}
-        }
-        // 暂停轮询启动 future，让监管者独立交接并送出最终回执。
-        fs::write(gate, "").unwrap();
-        let first = fixture.until("完成交接", |now| now["state"] == "listening").await;
+        let signal = Abort::new();
+        let (pending, first) = pause_launch(&fixture, &signal, true).await;
         let next = if replace {
             fixture.stop(&first).await.unwrap();
             let other = Launch { request_id: "other".into(), ..fixture.start(json!({})) };
-            launch(&kernel, other, &Abort::new()).await.unwrap()
+            launch(&kernel(), other, &Abort::new()).await.unwrap()
         } else {
             kill(first["childPID"].as_u64().unwrap());
             fixture.until("自动重启", |now| now["state"] == "listening" && now["runID"] != first["runID"]).await
@@ -509,6 +523,96 @@ pub async fn cancellation_wins_over_a_buffered_launch_reply() {
         }
         fixture.finish().await;
     }
+}
+
+/// 只推进本进程中的启动期限，不让下一阶段的回收期限也随之跳过。
+async fn expire_startup() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
+}
+
+pub async fn failed_cleanup_overrides_cancellation_and_timeout() {
+    for (buffered, timeout) in [(false, false), (true, false), (false, true)] {
+        let fixture = Fixture::new();
+        let signal = Abort::new();
+        let (pending, _) = pause_launch(&fixture, &signal, buffered).await;
+        // 记录已损坏，监管者退出时无法核实文件归属，不能把它当作清理成功。
+        let record = fixture.file("client.pid");
+        fs::write(&record, "broken").unwrap();
+        if timeout {
+            expire_startup().await;
+        } else {
+            signal.abort(Fault::aborted("用户取消"));
+        }
+        let fault = pending.await.unwrap_err();
+        assert_eq!((fault.code(), fault.unknown), ("ERR_CONTROL", true), "{buffered} {timeout}");
+        assert_eq!(fault.to_string(), "无法确认监管记录和控制通道已清理。");
+        assert_eq!(fs::read_to_string(&record).unwrap(), "broken");
+        fs::remove_file(record).unwrap();
+        fixture.finish().await;
+    }
+
+    // 套接字路径被目录占据，保留 unlink 的实际错误码，但不得把路径带给控制台。
+    let fixture = Fixture::new();
+    let signal = Abort::new();
+    let (pending, live) = pause_launch(&fixture, &signal, true).await;
+    let socket = fixture.file(&format!(".wataru-{}.sock", live["pid"]));
+    fs::remove_file(&socket).unwrap();
+    fs::create_dir(&socket).unwrap();
+    let expected = Fault::from(fs::remove_file(&socket).unwrap_err());
+    signal.abort(Fault::aborted("用户取消"));
+    let fault = pending.await.unwrap_err();
+    assert_eq!((fault.code(), fault.unknown), (expected.code(), true));
+    assert_eq!(fault.to_string(), "无法确认监管记录和控制通道已清理。");
+    fs::remove_dir(socket).unwrap();
+    fixture.finish().await;
+}
+
+pub async fn a_dead_supervisors_buffered_reply_cannot_confirm_start_or_cancellation() {
+    for cancel in [true, false] {
+        let fixture = Fixture::new();
+        let signal = Abort::new();
+        let (pending, live) = pause_launch(&fixture, &signal, true).await;
+        kill(live["pid"].as_u64().unwrap());
+        let worker = live["childPID"].as_u64().unwrap() as u32;
+        eventually("入口随监管者退出", async || (!alive(worker)).then_some(())).await;
+        if cancel {
+            signal.abort(Fault::aborted("用户取消"));
+        }
+        let fault = pending.await.unwrap_err();
+        assert_eq!((fault.code(), fault.unknown), ("ERR_STARTUP", true));
+        let next = fixture.launch().await;
+        fixture.stop(&next).await.unwrap();
+        fixture.finish().await;
+    }
+}
+
+pub async fn a_frozen_supervisor_cannot_block_cancellation() {
+    let fixture = Fixture::new();
+    let (kernel, signal) = (kernel(), Abort::new());
+    let start = fixture.start(json!({"mute": true}));
+    let mut pending = std::pin::pin!(launch(&kernel, start, &signal));
+    let worker = tokio::select! {
+        reply = &mut pending => panic!("监听前就得到了回执：{reply:?}"),
+        worker = eventually("入口启动", async || fixture.workers().pop()) => worker,
+    };
+    let pid = Pid::from_raw(worker["supervisor"].as_i64().unwrap() as i32).unwrap();
+    kill_process(pid, Signal::STOP).unwrap();
+    signal.abort(Fault::aborted("用户取消"));
+    tokio::time::pause();
+    tokio::select! {
+        biased;
+        reply = &mut pending => panic!("没有等待监管者退出：{reply:?}"),
+        () = tokio::time::advance(Duration::from_secs(24)) => {}
+    }
+    tokio::time::resume();
+    let fault = within(Duration::from_secs(3), pending).await.expect("撤销启动没有期限").unwrap_err();
+    assert_eq!((fault.code(), fault.unknown), ("ERR_STARTUP", true));
+    assert!(test_kill_process(pid).is_err(), "必须回收本次派生的监管者");
+    let next = fixture.launch().await;
+    fixture.stop(&next).await.unwrap();
+    fixture.finish().await;
 }
 
 pub async fn a_lost_worker_or_a_wrong_claim_is_never_published() {
@@ -569,25 +673,22 @@ pub async fn a_start_that_never_completes_times_out() {
     let kernel = kernel();
     let freeze = async {
         eventually("入口启动", async || fixture.workers().pop()).await;
-        // 其他进程仍按真实时间运行，只有本进程的期限立即到期。
-        tokio::time::pause();
+        expire_startup().await;
     };
     let signal = Abort::new();
     let (late, ()) = tokio::join!(launch(&kernel, fixture.start(json!({"mute": true})), &signal), freeze);
     let late = late.unwrap_err();
     assert_eq!((late.code(), late.unknown, late.to_string().as_str()), ("ETIMEDOUT", false, "等待后台启动超时"));
-    tokio::time::resume();
     fixture.finish().await;
 
     let fixture = Fixture::new();
     let freeze = async {
         eventually("首次采样", async || fixture.received("sample").pop()).await;
-        tokio::time::pause();
+        expire_startup().await;
     };
     let (late, ()) = tokio::join!(launch(&kernel, fixture.start(json!({"samples": 0})), &signal), freeze);
     let late = late.unwrap_err();
     assert_eq!((late.code(), late.unknown), ("ETIMEDOUT", true));
-    tokio::time::resume();
     fixture.finish().await;
 }
 

@@ -170,6 +170,24 @@ struct ControlRecoveryTests {
         }
     }
 
+    @Test func launchWatchdogsAllowSequentialHelperChecksAndSupervisorCleanup() async throws {
+        try await LifecycleTests().withFixture { model, _ in
+            var config = model.config
+            let endpoint = try #require(config.selectedEndpoint)
+            let tcp = try #require(config.launchConfig)
+            config.upsert(Route(name: "UU", endpointID: endpoint.id, transport: .uu, uu: .init(deviceID: "one")))
+            config.upsert(Route(name: "A", endpointID: endpoint.id, transport: .cloudflare, hostname: "a.test"))
+            config.upsert(Route(name: "B", endpointID: endpoint.id, transport: .cloudflare, hostname: "b.test"))
+            let mixed = try #require(config.launchConfig)
+            let baseline = ControlRequest(action: .preflight, config: tcp).watchdogSeconds
+            let preflight = ControlRequest(action: .preflight, config: mixed).watchdogSeconds
+            let start = ControlRequest(action: .start, config: mixed).watchdogSeconds
+            #expect(baseline >= ControlRequest(action: .runtime).watchdogSeconds)
+            #expect(preflight >= baseline + 15)
+            #expect(start >= preflight + 40)
+        }
+    }
+
     @Test func stopWaitsForTheCleanupReplyAfterTheComponentGracePeriod() async throws {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appending(path: UUID().uuidString)
