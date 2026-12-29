@@ -103,7 +103,11 @@ final class AppModel {
     var issue: String? {
         didSet { showingSaveError = false }
     }
-    var nonSaveIssue: String? { showingSaveError ? nil : issue }
+    private var cleanupDuringFailedReload: String?
+    var cancellationIssue: String? {
+        if loadFailed { return cleanupDuringFailedReload }
+        return record.pending?.phase == .cancelling && !showingSaveError ? issue : nil
+    }
     var rejectedField: RejectedField?
     var failedRouteID: String? { rejectedField?.routeID }
     @ObservationIgnored private(set) var observedListenerID: String?
@@ -225,16 +229,20 @@ final class AppModel {
 
     func load() {
         recoveryLease = nil
+        let cleanupIssue = cancellationIssue
         do {
             record = try store.load()
             wizard = record.wizard ?? WizardDraft(configuration: record.current)
             loadFailed = false
             failedSave = nil
             needsReload = false
-            issue = nil
+            // 重载只解决配置冲突，不能证明这次取消的组件已经退出。
+            issue = cleanupIssue
+            cleanupDuringFailedReload = nil
             showWizard = record.current.routes.isEmpty && record.wizard == nil && record.version == nil
             if record.wizard != nil && record.current.routes.isEmpty { showWizard = true }
         } catch {
+            cleanupDuringFailedReload = cleanupIssue
             loadFailed = true
             snapshot = ServiceSnapshot(state: .unknown)
             issue = "无法载入本机配置。\(error.localizedDescription)"
@@ -290,7 +298,7 @@ final class AppModel {
             periodicProbe.reset()
         }
         // 取消记录未写回与组件清理未确认是两个结果。保留后者，反馈区另行提示保存失败。
-        if source == .record, record.pending?.phase == .cancelling, nonSaveIssue != nil { return }
+        if source == .record, cancellationIssue != nil { return }
         issue = needsReload ? ConfigStoreError.conflict.localizedDescription : error.localizedDescription
         showingSaveError = true
     }

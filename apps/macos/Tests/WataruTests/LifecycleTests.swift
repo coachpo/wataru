@@ -271,6 +271,51 @@ struct LifecycleTests {
         }
     }
 
+    @Test(arguments: ["preferences", "replacement", "failedReload"])
+    func reloadingAfterCancellationConflictPreservesCleanupFailureAndConcurrentSave(path: String) async throws {
+        try await withFixture { model, control in
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            var other = model.config
+            other.preferences.showMenuBar.toggle()
+            let replaced = path == "replacement"
+            let replacement = PendingChange(phase: .starting, config: other)
+            control.onStart = { model.cancelStart() }
+            control.onStop = {
+                var concurrent = try model.store.load()
+                try #require(concurrent.pending?.phase == .cancelling)
+                concurrent.current = other
+                if replaced { concurrent.pending = replacement }
+                _ = try model.store.save(concurrent)
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            model.start()
+            await model.operation?.value
+            try #require(model.snapshot.state == .absent && model.recovery == .cancelledStart && model.needsReload)
+            #expect(model.feedbackMessage.contains("重新载入") && model.feedbackMessage.contains(failure.message))
+            let beforeReload = try model.store.load()
+            #expect(beforeReload.current == other && beforeReload.pending?.phase == (replaced ? .starting : .cancelling))
+
+            if path == "failedReload" {
+                let file = model.store.directory.appending(path: "config.json")
+                let saved = try Data(contentsOf: file)
+                try Data("{".utf8).write(to: file)
+                model.reload()
+                #expect(model.loadFailed && model.feedbackMessage.contains(failure.message))
+                try saved.write(to: file)
+            }
+            model.reload()
+            while model.snapshot.state == .loading || model.isRefreshing { await Task.yield() }
+            #expect(!model.needsReload && !model.saveFailed && !model.loadFailed && model.snapshot.state == .absent)
+            #expect(model.feedbackMessage.contains(failure.message) && !model.feedbackMessage.contains("重新载入"))
+            let saved = try model.store.load()
+            #expect(saved.current == other && saved.pending == (replaced ? replacement : nil))
+            if replaced { #expect(saved == beforeReload) }
+            #expect(control.actions.filter { $0 == .start }.count == 1)
+            #expect(control.actions.filter { $0 == .stop }.count == 1)
+        }
+    }
+
     @Test func unknownCancellationIsNotReplayedOrCommittedOnReopen() async throws {
         try await withFixture { model, control in
             let saved = model.config

@@ -170,15 +170,15 @@ struct ConsoleRoot: View {
 extension AppModel {
     var feedbackMessage: String {
         func cancellationFeedback(_ status: String) -> String {
-            nonSaveIssue.map { "\(status)\n\($0)" } ?? status
+            cancellationIssue.map { "\(status)\n\($0)" } ?? status
         }
-        if loadFailed { return issue ?? "请重新载入本机配置。" }
+        if loadFailed { return cancellationFeedback(issue ?? "请重新载入本机配置。") }
         if cancellationNeedsSave {
             return cancellationFeedback("取消启动的请求尚未保存。请检查配置目录并重试保存，再退出控制台。")
         }
         if needsReload {
             return recovery == .writeBack ? "本地服务已运行，磁盘配置已变化。请重新载入，无需再次启动。"
-                : ConfigStoreError.conflict.localizedDescription
+                : cancellationFeedback(ConfigStoreError.conflict.localizedDescription)
         }
         switch recovery {
         case .cancelledStart:
