@@ -37,22 +37,37 @@ impl Publisher {
             *count += 1;
             return;
         }
-        self.sender.send(&json!({"type": "event", "event": event}));
-        if self.sender.congested() {
+        if self.enqueue(event) {
             *skipped = Some(0);
+            drop(skipped);
             let this = self.clone();
             self.runtime.spawn(async move { this.recover().await });
         }
     }
 
+    /// 只入队，不等待写出。返回是否需要暂停后续事件。
+    fn enqueue(&self, event: Event) -> bool {
+        self.sender.send(&json!({"type": "event", "event": event}));
+        self.sender.congested()
+    }
+
     async fn recover(self) {
-        self.sender.flushed().await;
-        let count = self.skipped.lock().expect("事件状态锁").take().unwrap_or_default();
-        if count > 0 {
-            self.publish(event(json!({
+        loop {
+            self.sender.flushed().await;
+            // 恢复与补记必须一起完成，否则新一轮拥塞会把整份缺口当作一条丢弃。
+            let mut skipped = self.skipped.lock().expect("事件状态锁");
+            let count = skipped.take().expect("仅在拥塞时等待恢复");
+            if count == 0 {
+                return;
+            }
+            let gap = event(json!({
                 "source": "client", "level": "WARN", "kind": "event.gap",
                 "message": "部分事件记录缺失", "count": count,
-            })));
+            }));
+            if !self.enqueue(gap) {
+                return;
+            }
+            *skipped = Some(0);
         }
     }
 }
@@ -65,7 +80,25 @@ mod tests {
         os::unix::net::UnixStream,
         thread,
     };
-    use wataru_base::ipc::pair;
+    use wataru_base::ipc::{adopt, pair};
+
+    #[tokio::test]
+    async fn repeated_congestion_reports_each_gap_before_later_events() {
+        let ((sender, _receiver), peer) = pair().unwrap();
+        let (_reverse, mut events) = adopt(peer).unwrap();
+        let publisher = Publisher::new(sender);
+        let mut next = async || events.recv::<Value>().await.unwrap()["event"].take();
+        for (kind, dropped) in [("first", 2), ("second", 3)] {
+            publisher.publish(event(json!({"kind": kind, "message": "x".repeat(256 * 1024)})));
+            for _ in 0..dropped {
+                publisher.publish(event(json!({"kind": "dropped"})));
+            }
+            assert_eq!(next().await["kind"], kind);
+            let gap = next().await;
+            assert_eq!(gap["kind"], "event.gap");
+            assert_eq!(gap["count"], dropped);
+        }
+    }
 
     /// 日志恢复的事件由日志线程发布，此时通道可能正好拥塞。
     #[tokio::test]
