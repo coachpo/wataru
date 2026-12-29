@@ -17,7 +17,7 @@ jobs:
       - name: Prepare the locked toolchain and verified runtime archives
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rust-src --component rustfmt --component clippy
-          for manifest in core transports/uu; do
+          for manifest in core hosts transports/uu; do
             cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path "$manifest/Cargo.toml"
           done
           export WATARU_RUNTIME_CACHE="$RUNNER_TEMP/runtime"
@@ -31,11 +31,15 @@ jobs:
             echo "CARGO_INCREMENTAL=0"
             echo "CARGO_PROFILE_DEV_DEBUG=0"
           } >> "$GITHUB_ENV"
-      - name: Check and test the core on macOS
+      - name: Check and test the core and its hosts on macOS
         run: |
-          core=(--locked --offline --manifest-path core/Cargo.toml --workspace --exclude wataru-manager --all-targets)
-          cargo clippy "${core[@]}" -- -D warnings
-          cargo test "${core[@]}"
+          # The Linux manager needs parent-death signals that macOS does not have.
+          core=(--manifest-path core/Cargo.toml --workspace --all-targets)
+          hosts=(--manifest-path hosts/Cargo.toml --workspace --exclude wataru-manager --all-targets)
+          cargo clippy --locked --offline "${core[@]}" -- -D warnings
+          cargo clippy --locked --offline "${hosts[@]}" -- -D warnings
+          cargo test --locked --offline "${core[@]}"
+          cargo test --locked --offline "${hosts[@]}"
       - name: Run Swift and extension tests with isolated state
         run: |
           python3 -IB tests/packaging/macos-profiles.py

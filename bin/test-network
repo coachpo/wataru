@@ -12,8 +12,8 @@ if [[ ${1:-} == --binaries ]]; then
   binaries=$(realpath "${2:?$usage}")
   shift 2
 else
-  target=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
-  cargo build --locked --offline --release --manifest-path core/Cargo.toml --target-dir "$target" \
+  target=$(realpath -m "${CARGO_TARGET_DIR:-hosts/target}")
+  cargo build --locked --offline --release --manifest-path hosts/Cargo.toml --target-dir "$target" \
     -p wataru-app -p wataru-lab
   binaries="$target/release"
 fi

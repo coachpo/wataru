@@ -38,8 +38,9 @@ struct Site {
 impl Site {
     async fn start(answers: &[(&'static str, String)]) -> Self {
         let certificate =
-            CertificateDer::from_pem_slice(include_bytes!("../../../test/fixtures/tls-server.pem")).unwrap();
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!("../../../test/fixtures/tls-server-key.pem")).unwrap();
+            CertificateDer::from_pem_slice(include_bytes!("../../../core/test/fixtures/tls-server.pem")).unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(include_bytes!("../../../core/test/fixtures/tls-server-key.pem")).unwrap();
         let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -102,7 +103,7 @@ impl Site {
 }
 
 fn trust() -> Trust {
-    Trust::from_pem(include_bytes!("../../../test/fixtures/tls-ca.pem"))
+    Trust::from_pem(include_bytes!("../../../core/test/fixtures/tls-ca.pem"))
 }
 
 fn client() -> Https {

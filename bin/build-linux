@@ -34,7 +34,7 @@ mkdir -p "$app"/{lib,systemd,examples}
 python3 -IB packaging/runtime/fetch.py linux "$arch" "$app/bin"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target/linux}"
 if [[ "$CARGO_TARGET_DIR" != /* ]]; then export CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR"; fi
-cargo build --locked --offline --release --target "$target" --manifest-path core/Cargo.toml -p wataru-app
+cargo build --locked --offline --release --target "$target" --manifest-path hosts/Cargo.toml -p wataru-app
 install -m 755 "$CARGO_TARGET_DIR/$target/release/wataru-core" "$app/bin/wataru"
 # 出口与管理命令是同一个程序，按启动时的名称区分。
 ln -s wataru "$app/bin/wataru-server"

@@ -19,7 +19,7 @@ jobs:
           mkdir "$RUNNER_TEMP/lab"
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/out" wataru-network bash -ec '
-              cargo build --locked --release --manifest-path core/Cargo.toml -p wataru-app -p wataru-lab
+              cargo build --locked --release --manifest-path hosts/Cargo.toml -p wataru-app -p wataru-lab
               install /build/release/wataru-{core,lab} /out/
             '
       - name: Run real packet and traffic-control tests in a private namespace

@@ -7,7 +7,7 @@ output=$1
 cd "$(dirname "$0")/../.."
 python3 -IB packaging/macos/verify.py --native-arch >/dev/null
 target=aarch64-apple-darwin
-build="${CARGO_TARGET_DIR:-$PWD/core/target}/macos"
+build="${CARGO_TARGET_DIR:-$PWD/hosts/target}/macos"
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 export MACOSX_DEPLOYMENT_TARGET=14.0
 # 精简安装的 Rust 工具链不含自己的 strip，改用系统的。
@@ -19,7 +19,7 @@ export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=wataru${separator}--rem
 export CFLAGS="-ffile-prefix-map=$cargo_home=cargo"
 
 cargo build --locked --offline --release --target-dir "$build" --target "$target" \
-  --manifest-path core/Cargo.toml -p wataru-app
+  --manifest-path hosts/Cargo.toml -p wataru-app
 mkdir -p "$(dirname "$output")"
 install -m 755 "$build/$target/release/wataru-core" "$output"
 strip -S -x "$output"

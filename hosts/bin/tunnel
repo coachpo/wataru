@@ -34,8 +34,8 @@
 #
 # 以下设置只能来自环境变量，写进配置文件不起作用：
 #   TUNNEL_STATE_DIR           状态目录，默认 ~/.wataru
-#   TUNNEL_ENV                 第二个配置文件，默认 core/tunnel.env
-#   WATARU_CORE                内核可执行文件，默认 core/target/release/wataru-core
+#   TUNNEL_ENV                 第二个配置文件，默认 hosts/tunnel.env
+#   WATARU_CORE                内核可执行文件，默认 hosts/target/release/wataru-core
 #
 # 后台进程由内核的 daemon 角色监管：角色退出后自动拉起，向监管进程发送 SIGTERM 停止监管。
 
@@ -45,6 +45,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_DIR="${TUNNEL_STATE_DIR:-$HOME/.wataru}"
 ENV_FILE="${TUNNEL_ENV:-$ROOT/tunnel.env}"
 CORE="${WATARU_CORE:-$ROOT/target/release/wataru-core}"
+# 入口标识沿用 1.0.0 的写法，仍在运行的旧实例可以直接查询和停止。文件本身不必存在。
+ENTRY="$(dirname "$ROOT")/core"
 
 # 顺序 source，文件直接赋值会覆盖已有环境；后加载文件覆盖前一个。
 for candidate in "$STATE_DIR/env" "$ENV_FILE"; do
@@ -104,9 +106,8 @@ build_args() {
   return 0
 }
 
-# 入口标识沿用 1.0.0 的写法，仍在运行的旧实例可以直接查询和停止。文件本身不必存在。
 control_role() {
-  "$CORE" daemon --entry "$ROOT/$1.js" --pid-file "$(role_file "$1" pid)" "$2"
+  "$CORE" daemon --entry "$ENTRY/$1.js" --pid-file "$(role_file "$1" pid)" "$2"
 }
 
 start_role() {
@@ -123,7 +124,7 @@ start_role() {
   check_token || return 1
   mkdir -p -m 700 "$STATE_DIR" || return 1
   build_args "$role"
-  if ! "$CORE" daemon --entry "$ROOT/$role.js" --detach --log "$log_file" --pid-file "$pid_file" -- "${ARGS[@]}"; then
+  if ! "$CORE" daemon --entry "$ENTRY/$role.js" --detach --log "$log_file" --pid-file "$pid_file" -- "${ARGS[@]}"; then
     warn "启动 $role 失败，最近日志:"
     if [ -f "$log_file" ]; then tail -n 8 "$log_file" >&2; fi
     return 1
@@ -181,7 +182,7 @@ case "$COMMAND" in
   help|-h|--help|logs) ;;
   *)
     if [ ! -x "$CORE" ]; then
-      warn "找不到内核 $CORE。先运行 cargo build --release --manifest-path core/Cargo.toml -p wataru-app，或设置 WATARU_CORE。"
+      warn "找不到内核 $CORE。先运行 cargo build --release --manifest-path hosts/Cargo.toml -p wataru-app，或设置 WATARU_CORE。"
       exit 1
     fi
     ;;

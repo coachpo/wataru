@@ -24,7 +24,7 @@ if [[ -z "$lab" ]]; then
     --target-dir "$target" -p uu-client -p uu-host
   cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
     --target-dir "$target" -p uu-rtc --example relay-fixture
-  cargo build --locked --release --manifest-path core/Cargo.toml \
+  cargo build --locked --release --manifest-path hosts/Cargo.toml \
     --target-dir "$target" -p wataru-app -p wataru-lab
   lab="$target/release"
   relay="$target/release/examples/relay-fixture"

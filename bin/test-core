@@ -1,17 +1,44 @@
 #!/usr/bin/env bash
-# 内核的格式、静态检查、测试，以及与独立协议实现的互通。在已预取锁文件依赖的一次性容器内运行。
-# 给出参数时只运行 cargo test，参数原样传入，例如 bin/test-core -p wataru-tunnel。
+# 内核与宿主的格式、静态检查、测试，以及与独立协议实现的互通。在已预取锁文件依赖的一次性容器内运行。
+# 给出参数时只运行 cargo test，参数原样传入，按 -p 选出的包决定工作区，例如 bin/test-core -p wataru-tunnel。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_NET_OFFLINE=true
-CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
+CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-hosts/target}")
 export CARGO_TARGET_DIR
-manifest=(--locked --manifest-path core/Cargo.toml)
-if [[ $# -gt 0 ]]; then exec cargo test "${manifest[@]}" "$@"; fi
-cargo fmt --manifest-path core/Cargo.toml --all -- --check
-cargo clippy "${manifest[@]}" --workspace --all-targets -- -D warnings
+test_unit() { cargo test --locked --manifest-path "$1/Cargo.toml" "${@:2}"; }
+if [[ $# -gt 0 ]]; then
+  core=() hosts=() options=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -p | --package)
+        if [[ -d core/crates/${2#wataru-} ]]; then core+=(-p "$2"); else hosts+=(-p "$2"); fi
+        shift 2 ;;
+      *) options+=("$1"); shift ;;
+    esac
+  done
+  if [[ ${#core[@]} -gt 0 || ${#hosts[@]} -eq 0 ]]; then test_unit core "${core[@]}" "${options[@]}"; fi
+  if [[ ${#hosts[@]} -gt 0 || ${#core[@]} -eq 0 ]]; then test_unit hosts "${hosts[@]}" "${options[@]}"; fi
+  exit
+fi
+# 成品按宿主的锁文件构建，单独测试内核时，进入成品的依赖必须是同样的版本。
+shipped() {
+  cargo tree --locked --manifest-path "$1/Cargo.toml" --workspace --edges normal,build --no-dedupe \
+    --prefix none --format '{p}' | grep -v ' (/' | sort -u
+}
+differences=$(comm -23 <(shipped core) <(shipped hosts))
+if [[ -n $differences ]]; then
+  echo "宿主没有锁定内核使用的依赖版本:" >&2
+  echo "$differences" >&2
+  exit 1
+fi
+for unit in core hosts; do
+  cargo fmt --manifest-path "$unit/Cargo.toml" --all -- --check
+  cargo clippy --locked --manifest-path "$unit/Cargo.toml" --workspace --all-targets -- -D warnings
+done
 # 分流规则与 DNS 由 bin/test-policy 和 bin/test-dns 运行。
-cargo test "${manifest[@]}" --workspace --all-targets --exclude wataru-policy --exclude wataru-dns
-cargo build "${manifest[@]}" -p wataru-app -p wataru-lab
+test_unit core --workspace --all-targets --exclude wataru-policy --exclude wataru-dns
+test_unit hosts --workspace --all-targets
+cargo build --locked --manifest-path hosts/Cargo.toml -p wataru-app -p wataru-lab
 python3 -IB tests/integration/wire.py \
   --core "$CARGO_TARGET_DIR/debug/wataru-core" --lab "$CARGO_TARGET_DIR/debug/wataru-lab"

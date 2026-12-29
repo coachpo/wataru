@@ -61,7 +61,7 @@ cp -R "$products/Wataru_Wataru.bundle" "$contents/Resources/"
 cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
 python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
 cp "$products/LocalTunService" "$products/LocalTunOwner" "$contents/Helpers/"
-cargo fetch --locked --target "$target" --manifest-path core/Cargo.toml
+cargo fetch --locked --target "$target" --manifest-path hosts/Cargo.toml
 bash packaging/macos/build-core.sh "$contents/Helpers/wataru-core"
 
 (

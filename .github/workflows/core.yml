@@ -1,4 +1,4 @@
-name: Core, policy and DNS
+name: Core, hosts, policy and DNS
 on:
   workflow_call:
 

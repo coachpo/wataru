@@ -1,0 +1,17 @@
+[package]
+name = "wataru-dns"
+description = "DNS 报文、决策缓存与直连解析"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+wataru-base.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

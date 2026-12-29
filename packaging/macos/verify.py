@@ -165,7 +165,7 @@ def inspect_helpers(contents, identifier, arch, team, application):
         require(core == VERSION, f"内核版本不符: {core}")
         rules = json.loads(run(helpers / "wataru-core", "recommended",
                                request={"action": "status", "path": f"{work}/recommended.json"}))
-        database = hashlib.sha256((ROOT / "rules/database.json").read_bytes()).hexdigest()
+        database = hashlib.sha256((ROOT / "core/resources/rules/database.json").read_bytes()).hexdigest()
         require(rules["ok"] and rules["bundled"] and rules["digest"] == database, "随包规则库与源码不符")
         cf = run(helpers / "cloudflared", "--version")
         require(cf.split()[:3] == ["cloudflared", "version", LOCK["cloudflared"]["version"]],

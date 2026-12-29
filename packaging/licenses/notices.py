@@ -23,24 +23,27 @@ NAME = "THIRD-PARTY-LICENSES.txt"
 # 包内程序 → 构建它的 Cargo 工作区和包名。cloudflared 的成分从程序自带的模块清单读取。
 PROGRAMS = {
     "linux": {
-        "bin/wataru": ("core", "wataru-app"),
+        "bin/wataru": ("hosts", "wataru-app"),
         "bin/uu-host": ("transports/uu", "uu-host"),
         "lib/wataru-identity": ("packaging/linux/identity", "wataru-identity"),
         "bin/cloudflared": None,
     },
     "darwin": {
-        "Helpers/wataru-core": ("core", "wataru-app"),
+        "Helpers/wataru-core": ("hosts", "wataru-app"),
         "Helpers/uu-client": ("transports/uu", "uu-client"),
         "Helpers/cloudflared": None,
     },
 }
-LOCKS = ("core/Cargo.lock", "transports/uu/Cargo.lock", "packaging/linux/identity/Cargo.lock")
+LOCKS = ("hosts/Cargo.lock", "transports/uu/Cargo.lock", "packaging/linux/identity/Cargo.lock")
 # 决定声明内容的文件。声明记录它们的摘要，任何一份变化后都要重新生成。
 INPUTS = (
-    *LOCKS, "core/Cargo.toml", "core/crates/*/Cargo.toml", "networking/*/Cargo.toml", "packaging/linux/*/Cargo.toml",
-    "transports/uu/Cargo.toml", "transports/uu/crates/*/Cargo.toml", "packaging/runtime/lock.json",
-    "VERSION", "rules/database.json", "packaging/licenses/*.py", "packaging/licenses/*.txt",
+    *LOCKS, "core/Cargo.toml", "core/crates/*/Cargo.toml", "hosts/Cargo.toml", "hosts/*/Cargo.toml",
+    "networking/*/Cargo.toml", "packaging/linux/*/Cargo.toml", "transports/uu/Cargo.toml",
+    "transports/uu/crates/*/Cargo.toml", "packaging/runtime/lock.json", "VERSION", "core/resources/rules/database.json",
+    "packaging/licenses/*.py", "packaging/licenses/*.txt",
 )
+# 内核是另一个工作区，对成品来说是路径依赖，但同样是自己的代码。
+CORE = ROOT / "core/crates"
 CRATE = re.compile(rb"/registry/src/[^/]+/([\w-]+?)-(\d+\.\d+\.[^/]+)/")
 # Go 程序里 debug/buildinfo 的头部，以及模块清单前后的固定标记。
 GO_HEADER = b"\xff Go buildinf:"
@@ -140,10 +143,12 @@ def linked(workspace, package, target):
                   "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
     used = {tuple(line.split()[:2]) for line in tree.splitlines()}
     metadata = json.loads(output("cargo", "metadata", *options, "--format-version", "1", "--filter-platform", target))
+    own = {item["id"] for item in metadata["packages"] if CORE in Path(item["manifest_path"]).parents}
+    own.update(metadata["workspace_members"])
     return {
         f"{item['name']} {item['version']}": crate(Path(item["manifest_path"]).parent, item["license"])
         for item in metadata["packages"]
-        if (item["name"], f"v{item['version']}") in used and item["id"] not in metadata["workspace_members"]
+        if (item["name"], f"v{item['version']}") in used and item["id"] not in own
     }
 
 
@@ -176,7 +181,7 @@ def document(package):
 
 
 def header(target, source_digest, body):
-    rules = json.loads((ROOT / "rules/database.json").read_text())
+    rules = json.loads((ROOT / "core/resources/rules/database.json").read_text())
     return f"""\
 Wataru {(ROOT / "VERSION").read_text().strip()} 第三方许可证声明（{target}）
 

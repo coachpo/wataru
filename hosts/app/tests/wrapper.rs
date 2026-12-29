@@ -1,4 +1,4 @@
-//! `core/bin/tunnel` 与真实内核配合时的行为。脚本只在本测试的状态目录中工作。
+//! `hosts/bin/tunnel` 与真实内核配合时的行为。脚本只在本测试的状态目录中工作。
 
 mod support;
 
@@ -20,7 +20,7 @@ use wataru_lab::{
     until,
 };
 
-const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../bin/tunnel");
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../bin/tunnel");
 
 struct Wrapper {
     scratch: Scratch,

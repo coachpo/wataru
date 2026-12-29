@@ -38,7 +38,7 @@ use wataru_tunnel::{
     proto::{Exact, read_target, status},
 };
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../core/test/fixtures");
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/fixtures");
 /// 公开的测试凭据。
 const TOKEN: [u8; 32] = [9; 32];
 pub const LOCAL: &str = "127.0.0.1";

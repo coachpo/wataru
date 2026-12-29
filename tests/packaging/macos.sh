@@ -17,9 +17,9 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 python3 -IB "$root/packaging/macos/verify.py" --native-arch >/dev/null
 target=aarch64-apple-darwin
 # 应用包检查只需要从源码构建充当出口的测试工具，内核一律取自应用包。
-build="${CARGO_TARGET_DIR:-$root/core/target}/macos-test"
+build="${CARGO_TARGET_DIR:-$root/hosts/target}/macos-test"
 MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$build" --target "$target" \
-  --manifest-path "$root/core/Cargo.toml" -p wataru-lab
+  --manifest-path "$root/hosts/Cargo.toml" -p wataru-lab
 lab="$build/$target/debug/wataru-lab"
 work=$(mktemp -d /private/tmp/wataru-package.XXXXXXXX)
 trap 'python3 -IB "$root/tests/packaging/detach-metal.py" "$work/user"; rm -rx -- "$work"' EXIT

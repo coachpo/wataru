@@ -9,14 +9,17 @@ FROM rust AS checks
 RUN rustup component add clippy rustfmt
 
 FROM checks AS core
-COPY core/ core/
+COPY core/Cargo.toml core/Cargo.lock core/
+COPY core/crates/ core/crates/
+COPY hosts/ hosts/
 COPY networking/ networking/
 COPY packaging/linux/manager/ packaging/linux/manager/
 COPY tests/lab/ tests/lab/
-RUN cargo fetch --locked --manifest-path core/Cargo.toml \
-    --target "$(rustc -vV | sed -n 's/^host: //p')"
-# 规则库在编译时读入内核。
-COPY rules/ rules/
+RUN for unit in core hosts; do \
+      cargo fetch --locked --manifest-path "$unit/Cargo.toml" --target "$(rustc -vV | sed -n 's/^host: //p')" || exit; \
+    done
+# 规则库在编译时读入内核，它和测试夹具变化后不必重新取依赖。
+COPY core/ core/
 
 FROM core AS linux
 ENV WATARU_RUNTIME_CACHE=/runtime
