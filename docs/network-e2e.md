@@ -28,7 +28,7 @@ tun=(--cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw
 
 ## 最终源码复验
 
-[完整入口](../bin/test-network)依次运行以下场景，也可只执行受影响的子命令。单独运行 `tcp`、`soak`、`performance` 或 `performance policy` 时同样需要上述 `--add-host`。网络管理权限只用于模拟受损链路或真实 TUN。
+[完整入口](../bin/test-network)依次运行以下场景，也可只执行受影响的子命令。单独运行 `tcp`、`soak`、`performance` 或 `performance policy` 时同样需要上述 `--add-host`。除模拟受损链路或真实 TUN 外，`bridge` 也需要 `--cap-add NET_ADMIN`，以在隔离容器的回环接口上临时添加测试地址；单独运行它不需要 TUN 设备或转发。
 
 | 子命令 | 观察点 |
 |---|---|
