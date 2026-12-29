@@ -13,26 +13,32 @@ LICENSES = {
     "BSD-2-Clause": ["redistributions in binary form must reproduce the above copyright"],
     "BSD-3-Clause": ["redistributions in binary form must reproduce the above copyright",
                      "endorse or promote products derived from"],
-    "BSL-1.0": ["boost software license - version 1.0"],
-    "CDLA-Permissive-2.0": ["community data license agreement - permissive - version 2.0"],
+    "BSL-1.0": ["boost software license - version 1.0",
+                "to use reproduce display distribute execute and transmit the software"],
+    "CDLA-Permissive-2.0": ["community data license agreement - permissive - version 2.0",
+                            "a data recipient may use modify and share the data"],
     "ISC": ["for any purpose with or without fee is hereby granted provided that the above copyright notice"],
-    "LLVM-exception": ["llvm exceptions to the apache 2.0 license"],
+    "LLVM-exception": ["llvm exceptions to the apache 2.0 license",
+                       "you may redistribute such embedded portions in such object form"],
     "MIT": ["permission is hereby granted free of charge to any person obtaining a copy",
             "the above copyright notice and this permission notice"],
     "MIT-0": ["to whom the software is furnished to do so. the software is provided"],
-    "Unicode-3.0": ["unicode license v3"],
-    "Unlicense": ["this is free and unencumbered software released into the public domain"],
+    "Unicode-3.0": ["unicode license v3", "to deal in the data files or software without restriction"],
+    "Unlicense": ["this is free and unencumbered software released into the public domain",
+                  "anyone is free to copy modify publish use compile sell or distribute this software"],
     "Zlib": ["altered source versions must be plainly marked as such"],
 }
 # 目前只用于编入内核的规则数据。链接进程序的组件改用其中任何一种，同样要先核对。
 DATA_LICENSES = {
     **LICENSES,
-    "CC-BY-SA-4.0": ["attribution-sharealike 4.0 international"],
-    "GPL-3.0": ["gnu general public license version 3 29 june 2007"],
-    "LGPL-2.1": ["gnu lesser general public license version 2.1 february 1999"],
+    "CC-BY-SA-4.0": ["attribution-sharealike 4.0 international", "produce reproduce and share adapted material"],
+    "GPL-3.0": ["gnu general public license version 3 29 june 2007",
+                "you may convey a covered work in object code form"],
+    "LGPL-2.1": ["gnu lesser general public license version 2.1 february 1999",
+                 "you may modify your copy or copies of the library"],
     # 这份协议没有允许转载，声明里只写名称和地址。
     "LicenseRef-GeoLite-EULA": ["geolite end user license agreement"],
-    "WTFPL": ["do what the fuck you want to public license"],
+    "WTFPL": ["do what the fuck you want to public license", "you just do what the fuck you want to."],
 }
 # 出现这些字样的组件必须先人工核对。它们可能是 copyleft，也可能在宽松许可证上附加了限制。
 RESTRICTIONS = re.compile(

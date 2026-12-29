@@ -194,6 +194,33 @@ class NoticeTests(unittest.TestCase):
                 self.crate("linked", license=f'license = "{license}"')
                 notices.write(self.package)
 
+    def test_title_and_link_do_not_replace_the_license_text(self):
+        _, _, rust = notices.registered("rust.txt")
+        apache = next(files["LICENSE-APACHE"] for files in rust.values() if "LICENSE-APACHE" in files)
+        for license, title in (
+            ("BSL-1.0", "Boost Software License - Version 1.0"),
+            ("CDLA-Permissive-2.0", "# Community Data License Agreement - Permissive - Version 2.0"),
+            ("Apache-2.0 WITH LLVM-exception", f"{apache}\n\nLLVM Exceptions to the Apache 2.0 License"),
+            ("Unicode-3.0", "UNICODE LICENSE V3"),
+            ("Unlicense", "This is free and unencumbered software released into the public domain."),
+        ):
+            with self.subTest(license):
+                self.crate("linked", license=f'license = "{license}"', text=f"{title}\nhttps://example.org/LICENSE\n")
+                self.rejects(notices.write, f"linked 1.0.0: 缺少 {license} 的原文")
+
+    def test_rule_data_also_requires_more_than_a_title_and_link(self):
+        for license, title in (
+            ("CC-BY-SA-4.0", "Attribution-ShareAlike 4.0 International"),
+            ("GPL-3.0", "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007"),
+            ("LGPL-2.1", "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999"),
+            ("WTFPL", "DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE"),
+        ):
+            with self.subTest(license):
+                rules = notices.render({"规则库": {"example/list": license}},
+                                       {"example/list": {"LICENSE": f"{title}\nhttps://example.org/LICENSE\n"}})
+                (notices.HERE / "rules.txt").write_text(rules, encoding="utf-8")
+                self.rejects(notices.write, f"rules.txt: example/list 缺少 {license} 的原文")
+
     def test_reviewed_text_applies_to_one_version_only(self):
         self.crate("linked", text=None)
         self.review("linked 1.0.0", "MIT", {"https://example.org/LICENSE": MIT})
