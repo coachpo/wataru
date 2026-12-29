@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 use wataru_base::{
@@ -195,12 +195,8 @@ impl Bridge {
             let query = query.map_err(|_| Fault::new("ERR_DNS_PACKET", "DNS 报文无效或与查询不匹配"))?;
             let context = Context { host, port: 53, protocol, app: hello.app.as_deref(), component: None };
             let signal = Abort::new();
-            tokio::select! {
-                biased;
-                answer = self.network.answer_dns(&query, &context, &signal) => answer,
-                () = abandoned(&mut tls) => Err(gone()),
-                () = sleep(self.entry.common.connect) => Err(expired()),
-            }
+            let answering = self.network.answer_dns(&query, &context, &signal);
+            while_connected(&mut tls, self.entry.common.connect, answering).await
         }
         .await;
         match answered {
@@ -252,12 +248,7 @@ impl Bridge {
             };
             Ok((opened, plan))
         };
-        let opened = tokio::select! {
-            biased;
-            opened = opening => opened,
-            () = abandoned(&mut tls) => Err(gone()),
-            () = sleep(self.entry.common.connect) => Err(expired()),
-        };
+        let opened = while_connected(&mut tls, self.entry.common.connect, opening).await;
         let (opened, plan) = match opened {
             Ok(opened) => opened,
             Err(fault) => {
@@ -351,8 +342,22 @@ async fn receive(tls: &mut TlsStream, input: &mut BytesMut) -> Result<()> {
     }
 }
 
+/// 轮询业务本身就可能提交 DNS 查询或 OPEN，须先检查扩展是否已放弃。已就绪的结果仍优先于期限。
+async fn while_connected<T>(
+    tls: &mut (impl AsyncRead + Unpin),
+    limit: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        () = abandoned(tls) => Err(gone()),
+        result = work => result,
+        () = sleep(limit) => Err(expired()),
+    }
+}
+
 /// 确认接管之前扩展无权发送业务数据，也没有半关闭。此时收到任何内容或结束都表示它已放弃。
-async fn abandoned(tls: &mut TlsStream) {
+async fn abandoned(tls: &mut (impl AsyncRead + Unpin)) {
     let _ = tls.read(&mut [0]).await;
 }
 
@@ -408,6 +413,36 @@ fn destination(hello: &Hello) -> Result<Destination> {
 mod tests {
     use super::*;
     use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_provider_prevents_a_ready_submission_and_success() {
+        let (mut bridge, mut provider) = tokio::io::duplex(1);
+        let (release, ready) = tokio::sync::oneshot::channel();
+        let mut submitted = false;
+        let work = async {
+            ready.await.unwrap();
+            submitted = true;
+            Ok(())
+        };
+        // 等到建链已挂起，在下次轮询前同时放行扩展断开和 DNS 查询或 OPEN 的提交。
+        let abandon = async {
+            provider.shutdown().await.unwrap();
+            release.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(biased; while_connected(&mut bridge, Duration::from_secs(1), work), abandon);
+        assert!(!submitted, "扩展放弃后仍然提交了请求");
+        assert_eq!(result.unwrap_err().code(), "ABORT_ERR");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_result_still_beats_the_deadline_unless_the_provider_sent_early_data() {
+        let (mut bridge, mut provider) = tokio::io::duplex(1);
+        let ready = || async { Ok(()) };
+        while_connected(&mut bridge, Duration::ZERO, ready()).await.unwrap();
+        provider.write_all(&[1]).await.unwrap();
+        let fault = while_connected(&mut bridge, Duration::ZERO, ready()).await.unwrap_err();
+        assert_eq!(fault.code(), "ABORT_ERR");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_provider_that_stops_reading_the_initial_routes_releases_the_session() {
