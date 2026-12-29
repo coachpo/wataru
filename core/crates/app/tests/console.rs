@@ -10,11 +10,10 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use wataru_lab::{
-    HOST, PATIENCE,
+    HOST,
     console::{Console, Scratch, merge},
     fixture, soon,
     target::Tcp,
-    until,
 };
 
 fn failure(reply: &Value) -> (&str, Option<&str>) {
@@ -387,12 +386,14 @@ async fn a_console_that_stops_reading_can_still_cancel_and_stop() {
     let mut console = Console::open(CORE, &scratch.state());
     let cases = [("s", "SOCKS5", "https"), ("h", "HTTP", "http"), ("c", "CONNECT", "https")]
         .map(|(id, protocol, scheme)| json!({"caseID": id, "protocol": protocol, "url": format!("{scheme}://example.test/")}));
-    let probe = json!({"probeID": "checking", "mode": "full", "cases": cases});
-    console.write("probe", "probe", &json!({"expected": live, "probe": probe})).await;
+    let probe = |id: &str| json!({"expected": live, "probe": {"probeID": id, "mode": "full", "cases": cases}});
+    console.write("probe", "probe", &probe("checking")).await;
     let (stream, _) = soon(silent.accept()).await.unwrap();
-    // 快照远大于管道容量，不读取时一定积压。
+    // 静默连接的进度到此为止。下一条只能是远大于管道容量的快照。
+    console.probe_stage("probe", "TCP/TLS").await;
     console.write("large", "snapshot", &json!({})).await;
-    until("应答写满管道", PATIENCE, || console.unread() >= 60_000).await;
+    console.wait_for_output().await;
+    console.write("later", "probe", &probe("deferred")).await;
     console.write("probe", "cancel", &json!({})).await;
     soon(async {
         let mut byte = [0; 4096];
@@ -411,12 +412,24 @@ async fn a_console_that_stops_reading_can_still_cancel_and_stop() {
         }
     })
     .await;
-    assert!(tokio::time::timeout(Duration::from_millis(50), silent.accept()).await.is_err(), "取消之后不再拨号");
+    assert!(tokio::time::timeout(Duration::from_millis(50), silent.accept()).await.is_err(), "积压时不发起下一次检查");
+    assert_eq!(console.reply("large").await["data"]["state"], "listening");
+    // 排空后恢复的检查还在等 TLS，不能挡住进度或接下来的快照。
+    let (_pending, _) = soon(silent.accept()).await.unwrap();
+    console.probe_stage("later", "TCP/TLS").await;
+    assert_eq!(console.reply("probe").await["outcome"], "cancelled");
+    let current = console.expect("snapshot", json!({"cursor": live["cursor"]})).await;
+    assert_eq!(current["runID"], live["runID"]);
+    console.write("later", "cancel", &json!({})).await;
+    assert_eq!(console.reply("later").await["outcome"], "cancelled");
+
+    console.write("blocked", "snapshot", &json!({})).await;
+    console.wait_for_output().await;
     console.write("deferred", "snapshot", &json!({})).await;
     console.write("discarded", "snapshot", &json!({})).await;
     console.write("discarded", "cancel", &json!({})).await;
     console.write("stop", "stop", &json!({"expected": live})).await;
-    // 仍未读取任何应答，停止已经生效。
+    // 还没读完大应答，停止已经生效。
     soon(async {
         while owner.expect("snapshot", json!({})).await["state"] != "absent" {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -424,8 +437,7 @@ async fn a_console_that_stops_reading_can_still_cancel_and_stop() {
     })
     .await;
 
-    assert_eq!(console.reply("large").await["data"]["state"], "listening");
-    assert_eq!(console.reply("probe").await["outcome"], "cancelled");
+    assert_eq!(console.reply("blocked").await["data"]["state"], "listening");
     assert_eq!(console.reply("stop").await["data"]["state"], "absent");
     let discarded = console.reply("discarded").await;
     assert_eq!((&discarded["outcome"], &discarded["error"]["code"]), (&json!("cancelled"), &json!("ABORT_ERR")));

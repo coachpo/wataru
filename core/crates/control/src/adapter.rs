@@ -143,17 +143,22 @@ impl Context {
         self.running.lock().expect("请求登记锁").insert(id.clone(), signal.clone());
         let (this, request) = (self.clone(), Request { id, action, body });
         tasks.spawn(async move {
-            let result = this.perform(&request, &signal).await;
-            this.output.send(&answer(&request, &signal, result));
+            // 停止和取消不排队。只有延后的快照需要持有名额到应答入队。
+            let turn = match request.action.as_str() {
+                "stop" => Ok(None),
+                "snapshot" => signal.run(this.output.snapshot_turn()).await,
+                _ => signal.run(this.output.ready()).await.map(|()| None),
+            };
+            let reply = |result| this.output.send(&answer(&request, &signal, result));
+            match turn {
+                Ok(_turn) => reply(this.perform(&request, &signal).await),
+                Err(reason) => reply(Err(reason)),
+            }
             this.running.lock().expect("请求登记锁").remove(&request.id);
         });
     }
 
     async fn perform(&self, request: &Request, signal: &Abort) -> Result<Value> {
-        // 输出积压只推迟新任务。停止不能等，否则控制台停住时无法撤销。
-        if request.action != "stop" {
-            signal.run(self.output.ready()).await?;
-        }
         let progress = |data: Value| self.output.send(&json!({"requestID": request.id, "progress": data}));
         match request.action.as_str() {
             "runtime" => Ok(json!({"version": self.verify_kernel(signal).await?})),
