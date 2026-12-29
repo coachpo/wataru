@@ -77,8 +77,8 @@ impl Https {
 }
 
 impl<R: Route> Fetch for Https<R> {
-    async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> Result<Reply> {
-        self.get_admitted(url, headers, signal, |_| Ok(())).await
+    async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort, deadline: Tick) -> Result<Reply> {
+        self.get_admitted(url, headers, signal, deadline, |_| Ok(())).await
     }
 }
 
@@ -94,9 +94,10 @@ impl<R: Route> Https<R> {
         url: &str,
         headers: &[(&str, &str)],
         signal: &Abort,
+        deadline: Tick,
         admit: impl FnMut(usize) -> Result<()> + Send,
     ) -> Result<Reply> {
-        signal.attempt(Box::pin(self.follow(url, headers, signal, admit))).await
+        signal.attempt(Box::pin(self.follow(url, headers, signal, deadline, admit))).await
     }
 
     async fn follow(
@@ -104,6 +105,7 @@ impl<R: Route> Https<R> {
         url: &str,
         headers: &[(&str, &str)],
         signal: &Abort,
+        deadline: Tick,
         admit: impl FnMut(usize) -> Result<()> + Send,
     ) -> Result<Reply> {
         let refused = || Fault::plain("规则下载重定向无效");
@@ -112,7 +114,7 @@ impl<R: Route> Https<R> {
         let _slot = self.slots.acquire().await.expect("信号量不会关闭");
         for _ in 0..=MAX_REDIRECTS {
             self.route.check(&url)?;
-            let (head, mut connection, target) = self.request(&url, headers, signal).await?;
+            let (head, mut connection, target) = self.request(&url, headers, signal, deadline).await?;
             let location = head.headers.get("location").filter(|_| matches!(head.status, 301 | 302 | 303 | 307 | 308));
             if let Some(location) = location {
                 let next = std::str::from_utf8(location).ok().and_then(|location| url.join(location).ok());
@@ -141,21 +143,28 @@ impl<R: Route> Https<R> {
         url: &Url,
         headers: &[(&str, &str)],
         signal: &Abort,
+        deadline: Tick,
     ) -> Result<(ResponseHead, Connection, Target)> {
         let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
         let target = Target::new(host, url.port_or_known_default().unwrap_or(443));
         let fields = [&[("User-Agent", "Wataru")], headers].concat();
-        // 空闲连接可能已经失效。GET 可以安全重发，换新连接再试一次，并重新计时。
+        // 排队和重定向可能耗尽整次更新的期限。空闲连接失效后只重置响应头期限。
+        check_deadline(deadline)?;
         if let Some(idle) = self.reuse(&target)
             && let Some(Ok((head, connection))) = within(HEAD_LIMIT, idle.get(url, &fields, MAX_HEAD)).await
         {
             return Ok((head, connection, target));
         }
         let mut connected = false;
-        let fresh = async |deadline| {
+        let fresh = async |head_deadline: Tick| {
+            let deadline = head_deadline.min(deadline);
+            check_deadline(deadline)?;
             let stream = self.route.open(&target, signal, deadline).await?;
             connected = true;
-            Connection::open(&self.web, stream, host).await?.get(url, &fields, MAX_HEAD).await
+            check_deadline(deadline)?;
+            let connection = Connection::open(&self.web, stream, host).await?;
+            check_deadline(deadline)?;
+            connection.get(url, &fields, MAX_HEAD).await
         };
         let response = with_deadline(HEAD_LIMIT, fresh).await;
         let (head, connection) =
@@ -180,6 +189,10 @@ fn no_response() -> Fault {
     Fault::timed_out("等待规则响应超时")
 }
 
+fn check_deadline(deadline: Tick) -> Result<()> {
+    if Tick::now() >= deadline { Err(no_response()) } else { Ok(()) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,8 +201,7 @@ mod tests {
         task::{Context, Waker},
     };
 
-    #[tokio::test(start_paused = true)]
-    async fn a_ready_lookup_cannot_start_tcp_after_the_header_deadline() {
+    async fn a_ready_lookup_cannot_start_tcp_after(limit: Duration) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("https://late.test:{}/", listener.local_addr().unwrap().port());
         let (release, gate) = mpsc::channel();
@@ -200,13 +212,24 @@ mod tests {
         });
         let client = Https::via(Direct(resolver.clone()), &Trust::bundled());
         let signal = Abort::new();
-        let mut request = Box::pin(client.get(&url, &[], &signal));
+        let mut request = Box::pin(client.get(&url, &[], &signal, Tick::now() + limit));
         assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
         // 等同一次查询完成，但直到期限过去才恢复下载任务。
         release.send(()).unwrap();
         resolver.lookup("late.test", true, &signal).await.unwrap();
-        tokio::time::advance(HEAD_LIMIT).await;
+        tokio::time::pause();
+        tokio::time::advance(HEAD_LIMIT.min(limit)).await;
         assert_eq!(request.await.err(), Some(no_response()));
         assert!(within(HEAD_LIMIT, listener.accept()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_ready_lookup_cannot_start_tcp_after_the_header_deadline() {
+        a_ready_lookup_cannot_start_tcp_after(HEAD_LIMIT * 2).await;
+    }
+
+    #[tokio::test]
+    async fn a_ready_lookup_cannot_start_tcp_after_the_update_deadline() {
+        a_ready_lookup_cannot_start_tcp_after(HEAD_LIMIT / 2).await;
     }
 }

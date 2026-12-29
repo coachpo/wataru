@@ -137,6 +137,7 @@ enum Step {
     Fail(Fault),
     Hang,
     WaitFor(Arc<Notify>),
+    AtDeadline(Result<()>),
 }
 
 /// 内存中的发行服务器，遵守 `Fetch` 对实现的约定。
@@ -193,7 +194,13 @@ impl<H> Server<H> {
 }
 
 impl<H: Fn(&Call) -> Step + Send + Sync> Fetch for Server<H> {
-    fn get(&self, url: &str, headers: &[(&str, &str)], _: &Abort) -> impl Future<Output = Result<Reply>> + Send {
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        _: &Abort,
+        deadline: Tick,
+    ) -> impl Future<Output = Result<Reply>> + Send {
         // 其余字段由实现填写，这里再给一份会在线上重复。
         assert!(headers.iter().all(|(name, _)| ["Accept", "Range"].contains(name)), "{headers:?}");
         let header = |name| headers.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
@@ -223,8 +230,13 @@ impl<H: Fn(&Call) -> Step + Send + Sync> Fetch for Server<H> {
                 Step::Fail(fault) => return Err(fault),
                 Step::Hang => pending().await,
                 step => {
-                    if let Step::WaitFor(gate) = step {
-                        gate.notified().await;
+                    match step {
+                        Step::WaitFor(gate) => gate.notified().await,
+                        Step::AtDeadline(result) => {
+                            tokio::time::sleep(deadline.saturating_since(Tick::now())).await;
+                            result?;
+                        }
+                        _ => {}
                     }
                     range.map_or((200, None, body.clone()), |(start, end)| {
                         (206, Some(content_range(start, end, body.len())), body[start..=end].to_vec())
@@ -508,6 +520,51 @@ async fn only_interrupted_connections_are_retried() {
         assert_eq!(server.count(), requests, "{message}");
     }
     assert_eq!(version(&file), OLD);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_update_deadline_prevents_retries_and_new_downloads() {
+    let state = State::new();
+    let file = state.file();
+    let timeout = Fault::timed_out("规则更新超时");
+    // 元数据在到期时返回：无论需要重试还是下载发行件，都不能发出下一次请求。
+    let mut counts = Vec::new();
+    for result in [Err(Fault::new("ECONNRESET", "aborted")), Ok(())] {
+        let server = serve(&Published::new(), |_| Step::AtDeadline(result.clone()));
+        assert_eq!(update_database(&file, &server, &Abort::new()).await.unwrap_err(), timeout);
+        counts.push(server.count());
+    }
+    assert_eq!(counts, [1, 1]);
+    assert_eq!(version(&file), OLD);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_update_deadline_prevents_new_ranges_after_the_first_part() {
+    let state = State::new();
+    let file = state.file();
+    let server = serve(&sized(1000 * KIB), |call| match call.range {
+        Some((0, _)) => Step::AtDeadline(Ok(())),
+        _ => Step::Serve,
+    });
+    let fault = update_database(&file, &server, &Abort::new()).await.unwrap_err();
+    assert_eq!(fault, Fault::timed_out("规则更新超时"));
+    assert_eq!(server.ranges(), [Some((0, 64 * KIB - 1))]);
+    assert_eq!(version(&file), OLD);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_final_result_still_wins_at_the_update_deadline() {
+    let state = State::new();
+    let file = state.file();
+    let failure = Fault::plain("规则下载重定向无效");
+    let server = serve(&Published::new(), |_| Step::AtDeadline(Err(failure.clone())));
+    assert_eq!(update_database(&file, &server, &Abort::new()).await.unwrap_err(), failure);
+    let server = serve(&Published::new(), |call| match call.asset {
+        Some("geoip.dat") => Step::AtDeadline(Ok(())),
+        _ => Step::Serve,
+    });
+    assert_eq!(update_database(&file, &server, &Abort::new()).await.unwrap().version(), NEW);
+    assert_eq!(version(&file), NEW);
 }
 
 #[tokio::test(start_paused = true)]

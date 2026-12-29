@@ -212,6 +212,33 @@ async fn same_origin_hops_carry_no_credentials_and_pin_each_resolved_target() {
 }
 
 #[tokio::test]
+async fn a_late_redirect_cannot_repeat_the_system_lookup() {
+    use tokio::sync::Notify;
+
+    let (asked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (arrived, gate) = (asked.clone(), release.clone());
+    let site = Site::start(move |_| {
+        arrived.notify_one();
+        let head = b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n";
+        Step::Held(head.to_vec(), gate.clone())
+    })
+    .await;
+    let lab = Lab::new(site.port);
+    let stored = Validators::default();
+    let download = lab.network.download(SOURCE, None, &stored, Tick::now() + DEADLINE);
+    let delay = async {
+        asked.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(DEADLINE).await;
+        tokio::time::resume();
+        release.notify_one();
+    };
+    let (result, ()) = tokio::join!(download, delay);
+    assert_eq!(result, Err(Failure::Shown(TIMED_OUT)));
+    assert_eq!((lab.lookups(), lab.dialed().len()), (1, 1));
+}
+
+#[tokio::test]
 async fn a_literal_address_is_dialed_as_written_and_named_in_the_certificate() {
     let site = Site::start(|_| reply(200, &[], "by address")).await;
     let lab = Lab::new(site.port);

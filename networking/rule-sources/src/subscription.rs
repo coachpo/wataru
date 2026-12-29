@@ -286,8 +286,7 @@ impl<C: Connect> Network<C> {
                 Some(port) => self.proxied(port, host(&url), deadline).await?,
                 None => self.direct(host(&url), deadline).await?,
             };
-            let connection = Connection::open(&self.web, stream, host(&url)).await?;
-            let (head, mut connection) = connection.get(&url, &fields, HEAD_LIMIT).await?;
+            let (head, mut connection) = self.request(stream, &url, &fields, deadline).await?;
             if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
                 let location = head.headers.get("location").filter(|text| hop < MAX_REDIRECTS && !text.is_empty());
                 let location = location.ok_or(Failure::Shown("订阅重定向次数过多或目的地无效。"))?;
@@ -307,12 +306,27 @@ impl<C: Connect> Network<C> {
         }
     }
 
+    /// 加密 DNS 和订阅源都不能因上一阶段刚好就绪而在到期后发起下一阶段。
+    async fn request(
+        &self,
+        stream: TcpStream,
+        url: &Url,
+        fields: &[(&str, &str)],
+        deadline: Tick,
+    ) -> Result<(ResponseHead, Connection), Failure> {
+        check_deadline(deadline)?;
+        let connection = Connection::open(&self.web, stream, host(url)).await?;
+        check_deadline(deadline)?;
+        Ok(connection.get(url, fields, HEAD_LIMIT).await?)
+    }
+
     /// 直接连接。核对的与实际拨号的是同一次解析的结果。
     async fn direct(&self, host: &str, deadline: Tick) -> Result<TcpStream, Failure> {
         let addresses = match literal(host) {
             Some(address) => vec![address],
             None => {
                 // 不按本机的地址族删减结果，否则会漏掉其中的内网地址。
+                check_deadline(deadline)?;
                 let found = self.resolver.lookup(host, false, &Abort::new()).await?;
                 if !found.iter().all(|address| is_public(address.ip())) {
                     return Err(Failure::Shown(NOT_PUBLIC));
@@ -320,6 +334,7 @@ impl<C: Connect> Network<C> {
                 found
             }
         };
+        check_deadline(deadline)?;
         self.connect.connect(&Target::new(host, 443), addresses, deadline).await?.ok_or(Failure::Shown(TIMED_OUT))
     }
 
@@ -340,8 +355,7 @@ impl<C: Connect> Network<C> {
             let url = Url::parse(&url).expect("主机名已核对，只含字母、数字、连字符和点");
             let fields: Vec<_> = COMMON.into_iter().chain([("Accept", "application/dns-json")]).collect();
             let stream = open_tunnel(port, RESOLVER_ADDRESS, deadline).await?;
-            let connection = Connection::open(&self.web, stream, RESOLVER_NAME).await?;
-            let (head, mut connection) = connection.get(&url, &fields, HEAD_LIMIT).await?;
+            let (head, mut connection) = self.request(stream, &url, &fields, deadline).await?;
             let body = receive(&mut connection, &head, ANSWER_LIMIT, ANSWER_TOO_BIG).await?;
             let body = serde_json::from_slice(&body).map_err(|_| Failure::Other)?;
             let addresses = answers(&body, host, code)?;
@@ -349,6 +363,10 @@ impl<C: Connect> Network<C> {
         }
         found.ok_or(Failure::Shown("加密 DNS 没有返回可用的订阅地址。"))
     }
+}
+
+fn check_deadline(deadline: Tick) -> Result<(), Failure> {
+    if Tick::now() >= deadline { Err(Failure::Shown(TIMED_OUT)) } else { Ok(()) }
 }
 
 async fn open_tunnel(port: u16, address: &str, deadline: Tick) -> Result<TcpStream, Failure> {

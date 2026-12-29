@@ -67,7 +67,7 @@ struct Transfer {
 }
 
 impl Fetch for Transfer {
-    async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> Result<Reply> {
+    async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort, deadline: Tick) -> Result<Reply> {
         // 只有发行件的请求写明要原始内容。
         let manifest = headers.iter().all(|(name, _)| *name != "Accept");
         let limit = if manifest { MANIFEST_LIMIT } else { FILE_LIMIT };
@@ -81,7 +81,7 @@ impl Fetch for Transfer {
                 Ok(())
             }
         };
-        let reply = self.https.get_admitted(url, headers, signal, admit).await?;
+        let reply = self.https.get_admitted(url, headers, signal, deadline, admit).await?;
         if manifest && (200..300).contains(&reply.status) {
             check_manifest(&reply.body)?;
         }
@@ -126,7 +126,17 @@ mod tests {
     }
 
     async fn fetch(transfer: &Transfer, url: &str, headers: &[(&str, &str)]) -> Result<usize> {
-        transfer.get(url, headers, &Abort::new()).await.map(|reply| reply.body.len())
+        let deadline = Tick::now() + Duration::from_secs(150);
+        transfer.get(url, headers, &Abort::new(), deadline).await.map(|reply| reply.body.len())
+    }
+
+    #[tokio::test]
+    async fn the_update_deadline_also_limits_the_recommended_proxy() {
+        let entry = Entry::start(|_| Tunnel::Reply("HTTP/1.1 502 Bad Gateway\r\n\r\n")).await;
+        let transfer = via(&entry, 0);
+        let fault = transfer.get(FILE, &[RAW], &Abort::new(), Tick::now()).await.err().unwrap();
+        assert!(entry.targets().is_empty());
+        assert_eq!(fault.code(), "ETIMEDOUT");
     }
 
     #[tokio::test]

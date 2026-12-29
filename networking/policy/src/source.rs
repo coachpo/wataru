@@ -23,7 +23,7 @@ use std::{
 use wataru_base::{
     Abort, Fault, Result,
     abort::AbortOnDrop,
-    clock::within,
+    clock::{Tick, with_deadline},
     config::read_file,
     fault::{RESET, TIMED_OUT},
 };
@@ -50,9 +50,16 @@ const ACCEPT: (&str, &str) = ("Accept", "application/octet-stream");
 /// 实现还负责跟随重定向、不受系统和环境代理影响，并限制等待响应头的时间。正文必须收全：
 /// 对端提前结束时报 `ECONNRESET`，不能交回半份内容；状态码不是 2xx 时不必读取正文。
 /// 状态码、分块、重试和完整性由本模块检查。
+/// `deadline` 是调用方管理的整次更新期限。到期后可以交回就绪的结果，不能再解析、拨号或发出请求。
 /// 更新取消、超时或其中一个请求失败时，其余请求的 future 会直接被丢弃，连接须随之关闭。
 pub trait Fetch: Send + Sync {
-    fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> impl Future<Output = Result<Reply>> + Send;
+    fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        signal: &Abort,
+        deadline: Tick,
+    ) -> impl Future<Output = Result<Reply>> + Send;
 }
 
 pub struct Reply {
@@ -249,8 +256,8 @@ pub fn decode_geoip(bytes: &[u8]) -> Result<Regions<Vec<Range>>> {
 pub async fn fetch_release(fetch: &impl Fetch, current: Option<&str>, signal: &Abort) -> Result<Option<Release>> {
     let signal = signal.child();
     let _scope = AbortOnDrop::new(signal.clone(), Fault::aborted("规则更新已结束"));
-    let source = Source { fetch, signal: &signal };
-    let work = async {
+    let work = async |deadline| {
+        let source = Source { fetch, signal: &signal, deadline };
         let body = source.get(&format!("{RELEASES}latest"), &[]).await?.body;
         let metadata: Value = serde_json::from_slice(&body)
             .map_err(|error| Fault::plain(format!("规则发行信息不是有效的 JSON：{error}")))?;
@@ -262,12 +269,17 @@ pub async fn fetch_release(fetch: &impl Fetch, current: Option<&str>, signal: &A
         let files = gather(ASSETS.len(), files).await?.try_into().expect("每个发行件各有一份结果");
         build_release(&metadata, &files).map(Some)
     };
-    within(DEADLINE, signal.attempt(work)).await.unwrap_or_else(|| Err(Fault::timed_out("规则更新超时")))
+    with_deadline(DEADLINE, |deadline| signal.attempt(work(deadline))).await.ok_or_else(update_timeout)?
+}
+
+fn update_timeout() -> Fault {
+    Fault::timed_out("规则更新超时")
 }
 
 struct Source<'a, F> {
     fetch: &'a F,
     signal: &'a Abort,
+    deadline: Tick,
 }
 
 impl<F: Fetch> Source<'_, F> {
@@ -275,7 +287,10 @@ impl<F: Fetch> Source<'_, F> {
     async fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<Reply> {
         let mut attempt = 1;
         loop {
-            let fault = match self.fetch.get(url, headers, self.signal).await {
+            if Tick::now() >= self.deadline {
+                return Err(update_timeout());
+            }
+            let fault = match self.fetch.get(url, headers, self.signal, self.deadline).await {
                 Ok(reply) if (200..300).contains(&reply.status) => return Ok(reply),
                 Ok(reply) => return Err(Fault::plain(format!("获取规则失败：HTTP {}", reply.status))),
                 Err(fault) => fault,
