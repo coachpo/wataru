@@ -255,6 +255,7 @@ extension AppModel {
             // 重开或重试写回时已不持有在途启动，只记录取消并让用户核对、停止实际实例。
             markStartCancelling()
             recovery = .cancelledStart
+            cancellationIssue = conflict.message
             issue = conflict.message
             return false
         }
@@ -300,7 +301,8 @@ extension AppModel {
         // 设置和已生效的表单仍可能显示刚放弃的参数。独立草稿及未能启动的编辑保留给用户修正。
         if !dirty && (page == .settings || resetEditor) { formResetID += 1 }
         // absent 只证明监听已消失，不能代替取消启动或补偿停机的组件清理回执。
-        if recovery != .cancelledStart { issue = nil }
+        issue = cancellationIssue
+        cancellationIssue = nil
         recovery = nil
     }
 

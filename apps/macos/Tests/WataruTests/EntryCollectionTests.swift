@@ -1139,6 +1139,66 @@ struct EntryCollectionTests {
     }
 
     @Test(arguments: [false, true], [false, true])
+    func quitShowsTheEntryWithAnUnsavedCancellationAndItsCleanupReply(selected: Bool, compensatingStop: Bool) async throws {
+        try await withCollection { collection in
+            let first = collection.primary
+            let second = try await addSecond(collection).model
+            let failed = selected ? second : first
+            let peer = selected ? first : second
+            let control = try #require(failed.control as? SimulatedControl)
+            let lock = failed.store.directory.appending(path: "config.lock")
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            let failCleanup: () throws -> Void = {
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            control.onStart = {
+                try FileManager.default.removeItem(at: lock)
+                try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+                failed.cancelStart()
+                if !compensatingStop { try failCleanup() }
+            }
+            control.onStop = failCleanup
+            defer { control.onStart = nil; control.onStop = nil; control.onSnapshot = nil }
+            failed.start()
+            await failed.operation?.value
+            try #require(failed.cancellationNeedsSave && failed.snapshot.state == .absent)
+            var exited = false
+            collection.onQuit = { exited = true }
+            if selected {
+                // 退出时另一入口仍在查询，等待提示不能变成取消操作的回执。
+                peer.reload()
+                failed.requestQuit()
+                while peer.snapshot.state == .loading || peer.isRefreshing { await Task.yield() }
+                #expect(!exited && failed.feedbackMessage.contains(failure.message))
+            }
+            var opened = false
+            collection.openConsole = { opened = true }
+            second.requestQuit(keepRunning: selected ? nil : true)
+            #expect(!exited && opened && collection.selected.model === failed)
+            #expect(peer.issue == nil)
+            #expect(failed.issue == failure.message)
+            #expect(failed.feedbackMessage.contains("重试保存") && failed.feedbackMessage.contains(failure.message))
+            #expect(try failed.store.load().pending?.phase == .starting)
+
+            try FileManager.default.removeItem(at: lock)
+            let (queried, signal) = AsyncStream<Void>.makeStream()
+            control.onSnapshot = { signal.finish() }
+            failed.refresh()
+            #expect(!failed.feedbackMessage.contains("重试保存"))
+            for await _ in queried {}
+            while failed.isRefreshing { await Task.yield() }
+            #expect(!failed.saveFailed && failed.recovery == nil)
+            #expect(try failed.store.load().pending == nil)
+            #expect(failed.feedbackMessage == failure.message)
+            failed.requestQuit()
+            #expect(exited)
+            #expect(control.actions.filter { $0 == .start }.count == 1)
+            #expect(control.actions.filter { $0 == .stop }.count == (compensatingStop ? 1 : 0))
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
     func stopAllRequiresEachCleanupReplyEvenWhenTheListenerIsGone(quit: Bool, failFirst: Bool) async throws {
         try await withCollection { collection in
             let first = collection.primary

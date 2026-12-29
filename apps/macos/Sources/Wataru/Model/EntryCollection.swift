@@ -426,8 +426,9 @@ final class EntryCollection {
         }
         model.guardChanges {
             if model.showWizard && !model.persistWizard() { return }
-            guard self.entries.allSatisfy({ $0.model.saveCancellationIfNeeded() }) else {
-                model.issue = "请先处理未保存的取消请求。"
+            if let failed = self.entries.first(where: { !$0.model.saveCancellationIfNeeded() }) {
+                self.selected = failed
+                if keepRunning == true { self.openConsole() }
                 return
             }
             let active = self.entries.filter { $0.model.snapshot.state != .absent }

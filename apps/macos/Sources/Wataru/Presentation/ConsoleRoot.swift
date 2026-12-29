@@ -170,7 +170,8 @@ struct ConsoleRoot: View {
 extension AppModel {
     var feedbackMessage: String {
         func cancellationFeedback(_ status: String) -> String {
-            cancellationIssue.map { "\(status)\n\($0)" } ?? status
+            guard let cancellationIssue, cancellationIssue != status else { return status }
+            return "\(status)\n\(cancellationIssue)"
         }
         if loadFailed { return cancellationFeedback(issue ?? "请重新载入本机配置。") }
         if cancellationNeedsSave {
@@ -182,15 +183,19 @@ extension AppModel {
         }
         switch recovery {
         case .cancelledStart:
-            let status = snapshot.state == .absent ? "监听已停止，取消请求未能写回配置。请重试保存。"
-                : "已请求取消启动，后台服务尚未停止。候选参数未写回当前配置。"
-            return cancellationFeedback(status)
+            if snapshot.state == .absent {
+                return cancellationFeedback(saveFailed ? "监听已停止，取消请求未能写回配置。请重试保存。"
+                    : "监听已停止，取消请求已保存。")
+            }
+            return cancellationFeedback("已请求取消启动，后台服务尚未停止。候选参数未写回当前配置。")
         case .writeBack: return "本地服务已运行，未能写回配置。请重试保存，无需再次启动。"
         case .previousRunning:
             let status = "原服务仍在运行，新配置尚未应用。"
-            return issue.map { "\(status)\n\($0)" } ?? status
+            return (cancellationIssue ?? issue).map { "\(status)\n\($0)" } ?? status
         case .candidate: return issue ?? "上次启动未完成，已保留候选配置。"
-        case nil: return notice ?? issue ?? "请重新载入本机配置。"
+        case nil:
+            if let notice { return cancellationFeedback(notice) }
+            return cancellationIssue ?? issue ?? "请重新载入本机配置。"
         }
     }
 }
@@ -256,7 +261,7 @@ private struct ConsoleFeedback: View {
         } else if let recovery = model.recovery {
             switch recovery {
             case .cancelledStart:
-                if model.snapshot.state == .absent {
+                if model.snapshot.state == .absent && model.saveFailed {
                     Button("重试保存") { model.abandonChange() }
                 } else if model.snapshot.state == .listening || model.snapshot.restarting {
                     Button(model.snapshot.restarting ? "停止重试" : "停止服务…") { model.requestStop() }

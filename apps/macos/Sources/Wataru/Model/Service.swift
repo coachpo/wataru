@@ -167,6 +167,7 @@ extension AppModel {
         case .stopping: phase = .stopping
         case .launch: phase = .validating
         }
+        cancellationIssue = nil
         issue = nil
         operation = Task {
             var completed = false
@@ -189,6 +190,7 @@ extension AppModel {
                         issue = "原服务已停止，新配置尚未启动：\(UUProblem.describe(error))"
                     } else if phase == .stopping {
                         issue = "停止本地服务失败：\(UUProblem.describe(error))"
+                        if record.pending?.phase == .cancelling { cancellationIssue = issue }
                     } else if phase == .starting, record.pending == nil, snapshot.state == .listening {
                         issue = "本地入口已启动，但系统接管失败：\(error.localizedDescription)"
                     } else if case .launch(let candidate, _, let feedback) = command {
@@ -247,6 +249,7 @@ extension AppModel {
         case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
         case .form: showError(error, candidate: candidate)
         }
+        if phase == .cancelling { cancellationIssue = issue }
     }
 
     func showError(_ error: Error, candidate: Configuration? = nil, routeID: String? = nil) {
