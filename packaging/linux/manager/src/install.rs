@@ -34,7 +34,8 @@ impl Links {
         let current = target(&active)?;
         let commands = ["wataru", "wataru-server"].map(|name| (bin.join(name), active.join("bin").join(name)));
         for (link, to) in &commands {
-            if target(link)?.is_some_and(|found| found != *to) {
+            // Path 比较忽略尾随斜杠和点，而这些后缀会让命令链接按目录解析。
+            if target(link)?.is_some_and(|found| found.as_os_str() != to.as_os_str()) {
                 return Err(Fault::plain(format!("命令位置已被其他程序占用：{}", link.display())));
             }
         }
@@ -83,7 +84,7 @@ pub fn install(package: &Package) -> Result<Value> {
 /// 撤销命令链接。配置、身份、账号、日志和软件包目录都保留。
 pub fn uninstall(package: &Package) -> Result<Value> {
     let Links { active, commands, current, .. } = Links::read(package)?;
-    if current.as_ref() != Some(&package.root) {
+    if current.as_deref().map(Path::as_os_str) != Some(package.root.as_os_str()) {
         return Err(Fault::plain("请用当前安装的版本卸载"));
     }
     for (link, _) in commands.iter().filter(|(link, _)| link.is_symlink()) {

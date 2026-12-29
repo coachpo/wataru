@@ -100,6 +100,39 @@ async fn an_older_release_can_be_replaced() {
 }
 
 #[tokio::test]
+async fn ownership_is_checked_against_the_literal_symlink_target() {
+    let user = User::new();
+    let links = Links::of(&user);
+    user.manage(&["install"], 0).await;
+    for link in &links.commands {
+        let target = fs::read_link(link).unwrap();
+        for suffix in ["/", "/."] {
+            let mut foreign = target.clone().into_os_string();
+            foreign.push(suffix);
+            fs::remove_file(link).unwrap();
+            symlink(&foreign, link).unwrap();
+            assert!(!link.exists(), "目录后缀使普通命令无法执行");
+            let message = format!("命令位置已被其他程序占用：{}", link.display());
+            for action in ["install", "uninstall"] {
+                assert_eq!(user.run(&[action]).await.reason(), message);
+                assert_eq!(fs::read_link(link).unwrap().as_os_str(), foreign);
+                assert_eq!(fs::read_link(&links.active).unwrap(), user.root);
+            }
+        }
+        fs::remove_file(link).unwrap();
+        symlink(target, link).unwrap();
+    }
+
+    let mut other = user.root.clone().into_os_string();
+    other.push("/.");
+    fs::remove_file(&links.active).unwrap();
+    symlink(&other, &links.active).unwrap();
+    assert_eq!(user.run(&["uninstall"]).await.reason(), "请用当前安装的版本卸载");
+    assert_eq!(fs::read_link(&links.active).unwrap().as_os_str(), other);
+    assert!(links.commands.iter().all(|link| link.is_symlink()));
+}
+
+#[tokio::test]
 async fn foreign_files_are_never_replaced() {
     let user = User::new();
     let links = Links::of(&user);
