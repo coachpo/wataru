@@ -10,7 +10,7 @@ use tokio::{
     task::JoinHandle,
 };
 use wataru_base::{Abort, Fault, Target, clock::within, resolve::Resolver};
-use wataru_tls::{ClientTls, ServerTls, Trust};
+use wataru_tls::{ClientTls, ServerTls, TlsStream, Trust};
 use wataru_tunnel::{
     Protocol,
     frame::{CANCEL_FRAME, END_FRAME, HEARTBEAT_FRAME, data_header},
@@ -109,20 +109,25 @@ enum Then {
 }
 
 /// 只接待一条连接的出口：认证通过后等到 OPEN，写出 `reply`。
-async fn scripted_exit(reply: Vec<u8>, then: Then) -> (Exit, JoinHandle<()>) {
+async fn answer_open(listener: TcpListener, reply: &[u8]) -> TlsStream {
     let tls = ServerTls::new(&fixture("tls-server.pem"), &fixture("tls-server-key.pem")).unwrap();
+    let (mut peer, _) = tls.accept(listener.accept().await.unwrap().0).await.unwrap();
+    peer.read_exact(&mut [0; 37]).await.unwrap();
+    peer.write_all(&[0, 0, 0, 0x75, 0x30]).await.unwrap();
+    peer.flush().await.unwrap();
+    let mut header = [0; 3];
+    peer.read_exact(&mut header).await.unwrap();
+    let size = u16::from_be_bytes([header[1], header[2]]);
+    peer.read_exact(&mut vec![0; usize::from(size)]).await.unwrap();
+    peer.write_all(reply).await.unwrap();
+    peer.flush().await.unwrap();
+    peer
+}
+
+async fn scripted_exit(reply: Vec<u8>, then: Then) -> (Exit, JoinHandle<()>) {
     let (exit, listener) = listener().await;
     let serving = tokio::spawn(async move {
-        let (mut peer, _) = tls.accept(listener.accept().await.unwrap().0).await.unwrap();
-        peer.read_exact(&mut [0; 37]).await.unwrap();
-        peer.write_all(&[0, 0, 0, 0x75, 0x30]).await.unwrap();
-        peer.flush().await.unwrap();
-        let mut header = [0; 3];
-        peer.read_exact(&mut header).await.unwrap();
-        let size = u16::from_be_bytes([header[1], header[2]]);
-        peer.read_exact(&mut vec![0; usize::from(size)]).await.unwrap();
-        peer.write_all(&reply).await.unwrap();
-        peer.flush().await.unwrap();
+        let mut peer = answer_open(listener, &reply).await;
         if let Then::WaitForCancel { expect_heartbeat } = then {
             let (frames, clean) = read_all(&mut peer).await;
             assert!(!clean);
@@ -217,6 +222,62 @@ async fn a_probe_must_end_without_any_data() {
         let fault = soon(open_packet(&exit, &Request::Probe, &Abort::new(), &|_| {})).await.err().unwrap();
         assert_eq!((fault.code(), fault.stage.as_deref()), (code, Some("OPEN/RESULT")), "{fault}");
         soon(serving).await.unwrap();
+    }
+}
+
+/// 双向 END 后出口仍保持写侧打开。收到客户端 close_notify 不代表客户端已释放 TLS。
+#[tokio::test]
+async fn a_probe_releases_its_driver_when_the_tls_wait_ends() {
+    #[derive(Debug)]
+    enum Stop {
+        Close,
+        Abort,
+        Deadline,
+        Drop,
+    }
+
+    // 出口和建链都在测试本身轮询；这个独立运行时里唯一的后台任务是客户端的隧道驱动。
+    let metrics = tokio::runtime::Handle::current().metrics();
+    for stop in [Stop::Close, Stop::Abort, Stop::Deadline, Stop::Drop] {
+        let (mut exit, listener) = listener().await;
+        exit.heartbeat = SECOND * 90;
+        let signal = Abort::new();
+        let mut opening = Box::pin(open_packet(&exit, &Request::Probe, &signal, &|_| {}));
+        let exchange = async {
+            let mut peer = answer_open(listener, &message(&[0, 1, 0, 0], &END_FRAME)).await;
+            assert_eq!(read_all(&mut peer).await, (END_FRAME.to_vec(), true));
+            peer
+        };
+        let mut peer = tokio::select! {
+            peer = exchange => peer,
+            _ = &mut opening => panic!("出口还未关闭 TLS"),
+        };
+        assert_eq!(metrics.num_alive_tasks(), 1);
+        match stop {
+            Stop::Close => {
+                peer.shutdown().await.unwrap();
+                let (tunnel, _) = soon(opening).await.unwrap();
+                assert!(tunnel.observer().is_closed());
+            }
+            Stop::Abort => {
+                let reason = Fault::aborted("探测已让位给业务");
+                signal.abort(reason.clone());
+                assert_eq!(opening.await.err(), Some(reason));
+            }
+            Stop::Deadline => {
+                tokio::time::pause();
+                tokio::time::advance(exit.connect).await;
+                tokio::time::resume();
+                let fault = opening.await.err().unwrap();
+                assert_eq!((fault.code(), fault.stage.as_deref()), ("ETIMEDOUT", Some(stage::OPEN)));
+            }
+            Stop::Drop => drop(opening),
+        }
+        // 让已唤醒的驱动运行到空闲，不推进到 TLS 自身的关闭期限。
+        tokio::time::pause();
+        tokio::time::sleep(SECOND).await;
+        tokio::time::resume();
+        assert_eq!(metrics.num_alive_tasks(), 0, "{stop:?} 后驱动仍在等待出口");
     }
 }
 

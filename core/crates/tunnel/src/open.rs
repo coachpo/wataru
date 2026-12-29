@@ -195,6 +195,7 @@ pub async fn open_packet_with_pending(
         let grant = Grant::decode(answer[..].try_into().expect("刚读取的 4 字节"), request)?;
         tunnel.failure().map_or(Ok(()), Err)?;
         if *request == Request::Probe {
+            let _wait = ProbeWait(&tunnel);
             tunnel.finish();
             if tunnel.read().await?.is_some() {
                 return Err(Fault::new(packet::PROTOCOL, "能力探测不能附带业务数据"));
@@ -216,4 +217,14 @@ pub async fn open_packet_with_pending(
         TARGET_DNS => fault.at(stage::DNS),
         _ => steps.mark(fault),
     })
+}
+
+/// 双向 END 后丢弃隧道通常会留给驱动自行收尾。探测没有待交接的业务，建链被取消、
+/// 超时或直接丢弃时也要终止 TLS 等待；正常等到关闭后 destroy 不再起作用。
+struct ProbeWait<'a>(&'a Tunnel);
+
+impl Drop for ProbeWait<'_> {
+    fn drop(&mut self) {
+        self.0.destroy(Fault::aborted("能力探测已取消"));
+    }
 }
