@@ -42,13 +42,21 @@ pub async fn open(helper: &str, mtu: u16) -> Result<Tun> {
         .map_err(|error| Fault::syscall("spawn", &error, helper))?;
     // 等待退出会先关闭仍由 Child 持有的标准输入，对组件来说那就是停止信号。
     let input = child.stdin.take().expect("已设为管道");
+    let output = ready(&mut child).await?;
+    Ok(Tun { child, input, output, mtu })
+}
+
+async fn ready(child: &mut Child) -> Result<ChildStdout> {
     let mut output = child.stdout.take().expect("已设为管道");
     let mut ready = [0; 2];
     output.read_exact(&mut ready).await.map_err(|_| failed("TUN 组件意外退出"))?;
     if ready != [0, 0] {
         return Err(failed("TUN 就绪标志错误"));
     }
-    Ok(Tun { child, input, output, mtu })
+    if child.try_wait()?.is_some() {
+        return Err(failed("TUN 接口在交接前退出"));
+    }
+    Ok(output)
 }
 
 impl Tun {
@@ -116,5 +124,23 @@ async fn from_device(
         let batch = framer.accept(buffer.split().freeze())?;
         let written = within(stall, tunnel.write(batch)).await;
         written.unwrap_or_else(|| Err(Fault::timed_out("数据报排空超时")))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_ready_marker_from_an_exited_helper_refuses_the_handoff() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf '\\000\\000'"])
+            .env_clear()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // 即使正常退出，管道里残留的就绪帧也不能证明接口仍然存在。
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(ready(&mut child).await.unwrap_err().code(), TUN_DEVICE);
     }
 }

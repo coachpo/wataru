@@ -7,7 +7,7 @@ use bytes::Bytes;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use wataru_base::{
-    Abort, Fault, Target,
+    Abort, Fault, Result, Target,
     clock::sleep,
     config::HANDSHAKE,
     dial::Dial,
@@ -84,15 +84,9 @@ impl Server {
             _ = tunnel.failed() => return drop(tunnel.closed().await),
             connected = dial.connect() => connected,
         };
-        let upstream = match connected {
+        let upstream = match tcp_result(connected, target, peer) {
             Ok(stream) => stream,
-            Err(fault) => {
-                let code = connect_status(&fault);
-                let reason = if fault.code().is_empty() { fault.to_string() } else { fault.code().to_owned() };
-                let label = status::label(code).unwrap_or_default();
-                log(format_args!("失败 {peer} → {target}: {target} {reason}（应答 {label}）"));
-                return answer(tunnel, &[code], LINGER).await;
-            }
+            Err(code) => return answer(tunnel, &[code], LINGER).await,
         };
         // RESULT 只发送一次，之后的故障只能通过关闭传播，不能再插入状态字节。
         if tunnel.push(&[status::OK][..]).is_err() {
@@ -171,6 +165,21 @@ impl Server {
     }
 }
 
+fn tcp_result(connected: Result<TcpStream>, target: &Target, peer: &str) -> Result<TcpStream, u8> {
+    // 拨号返回后仍可能收到复位。只取套接字错误，不消费早到数据，也不把 FIN 当作失败。
+    let connected = connected.and_then(|stream| match stream.take_error()? {
+        Some(error) => Err(error.into()),
+        None => Ok(stream),
+    });
+    connected.map_err(|fault| {
+        let code = connect_status(&fault);
+        let reason = if fault.code().is_empty() { fault.to_string() } else { fault.code().to_owned() };
+        let label = status::label(code).unwrap_or_default();
+        log(format_args!("失败 {peer} → {target}: {target} {reason}（应答 {label}）"));
+        code
+    })
+}
+
 enum Device {
     Udp(tokio::net::UdpSocket),
     Tun(Box<tun::Tun>),
@@ -188,5 +197,51 @@ async fn abandoned(tunnel: &Tunnel) {
     tokio::select! {
         _ = tunnel.failed() => {}
         () = tunnel.ended() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
+    use wataru_base::sock;
+
+    async fn connected() -> (TcpStream, TcpStream, Target) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(address).await.unwrap();
+        (stream, listener.accept().await.unwrap().0, Target::new("127.0.0.1", address.port()))
+    }
+
+    #[tokio::test]
+    async fn a_target_reset_after_connect_refuses_the_handoff() {
+        let (stream, mut site, target) = connected().await;
+        site.write_all(b"early").await.unwrap();
+        sock::reset(site, false);
+        // 等复位到达，但不取走内核记录的错误。
+        timeout(HANDSHAKE, sock::broken(&stream)).await.unwrap();
+        assert_eq!(tcp_result(Ok(stream), &target, "peer").unwrap_err(), status::GENERAL_FAILURE);
+    }
+
+    #[tokio::test]
+    async fn handoff_preserves_an_early_greeting_and_fin() {
+        for greeting in [&b""[..], b"hello"] {
+            let (stream, mut site, target) = connected().await;
+            site.write_all(greeting).await.unwrap();
+            site.shutdown().await.unwrap();
+            timeout(HANDSHAKE, stream.readable()).await.unwrap().unwrap();
+            let mut upstream = tcp_result(Ok(stream), &target, "peer").unwrap();
+            let mut received = Vec::new();
+            timeout(HANDSHAKE, upstream.read_to_end(&mut received)).await.unwrap().unwrap();
+            assert_eq!(received, greeting);
+            upstream.write_all(b"reply").await.unwrap();
+            let mut reply = [0; 5];
+            timeout(HANDSHAKE, site.read_exact(&mut reply)).await.unwrap().unwrap();
+            assert_eq!(&reply, b"reply");
+        }
     }
 }
