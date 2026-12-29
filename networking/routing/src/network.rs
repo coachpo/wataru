@@ -33,6 +33,7 @@ use wataru_base::{
     listener::{SELF, conflicts},
     profile::{self, CaptureMode, Route, RouteStatus},
     resolve::Resolver,
+    sock::check_connected,
 };
 use wataru_dns::{Context, Dns, Question};
 use wataru_policy::{
@@ -127,9 +128,12 @@ impl Ready {
         if let Some(pending) = self.pending {
             pending.check()?;
         }
-        // 只检查已经报告的错误，不读取 TCP、取走复位原因或把合法 FIN 当成断开。
         if let Some(fault) = self.channel.refusal() {
             return Err(fault);
+        }
+        // 直连尚未写过数据，此时只有套接字知道对端是否已经复位。
+        if let Channel::Tcp(tcp) = &self.channel {
+            check_connected(tcp.stream())?;
         }
         self.learned.commit();
         Ok(self.channel)
@@ -519,6 +523,46 @@ fn is_unreachable(fault: &Fault) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Recorder, common, identity, profile, status};
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use wataru_base::sock;
+
+    /// 目标在直连成功和业务交接之间发来复位，不能学习路径或向应用承诺连接已可用。
+    #[tokio::test]
+    async fn direct_handoff_rejects_a_pending_reset_but_preserves_greetings_and_fin() {
+        let config = profile(&json!([["one", "tcp"]]), json!({"policy": {"mode": "auto"}}));
+        let states = vec![status("one", "tcp", json!({}))];
+        let options = Options { common: common(), identity: Some(identity()), rules_file: None, notify: None };
+        // 回环字面量命中保留地址规则，不会参与自动学习。
+        let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["127.0.0.1:0".parse().unwrap()]));
+        let network = Network::with_resolver(config, states, options, resolver).unwrap();
+        let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::new("reachable.test", site.local_addr().unwrap().port()).into();
+        for reset in [true, false] {
+            let deadline = Tick::now() + Duration::from_secs(5);
+            let ready =
+                network.tcp(&target, Purpose::Business, &Abort::new(), deadline, &Recorder::default()).await.unwrap();
+            let mut peer = site.accept().await.unwrap().0;
+            if reset {
+                sock::reset(peer, false);
+                until(deadline, ready.channel.broken()).await.expect("未收到复位");
+                assert_eq!(ready.hand_over().err().expect("已复位却仍交接成功").code(), RESET);
+                assert_eq!(network.sample()["learned"], json!([]));
+            } else {
+                peer.write_all(b"hello").await.unwrap();
+                peer.shutdown().await.unwrap();
+                let Channel::Tcp(tcp) = &ready.channel else { panic!("应当直连") };
+                until(deadline, tcp.stream().readable()).await.unwrap().unwrap();
+                let channel = ready.hand_over().unwrap();
+                let mut greeting = Vec::new();
+                while let Some(bytes) = until(deadline, channel.read()).await.unwrap().unwrap() {
+                    greeting.extend_from_slice(&bytes);
+                }
+                assert_eq!(greeting, b"hello");
+                assert_eq!(network.sample()["learned"][0]["action"], "direct");
+            }
+        }
+    }
 
     #[test]
     fn only_an_unusable_network_moves_a_direct_target_to_the_exit() {

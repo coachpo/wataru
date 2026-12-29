@@ -13,7 +13,7 @@ use wataru_base::{
     dial::Dial,
     log::log,
     resolve::Resolver,
-    sock::{LINGER, tune},
+    sock::{LINGER, check_connected, tune},
 };
 use wataru_tunnel::{
     Channel, Protocol, Tcp, Tunnel,
@@ -168,11 +168,7 @@ impl Server {
 }
 
 fn tcp_result(connected: Result<TcpStream>, target: &Target, peer: &str) -> Result<TcpStream, u8> {
-    // 拨号返回后仍可能收到复位。只取套接字错误，不消费早到数据，也不把 FIN 当作失败。
-    let connected = connected.and_then(|stream| match stream.take_error()? {
-        Some(error) => Err(error.into()),
-        None => Ok(stream),
-    });
+    let connected = connected.and_then(|stream| check_connected(&stream).map(|()| stream));
     connected.map_err(|fault| {
         let code = connect_status(&fault);
         let reason = if fault.code().is_empty() { fault.to_string() } else { fault.code().to_owned() };
