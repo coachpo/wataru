@@ -518,8 +518,15 @@ final class EntryCollection {
                 await model.operation?.value
                 // 失败后的核对也可能得到 absent，只有本次停止的成功回执才允许继续。
                 guard confirmed, model.snapshot.state == .absent else {
-                    selected = entry
-                    model.issue = model.issue ?? DesktopError.conflict.message
+                    let message = model.issue ?? DesktopError.conflict.message
+                    model.issue = message
+                    // 全停确认不包含丢弃另一入口的表单。切换窗口会销毁视图中的未保存输入。
+                    let current = selected.model
+                    if current !== model && (current.dirty || current.showWizard) {
+                        current.issue = "未确认“\(entry.name)”停止：\(message)"
+                    } else {
+                        selected = entry
+                    }
                     return
                 }
             }

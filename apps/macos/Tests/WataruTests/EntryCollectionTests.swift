@@ -1228,6 +1228,43 @@ struct EntryCollectionTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func stoppingAllPreservesAnUnrelatedDraftOnCleanupFailure(failFirst: Bool) async throws {
+        try await withCollection { collection in
+            let first = collection.entries[0]
+            let second = try await addSecond(collection)
+            _ = try await start(first.model)
+            _ = try await start(second.model)
+            let failed = failFirst ? first : second
+            if !failFirst { collection.select(first) }
+            let presenter = collection.selected.model
+            try #require(presenter !== failed.model)
+            let route = try #require(presenter.config.selectedRoute)
+            presenter.editor = .route(route)
+            presenter.dirty = true
+            let resetID = presenter.formResetID
+            let control = try #require(failed.model.control as? SimulatedControl)
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            control.onStop = {
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            defer { control.onStop = nil }
+            collection.requestStopAll()
+            try await confirm(presenter)
+            while collection.stoppingAll { await Task.yield() }
+            #expect(collection.selected.model === presenter && presenter.dirty)
+            #expect(presenter.feedbackMessage.contains(failed.name) && presenter.feedbackMessage.contains(failure.message))
+            #expect(failed.model.feedbackMessage.contains(failure.message))
+            collection.select(failed)
+            try #require(presenter.confirmation?.cancel == "继续编辑")
+            presenter.confirmation = nil
+            #expect(collection.selected.model === presenter && presenter.dirty)
+            #expect(presenter.editor == .route(route) && presenter.formResetID == resetID)
+            #expect(control.actions.filter { $0 == .stop }.count == 1)
+        }
+    }
+
     @Test func anOldStopAllPromptCannotStopAReplacementListener() async throws {
         try await withCollection { collection in
             let first = collection.primary
