@@ -4,12 +4,15 @@
 
 use std::{
     fmt::Write,
+    io::ErrorKind,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::{Notify, Semaphore},
+    time::timeout,
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -145,6 +148,23 @@ pub enum Tunnel {
     /// 写出这段应答后关闭。
     Reply(&'static str),
     Hang,
+}
+
+/// 只收一条 CONNECT，读完请求头再把套接字交给测试决定何时应答。
+pub async fn pending_connect(target: &'static str) -> (u16, impl Future<Output = TcpStream>) {
+    let (listener, port) = listen().await;
+    let incoming = async move {
+        let mut stream = listener.accept().await.unwrap().0;
+        let head = read_head(&mut stream).await.unwrap();
+        assert_eq!(head.lines().next().unwrap(), format!("CONNECT {target} HTTP/1.1"));
+        stream
+    };
+    (port, async { timeout(Duration::from_secs(5), incoming).await.unwrap() })
+}
+
+pub async fn expect_reset(mut stream: TcpStream) {
+    let received = timeout(Duration::from_secs(5), stream.read(&mut [0])).await.unwrap();
+    assert_eq!(received.map_err(|error| error.kind()), Err(ErrorKind::ConnectionReset));
 }
 
 /// 只处理 CONNECT 的本机代理。

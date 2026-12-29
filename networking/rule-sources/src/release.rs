@@ -104,7 +104,7 @@ fn check_manifest(body: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{CA, Proxy as Entry, Site, Step, Tunnel, path, reply};
+    use crate::testing::{CA, Proxy as Entry, Site, Step, Tunnel, expect_reset, path, pending_connect, reply};
     use serde_json::json;
     use std::{sync::Arc, time::Duration};
     use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
@@ -137,6 +137,21 @@ mod tests {
         let fault = transfer.get(FILE, &[RAW], &Abort::new(), Tick::now()).await.err().unwrap();
         assert!(entry.targets().is_empty());
         assert_eq!(fault.code(), "ETIMEDOUT");
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_update_resets_an_unanswered_connect() {
+        let (port, incoming) = pending_connect("api.github.com:443").await;
+        let signal = Abort::new();
+        let trust = Trust::from_pem(CA);
+        let cancel = async {
+            let proxy = incoming.await;
+            signal.abort(Fault::aborted("控制台已关闭"));
+            proxy
+        };
+        let (result, proxy) = tokio::join!(download("", port, &trust, &signal), cancel);
+        assert_eq!(result.unwrap_err(), Fault::aborted("控制台已关闭"));
+        expect_reset(proxy).await;
     }
 
     #[tokio::test]

@@ -330,6 +330,22 @@ async fn a_late_proxy_socket_cannot_send_connect() {
     assert_eq!(result.unwrap().unwrap_err(), Failure::Shown("下载超时。"));
 }
 
+#[tokio::test]
+async fn the_subscription_deadline_resets_an_unanswered_connect() {
+    let (port, incoming) = crate::testing::pending_connect("1.1.1.1:443").await;
+    let lab = Lab::new(1);
+    let expire = async {
+        let proxy = incoming.await;
+        tokio::time::pause();
+        tokio::time::advance(DEADLINE).await;
+        tokio::time::resume();
+        proxy
+    };
+    let (fault, proxy) = tokio::join!(lab.fault(through(port)), expire);
+    assert_eq!(fault, "下载超时。");
+    crate::testing::expect_reset(proxy).await;
+}
+
 /// 正文之后带有尾部字段的完整应答，字段值长 `length` 字节。
 fn trailed(length: usize) -> String {
     let value = "x".repeat(length);
