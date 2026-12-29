@@ -5,7 +5,7 @@ use bytes::Bytes;
 use serde_json::json;
 use tokio::net::UdpSocket;
 use wataru_base::{Abort, Fault, Result};
-use wataru_routing::{Datagrams, Destination, Network, Purpose};
+use wataru_routing::{Datagrams, Destination, Network, Path, Purpose, Watch};
 use wataru_tunnel::{
     Tunnel,
     packet::{Capabilities, Framer, Request, payloads},
@@ -149,6 +149,33 @@ async fn lines_without_the_feature_give_way() {
     full.set(|behaviour| behaviour.capabilities = Capabilities::default());
     let fault = udp(&network, &destination, &watch).await.err().unwrap();
     assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_TUNNEL_CAPABILITY", Some("OPEN/RESULT")));
+}
+
+/// 路径刚确定时切网，不能拿着旧决策在新网络上解析、拨号或交接。
+#[tokio::test]
+async fn a_network_change_at_path_selection_invalidates_direct_and_proxied_datagrams() {
+    struct Change<'a>(&'a Arc<Network>);
+    impl Watch for Change<'_> {
+        fn stage(&self, _: &'static str) {}
+
+        fn path(&self, path: Path) {
+            if path.route_id.is_none() {
+                self.0.network_changed(Some("wired/two".into()));
+            }
+        }
+    }
+
+    let (exit, names) = (Exit::start("exit").await, Names::default());
+    let destination = target("a.test", 53);
+    let udp = Request::Udp(destination.target.clone());
+    for (mode, request) in [("proxy", &udp), ("proxy", &IP), ("direct", &udp)] {
+        let network = network(&[line("plain", "tcp", exit.port)], &names, json!({"policy": {"mode": mode}}));
+        let signal = Abort::new();
+        let result = soon(network.datagrams(request, &destination, &signal, &Change(&network))).await;
+        assert_eq!(result.err().expect("切网后仍交接了会话").code(), "ERR_NETWORK_CHANGED");
+        assert!(!signal.is_aborted());
+        assert!(names.asked().is_empty() && exit.business().is_empty());
+    }
 }
 
 /// 会话还要承载之后的新报文。新网络锁定另一条线路时必须结束，仍然允许时保留。

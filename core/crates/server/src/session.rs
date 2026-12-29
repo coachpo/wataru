@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use wataru_base::{
     Abort, Fault, Result, Target,
-    clock::sleep,
+    clock::Timer,
     config::HANDSHAKE,
     dial::Dial,
     log::log,
@@ -114,9 +114,11 @@ impl Server {
         }
         let signal = Abort::new();
         let mtu = if let Request::Ip { mtu } = request { mtu.min(grant.mtu) } else { grant.mtu };
+        let mut timer = Timer::after(common.connect);
+        let deadline = timer.deadline();
         let opening = async {
             match &request {
-                Request::Udp(target) => udp::connect(target, &self.resolver, &signal).await.map(Device::Udp),
+                Request::Udp(target) => udp::connect(target, &self.resolver, &signal, deadline).await.map(Device::Udp),
                 _ => {
                     let helper = tun_helper.as_deref().expect("已确认启用");
                     signal.attempt(tun::open(helper, mtu)).await.map(|tun| Device::Tun(Box::new(tun)))
@@ -124,7 +126,7 @@ impl Server {
             }
         };
         let expiry = async {
-            sleep(common.connect).await;
+            timer.expired().await;
             signal.abort(Fault::timed_out("数据报出口建链超时"));
             std::future::pending().await
         };

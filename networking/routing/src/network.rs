@@ -5,7 +5,7 @@
 
 use crate::{
     Destination, Learned, Path, Watch,
-    connect::{Session, Stream, Wanted},
+    connect::{Session, Stream, Wanted, check_deadline},
     faults::NETWORK_CHANGED,
     learning::{Learning, Subject},
     selection::Selection,
@@ -26,7 +26,7 @@ use tokio::{
 use wataru_base::{
     Abort, Fault, Result, Target,
     addr::is_ip,
-    clock::Tick,
+    clock::{Tick, until},
     config::Common,
     dial::Dial,
     fault::{RESET, TIMED_OUT},
@@ -248,7 +248,7 @@ impl Network {
 
     /// 为一条流选择直连或线路并建链。
     ///
-    /// `deadline` 是整条建链的期限，用来分配各步的时间；到期由调用方丢弃或取消。
+    /// `deadline` 是整条建链的期限。调用方负责到期时停止等待，选路不再启动新的拨号或提交目标。
     pub async fn tcp(
         &self,
         destination: &Destination,
@@ -283,10 +283,14 @@ impl Network {
             watch.stage(DIRECT);
             watch.path(Path { action: Action::Direct, ..path.clone() });
             // 自动模式要给可能的代理连接留出时间。
-            let limit = if auto { self.selection.connect / 2 } else { self.selection.connect };
-            match self.dial(&dialed(destination), limit, &signal).await {
+            let limit = if auto {
+                self.selection.connect.min(deadline.saturating_since(Tick::now())) / 2
+            } else {
+                self.selection.connect
+            };
+            match self.dial(&dialed(destination), limit, deadline, &signal).await {
                 Ok(stream) => return Ok(ready(Channel::Tcp(Tcp::new(stream)), Action::Direct)),
-                Err(fault) if auto && !signal.is_aborted() && is_unreachable(&fault) => {
+                Err(fault) if auto && !signal.is_aborted() && Tick::now() < deadline && is_unreachable(&fault) => {
                     path.reason = format!("直连建链失败 · {}", fault.code());
                 }
                 Err(fault) => return Err(fault),
@@ -300,12 +304,13 @@ impl Network {
     }
 
     /// 直连。目标及其解析结果都不能指回本地监听。
-    async fn dial(&self, target: &Target, limit: Duration, signal: &Abort) -> Result<TcpStream> {
+    async fn dial(&self, target: &Target, limit: Duration, deadline: Tick, signal: &Abort) -> Result<TcpStream> {
         let listener = self.selection.listener().filter(|listener| listener.port == target.port);
         if listener.as_ref().is_some_and(|listener| conflicts(listener, target)) {
             return Err(Fault::new(SELF, "目标指向本地入口"));
         }
-        Dial { target, timeout: limit, resolver: &self.dns, avoid: listener.as_ref(), signal }.connect().await
+        let dial = Dial { target, timeout: limit, resolver: &self.dns, avoid: listener.as_ref(), signal };
+        dial.connect_until(deadline).await
     }
 
     fn path(&self, decision: Decision, destination: &Destination) -> Path {
@@ -322,32 +327,39 @@ impl Network {
         signal: &Abort,
         watch: &dyn Watch,
     ) -> Result<Datagrams> {
+        let deadline = Tick::now() + self.selection.connect;
+        let Basis { signal: pending, policy, .. } = self.basis(signal);
+        pending.check()?;
         let decision = if let Request::Udp(_) = request {
-            let policy = self.current().policy.clone();
             policy.decide(&self::request(destination))?
         } else {
             // 接管之前已经按规则投影成系统路由，到这里的包都要经过出口。
             Decision::new(Action::Proxy, "系统 IP 路由")
         };
         let path = self.path(decision, destination);
-        if path.action != Action::Proxy {
-            // UDP 没有可以判断目标是否可达的握手。自动模式按直连处理，不为试探重发报文。
-            watch.stage(DIRECT);
-            watch.path(Path { action: Action::Direct, ..path });
-            return udp::connect(&dialed(destination), &self.dns, signal).await.map(Datagrams::Direct);
-        }
-        watch.path(path.clone());
-        let wanted = Wanted { path, signal, deadline: Tick::now() + self.selection.connect, adopt: true, watch };
-        let session = Session { request, lifetime: signal };
-        let ((tunnel, grant), _) = self.selection.connect(wanted, &session).await?;
-        tunnel.failure().map_or(Ok(()), Err)?;
-        Ok(Datagrams::Session { tunnel, grant })
+        let opening = async {
+            if path.action != Action::Proxy {
+                // UDP 没有可以判断目标是否可达的握手。自动模式按直连处理，不为试探重发报文。
+                watch.stage(DIRECT);
+                watch.path(Path { action: Action::Direct, ..path });
+                let socket = udp::connect(&dialed(destination), &self.dns, &pending, deadline).await?;
+                return Ok(Datagrams::Direct(socket));
+            }
+            watch.path(path.clone());
+            let wanted = Wanted { path, signal: &pending, deadline, adopt: true, watch };
+            let session = Session { request, lifetime: signal };
+            let ((tunnel, grant), _) = self.selection.connect(wanted, &session).await?;
+            tunnel.failure().map_or(Ok(()), Err)?;
+            Ok(Datagrams::Session { tunnel, grant })
+        };
+        pending.run(until(deadline, opening)).await?.unwrap_or_else(|| Err(Fault::timed_out("数据报建链超时")))
     }
 
     /// 应答一条 DNS 查询。规则判为直连时返回 `ERR_DNS_LOCAL`，由系统扩展交还原解析器。
     pub async fn answer_dns(&self, packet: &[u8], context: &Context<'_>, signal: &Abort) -> Result<Bytes> {
+        let deadline = Tick::now() + self.selection.connect;
         let decide = |question: &Question| self.decide(question, context);
-        let exchange = |query, signal, decision| self.exchange(query, signal, decision);
+        let exchange = |query, signal, decision| self.exchange(query, signal, decision, deadline);
         self.dns.answer(packet, context, signal, decide, exchange).await
     }
 
@@ -373,15 +385,18 @@ impl Network {
     /// 在出口一侧查询。原查询使用 UDP 时也改用 TCP 报文格式，只支持 TCP 的出口同样可用。
     ///
     /// 问题提交之后不重发，任何失败都不能改用本机解析。
-    async fn exchange(&self, query: Bytes, signal: Abort, decision: Decision) -> Result<Bytes> {
+    async fn exchange(&self, query: Bytes, signal: Abort, decision: Decision, deadline: Tick) -> Result<Bytes> {
         if decision.action != Action::Proxy {
             return Err(Fault::new("ERR_DNS_LOCAL", "使用原解析器"));
         }
-        let tunnel = self.reach_resolver(path(decision), &signal).await?;
+        let tunnel = self.reach_resolver(path(decision), &signal, deadline).await?;
         let mut message = BytesMut::with_capacity(2 + query.len());
         message.put_u16(query.len() as u16);
         message.put(query);
-        tunnel.write(message).await?;
+        tunnel.writable().await?;
+        signal.check()?;
+        check_deadline(deadline)?;
+        tunnel.push(message)?;
         let length = tunnel.read_exact(2).await?;
         let answer = match u16::from_be_bytes([length[0], length[1]]) {
             // 没有内容可等，由随后的报文检查报告。
@@ -394,11 +409,10 @@ impl Network {
     }
 
     /// 依次尝试各解析器。只有出口报告无法连接时才换下一个，此时还没有提交问题。
-    async fn reach_resolver(&self, path: Path, signal: &Abort) -> Result<Tunnel> {
+    async fn reach_resolver(&self, path: Path, signal: &Abort, deadline: Tick) -> Result<Tunnel> {
         let mut refused = None;
         for host in &self.upstream {
             let target = Target::new(host, DNS_PORT);
-            let deadline = Tick::now() + self.selection.connect;
             let wanted = Wanted { path: path.clone(), signal, deadline, adopt: false, watch: &Unobserved };
             match self.selection.connect(wanted, &Stream(&target)).await {
                 Ok((tunnel, _)) => return Ok(tunnel),

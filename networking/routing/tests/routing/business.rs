@@ -71,6 +71,19 @@ async fn each_target_only_reaches_the_place_its_rule_names() {
     assert!(["plain", "other"].iter().all(|id| healthy(&crate::support::sample(&network, id))));
 }
 
+#[tokio::test]
+async fn expired_routes_neither_resolve_nor_dial() {
+    let (exit, names, site) = (Exit::start("exit").await, Names::default(), Site::start().await);
+    for mode in ["direct", "auto", "proxy"] {
+        let network = network(&[line("plain", "tcp", exit.port)], &names, json!({"policy": {"mode": mode}}));
+        let destination = target("a.test", site.port);
+        let (watch, signal) = (Recorder::default(), Abort::new());
+        let result = network.tcp(&destination, Purpose::Business, &signal, Tick::now(), &watch).await;
+        assert_eq!(result.err().expect("到期后仍建链").code(), "ETIMEDOUT");
+        assert!(names.asked().is_empty() && exit.business().is_empty());
+    }
+}
+
 /// 未分类的目标先直连，网络不通才走代理；结论只在当前网络有效。明确要求直连的目标从不走代理。
 #[tokio::test]
 async fn unknown_targets_fall_back_to_the_exit_and_the_result_is_remembered() {

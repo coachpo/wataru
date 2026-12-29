@@ -2,19 +2,19 @@
 
 mod support;
 
-use std::time::Duration;
+use std::{pin::pin, sync::Mutex, time::Duration};
 use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     task::JoinHandle,
 };
-use wataru_base::{Abort, Fault, Target, resolve::Resolver};
+use wataru_base::{Abort, Fault, Target, clock::within, resolve::Resolver};
 use wataru_tls::{ClientTls, ServerTls, Trust};
 use wataru_tunnel::{
     Protocol,
     frame::{CANCEL_FRAME, END_FRAME, HEARTBEAT_FRAME, data_header},
-    open::{Exit, Identity, open_packet, open_tcp},
+    open::{Exit, Identity, open_packet, open_tcp, stage},
     packet::Request,
 };
 
@@ -48,6 +48,50 @@ async fn zero_port_is_rejected_before_dialing() {
     let udp = open_packet(&exit, &Request::Udp(target), &signal, &watch).await.err().unwrap();
     assert_eq!(tcp, Fault::plain("目标端口为 0"));
     assert_eq!(udp, tcp);
+}
+
+/// AUTH 应答已经到达，但入口直到期限之后才恢复轮询。读到成功不等于还可以发出 OPEN。
+#[tokio::test]
+async fn a_late_auth_reply_cannot_submit_an_open() {
+    let target = Target::new("a.test", 53);
+    let packets = [Request::Udp(target.clone()), Request::Ip { mtu: 1280 }, Request::Probe];
+    for request in packets.iter().map(Some).chain([None]) {
+        let tls = ServerTls::new(&fixture("tls-server.pem"), &fixture("tls-server-key.pem")).unwrap();
+        let (exit, listener) = listener().await;
+        let signal = Abort::new();
+        let stages = Mutex::new(Vec::new());
+        let observe = |stage| stages.lock().unwrap().push(stage);
+        let (mut peer, result) = {
+            let opening = async {
+                match request {
+                    None => open_tcp(&exit, &target, &signal, &observe).await,
+                    Some(request) => open_packet(&exit, request, &signal, &observe).await.map(|p| p.0),
+                }
+            };
+            let mut opening = pin!(within(exit.connect, opening));
+            let auth = async {
+                let (mut peer, _) = tls.accept(listener.accept().await.unwrap().0).await.unwrap();
+                peer.read_exact(&mut [0; 37]).await.unwrap();
+                peer
+            };
+            let mut peer = tokio::select! {
+                peer = auth => peer,
+                _ = &mut opening => panic!("尚未通过认证"),
+            };
+            peer.write_all(&[0, 0, 0, 0x75, 0x30]).await.unwrap();
+            peer.flush().await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(exit.connect).await;
+            tokio::time::resume();
+            (peer, opening.await)
+        };
+        assert_eq!(*stages.lock().unwrap(), [stage::CONNECT, stage::AUTH, stage::OPEN]);
+        let (frames, clean) = soon(read_all(&mut peer)).await;
+        let expected: &[u8] = if request.is_some() { &CANCEL_FRAME } else { &[] };
+        assert_eq!(frames, expected, "{request:?}");
+        assert_eq!(clean, request.is_none());
+        assert_eq!(result.unwrap().err().unwrap().code(), "ETIMEDOUT");
+    }
 }
 
 /// 应答之后的行为。

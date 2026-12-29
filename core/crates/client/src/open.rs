@@ -10,14 +10,14 @@ use crate::{
 use std::{pin::pin, sync::Arc};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    clock::{Tick, within},
+    clock::{Tick, until},
     config::Common,
     log::log,
 };
 use wataru_routing::{Destination, Network, Purpose, Ready, Watch};
 use wataru_tunnel::{
     Channel,
-    open::{Exit, open_tcp},
+    open::{Exit, open_tcp_until},
     proto::connect_status,
 };
 
@@ -71,10 +71,14 @@ pub async fn open(
     let Origin { peer, ends, check, protocol } = origin;
     let target = &destination.target;
     let trace = Trace::begin(entry.metrics.as_ref(), check, target, protocol);
-    let signal = Abort::new();
     let limit = entry.common.connect;
+    let deadline = Tick::now() + limit;
+    let (signal, deadline) = match check {
+        Some(check) => check.pending(deadline),
+        None => (Abort::new(), deadline),
+    };
     let outcome = {
-        let mut work = pin!(within(limit, connect(entry, destination, check.is_some(), &signal, &trace)));
+        let mut work = pin!(until(deadline, connect(entry, destination, check.is_some(), &signal, deadline, &trace)));
         tokio::select! {
             biased;
             _ = gone => {
@@ -110,11 +114,13 @@ async fn connect(
     destination: &Destination,
     checking: bool,
     signal: &Abort,
+    deadline: Tick,
     trace: &Trace,
 ) -> Result<Ready> {
     match &entry.egress {
         Egress::Exit(exit) => {
-            let tunnel = open_tcp(exit, &destination.target, signal, &|stage| trace.stage(stage)).await?;
+            let tunnel =
+                open_tcp_until(exit, &destination.target, signal, deadline, &|stage| trace.stage(stage)).await?;
             Ok(Ready::from(Channel::Tunnel(tunnel)))
         }
         Egress::Network(network) => {
@@ -123,7 +129,6 @@ async fn connect(
                 Some(_) => Purpose::Fixed,
                 None => Purpose::Business,
             };
-            let deadline = Tick::now() + entry.common.connect;
             network.tcp(destination, purpose, signal, deadline, trace).await
         }
     }

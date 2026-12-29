@@ -245,6 +245,32 @@ async fn an_immediate_failure_is_still_attributed_to_the_entry() {
     assert_eq!((report.outcome, report.retryable), (Some(Outcome::Failed), Some(true)));
 }
 
+/// 分项已到期，计时任务还没恢复轮询。接入侧不能重新获得一次完整的建链期限。
+#[tokio::test]
+async fn a_late_check_never_opens_the_fixed_target() {
+    let exit = TestExit::start(&[]).await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", site.local_addr().unwrap().port());
+    let long = Duration::from_secs(30);
+    let lab = TestEntry::with(exit.address, TOKEN, Some(target), long, long);
+    let listening = listen("127.0.0.1", 0).await.unwrap();
+    let mut request = fixed_plan();
+    request["deadlineMs"] = 1_000.into();
+    let plan = Plan::parse(&request, true).unwrap();
+    let (runner, signal) = (runner(&lab, listening.address), Abort::new());
+    let mut running = pin!(runner.run(&plan, &signal, |_| {}));
+    assert!(poll_fn(|cx| Poll::Ready(running.as_mut().poll(cx).is_pending())).await);
+    let accepted = soon(listening.socket.accept()).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    tokio::select! {
+        () = soon(admit(lab.entry.clone(), lab.checks.clone(), accepted)) => {}
+        _ = site.accept() => panic!("到期的检查仍然提交了 OPEN"),
+    }
+    assert_eq!(soon(running).await[0].code.as_deref(), Some("ETIMEDOUT"));
+}
+
 /// 报告第一步时就被撤销的检查不能再连接本地入口。
 #[tokio::test(start_paused = true)]
 async fn cancelling_at_local_never_starts_the_connection() {

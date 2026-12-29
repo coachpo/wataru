@@ -21,7 +21,7 @@ use wataru_base::{
 };
 use wataru_tunnel::{
     Tunnel, link,
-    open::{Exit, Observer, open_packet_with_pending, open_tcp, stage},
+    open::{Exit, Observer, open_packet_with_pending, open_tcp_until, stage},
     packet::{Capabilities, Grant, Request},
     proto::CAPABILITY,
 };
@@ -36,6 +36,7 @@ pub(crate) trait Open: Sync {
         &self,
         exit: &Exit,
         signal: &Abort,
+        deadline: Tick,
         observer: Observer<'_>,
     ) -> impl Future<Output = Result<Self::Link>> + Send;
 
@@ -56,8 +57,8 @@ pub(crate) struct Stream<'a>(pub &'a Target);
 impl Open for Stream<'_> {
     type Link = Tunnel;
 
-    async fn open(&self, exit: &Exit, signal: &Abort, observer: Observer<'_>) -> Result<Tunnel> {
-        open_tcp(exit, self.0, signal, observer).await
+    async fn open(&self, exit: &Exit, signal: &Abort, deadline: Tick, observer: Observer<'_>) -> Result<Tunnel> {
+        open_tcp_until(exit, self.0, signal, deadline, observer).await
     }
 }
 
@@ -70,8 +71,14 @@ pub(crate) struct Session<'a> {
 impl Open for Session<'_> {
     type Link = (Tunnel, Grant);
 
-    async fn open(&self, exit: &Exit, signal: &Abort, observer: Observer<'_>) -> Result<(Tunnel, Grant)> {
-        open_packet_with_pending(exit, self.request, signal, self.lifetime, observer).await
+    async fn open(
+        &self,
+        exit: &Exit,
+        signal: &Abort,
+        deadline: Tick,
+        observer: Observer<'_>,
+    ) -> Result<(Tunnel, Grant)> {
+        open_packet_with_pending(exit, self.request, signal, self.lifetime, deadline, observer).await
     }
 
     fn supported_by(&self, known: Capabilities) -> bool {
@@ -92,11 +99,19 @@ pub(crate) struct Wanted<'a> {
     /// 规则判定的去向。其中的出口和线路是必须满足的约束，其余字段随每次尝试一起报告。
     pub path: Path,
     pub signal: &'a Abort,
-    /// 只用来分配各步的预算，到期由调用方取消。
+    /// 各候选、拨号、认证和 OPEN 共用的总期限。
     pub deadline: Tick,
     /// 成功后成为当前线路。检查和 DNS 查询不改变业务正在使用的线路。
     pub adopt: bool,
     pub watch: &'a dyn Watch,
+}
+
+/// 到期后仍可交接已经完成的结果，但不能启动新工作。
+pub(crate) fn check_deadline(deadline: Tick) -> Result<()> {
+    if Tick::now() >= deadline {
+        return Err(Fault::timed_out("建链超时"));
+    }
+    Ok(())
 }
 
 /// 正在建链的业务。持有期间它的出口不开始新的探测。
@@ -135,7 +150,9 @@ impl Selection {
     pub async fn connect<O: Open>(&self, wanted: Wanted<'_>, target: &O) -> Result<(O::Link, usize)> {
         let signal = self.pending(wanted.signal);
         let work = async {
+            check_deadline(wanted.deadline)?;
             let mut lines = self.candidates(&wanted, target).await?;
+            check_deadline(wanted.deadline)?;
             let opening = Opening::new(self, self.lines[lines[0]].endpoint);
             // 探测和每条候选各占一份时间，一条迟迟没有应答的线路不能耗尽全部备选的期限。
             if opening.outlast_probe(budget(wanted.deadline, lines.len() + 1)).await {
@@ -177,12 +194,15 @@ impl Selection {
         let mut last = None;
         for (tried, &line) in lines.iter().enumerate() {
             signal.check()?;
+            check_deadline(wanted.deadline)?;
             let (attempt, path) = self.begin(line, &wanted.path);
             wanted.watch.path(path);
+            signal.check()?;
+            check_deadline(wanted.deadline)?;
             // 给后面的线路各留一份时间。最后一条可以用完剩余时间，由总期限约束。
             let left = lines.len() - tried;
             let slice = (left > 1).then(|| budget(wanted.deadline, left));
-            match self.attempt(attempt, slice, wanted.watch, signal, target).await {
+            match self.attempt(attempt, slice, wanted, signal, target).await {
                 Ok((link, port)) => {
                     self.accept(attempt, signal, wanted.adopt, O::session(&link))?;
                     self.confirm(line, port);
@@ -207,7 +227,7 @@ impl Selection {
         &self,
         attempt: Attempt,
         slice: Option<Duration>,
-        watch: &dyn Watch,
+        wanted: &Wanted<'_>,
         signal: &Abort,
         target: &O,
     ) -> Result<(O::Link, u16)> {
@@ -227,7 +247,7 @@ impl Selection {
                     own.abort(outdated());
                 }
             }
-            watch.stage(stage);
+            wanted.watch.stage(stage);
         };
         let expiry = async {
             match slice {
@@ -241,7 +261,7 @@ impl Selection {
         };
         let link = tokio::select! {
             biased;
-            link = target.open(&exit, &own, &observer) => link?,
+            link = target.open(&exit, &own, wanted.deadline, &observer) => link?,
             never = expiry => match never {},
         };
         Ok((link, exit.server.port))
@@ -321,7 +341,7 @@ mod tests {
     impl Open for Fake {
         type Link = Link;
 
-        async fn open(&self, exit: &Exit, signal: &Abort, observer: Observer<'_>) -> Result<Link> {
+        async fn open(&self, exit: &Exit, signal: &Abort, _: Tick, observer: Observer<'_>) -> Result<Link> {
             let port = exit.server.port;
             self.calls.lock().unwrap().push(port);
             let link = Link(self.discarded.clone());
@@ -459,6 +479,54 @@ mod tests {
                 assert_eq!((&first["healthy"], &first["stage"]), (&json!(false), &json!("TCP/TLS")));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_request_never_starts_its_first_candidate() {
+        let selection = pair();
+        let (watch, signal) = (Recorder::default(), Abort::new());
+        let target = Fake::new([vec![Step::Submit], vec![Step::Submit]]);
+        let expired = wanted(&signal, Duration::ZERO, &watch);
+        let fault = selection.connect(expired, &target).await.err().unwrap();
+        assert_eq!(fault.code(), "ETIMEDOUT");
+        assert!(target.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_prevents_new_attempts_but_not_a_finished_result() {
+        let selection = pair();
+        let (watch, signal) = (Recorder::default(), Abort::new());
+        for retry in [true, false] {
+            let mut script = vec![Step::Submit, Step::Wait(SECOND)];
+            if retry {
+                script.push(fail(CAPABILITY, stage::OPEN));
+            }
+            let target = Fake::new([script, vec![Step::Submit]]);
+            let request = wanted(&signal, SECOND, &watch);
+            let result = within(SECOND, selection.connect(request, &target)).await.unwrap();
+            assert_eq!(target.calls(), [1]);
+            if retry {
+                assert_eq!(result.err().unwrap().code(), "ETIMEDOUT");
+            } else {
+                assert_eq!(result.unwrap().1, 0);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn becoming_ready_at_expiry_does_not_start_a_connection() {
+        let selection = pair();
+        let starting = |id| status(id, id, json!({"state": "starting"}));
+        selection.update(vec![starting("uu"), starting("cloudflare")]);
+        let target = Fake::new([vec![Step::Submit], vec![Step::Submit]]);
+        let (watch, signal) = (Recorder::default(), Abort::new());
+        let opening = selection.connect(wanted(&signal, SECOND, &watch), &target);
+        let (result, ()) = tokio::join!(biased; opening, async {
+            sleep(SECOND).await;
+            selection.update(vec![status("uu", "uu", json!({}))]);
+        });
+        assert!(target.calls().is_empty());
+        assert_eq!(result.err().unwrap().code(), "ETIMEDOUT");
     }
 
     #[tokio::test(start_paused = true)]

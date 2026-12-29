@@ -22,7 +22,7 @@ use tokio::{
 use url::{Position, Url};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    clock::{Tick, iso, sleep, within},
+    clock::{Tick, iso, until, within},
     fault::{ABORTED, RESET, TIMED_OUT, Text},
 };
 use wataru_http1::{Body, BodyReader, HeadReader};
@@ -217,14 +217,14 @@ impl Runner {
 
     async fn run_case(&self, plan: &Plan, case: &Case, signal: &Abort, report: &Reporter) -> Report {
         let started = Tick::now();
+        let deadline = started + plan.budget;
         let bounded = signal.child();
         let steps = Steps::start(&plan.id, case, &bounded, report);
         let (outcome, session) = {
-            let mut attempt = pin!(self.attempt(case, &steps, &bounded));
-            tokio::select! {
-                biased;
-                done = &mut attempt => done,
-                () = sleep(plan.budget) => {
+            let mut attempt = pin!(self.attempt(case, &steps, &bounded, deadline));
+            match until(deadline, attempt.as_mut()).await {
+                Some(done) => done,
+                None => {
                     bounded.abort(failure(TIMED_OUT));
                     attempt.await
                 }
@@ -249,8 +249,9 @@ impl Runner {
         case: &Case,
         steps: &Arc<Steps>,
         signal: &Abort,
+        deadline: Tick,
     ) -> (Result<Option<bool>>, Option<Session>) {
-        let mut session = match self.connect(steps, signal).await {
+        let mut session = match self.connect(steps, signal, deadline).await {
             Ok(session) => session,
             Err(fault) => return (Err(fault), None),
         };
@@ -260,7 +261,7 @@ impl Runner {
     }
 
     /// 连接本地入口并等它认出这项检查。
-    async fn connect(&self, steps: &Arc<Steps>, signal: &Abort) -> Result<Session> {
+    async fn connect(&self, steps: &Arc<Steps>, signal: &Abort, deadline: Tick) -> Result<Session> {
         let entry = self.entry;
         // 先绑定再连接，入口接入的第一刻就能按四元组认出检查。
         let socket = if entry.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
@@ -269,8 +270,11 @@ impl Runner {
         socket.bind(own)?;
         let steps = steps.clone();
         let observer = move |progress| steps.advance(progress);
-        let mut registration = self.checks.register(socket.local_addr()?, entry, signal, observer);
+        let mut registration = self.checks.register(socket.local_addr()?, entry, signal, deadline, observer);
         let mut arriving = Box::pin(async move {
+            if Tick::now() >= deadline {
+                return Err(failure(TIMED_OUT));
+            }
             let stream = socket.connect(entry).await.map_err(Fault::from);
             let refused = async {
                 match &stream {

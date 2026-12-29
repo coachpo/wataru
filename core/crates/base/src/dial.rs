@@ -3,7 +3,7 @@
 use crate::{
     abort::Abort,
     addr::Target,
-    clock::{Tick, with_deadline, within},
+    clock::{Tick, until, within},
     fault::{Fault, Result},
     listener::without_listener,
     resolve::{Addresses, Lookup, Resolver, literal},
@@ -27,8 +27,14 @@ pub struct Dial<'a, L = Resolver> {
 impl<L: Lookup> Dial<'_, L> {
     /// 一个期限覆盖排队、解析和全部地址。解析中到期会标注 `DNS`，不能当成连接失败。
     pub async fn connect(&self) -> Result<TcpStream> {
+        self.connect_until(Tick::now() + self.timeout).await
+    }
+
+    /// 同 [`Self::connect`]，但本次拨号还受调用方总期限约束。
+    pub async fn connect_until(&self, deadline: Tick) -> Result<TcpStream> {
         let mut resolving = false;
-        let work = with_deadline(self.timeout, |deadline| self.dial(deadline, &mut resolving));
+        let deadline = deadline.min(Tick::now() + self.timeout);
+        let work = until(deadline, self.dial(deadline, &mut resolving));
         let stream = self.signal.run(work).await?.transpose()?.flatten();
         stream.ok_or_else(|| {
             let fault = Fault::timed_out(format!("{} 连接超时（{}ms）", plain(self.target), self.timeout.as_millis()));
@@ -36,7 +42,7 @@ impl<L: Lookup> Dial<'_, L> {
         })
     }
 
-    /// 与后续握手共用调用方的 [`with_deadline`]，不另行计时。首次拨号前期限已到时返回 `None`。
+    /// 与后续握手共用调用方的总期限，不另行计时。首次拨号前期限已到时返回 `None`。
     pub async fn open(&self, deadline: Tick) -> Result<Option<TcpStream>> {
         self.signal.attempt(self.dial(deadline, &mut false)).await
     }
@@ -46,6 +52,9 @@ impl<L: Lookup> Dial<'_, L> {
             Some(address) => vec![address],
             None => {
                 *resolving = true;
+                if Tick::now() >= deadline {
+                    return Ok(None);
+                }
                 let found = self.resolver.resolve(&self.target.host, self.signal).await?;
                 match self.avoid {
                     Some(listener) => without_listener(listener, found)?,
@@ -128,6 +137,7 @@ fn interleave(addresses: Addresses) -> Addresses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::with_deadline;
     use std::io;
 
     fn addresses(list: &[&str]) -> Addresses {

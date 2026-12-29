@@ -12,7 +12,7 @@ use std::{
 use tokio::{io::Interest, net::UdpSocket};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    clock::{sleep, within},
+    clock::{Tick, sleep, within},
     fault::TIMED_OUT,
     log::log,
     resolve::{UdpLookup, literal},
@@ -30,28 +30,41 @@ thread_local! {
     static DATAGRAM: RefCell<Vec<u8>> = RefCell::new(vec![0; LARGEST]);
 }
 
-/// 解析目标并绑定对端。成功只说明本地已就绪，不代表目标可达。
-pub async fn connect(target: &Target, lookup: &impl UdpLookup, signal: &Abort) -> Result<UdpSocket> {
+/// 在调用方的建链期限内解析目标并绑定对端。成功只说明本地已就绪，不代表目标可达。
+pub async fn connect(target: &Target, lookup: &impl UdpLookup, signal: &Abort, deadline: Tick) -> Result<UdpSocket> {
+    let check = || {
+        signal.check()?;
+        if Tick::now() >= deadline {
+            return Err(Fault::timed_out("UDP 建链超时"));
+        }
+        Ok(())
+    };
     let mut address = match literal(&target.host) {
         Some(address) => address,
         None => {
+            check()?;
             let found = lookup.resolve_udp(&target.host, signal).await;
             let found = found.map_err(|fault| match signal.reason() {
                 Some(reason) if reason.is(TIMED_OUT) => Fault::new(TARGET_DNS, "UDP 目标解析超时"),
                 Some(reason) => reason,
                 None => Fault::new(TARGET_DNS, fault.to_string()),
             })?;
+            signal.check()?;
+            if Tick::now() >= deadline {
+                return Err(Fault::new(TARGET_DNS, "UDP 目标解析超时"));
+            }
             *found.first().ok_or_else(|| Fault::new(TARGET_DNS, "UDP 目标没有地址"))?
         }
     };
-    signal.check()?;
     address.set_port(target.port);
     let local: SocketAddr =
         if address.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    check()?;
     let socket = UdpSocket::bind(local).await?;
     // macOS 以发送缓冲的大小限制单个数据报，默认只有 9216 字节。
     #[cfg(target_os = "macos")]
     socket2::SockRef::from(&socket).set_send_buffer_size(LARGEST)?;
+    check()?;
     socket.connect(address).await?;
     Ok(socket)
 }

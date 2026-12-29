@@ -12,7 +12,7 @@ use std::{
     },
 };
 use tokio::sync::watch;
-use wataru_base::{Abort, Fault, fault::Text};
+use wataru_base::{Abort, Fault, clock::Tick, fault::Text};
 
 /// 接入侧报告的一步进度。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,11 +41,17 @@ pub struct Check {
     observer: Observer,
     /// 检查结束时中止仍未收尾的接入侧会话。
     signal: Abort,
+    deadline: Tick,
     handed_over: AtomicBool,
     finished: watch::Sender<bool>,
 }
 
 impl Check {
+    /// 检查和接入分属两个任务。不能等检查侧重新获得调度后才发现分项已经到期。
+    pub(crate) fn pending(&self, deadline: Tick) -> (Abort, Tick) {
+        (self.signal.child(), self.deadline.min(deadline))
+    }
+
     /// 同步交给检查侧。返回之后发生的断开、取消和采样，都晚于这一步。
     pub(crate) fn report(&self, progress: Progress) {
         (self.observer)(progress);
@@ -91,11 +97,13 @@ impl Checks {
         local: SocketAddr,
         entry: SocketAddr,
         signal: &Abort,
+        deadline: Tick,
         observer: impl Fn(Progress) + Send + Sync + 'static,
     ) -> Registration {
         let check = Arc::new(Check {
             observer: Box::new(observer),
             signal: signal.child(),
+            deadline,
             handed_over: AtomicBool::new(false),
             finished: watch::channel(false).0,
         });
@@ -161,7 +169,8 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         let signal = Abort::new();
-        let mut registration = checks.register(local, entry, &signal, move |step| log.lock().unwrap().push(step));
+        let mut registration =
+            checks.register(local, entry, &signal, Tick::now(), move |step| log.lock().unwrap().push(step));
         assert!(checks.claim(address("127.0.0.1:50001"), entry).is_none());
         // 双栈监听看到的是映射地址。
         let check = checks.claim(address("[::ffff:127.0.0.1]:50000"), address("[::ffff:127.0.0.1]:57724")).unwrap();
@@ -179,7 +188,7 @@ mod tests {
     async fn an_unclaimed_registration_leaves_nothing_behind() {
         let checks = Checks::default();
         let (local, entry) = (address("127.0.0.1:50000"), address("127.0.0.1:57724"));
-        drop(checks.register(local, entry, &Abort::new(), |_| {}));
+        drop(checks.register(local, entry, &Abort::new(), Tick::now(), |_| {}));
         assert!(checks.claim(local, entry).is_none());
     }
 }

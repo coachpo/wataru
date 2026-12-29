@@ -10,7 +10,8 @@ use tokio::io::AsyncReadExt;
 use tokio::{io::AsyncWriteExt, net::UdpSocket};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    resolve::{Lookup, Resolver},
+    clock::{Tick, within},
+    resolve::{Addresses, Lookup, Resolver, UdpLookup},
 };
 use wataru_tunnel::{
     Protocol, Tunnel,
@@ -30,7 +31,8 @@ async fn session(address: &str, stall: Duration) -> (Tunnel, UdpSocket, tokio::t
     #[cfg(target_os = "macos")]
     socket2::SockRef::from(&target).set_send_buffer_size(65_535).unwrap();
     let endpoint = Target::new(address, target.local_addr().unwrap().port());
-    let socket = udp::connect(&endpoint, &Resolver::new(Duration::ZERO), &Abort::new()).await.unwrap();
+    let deadline = Tick::now() + PATIENCE;
+    let socket = udp::connect(&endpoint, &Resolver::new(Duration::ZERO), &Abort::new(), deadline).await.unwrap();
     let (client, server) = tunnels(Protocol::Packet, SECOND, SECOND).await;
     let task = async move { udp::relay(server, socket, stall, &Meter::default()).await };
     (client, target, tokio::spawn(task))
@@ -215,7 +217,7 @@ async fn udp_uses_the_unfiltered_first_address_even_after_tcp_cached_another_fam
     for _ in 0..2 {
         let tcp = resolver.resolve(&endpoint.host, &signal).await.unwrap();
         assert!(tcp[0].is_ipv4());
-        let socket = udp::connect(&endpoint, &resolver, &signal).await.unwrap();
+        let socket = udp::connect(&endpoint, &resolver, &signal, Tick::now() + PATIENCE).await.unwrap();
         assert_eq!(socket.peer_addr().unwrap(), address);
     }
     assert_eq!(queries.try_iter().collect::<Vec<_>>(), [true, false]);
@@ -233,11 +235,27 @@ async fn cancelling_a_lookup_opens_no_socket() {
         (Fault::aborted("离开"), "ABORT_ERR", "离开"),
     ] {
         let signal = Abort::new();
-        let (result, ()) = tokio::join!(udp::connect(&target, &resolver, &signal), async {
+        let deadline = Tick::now() + PATIENCE;
+        let (result, ()) = tokio::join!(udp::connect(&target, &resolver, &signal, deadline), async {
             tokio::time::sleep(Duration::from_millis(10)).await;
             signal.abort(reason);
         });
         let fault = result.unwrap_err();
         assert_eq!((fault.code(), fault.to_string()), (code, message.into()));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_udp_answer_at_expiry_does_not_bind_a_socket() {
+    struct Late;
+    impl UdpLookup for Late {
+        async fn resolve_udp(&self, _: &str, _: &Abort) -> Result<Addresses> {
+            wataru_base::clock::sleep(SECOND).await;
+            Ok(vec!["127.0.0.1:0".parse().unwrap()])
+        }
+    }
+    let target = Target::new("late.test", 9);
+    let deadline = Tick::now() + SECOND;
+    let result = within(SECOND, udp::connect(&target, &Late, &Abort::new(), deadline)).await.unwrap();
+    assert_eq!(result.unwrap_err().code(), "ERR_TARGET_DNS");
 }
