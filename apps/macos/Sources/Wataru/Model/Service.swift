@@ -183,6 +183,7 @@ extension AppModel {
                 try await body()
                 completed = true
             } catch {
+                var launchFailure: String?
                 if !(error is CancellationError), error as? ConfigStoreError != .write {
                     // 停旧回执和候选启动之间仍须核对接管范围。收到 absent 才能区分
                     // 候选被拒与停旧失败；两者都不应把旧环境的错误标在新表单上。
@@ -195,11 +196,15 @@ extension AppModel {
                         issue = "本地入口已启动，但系统接管失败：\(error.localizedDescription)"
                     } else if case .launch(let candidate, _, let feedback) = command {
                         reportLaunchFailure(error, candidate: candidate, feedback: feedback)
+                        launchFailure = issue
                     }
                 }
                 if phase != .validating || error as? DesktopError == .conflict {
                     // 即使发起任务已取消，仍须用新请求确认清理结果。
                     let result = await Task { [self] in try await snapshotAfterFailure(command) }.result
+                    // 查询期间仍可能收到取消。此时保存提示可以覆盖 issue，但不能替代先前的
+                    // 启动回执；复查中若已有补偿停机的结果，则保留更具体的那一份。
+                    if phase == .cancelling, cancellationIssue == nil { cancellationIssue = launchFailure }
                     switch result {
                     case .success(let value): ingest(value)
                     case .failure(let failure):

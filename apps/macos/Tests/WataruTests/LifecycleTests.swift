@@ -238,6 +238,39 @@ struct LifecycleTests {
     }
 
     @Test(arguments: [false, true])
+    func cancellingDuringTheStatusRecheckPreservesTheLaunchFailure(failMark: Bool) async throws {
+        try await withFixture { model, control in
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            let lock = model.store.directory.appending(path: "config.lock")
+            control.onStart = {
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            control.onSnapshot = {
+                control.onSnapshot = nil
+                try #require(model.canCancelStart && model.issue == failure.message)
+                if failMark {
+                    try FileManager.default.removeItem(at: lock)
+                    try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+                }
+                model.cancelStart()
+            }
+            model.start()
+            await model.operation?.value
+            if failMark {
+                #expect(model.feedbackMessage.contains("重试保存") && model.feedbackMessage.contains(failure.message))
+                try FileManager.default.removeItem(at: lock)
+                try #require(model.saveCancellationIfNeeded())
+                await model.syncStatus()
+            }
+            #expect(model.snapshot.state == .absent && model.recovery == nil)
+            #expect(model.issue == failure.message && model.feedbackMessage == failure.message)
+            #expect(try model.store.load().pending == nil)
+            #expect(control.actions.filter { $0 == .start }.count == 1 && !control.actions.contains(.stop))
+        }
+    }
+
+    @Test(arguments: [false, true])
     func retryingCancellationStorageDoesNotDismissTheCleanupFailure(failMark: Bool) async throws {
         try await withFixture { model, control in
             let files = FileManager.default
