@@ -76,13 +76,14 @@ extension NativeIntegrationTests {
             try await withRunningEntries([model]) {
                 defer { health.stop() }
                 let members = try settings.resolve(in: collection)
-                try health.activate(settings: settings, in: collection, file: file, entries: members)
+                let owners = ["primary": try #require(model.snapshot.instance)]
+                try health.activate(settings: settings, in: collection, file: file, entries: members, owners: owners)
                 #expect(!health.checking && health.round == nil && !FileManager.default.fileExists(atPath: file.path))
                 let target = ProbeTarget(url: base + "/ok")
                 var options = LocalTunHealthConfig(enabled: true, target: target)
                 options.thresholds.intervalSeconds = 5
                 try options.save(to: store, replacing: .init())
-                try health.activate(settings: settings, in: collection, file: file, entries: members)
+                try health.activate(settings: settings, in: collection, file: file, entries: members, owners: owners)
                 await health.round?.value
                 let sample = try #require(health.samples["primary"])
                 #expect(sample.ok && sample.available && sample.latencyMs != nil && sample.statusCode == 200)
@@ -109,7 +110,7 @@ extension NativeIntegrationTests {
                 options.target.url = base + "/pending"
                 options.thresholds.timeoutSeconds = cancel ? 30 : 5
                 try options.save(to: store, replacing: previous)
-                try health.activate(settings: settings, in: collection, file: file, entries: members)
+                try health.activate(settings: settings, in: collection, file: file, entries: members, owners: owners)
                 let pending = health.round
                 let deadline = ContinuousClock.now + .seconds(8)
                 while !FileManager.default.fileExists(atPath: store.directory.appending(path: "waiting").path) {

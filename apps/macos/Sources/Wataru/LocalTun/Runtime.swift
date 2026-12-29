@@ -350,7 +350,7 @@ final class LocalTunRuntime {
         let settings = recommendation.healthSettings(additionalTargets: collection.subscriptions.activeTargets)
         let ids = Set(settings.groups.filter(\.enabled).map(\.target))
         guard ids != healthGroups else { return }
-        try health.activate(settings: settings, in: collection, file: file, entries: config.entries)
+        try health.activate(settings: settings, in: collection, file: file, entries: config.entries, owners: instances)
         healthGroups = ids
     }
 

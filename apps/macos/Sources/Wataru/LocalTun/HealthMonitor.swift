@@ -19,7 +19,7 @@ final class LocalTunHealth {
     @ObservationIgnored private(set) var round: Task<Void, Never>?
 
     func activate(settings: LocalTunSettings, in collection: EntryCollection, file: URL,
-                  entries: [LocalTunEntry]) throws {
+                  entries: [LocalTunEntry], owners: [String: Instance]) throws {
         let store = collection.primary.store
         let continuing = periodic && self.file == file
         let previous = continuing && workspace == store.directory ? samples : [:]
@@ -32,13 +32,13 @@ final class LocalTunHealth {
             if continuing { try publish(to: file) }
             return
         }
-        // 切组不打断同代组员的连续失败和恢复计数，也不刷新上次探测的有效期。
+        // 归属由接管时的核验确定。切组时短暂缺样只中断该成员的连续计数，不丢失原代的探测资格。
+        self.owners = owners
         let participating = Set(members.map(\.id))
         for entry in collection.entries where participating.contains(entry.localTunID) {
             let id = entry.localTunID
-            let owner = entry.model.snapshot.instance
-            owners[id] = owner
-            if config == self.config, let sample = previous[id], sample.belongs(to: owner) {
+            if config == self.config, let owner = owners[id], entry.model.snapshot.instance == owner,
+               let sample = previous[id], sample.belongs(to: owner) {
                 samples[id] = sample
             }
         }
@@ -157,10 +157,7 @@ final class LocalTunHealth {
               (try? LocalTunSettings.eligibleEntry(entry)) == member,
               let owner = entry.model.snapshot.instance, entry.model.canProbe,
               let probe = try? config.request() else { return nil }
-        if let expected {
-            guard let registered = expected[member.id], registered.supervisorID == owner.supervisorID,
-                  registered.routeID == owner.routeID, registered.configRevision == owner.configRevision else { return nil }
-        }
+        if let expected, expected[member.id] != owner { return nil }
         let model = entry.model
         let request = ControlRequest(action: .probe, expected: owner, probe: probe)
         let response: ProbeResponse
