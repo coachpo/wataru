@@ -3,10 +3,13 @@
 mod support;
 
 use bytes::Bytes;
-use std::time::Duration;
+use std::{sync::mpsc, time::Duration};
 use support::*;
 use tokio::{io::AsyncWriteExt, net::UdpSocket};
-use wataru_base::{Abort, Fault, Result, Target, resolve::Resolver};
+use wataru_base::{
+    Abort, Fault, Result, Target,
+    resolve::{Lookup, Resolver},
+};
 use wataru_tunnel::{
     Protocol, Tunnel,
     frame::{END_FRAME, HEARTBEAT_FRAME},
@@ -173,6 +176,28 @@ async fn end_bounds_pending_replies_even_while_the_client_keeps_sending_heartbea
     let result = soon(udp::relay(wire, socket, Duration::from_millis(200), &Meter::default())).await;
     assert_eq!(result.unwrap_err().to_string(), "等待数据报会话结束超时");
     soon(beating).await.unwrap();
+}
+
+#[tokio::test]
+async fn udp_uses_the_unfiltered_first_address_even_after_tcp_cached_another_family() {
+    let target = UdpSocket::bind("[::1]:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let endpoint = Target::new("loop.test", address.port());
+    let (asked, queries) = mpsc::channel();
+    let resolver = Resolver::with_lookup(Duration::from_secs(60), move |_, configured| {
+        asked.send(configured).unwrap();
+        // 模拟只有回环配置了 IPv6 的主机：AI_ADDRCONFIG 会删掉可用的 ::1。
+        let v4 = "127.0.0.1:0".parse().unwrap();
+        Ok(if configured { vec![v4] } else { vec!["[::1]:0".parse().unwrap(), v4] })
+    });
+    let signal = Abort::new();
+    for _ in 0..2 {
+        let tcp = resolver.resolve(&endpoint.host, &signal).await.unwrap();
+        assert!(tcp[0].is_ipv4());
+        let socket = udp::connect(&endpoint, &resolver, &signal).await.unwrap();
+        assert_eq!(socket.peer_addr().unwrap(), address);
+    }
+    assert_eq!(queries.try_iter().collect::<Vec<_>>(), [true, false]);
 }
 
 #[tokio::test]

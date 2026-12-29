@@ -15,7 +15,7 @@ use wataru_base::{
     clock::{sleep, within},
     fault::TIMED_OUT,
     log::log,
-    resolve::{Lookup, literal},
+    resolve::{UdpLookup, literal},
 };
 
 const MAX_IPV4: usize = 65507;
@@ -31,11 +31,11 @@ thread_local! {
 }
 
 /// 解析目标并绑定对端。成功只说明本地已就绪，不代表目标可达。
-pub async fn connect(target: &Target, lookup: &impl Lookup, signal: &Abort) -> Result<UdpSocket> {
+pub async fn connect(target: &Target, lookup: &impl UdpLookup, signal: &Abort) -> Result<UdpSocket> {
     let mut address = match literal(&target.host) {
         Some(address) => address,
         None => {
-            let found = lookup.resolve(&target.host, signal).await;
+            let found = lookup.resolve_udp(&target.host, signal).await;
             let found = found.map_err(|fault| match signal.reason() {
                 Some(reason) if reason.is(TIMED_OUT) => Fault::new(TARGET_DNS, "UDP 目标解析超时"),
                 Some(reason) => reason,

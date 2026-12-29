@@ -105,14 +105,25 @@ pub fn literal(host: &str) -> Option<SocketAddr> {
     })
 }
 
-/// 拨号使用的解析方式。
+/// TCP 拨号使用的解析方式。系统解析只返回本机已配置的地址族。
 pub trait Lookup: Send + Sync {
     fn resolve(&self, host: &str, signal: &Abort) -> impl Future<Output = Result<Addresses>> + Send;
+}
+
+/// UDP 使用系统返回的首个地址，不按本机配置筛选。仅回环上可用的 IPv6 地址也能作为对端。
+pub trait UdpLookup: Send + Sync {
+    fn resolve_udp(&self, host: &str, signal: &Abort) -> impl Future<Output = Result<Addresses>> + Send;
 }
 
 impl Lookup for Resolver {
     async fn resolve(&self, host: &str, signal: &Abort) -> Result<Addresses> {
         self.lookup(host, true, signal).await
+    }
+}
+
+impl UdpLookup for Resolver {
+    async fn resolve_udp(&self, host: &str, signal: &Abort) -> Result<Addresses> {
+        self.lookup(host, false, signal).await
     }
 }
 

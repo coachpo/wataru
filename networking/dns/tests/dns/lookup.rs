@@ -10,7 +10,7 @@ use wataru_base::{
     Abort, Fault, Result, Target,
     clock::Tick,
     dial::Dial,
-    resolve::{Addresses, Lookup, Resolver, system_lookup},
+    resolve::{Addresses, Lookup, Resolver, UdpLookup, system_lookup},
 };
 use wataru_dns::Dns;
 
@@ -29,8 +29,11 @@ fn held(timeout: Duration) -> (Dns<()>, mpsc::Sender<Result<Addresses>>) {
 /// 默认的实例直接询问系统，hosts 中的名称也能解析。
 #[tokio::test]
 async fn names_are_resolved_by_the_system_by_default() {
-    let found = Dns::<()>::new(LIMIT).resolve("localhost", &Abort::new()).await.unwrap();
+    let (dns, signal) = (Dns::<()>::new(LIMIT), Abort::new());
+    let found = dns.resolve("localhost", &signal).await.unwrap();
     assert!(found.iter().all(|address| address.ip().is_loopback()));
+    let udp = dns.resolve_udp("localhost", &signal).await.unwrap();
+    assert!(udp.iter().any(|address| address.is_ipv6() && address.ip().is_loopback()));
 }
 
 #[tokio::test]
@@ -63,7 +66,12 @@ async fn waiting_ends_at_the_limit_on_invalidation_or_when_the_caller_leaves() {
     assert_eq!((fault.code(), fault.stage.as_deref()), ("ETIMEDOUT", Some("DNS")));
     assert_eq!(fault.to_string(), "DNS 解析超时");
 
-    let (stale, ()) = tokio::join!(biased; dns.resolve("lan.test", &signal), async { dns.invalidate() });
+    let (stale, udp, ()) = tokio::join!(biased;
+        dns.resolve("lan.test", &signal),
+        dns.resolve_udp("lan.test", &signal),
+        async { dns.invalidate() },
+    );
+    assert_eq!(udp, stale);
     let fault = stale.unwrap_err();
     assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_DNS_CHANGED", Some("DNS")));
 
