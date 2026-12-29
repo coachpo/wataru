@@ -584,8 +584,9 @@ impl Driver {
     fn poll_session(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         loop {
             self.follow(cx)?;
+            let sent = self.poll_send(cx).inspect_err(|fault| self.receive_tail(cx, fault))?;
             // 静默检查排在读取之后：进程或系统停顿恢复时，已经到达的数据优先于过期的计时。
-            let progress = self.poll_send(cx)? | self.poll_receive(cx)? | self.poll_close(cx)?;
+            let progress = sent | self.poll_receive(cx)? | self.poll_close(cx)?;
             if self.shut && self.eof {
                 return Poll::Ready(Ok(()));
             }
@@ -722,15 +723,39 @@ impl Driver {
             self.finish_input()?;
         } else {
             self.heard = Tick::now();
-            let accepted = deliver(&self.shared, &mut self.decoder, chunk);
+            let mut state = self.shared.state();
+            let accepted = deliver(&self.shared, &mut state, &mut self.decoder, chunk);
             Pin::new(&mut self.tls).consume(count);
             self.paused = accepted?;
         }
         Ok(true)
     }
 
+    /// 写入先观察到复位时，反向仍可能有多条已到达的 TLS 记录。只取当前可读的前缀，
+    /// 与写入失败一起公布，避免读者提前交接 RESULT 或在最后一段到达前就读到错误。
+    fn receive_tail(&mut self, cx: &mut Context<'_>, fault: &Fault) {
+        let mut state = self.shared.state();
+        if self.eof || state.cancellation.is_some() {
+            return;
+        }
+        state.fail(fault.clone());
+        let mut tls = Pin::new(&mut self.tls);
+        while !state.paused
+            && let Poll::Ready(Ok(chunk)) = tls.as_mut().poll_fill_buf(cx)
+            && !chunk.is_empty()
+        {
+            let count = chunk.len();
+            let accepted = deliver(&self.shared, &mut state, &mut self.decoder, chunk);
+            tls.as_mut().consume(count);
+            if accepted.is_err() {
+                break;
+            }
+        }
+    }
+
     fn accept(&mut self, early: &[u8]) -> Result<()> {
-        self.paused = deliver(&self.shared, &mut self.decoder, early)?;
+        let mut state = self.shared.state();
+        self.paused = deliver(&self.shared, &mut state, &mut self.decoder, early)?;
         Ok(())
     }
 
@@ -884,8 +909,7 @@ enum Notice {
 }
 
 /// 解析一批明文并交给上层，返回是否应当停读。
-fn deliver(shared: &Shared, decoder: &mut Option<Decoder>, input: &[u8]) -> Result<bool> {
-    let mut state = shared.state();
+fn deliver(shared: &Shared, state: &mut State, decoder: &mut Option<Decoder>, input: &[u8]) -> Result<bool> {
     let received = state.inbound.len();
     let ended = match decoder {
         Some(decoder) => {
@@ -909,7 +933,7 @@ fn deliver(shared: &Shared, decoder: &mut Option<Decoder>, input: &[u8]) -> Resu
     // 整批合法之后才公布 END，同批 END 后的非法字节不能先变成正常结束。
     if ended && !state.received_end {
         state.received_end = true;
-        shared.publish_end(&mut state);
+        shared.publish_end(state);
     }
     // 对端结束后只剩控制帧，滞留的数据不能挡住 TLS 关闭。
     state.paused = !ended && state.inbound.len() > INBOUND_HIGH;

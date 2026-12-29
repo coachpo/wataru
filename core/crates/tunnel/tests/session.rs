@@ -3,10 +3,11 @@
 mod support;
 
 use bytes::Bytes;
-use std::time::Duration;
+use socket2::SockRef;
+use std::{net::Shutdown, os::fd::AsFd, time::Duration};
 use support::*;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use wataru_base::{Fault, clock::Tick};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use wataru_base::{Fault, clock::Tick, sock};
 use wataru_tunnel::{
     Channel, Protocol, Tunnel,
     frame::{CANCEL_FRAME, END_FRAME, HEARTBEAT_FRAME, data_header},
@@ -328,6 +329,71 @@ async fn a_batch_with_bytes_after_end_never_looks_finished() {
     assert!(!tunnel.received_end());
     assert_eq!(tunnel.read().await.unwrap().unwrap(), "body");
     assert!(tunnel.read().await.is_err());
+}
+
+/// 驱动第一次轮询前已有反向写入排队、已解密但未消费的完整 DATA 和 TCP 复位。
+#[tokio::test]
+async fn a_reset_does_not_discard_decrypted_data() {
+    let (mut local, mut peer) = channel(Protocol::Tcp).await;
+    let reply = data(b"reply");
+    peer.write_all(&reply).await.unwrap();
+    peer.flush().await.unwrap();
+    assert_eq!(soon(local.fill_buf()).await.unwrap(), reply);
+    let witness = local.get_ref().0.tcp().as_fd().try_clone_to_owned().unwrap();
+    let lifetime = Lifetime { own: SECOND, peer: SECOND };
+    let tunnel = Tunnel::start(local, &[], Framing::Frames, lifetime).unwrap();
+    tunnel.push("request").unwrap();
+    SockRef::from(peer.get_ref().0.tcp()).set_linger(Some(Duration::ZERO)).unwrap();
+    drop(peer);
+    // 独立的 I/O 驱动确认复位已到，不取走错误，也不给本线程的隧道驱动提前调度的机会。
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let witness = tokio::net::TcpStream::from_std(witness.into()).unwrap();
+            soon(sock::broken(&witness)).await;
+        });
+    })
+    .join()
+    .unwrap();
+
+    assert_eq!(soon(tunnel.read()).await.unwrap().unwrap(), "reply");
+    let fault = soon(tunnel.read()).await.unwrap_err();
+    assert!(matches!(fault.code(), "ECONNRESET" | "EPIPE"), "{fault:?}");
+    assert_eq!(soon(tunnel.closed()).await.unwrap_err(), fault);
+}
+
+/// 应答跨两条 TLS 记录。仅关闭本地写侧，使下一次写入必定失败，对端保持连接且不再发送。
+#[tokio::test]
+async fn a_write_failure_preserves_ready_tls_records() {
+    let illegal = [&END_FRAME[..], &data(b"after end")].concat();
+    let partial = [&data_header(2)[..], b"p"].concat();
+    for (tail, fragment) in [(vec![], false), (illegal, false), (partial, true)] {
+        let (mut local, mut peer) = channel(Protocol::Tcp).await;
+        let first = [&data_header(8)[..], b"\0wel"].concat();
+        peer.write_all(&first).await.unwrap();
+        peer.flush().await.unwrap();
+        assert_eq!(soon(local.fill_buf()).await.unwrap(), first);
+        peer.write_all(&[&b"come"[..], &tail].concat()).await.unwrap();
+        peer.flush().await.unwrap();
+        let tcp = local.get_ref().0.tcp();
+        assert_eq!(soon(tcp.peek(&mut [0])).await.unwrap(), 1);
+        SockRef::from(tcp).shutdown(Shutdown::Write).unwrap();
+
+        let lifetime = Lifetime { own: SECOND, peer: SECOND };
+        let tunnel = Tunnel::start(local, &[], Framing::Frames, lifetime).unwrap();
+        tunnel.push("request").unwrap();
+        assert_eq!(soon(tunnel.read_exact(1)).await.unwrap()[0], 0);
+        let fault = tunnel.failure().expect("交接成功状态前必须公布已发生的写入失败");
+        assert_eq!(fault.code(), "EPIPE");
+        assert_eq!(tunnel.read_exact(7).await.unwrap(), "welcome");
+        assert_eq!(tunnel.read_exact(1).await.unwrap_err(), fault);
+        if fragment {
+            assert_eq!(tunnel.read().await.unwrap().unwrap(), "p");
+        }
+        assert_eq!(tunnel.read().await.unwrap_err(), fault);
+        assert!(!tunnel.received_end());
+        assert_eq!(soon(tunnel.closed()).await.unwrap_err(), fault);
+    }
 }
 
 /// 取消之前已经排队的数据照常送出，再以各协议的方式表明中断，不补发 END。
