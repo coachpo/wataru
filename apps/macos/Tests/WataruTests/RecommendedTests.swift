@@ -498,6 +498,52 @@ struct RecommendedTests {
         }
     }
 
+    /// 运行中更换线路不换监听。旧线路的结果立即撤回，再按新线路从头取样；入口换了进程才失去资格。
+    @Test func switchingTheLineRestartsItsHealthRecordWithoutANewCapture() async throws {
+        let control = GroupProbeControl()
+        try await fixtures(control: control) { store, collection, _, _ in
+            let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"))
+            try config.save(to: store, replacing: .init())
+            let health = collection.localTun.health
+            defer { health.stop() }
+            let file = store.directory.appending(path: "health.json")
+            let secondary = collection.entries[1]
+            let group = LocalTunGroup(name: "自建", members: [secondary.localTunID])
+            let settings = LocalTunSettings(defaultEntry: group.target, fakeIP: true, domains: ["site.test"], groups: [group])
+            let entries = try settings.resolve(in: collection)
+            let owners = try capturedOwners(in: collection)
+            let model = secondary.model
+            try health.activate(settings: settings, in: collection, file: file, entries: entries, owners: owners)
+            await health.round?.value
+            let initial = try PublishedProbe.read(from: file)
+            try #require(initial.map(\.seq) == [1])
+
+            let original = try #require(owners[secondary.localTunID])
+            model.record.configRevision = UUID().uuidString
+            model.snapshot.configRevision = model.record.configRevision
+            let switched = try #require(model.snapshot.instance)
+            try #require(switched != original && switched.sharesListener(with: original))
+            try health.checkBindings(in: collection)
+            #expect(try PublishedProbe.read(from: file).isEmpty)
+            try health.refresh(settings: settings, in: collection, using: config)
+            await health.round?.value
+            #expect(try PublishedProbe.read(from: file).map(\.seq) == [2])
+            #expect(health.samples[secondary.localTunID]?.successes == 1 && control.probed.last == switched)
+
+            // 切换组不丢掉新线路的记录。
+            try health.activate(settings: settings, in: collection, file: file, entries: entries, owners: owners)
+            #expect(try PublishedProbe.read(from: file).map(\.seq) == [2])
+            await health.round?.value
+            #expect(health.samples[secondary.localTunID]?.successes == 2)
+
+            model.snapshot.runID = UUID().uuidString
+            try health.checkBindings(in: collection)
+            try health.refresh(settings: settings, in: collection, using: config)
+            await health.round?.value
+            #expect(try PublishedProbe.read(from: file).isEmpty && control.probed.last == switched)
+        }
+    }
+
     @Test(arguments: [false, true])
     func groupActivationWhileUnknownOnlyResumesTheCapturedInstance(switching: Bool) async throws {
         let control = GroupProbeControl()

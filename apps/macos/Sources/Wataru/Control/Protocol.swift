@@ -14,8 +14,23 @@ struct Instance: Codable, Equatable, Sendable {
     var supervisorID: String
     var runID: String?
     var state: ServiceState
+    /// 默认出口所选的线路，本机直连时为空串。
     var routeID: String
     var configRevision: String
+
+    /// 是否仍是同一次监听。切换出口只更换线路和配置版本，入口进程、端口和已有连接都不变。
+    func sharesListener(with other: Instance) -> Bool {
+        supervisorID == other.supervisorID && runID == other.runID && state == other.state
+    }
+}
+
+/// 从运行中的配置换到候选配置的代价，由内核判断。
+struct ChangeCost: Decodable, Equatable, Sendable {
+    enum Change: String, Decodable, Sendable { case none, live, restart }
+
+    var change: Change
+    /// 必须重新监听时，是哪些设置引起的。
+    var reasons: [String] = []
 }
 
 /// 状态值用于展示。组件或项目升级后可能出现新的取值，不能让整份快照因此无法读取。
@@ -94,12 +109,23 @@ struct ServiceSnapshot: Decodable, Equatable, Sendable {
         var at: String
     }
 
+    /// 入口正在准备的候选配置。
+    struct Switching: Decodable, Equatable {
+        var requestID: String
+        var routeID: String
+    }
+
     var state: ServiceState
     var seq = 0
     var restartCount = 0
     var childPID: Int32?
     // Not part of diagnostics, backup or the event journal.
     var outside: [String]?
+    /// 生效的配置会用到的线路，由内核的计划得出。1.x 的后台不报告。
+    var routeIDs: [String]?
+    /// 这一代入口换过几次配置。
+    var generation: Int?
+    var switching: Switching?
     var supervisorID: String?
     var runID: String?
     var requestID: String?
@@ -147,6 +173,9 @@ struct ControlRequest: Encodable, Sendable {
     enum Action: String, Encodable {
         case runtime, identity, preflight, start, snapshot, stop, probe, cancel, uu
         case policyPreview, updateRules, clearLearning, networkChanged, cloudflareLogin
+        case apply, checkRoute
+        // 以下由网络出口的适配器处理。
+        case issue, verify
     }
 
     var requestID = UUID().uuidString
@@ -162,9 +191,17 @@ struct ControlRequest: Encodable, Sendable {
     var policy: PolicyProfile?
     var host: String?
     var app: String?
-    var port: Int?
     var networkID: String?
-    var cloudflare: LaunchConfig.Cloudflare?
+    var cloudflare: AccessCommand?
+    /// 只判断切换的代价，不做任何改变。
+    var compare: Bool?
+    /// 配置相同也重新读取身份文件和规则。
+    var reload: Bool?
+    /// 等候新线路可用的期限。
+    var limitMs: Int?
+    var exit: ExitLaunch?
+    var serverName: String?
+    var directory: String?
 }
 
 /// 内置组件的一次性操作。
@@ -176,26 +213,34 @@ struct UUCommand: Encodable, Equatable, Sendable {
     var stateDir: String?
 }
 
-struct RuntimeInfo: Decodable, Sendable { let version: String }
-struct Validated: Decodable, Sendable {
-    var fixedTarget: String?
-    var uu: LaunchConfig.UU?
-    var cloudflare: LaunchConfig.Cloudflare?
-    var selectedRouteID: String?
+/// 在浏览器中登录一个 Access 主机名。
+struct AccessCommand: Encodable, Equatable, Sendable {
+    var hostname: String
+    var helper: String?
+    var stateDir: String?
 }
+
+struct RuntimeInfo: Decodable, Sendable { let version: String }
 
 struct EmptyResponse: Decodable, Sendable {}
 
-/// 最终应答之前的消息：链路检查的阶段，或扫码登录的进展。
+/// 最终应答之前的消息：链路检查的阶段、扫码登录的进展，或者线路仍在准备。
 enum ControlProgress: Decodable, Sendable {
     case probe(ProbeProgress)
     case login(UULoginEvent)
+    case waiting
 
-    private enum Key: CodingKey { case event }
+    private enum Key: CodingKey { case event, probeID }
 
     init(from decoder: Decoder) throws {
-        let isLogin = try decoder.container(keyedBy: Key.self).contains(.event)
-        self = isLogin ? .login(try UULoginEvent(from: decoder)) : .probe(try ProbeProgress(from: decoder))
+        let keys = try decoder.container(keyedBy: Key.self)
+        if keys.contains(.event) {
+            self = .login(try UULoginEvent(from: decoder))
+        } else if keys.contains(.probeID) {
+            self = .probe(try ProbeProgress(from: decoder))
+        } else {
+            self = .waiting
+        }
     }
 }
 

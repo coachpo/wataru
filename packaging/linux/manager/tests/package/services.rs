@@ -12,7 +12,7 @@ use tokio::{
 };
 use wataru_base::{
     Abort, Target,
-    config::{Env, HEARTBEAT, load_token},
+    config::{HEARTBEAT, Token},
     resolve::Resolver,
 };
 use wataru_tunnel::open::{Exit, Identity, open_tcp};
@@ -21,7 +21,7 @@ use wataru_tunnel::open::{Exit, Identity, open_tcp};
 async fn traffic(profile: &Value) {
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let text = |field: &str| profile[field].as_str().unwrap();
-    let token = load_token(Some(text("tokenFile")), &Env::default()).unwrap();
+    let token = Token::load(text("tokenFile")).unwrap();
     let port = profile["port"].as_u64().unwrap().try_into().unwrap();
     let exit = Exit {
         server: Target::new(text("address"), port),

@@ -1,7 +1,8 @@
 //! 桌面控制台的对端，供 Swift 测试在空目录中启动：出口、明文与 HTTPS 目标，以及停在响应中的业务连接。
 //!
 //! `ports.json` 出现即已就绪。标准输入每行给出一个入口端口，本程序经它发起一条业务连接；以 `fixed `
-//! 开头的端口是固定 TCP 映射，直接当作目标使用。标准输入关闭后收尾。`TUNNEL_STATE_DIR` 是应用使用的状态
+//! 开头的端口是固定 TCP 映射，直接当作目标使用。以 `named ` 开头时使用只有出口能解析的名称。
+//! 标准输入关闭后收尾。`TUNNEL_STATE_DIR` 是应用使用的状态
 //! 目录，测试中途失败时据此回收后台实例。
 //!
 //! 当前目录中的标记文件：`waiting`、`cancelled` 是没有得到应答的检查到达和离开目标，`business`、
@@ -77,7 +78,10 @@ async fn serve(exit: u16) {
     while let Some(command) = commands.next_line().await.expect("读取指令") {
         let (port, address) = match command.strip_prefix("fixed ") {
             Some(port) => (port, "/business".to_owned()),
-            None => (&command[..], format!("http://{HOST}:{}/business", plain.port)),
+            None => {
+                let (port, host) = command.strip_prefix("named ").map_or((command.as_str(), HOST), |p| (p, NAME));
+                (port, format!("http://{host}:{}/business", plain.port))
+            }
         };
         tokio::spawn(browse(port.parse().expect("入口端口"), address));
     }

@@ -19,7 +19,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
-use wataru_base::{Abort, Fault, config::Common, resolve::Resolver};
+use wataru_base::{Abort, Fault, resolve::Resolver};
+use wataru_config::{Configuration, Plan};
 use wataru_dns::{Context, Transport};
 use wataru_lab::{
     HOST,
@@ -31,7 +32,7 @@ use wataru_lab::{
     target::Tcp,
     until,
 };
-use wataru_routing::{Network, Options};
+use wataru_routing::{Options, Router};
 
 /// 每条业务的内容，大于途中的全部缓冲。
 const BODY: usize = 2 * 1024 * 1024;
@@ -104,26 +105,25 @@ async fn resolve_through(core: &Core, host: &str) {
     let listener = TcpListener::bind((host, 53)).await.expect("监听 53 端口");
     let allowed = ["--allow-target".to_owned(), listener.local_addr().expect("解析器地址").to_string()];
     let exit = core.exit(HOST, 0, &allowed).await;
-    let line = json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": HOST, "dialPort": exit.port});
-    let mut state = line.clone();
-    (state["state"], state["componentGeneration"]) = (json!("ready"), json!(1));
-    let profile = json!({
-        "routes": [line], "endpointID": "exit", "selectedRouteID": "tcp", "routePolicy": "locked",
-        "policy": {"mode": "proxy"}, "capture": {"mode": "transparent", "dnsProxy": true}, "dnsServers": [host],
+    let limit = 20_000;
+    let configuration = json!({
+        "version": 2, "endpoints": [{"id": "exit"}],
+        "routes": [{"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": HOST, "dialPort": exit.port}],
+        "inbound": {"connectTimeoutMs": limit, "heartbeatTimeoutMs": limit, "stallTimeoutMs": limit},
+        "selection": {"routeID": "tcp", "policy": "locked"}, "policy": {"mode": "proxy"},
+        "capture": {"mode": "transparent", "dnsProxy": true}, "dnsServers": [host],
     });
-    let limit = Duration::from_secs(20);
-    let common =
-        Common { host: HOST.into(), port: 0, connect: limit, heartbeat: limit, stall: limit, max_connections: 0 };
-    let options = Options { common, identity: Some(fixture::identity(fixture::TOKEN)), rules_file: None, notify: None };
-    let states = serde_json::from_value(json!([state])).expect("线路状态");
+    let plan = Plan::new(Configuration::parse(configuration).expect("配置有效")).expect("可以运行");
     let local = Arc::new(AtomicUsize::new(0));
     let calls = local.clone();
     let resolver = Resolver::with_lookup(Duration::ZERO, move |_, _| {
         calls.fetch_add(1, Relaxed);
         Err(Fault::plain("代理查询不应调用本机解析"))
     });
-    let profile = serde_json::from_value(profile).expect("网络配置");
-    let network = Network::with_resolver(profile, states, options, resolver).expect("选路");
+    let identities = [("exit".to_owned(), fixture::identity(fixture::TOKEN))].into();
+    // 出口要按查询数核对隧道，线路检查会多开几条。
+    let options = Options { identities, resolver, monitor: false, ..Options::default() };
+    let router = Router::new(plan, Vec::new(), options, Arc::new(|_| {})).expect("选路");
 
     for round in (0..QUESTIONS).step_by(ROUND.into()) {
         // 原解析器用另一个回环地址。即使直连只发出请求、不等应答，队列里也会留下记录。
@@ -132,7 +132,7 @@ async fn resolve_through(core: &Core, host: &str) {
         tcp.set_nonblocking(true).unwrap();
         udp.set_nonblocking(true).unwrap();
         for first in (round..round + ROUND).step_by(BATCH.into()) {
-            soon(resolve_batch(&network, &listener, exit.pid(), first)).await;
+            soon(resolve_batch(&router, &listener, exit.pid(), first)).await;
         }
         assert_eq!(tcp.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(udp.recv_from(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -148,17 +148,17 @@ async fn resolve_through(core: &Core, host: &str) {
     exit.stop_after_tunnels(QUESTIONS.into()).await;
 }
 
-async fn resolve_batch(network: &Arc<Network>, listener: &TcpListener, exit: u32, first: u16) {
+async fn resolve_batch(router: &Arc<Router>, listener: &TcpListener, exit: u32, first: u16) {
     let mut asking = JoinSet::new();
     let mut expected = HashSet::new();
     for id in first..first + BATCH {
         let question = question(id, if id % 2 == 1 { AAAA } else { A });
         expected.insert(question.clone());
-        let network = network.clone();
+        let router = router.clone();
         asking.spawn(async move {
             let protocol = if id % 4 < 2 { Transport::Udp } else { Transport::Tcp };
             let context = Context { host: LOCAL_DNS, port: 53, protocol, app: None, component: None };
-            let reply = network.answer_dns(&question, &context, &Abort::new()).await.expect("查询");
+            let reply = router.answer_dns(&question, &context, &Abort::new()).await.expect("查询");
             assert_eq!(reply, answer(&question), "{id}");
         });
     }

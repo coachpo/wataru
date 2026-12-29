@@ -25,17 +25,13 @@ jobs:
           test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
           docker build --target linux -t wataru-linux -f .github/scripts/ci.Dockerfile .
           docker build --target linux-verify -t wataru-verifier -f .github/scripts/ci.Dockerfile .
-      - name: Check identity generation and build the complete GNU package offline
+      - name: Build the complete GNU package offline
         shell: bash
         run: |
           mkdir "$RUNNER_TEMP/packages"
           git archive HEAD | docker run --rm --init -i --network none --env-file .github/scripts/isolated.env \
             -w /tmp/project -v "$RUNNER_TEMP/packages:/out" wataru-linux bash -ec '
               tar -xf -
-              manifest=packaging/linux/identity/Cargo.toml
-              cargo fmt --manifest-path "$manifest" -- --check
-              cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
-              cargo test --locked --manifest-path "$manifest" --all-targets
               python3 -IB tests/packaging/runtime.py linux ${{ matrix.arch }}
               python3 -IB tests/packaging/licenses.py
               bin/build-linux

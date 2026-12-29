@@ -96,7 +96,7 @@ struct TunnelMenu: View {
             ServiceHeader(compact: true).padding(.top, 4)
             Divider()
             VStack(spacing: 0) {
-                routePicker
+                outboundPicker
                 if !model.serviceConfig.proxy.isFixed {
                     if !model.store.isAdditional { capturePicker }
                     policyPicker
@@ -109,20 +109,9 @@ struct TunnelMenu: View {
                             .help(model.capture.issue ?? model.capture.statusText)
                     }
                 }
-                VStack(alignment: .leading, spacing: 3) {
-                    if let summary = model.snapshot.metrics?.routingTitle {
-                        Text("当前网络：\(summary)")
-                    }
-                    if let route = model.lastProxyRoute {
-                        let name = model.serviceConfig.endpoints.first(where: { $0.id == route.endpointID })?.name
-                        Text("最近代理：\(name ?? "未知出口") · \(route.name)")
-                            .help(model.serviceConfig.routeSummary(route))
-                    }
+                if model.switchTarget != nil {
+                    command("取消切换", "xmark.circle", action: model.cancelSwitch)
                 }
-                .font(.callout)
-                .foregroundStyle(Palette.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .lineLimit(1).truncationMode(.middle)
             }
             Divider()
             if !model.busy && (model.showWizard || model.recovery != nil || model.loadFailed ||
@@ -140,6 +129,11 @@ struct TunnelMenu: View {
             }
             Divider()
             VStack(spacing: 0) {
+                if let sharing = model.entries?.sharing, sharing.isConfigured {
+                    command([sharing.title, sharing.snapshot.metrics.map { "\($0.active.count) 条连接" }]
+                        .compactMap { $0 }.joined(separator: " · "), "dot.radiowaves.left.and.right") { open(.sharing) }
+                        .disabled(!model.canNavigate)
+                }
                 if model.serviceConfig.proxy.isFixed {
                     command("复制本地映射地址", "doc.on.doc") { model.copyProxy(.address) }
                         .disabled(model.address == nil)
@@ -157,7 +151,8 @@ struct TunnelMenu: View {
                             model.requestQuit(keepRunning: true)
                         }
                     }
-                    command((model.entries?.entries.count ?? 1) > 1 ? "停止全部入口并退出…" : "停止服务并退出…", "stop.circle") {
+                    command((model.entries?.entries.count ?? 1) > 1 || model.entries?.sharing.isRunning == true
+                            ? "停止全部服务并退出…" : "停止服务并退出…", "stop.circle") {
                         dismiss()
                         model.requestQuit(keepRunning: false)
                     }
@@ -173,49 +168,25 @@ struct TunnelMenu: View {
         .disabled(model.confirmation != nil || model.showProbeOptions || model.editingPolicyRule)
     }
 
-    private var routePicker: some View {
+    private var outboundPicker: some View {
         MenuBranch { menu in
-            for endpoint in model.serviceConfig.endpoints {
-                menu.addItem(.sectionHeader(title: endpoint.name))
-                for route in model.serviceConfig.routes where route.endpointID == endpoint.id {
-                    let active = route.id == model.serviceConfig.selectedRouteID
-                    menu.addAction(route.name, route.transport.symbol, subtitle: "\(route.transport.title) · \(route.address)",
-                                   enabled: model.canEdit && !active && !model.showWizard, checked: active) {
-                        dismiss()
-                        model.selectRoute(route)
-                    }
-                }
-            }
-            if !model.serviceConfig.endpoints.isEmpty { menu.addItem(.separator()) }
-            menu.addItem(.sectionHeader(title: "默认线路策略"))
-            for policy in RoutePolicy.allCases {
-                let selected = policy == model.serviceConfig.routePolicy
-                menu.addAction(policy.title, policy == .locked ? "lock" : "arrow.triangle.branch",
-                               enabled: canChange && !selected, checked: selected) {
-                    dismiss()
-                    model.changeNetworkSettings { $0.routePolicy = policy }
-                }
-            }
+            model.addOutbounds(to: menu) { dismiss() }
             menu.addItem(.separator())
             if model.visibleState == .listening {
-                menu.addAction("切换线路会中断当前连接。", "exclamationmark.triangle", enabled: false) {}
+                menu.addAction("代理地址不变，已有连接不受影响", "info.circle", enabled: false) {}
             }
-            menu.addAction("管理线路…", "slider.horizontal.3", enabled: model.canNavigate) { open(.routes) }
+            menu.addAction("管理出口与线路…", "slider.horizontal.3", enabled: model.canNavigate) { open(.routes) }
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.triangle.branch").foregroundStyle(Palette.accent).frame(width: 22)
-                if let route = model.serviceConfig.selectedRoute, let endpoint = model.serviceConfig.selectedEndpoint {
-                    Text(endpoint.name).lineLimit(1).layoutPriority(0.5)
-                    Text("·")
-                    Text(route.name).frame(maxWidth: 138, alignment: .leading).layoutPriority(1)
-                } else { Text("未选择线路") }
+                Text(model.requestedOutbound.map(model.serviceConfig.title) ?? "尚未选择出口")
                 Spacer(minLength: 2)
                 Image(systemName: "chevron.up.chevron.down").font(.callout).foregroundStyle(Palette.secondary)
             }
             .lineLimit(1).truncationMode(.middle)
             .frame(minHeight: 32)
         }
-        .accessibilityLabel("选择线路，\(model.routeLabel)")
+        .accessibilityLabel("选择出口，\(model.routeLabel)")
         .help(model.routeLabel)
     }
 
@@ -234,7 +205,7 @@ struct TunnelMenu: View {
             menu.addAction("接管设置…", "gearshape", enabled: model.canNavigate) {
                 dismiss()
                 model.openConsole()
-                model.navigate(.settings) { model.settingsTab = .proxy }
+                model.navigate(.settings) { model.settingsTab = .capture }
             }
         } label: {
             menuRow("接管 · \(model.serviceConfig.capture.mode.title)", "network", symbol: "chevron.right")

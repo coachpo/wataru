@@ -27,9 +27,9 @@ struct MountedConsole {
     private let window: NSWindow
     private let view: NSView
 
-    init(_ model: AppModel, content: some View) {
+    init(_ model: AppModel, content: some View, height: CGFloat = 720) {
         _ = NSApplication.shared
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 720),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: height),
                           styleMask: .borderless, backing: .buffered, defer: false)
         view = NSHostingView(rootView: content.environment(model).environment(\.accessibilityEnabled, true))
         window.contentView = view
@@ -171,9 +171,9 @@ extension LifecycleTests {
             #expect(model.snapshot.state == .listening && !model.usesUU)
             #expect(!control.actions.contains(.uu) && !control.actions.contains(.cloudflareLogin))
             let launch = try #require(control.calls.first { $0.action == .start }?.config)
-            #expect(launch.listenPort == Int(config.proxy.listenPort))
-            #expect(launch.dialHost == route.dialHost && launch.dialPort == Int(route.dialPort))
-            #expect(launch.uu == nil && launch.cloudflare == nil)
+            #expect(launch.inbound.listenPort == Int(config.proxy.listenPort))
+            #expect(launch.route?.dialHost == route.dialHost && launch.route?.dialPort == Int(route.dialPort))
+            #expect(launch.route?.uu == nil && launch.route?.cloudflare == nil)
             let diagnostics = MountedConsole(model, content: DiagnosticsView())
             defer { diagnostics.unmount() }
             #expect(diagnostics.labels.contains("通用 TCP"))
@@ -217,6 +217,7 @@ extension LifecycleTests {
             var saved = model.config
             saved.routes[0].name = "线路 A"
             saved.routes[1].name = "线路 B"
+            saved.routePolicy = .locked
             saved.probes.connect.url = "https://first.test/"
             if scenario == "toProxy" { saved.proxy.fixedTarget = "localhost:8080" }
             model.apply(saved)
@@ -300,6 +301,7 @@ extension LifecycleTests {
             saved.probes.connect.url = "https://check.test/"
             model.apply(saved)
             let other = scenario == "different"
+            if other { control.restartReasons = ["listenPort"] }
             if other || scenario == "same" {
                 model.start()
                 await model.operation?.value
@@ -356,6 +358,7 @@ extension LifecycleTests {
         try await withFixture { model, control in
             model.start()
             await model.operation?.value
+            control.restartReasons = ["listenPort"]
             let original = model.config
             var proposed = original
             switch field {
@@ -421,9 +424,10 @@ extension LifecycleTests {
             control.fileCheck = { _ in if missing { throw failure } }
             let ui = MountedConsole(model, content: RoutesView())
             defer { ui.unmount() }
+            control.restartReasons = ["listenPort"]
             try await ui.replace("exit.test", with: "draft.test")
-            try await ui.waitUntil { ui.enabled("保存并重启") }
-            try #require(ui.button("保存并重启")?.accessibilityPerformPress?() == true)
+            try await ui.waitUntil { ui.enabled("保存更改") }
+            try #require(ui.button("保存更改")?.accessibilityPerformPress?() == true)
             try await ui.waitUntil { model.confirmation != nil && !model.busy }
             missing = true
             control.preflightError = failure
@@ -438,7 +442,7 @@ extension LifecycleTests {
             control.preflightError = nil
             model.start()
             await model.operation?.value
-            try await ui.waitUntil { ui.enabled("保存并重启") }
+            try await ui.waitUntil { ui.enabled("保存更改") }
             #expect(model.formErrors.isEmpty && model.config == original && model.dirty)
             #expect(ui.input("draft.test") != nil && ui.input("草稿名称") != nil)
         }
@@ -449,6 +453,7 @@ extension LifecycleTests {
         try await withFixture { model, control in
             model.start()
             await model.operation?.value
+            control.restartReasons = ["listenPort"]
             var next = model.config
             next.runtime.corePath += "-proposed"
             if wizard {
@@ -522,7 +527,7 @@ extension LifecycleTests {
             await model.operation?.value
             let original = model.snapshot
             control.preflightError = DesktopError(code: "ERR_CONFIG", message: "候选不可用", field: field)
-            model.selectRoute(saved.routes[1])
+            model.choose(.route(id: saved.routes[1].id))
             await model.operation?.value
             model.repairConfiguration()
             var resume: CheckedContinuation<Void, Never>?
@@ -552,10 +557,13 @@ extension LifecycleTests {
     }
 
     @Test(arguments: [true, false])
-    func aLocalFileSuccessCannotOverruleANewerFailureOrFixedCapability(capability: Bool) async throws {
+    func aLocalFileSuccessCannotOverruleANewerFailureOrMissingCapability(capability: Bool) async throws {
         try await withFixture { model, control in
             var saved = model.config
-            if capability { saved.proxy.fixedTarget = "[::1]:8080" }
+            if capability {
+                saved.routes[0].transport = .uu
+                saved.routes[0].uu = UUDestination(deviceID: "device")
+            }
             model.apply(saved)
             model.page = .settings
             model.settingsTab = .advanced
@@ -568,10 +576,9 @@ extension LifecycleTests {
             ))
             defer { ui.unmount() }
             try await ui.waitUntil { resume != nil }
-            control.acceptsFixed = false
-            if !capability {
-                control.preflightError = DesktopError(code: "ERR_CORE", message: "内核不可读", field: "corePath")
-            }
+            control.preflightError = capability
+                ? DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套", field: "corePath", capability: "uu")
+                : DesktopError(code: "ERR_CORE", message: "内核不可读", field: "corePath")
             model.start()
             await model.operation?.value
             let failure = try #require(model.formErrors["corePath"])
@@ -579,7 +586,7 @@ extension LifecycleTests {
             resume = nil
             try await ui.waitUntil { check.ready(runtime: saved.runtime, revision: 0) }
             #expect(model.formErrors["corePath"] == failure)
-            // 同路径的后发检查可证明内核可用，但不包含固定目标能力回执。
+            // 同路径的后发检查可证明内核可用，但不说明 UU 组件与它配套。
             let mounted = MountedConsole(model, content: SettingsView())
             defer { mounted.unmount() }
             try await mounted.waitUntil { resume != nil }
@@ -644,6 +651,7 @@ extension LifecycleTests {
             var saved = model.config
             saved.routes[0].name = "监管线路"
             saved.routes[1].name = "引导线路"
+            saved.routePolicy = .locked
             saved.proxy.fixedTarget = "[::1]:8080"
             model.apply(saved)
             model.start()
@@ -759,7 +767,8 @@ extension LifecycleTests {
             var resume: CheckedContinuation<Void, Never>?
             control.onPreflight = { await withCheckedContinuation { resume = $0 } }
             defer { resume?.resume() }
-            model.selectRoute(model.config.routes[1])
+            control.restartReasons = ["listenPort"]
+            model.choose(.route(id: model.config.routes[1].id))
             try await ui.waitUntil { resume != nil }
             #expect(!ui.enabled(link) && !ui.enabled("日志"))
             model.showLogs(probeID: id, caseID: model.probe.selectedID)
@@ -786,6 +795,7 @@ extension LifecycleTests {
             var saved = model.config
             saved.routes[0].name = "引导线路"
             saved.routes[1].name = "恢复线路"
+            saved.routePolicy = .locked
             saved.proxy.fixedTarget = fixed ? nil : "localhost:8080"
             saved.probes.connect.url = "https://check.test/"
             var previous = saved
@@ -953,7 +963,8 @@ extension LifecycleTests {
             model.activity.ingest(runID: nil, metrics: nil, events: [entry], gap: false)
             model.activity.logFilter.search = "old"
             model.activity.pauseLogs()
-            let ui = MountedConsole(model, content: ConsoleRoot())
+            // 最近事件在页面下方，窗口要高到不必滚动就能看见。
+            let ui = MountedConsole(model, content: ConsoleRoot(), height: 1500)
             defer { ui.unmount() }
             try #require(ui.recentButton(entry.message)?.isAccessibilityEnabled?() == true)
             model.phase = .validating

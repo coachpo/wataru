@@ -88,8 +88,8 @@ struct AssetTests {
         }
         let items = texts(host)
         #expect(items.contains { $0.contains("正在校验配置") } == validating)
-        #expect(!items.contains { $0.contains("请先完成线路与入口配置") })
-        #expect(!items.contains("管理线路"))
+        #expect(!items.contains { $0.contains("请先选择出口") })
+        #expect(!items.contains("管理出口"))
         #expect(!items.contains("启动代理") && !items.contains("取消启动"))
         if stage == "switch" {
             #expect(items.contains("本地代理运行中"))
@@ -162,9 +162,9 @@ struct AssetTests {
 
         // SwiftUI 的虚拟子节点提供 AppKit 的 AX 方法，但未必是 NSView 或声明遵循完整协议。
         let items = (host.accessibilityChildren() ?? []).map { $0 as AnyObject }
-        let route = try #require(items.first { $0.accessibilityLabel?()?.contains("测试线路") == true })
-        #expect(route.accessibilityLabel?()?.contains("选择线路") == true)
-        #expect(route.accessibilityHelp?() == model.routeLabel)
+        let picker = try #require(items.first { $0.accessibilityLabel?()?.contains("选择出口") == true })
+        #expect(picker.accessibilityLabel?()?.contains("测试出口 · 自动") == true)
+        #expect(picker.accessibilityHelp?() == model.routeLabel)
         for action in ["打开控制台", "设置…", "退出控制台", fixed ? "复制本地映射地址" : "复制代理配置"] {
             #expect(items.contains { $0.accessibilityHelp?() == action }, "\(action) 应提供一份完整帮助")
         }

@@ -2,6 +2,9 @@
 
 #![allow(dead_code, reason = "各测试文件只用到其中一部分")]
 
+mod mapping;
+
+pub use mapping::Mapping;
 use std::{
     fs,
     net::SocketAddr,
@@ -19,17 +22,13 @@ use tokio::{
 };
 use wataru_base::{
     Abort, Target,
-    config::{Env, Token},
+    config::Token,
     dial::Dial,
     resolve::Resolver,
     service::{Slots, listen, serve},
 };
-use wataru_lab::{
-    HOST, datagram,
-    route::{Direction, Hop},
-};
 use wataru_server::{Config, Server};
-use wataru_tls::{ClientTls, TlsDial, TlsStream, Trust};
+use wataru_tls::{ClientTls, ServerTls, TlsDial, TlsStream, Trust};
 use wataru_tunnel::open::{Exit, Identity};
 
 pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/fixtures");
@@ -41,20 +40,29 @@ pub async fn soon<T>(work: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), work).await.expect("等待超时")
 }
 
-/// 只转发字节，两段 TCP 独立关闭。
-pub async fn mapping(port: u16) -> (Hop, Exit) {
-    let hop = Hop::start(port, 0).await;
-    hop.hide_closing(&[Direction::Out, Direction::In]);
-    let view = datagram::exit(HOST, hop.port);
-    (hop, view)
+/// 反复检查，直到条件成立。
+pub async fn eventually(what: &str, limit: Duration, mut ready: impl FnMut() -> bool) {
+    let waiting = async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(limit, waiting).await.unwrap_or_else(|_| panic!("等待超时：{what}"));
+}
+
+/// 经不传播关闭的映射连接出口，存活期限足够长。
+pub async fn mapped(port: u16) -> (Mapping, Exit) {
+    let mapping = Mapping::start(port).await;
+    let view = Exit { server: Target::new("127.0.0.1", mapping.port), ..client() };
+    (mapping, view)
 }
 
 /// 早于目标建链和存活期限，且两端都已自行关闭，不能靠丢弃映射释放。
-pub async fn released_without_fin(hop: &Hop, release: impl Future<Output = ()>) {
+pub async fn released_without_fin(mapping: &Mapping, release: impl Future<Output = ()>) {
     let limit = SECOND * 5;
     tokio::time::timeout(limit, release).await.expect("撤销通知未及时释放对端");
-    wataru_lab::until("映射两端自行关闭", limit, || hop.connections() == 0).await;
-    assert_eq!(hop.hidden_closes(), 2);
+    eventually("映射两端自行关闭", limit, || mapping.connections() == 0).await;
+    assert_eq!(mapping.hidden(), 2);
 }
 
 /// 由测试控制何时返回的名称解析，并记录被查询的名称。
@@ -96,7 +104,7 @@ impl Names {
     pub async fn answer_pending(&self) {
         let pending = self.asked().len();
         self.release();
-        wataru_lab::until("迟到的解析返回", SECOND * 5, || self.0.answered.load(Ordering::Relaxed) == pending).await;
+        eventually("迟到的解析返回", SECOND * 5, || self.0.answered.load(Ordering::Relaxed) == pending).await;
     }
 
     pub fn asked(&self) -> Vec<String> {
@@ -119,6 +127,34 @@ impl Drop for Names {
     }
 }
 
+/// 使用公开测试身份的出口参数，存活期限足够长。
+pub fn configured(change: impl FnOnce(&mut Config)) -> Config {
+    let read = |name: &str| fs::read(format!("{FIXTURES}/{name}")).unwrap();
+    let tls = ServerTls::new(&read("tls-server.pem"), &read("tls-server-key.pem")).unwrap();
+    let mut config = Config::new(Token::parse(TOKEN).unwrap(), tls);
+    change(&mut config);
+    config.check().unwrap();
+    config
+}
+
+/// 持有正确凭据的客户端，由调用方填写拨号地址。
+pub fn client() -> Exit {
+    let ca = fs::read(format!("{FIXTURES}/tls-ca.pem")).unwrap();
+    Exit {
+        server: Target::new("127.0.0.1", 0),
+        resolver: Resolver::new(Duration::ZERO),
+        identity: Identity {
+            name: "localhost".into(),
+            tls: ClientTls::new(&Trust::from_pem(&ca)),
+            token: Token::parse(TOKEN).unwrap(),
+        },
+        avoid: None,
+        connect: Duration::from_secs(5),
+        heartbeat: Duration::from_secs(5),
+        stall: wataru_base::config::STALL,
+    }
+}
+
 pub struct TestExit {
     pub address: SocketAddr,
     pub names: Names,
@@ -129,15 +165,11 @@ pub struct TestExit {
 }
 
 impl TestExit {
-    pub async fn start(extra: &[&str]) -> Self {
-        let files =
-            [format!("--cert-file={FIXTURES}/tls-server.pem"), format!("--key-file={FIXTURES}/tls-server-key.pem")];
-        let args = files.into_iter().chain(extra.iter().map(|arg| (*arg).to_owned()));
-        let env = Env::from_iter([("TUNNEL_TOKEN", TOKEN)]);
-        let config = Config::load(args, &env).unwrap().unwrap();
+    pub async fn start(change: impl FnOnce(&mut Config)) -> Self {
+        let config = configured(change);
         let slots = Slots::new(config.common.max_connections);
         let names = Names::default();
-        let server = Arc::new(Server { resolver: names.resolver(), ..Server::new(config) });
+        let server = Arc::new(Server::with_resolver(config, names.resolver()));
         let listening = listen("127.0.0.1", 0).await.unwrap();
         let address = listening.address;
         let used = slots.clone();
@@ -148,7 +180,7 @@ impl TestExit {
             let accept = |stream, peer: SocketAddr, slot| {
                 let server = shared.clone();
                 running.lock().unwrap().spawn(async move {
-                    server.serve(stream, &peer.to_string()).await;
+                    server.serve(stream, &peer.to_string(), &Abort::new()).await;
                     drop(slot);
                 });
             };
@@ -159,20 +191,7 @@ impl TestExit {
 
     /// 客户端看到的出口。
     pub fn exit(&self) -> Exit {
-        let ca = fs::read(format!("{FIXTURES}/tls-ca.pem")).unwrap();
-        Exit {
-            server: Target::new(self.address.ip().to_string(), self.address.port()),
-            resolver: Resolver::new(Duration::ZERO),
-            identity: Identity {
-                name: "localhost".into(),
-                tls: ClientTls::new(&Trust::from_pem(&ca)),
-                token: Token::parse(TOKEN).unwrap(),
-            },
-            avoid: None,
-            connect: Duration::from_secs(5),
-            heartbeat: Duration::from_secs(5),
-            stall: wataru_base::config::STALL,
-        }
+        Exit { server: Target::new(self.address.ip().to_string(), self.address.port()), ..client() }
     }
 
     /// 只完成 TLS 和应用协议协商的客户端，之后的字节由用例给出。
@@ -253,8 +272,8 @@ impl Helper {
         Self(directory)
     }
 
-    pub fn argument(&self) -> String {
-        format!("--tun-helper={}", self.0.join("wataru-tun").display())
+    pub fn path(&self) -> Option<String> {
+        Some(self.0.join("wataru-tun").to_string_lossy().into_owned())
     }
 
     /// 每次启动时收到的 MTU。

@@ -6,6 +6,7 @@ use wataru_base::{
     clock::sleep,
     fault::TIMED_OUT,
     log::{DROP_WINDOW, log},
+    tasks,
 };
 use wataru_tls::HANDSHAKE_TIMED_OUT;
 
@@ -24,7 +25,7 @@ impl Failures {
         let mut buckets = self.0.lock().expect("握手失败锁");
         if buckets.is_empty() {
             let this = self.clone();
-            tokio::spawn(async move {
+            tasks::spawn(async move {
                 sleep(DROP_WINDOW).await;
                 this.report();
             });

@@ -493,7 +493,10 @@ struct ProbeTests {
         #expect(probe.report.contains("CONNECT · UU · failed") && probe.report.contains("ERR_UU_LOGIN_EXPIRED"))
         await check(.targetRefused, retryable: true)
         #expect(probe.repair == .route && probe.canReview)
-        #expect(ProbeStage.steps(fixed: false, usesUU: true) == ProbeStage.allCases)
+        #expect(ProbeStage.steps(fixed: false, usesUU: true) == [
+            .local, .uu, .transport, .authentication, .target, .response,
+        ])
+        #expect(ProbeStage.steps(fixed: false, direct: true) == [.local, .direct, .response])
         #expect(!ProbeStage.steps(fixed: false).contains(.uu) && !ProbeStage.steps(fixed: true).contains(.uu))
     }
 

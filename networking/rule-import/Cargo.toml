@@ -1,7 +1,7 @@
 [package]
 name = "wataru-rule-import"
 description = "Clash 与 Mihomo 规则文件的解析"
-workspace = "../../core"
+workspace = "../../hosts"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

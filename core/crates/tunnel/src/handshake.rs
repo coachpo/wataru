@@ -12,9 +12,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wataru_base::{
     Fault, Result,
-    cli::MAX_TIMEOUT_MS,
     clock::within,
-    config::{TOKEN_LENGTH, Token},
+    config::{MAX_TIMEOUT_MS, TOKEN_LENGTH, Token},
+    tasks,
 };
 use wataru_tls::{TlsStream, finish, received};
 
@@ -115,7 +115,7 @@ struct Courtesy(Option<TlsStream>);
 impl Drop for Courtesy {
     fn drop(&mut self) {
         if let Some(tls) = self.0.take() {
-            tokio::spawn(finish(tls, &[]));
+            tasks::attend(async move { finish(tls, &[]).await });
         }
     }
 }

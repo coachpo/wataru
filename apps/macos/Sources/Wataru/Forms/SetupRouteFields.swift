@@ -56,7 +56,7 @@ struct SetupRouteFields: View {
         return VStack(alignment: .leading, spacing: 6) {
             Toggle("沿用固定代理设置", isOn: $draft.fixedProxy)
                 .toggleStyle(.switch)
-            FieldNote("开启后使用全局代理，锁定所选线路，建链超时 \(WizardDraft.fixedProxyTimeout) 秒。已有规则仍生效，回环地址、组件通信和必要的系统地址除外。")
+            FieldNote("开启后使用全局代理，只用这条线路，建链超时 \(WizardDraft.fixedProxyTimeout) 秒。已有规则仍生效，回环地址、组件通信和必要的系统地址除外。")
             if !draft.fixedProxy {
                 FieldNote("保留当前设置：\(config.policy.mode.title) · \(config.routePolicy.title) · 建链超时 \(config.limits.connectSeconds) 秒。")
             }

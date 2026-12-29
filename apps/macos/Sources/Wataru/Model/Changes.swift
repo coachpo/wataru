@@ -8,16 +8,21 @@ extension Configuration {
 
     /// 恢复最近一次监听所需的参数，不用历史列表覆盖其后保存的其他线路、名称和偏好。
     func restoring(_ previous: Configuration?) -> Configuration? {
-        guard let previous, var route = previous.selectedRoute, var endpoint = previous.selectedEndpoint,
-              let currentRoute = routes.first(where: { $0.id == route.id }),
-              let currentEndpoint = endpoints.first(where: { $0.id == endpoint.id }) else { return nil }
+        guard let previous else { return nil }
         var merged = self
-        route.name = currentRoute.name
-        if let device = currentRoute.uu, device.deviceID == route.uu?.deviceID { route.uu?.deviceName = device.deviceName }
-        endpoint.name = currentEndpoint.name
-        merged.upsert(route)
-        merged.upsert(endpoint)
-        merged.selectedRouteID = route.id
+        if var route = previous.selectedRoute, var endpoint = previous.selectedEndpoint,
+           let currentRoute = routes.first(where: { $0.id == route.id }),
+           let currentEndpoint = endpoints.first(where: { $0.id == endpoint.id }) {
+            route.name = currentRoute.name
+            if let device = currentRoute.uu, device.deviceID == route.uu?.deviceID { route.uu?.deviceName = device.deviceName }
+            endpoint.name = currentEndpoint.name
+            merged.upsert(route)
+            merged.upsert(endpoint)
+            merged.selectedRouteID = route.id
+        } else if !previous.usesLocal {
+            return nil
+        }
+        merged.direct = previous.direct
         merged.proxy = previous.proxy
         merged.limits = previous.limits
         merged.policy = previous.policy
@@ -35,7 +40,8 @@ extension Configuration {
         func change(_ title: String, _ before: String?, _ after: String?) {
             if let before, let after, before != after { lines.append("\(title)：\(before) → \(after)") }
         }
-        let (before, after) = (old.selectedRoute, selectedRoute)
+        change("默认出口", old.outbound.map(old.title), outbound.map(title))
+        let (before, after) = (old.remoteRoute, remoteRoute)
         change("线路类型", before?.transport.title, after?.transport.title)
         if before?.transport == .uu && after?.transport == .uu {
             if before?.uu?.deviceID != after?.uu?.deviceID {
@@ -48,10 +54,12 @@ extension Configuration {
             change("拨号地址", before?.dialHost, after?.dialHost)
             change("拨号端口", before?.dialPort, after?.dialPort)
         }
-        change("证书名称", old.selectedEndpoint?.serverName, selectedEndpoint?.serverName)
-        if reload || old.selectedEndpoint?.tokenFile != selectedEndpoint?.tokenFile ||
-            old.selectedEndpoint?.caFile != selectedEndpoint?.caFile {
-            lines.append("重新读取身份文件（此出口关联 \(routes.filter { $0.endpointID == selectedEndpoint?.id }.count) 条线路）")
+        if before != nil && after != nil {
+            change("证书名称", old.selectedEndpoint?.serverName, selectedEndpoint?.serverName)
+            if reload || old.selectedEndpoint?.tokenFile != selectedEndpoint?.tokenFile ||
+                old.selectedEndpoint?.caFile != selectedEndpoint?.caFile {
+                lines.append("重新读取身份文件（此出口关联 \(routes(of: selectedEndpoint?.id ?? "").count) 条线路）")
+            }
         }
         change("监听地址", old.proxy.listenHost, proxy.listenHost)
         change("监听端口", old.proxy.listenPort, proxy.listenPort)
@@ -60,8 +68,8 @@ extension Configuration {
         change("心跳超时（秒）", old.limits.heartbeatSeconds, limits.heartbeatSeconds)
         change("无进展超时（秒）", old.limits.stallSeconds, limits.stallSeconds)
         change("连接上限", old.limits.maxConnections, limits.maxConnections)
-        change("线路策略", old.routePolicy.title, routePolicy.title)
-        if old.routePolicies != routePolicies { lines.append("更新按网络选择的线路策略") }
+        if old.outbound == outbound { change("线路偏好", old.routePolicy.title, routePolicy.title) }
+        if old.routePolicies != routePolicies { lines.append("更新按网络选择的线路偏好") }
         change("接管方式", old.capture.mode.title, capture.mode.title)
         if old.capture.serviceIDs != capture.serviceIDs { lines.append("更新系统代理网络服务") }
         if old.capture.dnsProxy != capture.dnsProxy { lines.append(capture.dnsProxy ? "启用 DNS 代理" : "停用 DNS 代理") }
@@ -72,9 +80,7 @@ extension Configuration {
         change("未知目标", old.policy.unknownAction.title, policy.unknownAction.title)
         change("默认动作", old.policy.defaultAction.title, policy.defaultAction.title)
         if old.policy.rules != policy.rules { lines.append("更新分流规则（\(policy.rules.count) 条）") }
-        if before?.id == after?.id && old.launchConfig?.routes != launchConfig?.routes {
-            lines.append("更新可用线路及其身份")
-        }
+        if lines.isEmpty { lines.append("更新可用线路及其身份") }
         lines.append("重启会中断当前连接。")
         if old.proxy != proxy || Int(proxy.listenPort) == 0 { lines.append("请在启动后核对\(proxy.addressLabel)。") }
         return lines.joined(separator: "\n")
@@ -84,70 +90,17 @@ extension Configuration {
 extension PendingChange {
     func listener(in value: ServiceSnapshot) -> Instance? {
         guard value.state == .listening, value.requestID == requestID,
-              value.routeID == config.selectedRouteID, value.configRevision == configRevision else { return nil }
+              value.routeID == config.activeRouteID, value.configRevision == configRevision else { return nil }
         return value.instance
     }
 }
 
 extension AppModel {
-    func selectRoute(_ route: Route) {
-        guard canEdit, route.id != config.selectedRouteID, config.routes.contains(route) else { return }
-        // 菜单可在另一张表单上切线。未改动的编辑器不能接收或遮住候选线路的预检错误。
-        if !dirty { editor = nil }
-        // 监听设置可能在此线路未被选中时改变。先拒绝已知冲突，避免停机时保存无法启动的首选。
-        let errors = config.errors(for: route)
-        if let field = errors.keys.sorted().first, let message = errors[field] {
-            if dirty { issue = message }
-            else {
-                var rejected = config
-                rejected.selectedRouteID = route.id
-                showError(DesktopError(code: "ERR_CONFIG", message: message, field: field), candidate: rejected)
-            }
-            return
-        }
-        guardChanges {
-            var next = self.config
-            next.selectedRouteID = route.id
-            self.submit(next) { self.browsedEndpointID = route.endpointID }
-        }
-    }
-
-    func deleteRoute(_ route: Route) {
-        guard canEdit, snapshot.routeID != route.id else { return }
-        guard !config.policy.references(route: route) else {
-            issue = "请先修改使用「\(route.name)」的分流规则。"
-            return
-        }
-        confirm(Confirmation(symbol: "trash", title: "删除「\(route.name)」线路？",
-                             detail: "\(config.routeSummary(route))\n仅删除本地线路，保留出口身份和凭据文件。",
-                             action: "删除线路", destructive: true) {
-            guard self.canEdit, self.snapshot.routeID != route.id, self.config.routes.contains(route) else { return }
-            var next = self.config
-            next.removeRoute(id: route.id)
-            self.apply(next)
-        })
-    }
-
-    func deleteEndpoint(_ endpoint: Endpoint) {
-        guard canEdit, !config.routes.contains(where: { $0.endpointID == endpoint.id }) else { return }
-        guard !config.policy.references(endpoint: endpoint) else {
-            issue = "请先修改使用「\(endpoint.name)」的分流规则。"
-            return
-        }
-        confirm(Confirmation(symbol: "trash", title: "删除出口「\(endpoint.name)」？",
-                             detail: "\(endpoint.serverName)\n仅删除本地出口配置，保留证书和凭据文件。",
-                             action: "删除出口", destructive: true) {
-            var candidate = self.config
-            guard candidate.removeEndpoint(id: endpoint.id) else { return }
-            self.apply(candidate) { self.browsedEndpointID = nil }
-        })
-    }
-
     func apply(_ candidate: Configuration, reloadIdentity: Bool = false, onSaved: @escaping () -> Void = {}) {
         submit(candidate, reloadIdentity: reloadIdentity, onSaved: onSaved)
     }
 
-    /// 保存草稿、进程切换与在线检查是三个动作。只有要求启动或运行参数变化时才打断服务。
+    /// 保存草稿、更换运行配置与在线检查是三个动作。只有要求启动或影响运行的内容变化时才联系内核。
     func submit(_ candidate: Configuration, launch: Bool = false, reloadIdentity: Bool = false,
                 onSaved: @escaping () -> Void) {
         guard canEdit else { return }
@@ -156,15 +109,14 @@ extension AppModel {
             return
         }
         if let message = candidate.tunnelDNSRequirement {
-            showError(DesktopError(code: "ERR_CONFIG", message: message + " 请在「设置 → 入口」调整。", field: "capture"),
+            showError(DesktopError(code: "ERR_CONFIG", message: message + " 请在「设置 → 系统接管」调整。", field: "capture"),
                       candidate: candidate)
             return
         }
         let current = config
         let live = snapshot.state == .listening
-        let switching = current.selectedRouteID != candidate.selectedRouteID
-        let restart = live && (switching || reloadIdentity || current.runtime != candidate.runtime ||
-                               current.launchConfig != candidate.launchConfig)
+        let affected = reloadIdentity || current.runtime != candidate.runtime ||
+            current.operational != candidate.operational
         let complete = {
             // 菜单启动的是已保存配置，不能把窗口里尚未提交的编辑标成已保存。
             if !launch || self.showWizard {
@@ -174,14 +126,15 @@ extension AppModel {
             self.issue = nil
             onSaved()
         }
-        if !restart && (!launch || live) {
+        if live ? !affected : !launch {
             if current != candidate {
                 var next = record
                 next.current = candidate
                 if !live { next.configRevision = nil }
                 next.previous = candidate.restoring(next.previous)
                 guard persist(next, from: dirty ? .editor : .record) else { return }
-                if current.probes != candidate.probes || current.proxy != candidate.proxy || switching { probe.reset() }
+                if current.probes != candidate.probes || current.proxy != candidate.proxy ||
+                    current.outbound != candidate.outbound { probe.reset() }
                 notify("已保存")
             }
             complete()
@@ -194,56 +147,115 @@ extension AppModel {
             }
             return
         }
-        let expected = snapshot.instance
-        let originalVersion = record.version
+        if live {
+            change(candidate, args: args, reload: reloadIdentity, onSuccess: complete)
+            return
+        }
         let preserveEdit = launch && !showWizard && (dirty || editor != nil)
-        serial(.launch(candidate, args, preserveEdit ? .saved : .form)) {
-            let proceed = {
-                guard self.canEdit, self.snapshot.instance == expected, self.record.version == originalVersion else {
+        serial(.launch(candidate, args, preserveEdit ? .saved : .form), { plan in
+            try await self.runCandidate(candidate, args: args, plan: plan, replacing: nil)
+        }, success: complete)
+    }
+
+    /// 更换运行中的配置。能否保持监听和已有连接由内核判断，不能时先征得同意再重启。
+    private func change(_ candidate: Configuration, args: LaunchConfig, reload: Bool, onSuccess: @escaping () -> Void) {
+        let current = config
+        let owner = snapshot.instance
+        let version = record.version
+        var applied = false
+        serial(.change(candidate, args), { plan in
+            guard let owner, owner == self.snapshot.instance else { throw DesktopError.conflict }
+            let cost = try await self.cost(of: args, plan: plan, from: owner, reload: reload,
+                                           runtime: candidate.runtime)
+            // 等待期间又选了别的去向，由最后一次选择决定。
+            try Task.checkCancellation()
+            guard cost.change == .restart else {
+                try await self.switchCandidate(candidate, args: args, plan: plan, owner: owner, reload: reload)
+                applied = true
+                return
+            }
+            guard self.entries?.localTun.ownsCapture != true else {
+                throw DesktopError(code: "ERR_CONFIG", message: "这项更改需要重启入口。请先停止本地 TUN，再启动或改动入口。")
+            }
+            let switching = current.outbound != candidate.outbound && current.proxy == candidate.proxy
+            let reason = cost.reasons == ["uu"]
+                ? "同一个 UU 登录同时只能连接一台设备，需要先断开正在使用的 UU 线路。\n" : ""
+            self.confirm(Confirmation(
+                symbol: switching ? "arrow.left.arrow.right" : "arrow.clockwise",
+                title: switching ? "重启本地\(candidate.proxy.entryName)并切换出口？" : "保存并重启\(candidate.proxy.entryName)？",
+                detail: reason + candidate.changeSummary(from: current, reload: reload),
+                action: switching ? "重启并切换" : "保存并重启"
+            ) {
+                guard self.canEdit, self.snapshot.instance == owner, self.record.version == version else {
                     self.issue = DesktopError.conflict.message
                     return
                 }
-                self.activate(candidate, args: args, replacing: expected, onSuccess: complete)
-            }
-            if restart {
-                let target = candidate.selectedRoute.map(candidate.routeSummary) ?? ""
-                let origin = current.selectedRoute.map(current.routeSummary) ?? ""
-                let address = args.listenPort != 0 ? "监听地址不变。" : "请核对新的\(candidate.proxy.addressLabel)。"
-                let fixed = candidate.proxy.fixedTarget.map { "切换后，出口将连接 \($0)。\n" } ?? ""
-                let prefix = switching ? "从：\(origin)\n到：\(target)\n" : ""
-                let change = switching && candidate.proxy == current.proxy
-                    ? "\(fixed)切换会中断现有连接。\(address)"
-                    : candidate.changeSummary(from: current, reload: reloadIdentity)
-                self.confirm(Confirmation(
-                    symbol: switching ? "arrow.left.arrow.right" : "arrow.clockwise",
-                    title: switching ? "切换线路？" : "保存并重启\(candidate.proxy.entryName)？",
-                    detail: prefix + change,
-                    action: switching ? "切换线路" : "保存并重启", perform: proceed
-                ))
-            } else {
-                try await self.runCandidate(candidate, args: args, replacing: nil)
-            }
-        } success: {
-            if !restart { complete() }
+                // 确认弹窗可能停留很久；再次预检通过后才能停旧。
+                self.serial(.launch(candidate, args, .form), { plan in
+                    try await self.runCandidate(candidate, args: args, plan: plan, replacing: owner)
+                }, success: onSuccess)
+            })
+        }, success: {
+            if applied { onSuccess() }
+        })
+    }
+
+    private func cost(of args: LaunchConfig, plan: RunPlan, from owner: Instance, reload: Bool,
+                      runtime: RuntimeConfig) async throws -> ChangeCost {
+        var request = ControlRequest(action: .apply, config: args, routeID: plan.routeID,
+                                     configRevision: owner.configRevision, expected: owner)
+        request.compare = true
+        request.reload = reload
+        do {
+            return try await control.send(request, using: runtime)
+        } catch let error as DesktopError where error.code == "ERR_ACTION" {
+            // 应用更新后，1.x 启动的后台可能仍在运行。它不认识切换，只能停止后重新启动。
+            return ChangeCost(change: .restart, reasons: ["version"])
         }
     }
 
-    private func activate(_ candidate: Configuration, args: LaunchConfig, replacing owner: Instance?,
-                          onSuccess: @escaping () -> Void) {
-        // 确认弹窗可能停留很久；再次预检通过后才能停旧。
-        serial(.launch(candidate, args, .form), {
-            try await self.runCandidate(candidate, args: args, replacing: owner)
-        }, success: onSuccess)
+    /// 先记下候选配置，再请入口切换。只有收到入口的回执才更换当前配置，失败时原来的照常使用。
+    private func switchCandidate(_ candidate: Configuration, args: LaunchConfig, plan: RunPlan, owner: Instance,
+                                 reload: Bool) async throws {
+        guard owner == snapshot.instance else { throw DesktopError.conflict }
+        try entries?.localTun.checkChange(of: self, to: candidate, routes: Participant(candidate, using: plan.routes).routes)
+        let previous = config.capture
+        let change = PendingChange(supervisorID: owner.supervisorID, phase: .applying, config: candidate,
+                                   routeIDs: plan.routes)
+        var next = record
+        next.pending = change
+        let editing = dirty && candidate != record.current && record.pending == nil
+        guard persist(next, from: editing ? .editor : .record) else { throw ConfigStoreError.write }
+        phase = .switching
+        var request = ControlRequest(requestID: change.requestID, action: .apply, config: args, routeID: plan.routeID,
+                                     configRevision: change.configRevision, expected: owner, cursor: cursor)
+        request.reload = reload
+        request.config?.networkID = networkID
+        let result: ServiceSnapshot = try await control.send(request, using: candidate.runtime)
+        guard let live = result.instance, live.sharesListener(with: owner), result.requestID == change.requestID,
+              result.routeID == plan.routeID, result.configRevision == change.configRevision else {
+            throw DesktopError.conflict
+        }
+        ingest(result)
+        guard commitCandidate() else { throw ConfigStoreError.write }
+        if networkID == request.config?.networkID { pendingNetworkID = nil }
+        reloadWizardIdentity = false
+        // 手动与系统代理经过同一个监听，互换或更换网络服务只需更新系统设置。
+        guard candidate.capture != previous else { return }
+        if candidate.capture.mode == .manual { try await capture.stop(expected: live) }
+        else { try await capture.start(candidate.capture, snapshot: result, fixed: candidate.proxy.isFixed) }
     }
 
-    private func runCandidate(_ candidate: Configuration, args: LaunchConfig, replacing owner: Instance?,
+    private func runCandidate(_ candidate: Configuration, args: LaunchConfig, plan: RunPlan, replacing owner: Instance?,
                               retryCheck: Bool? = nil) async throws {
-        guard let routeID = candidate.selectedRouteID, owner == snapshot.instance else { throw DesktopError.conflict }
+        guard owner == snapshot.instance else { throw DesktopError.conflict }
+        let routes = Participant(candidate, using: plan.routes).routes
         if owner == nil { try await capture.prepareToLaunch() }
-        try captureReview(for: candidate).validate()
+        try captureReview(for: candidate, routes: routes).validate()
         var next = record
         let change = PendingChange(supervisorID: owner?.supervisorID,
                                    phase: owner == nil ? .starting : .stopping, config: candidate,
+                                   routeIDs: plan.routes,
                                    wizardCheck: retryCheck ?? (showWizard && (candidate.proxy.isFixed ||
                                        candidate.probes.connect.error(for: .connect) == nil)))
         next.pending = change
@@ -252,14 +264,14 @@ extension AppModel {
         if let owner {
             try await stop(owner)
             try await capture.prepareToLaunch()
-            try captureReview(for: candidate).validate()
+            try captureReview(for: candidate, routes: routes).validate()
             next = record
             next.pending?.phase = .starting
             guard persist(next) else { throw ConfigStoreError.write }
         }
         phase = .starting
         var request = ControlRequest(requestID: change.requestID, action: .start, config: args,
-                                     routeID: routeID, configRevision: change.configRevision)
+                                     routeID: plan.routeID, configRevision: change.configRevision)
         request.config?.networkID = networkID
         let result: ServiceSnapshot = try await control.send(request, using: candidate.runtime)
         guard let started = change.listener(in: result) else { throw DesktopError.conflict }
@@ -327,8 +339,8 @@ extension AppModel {
         let perform = {
             guard self.recovery == .candidate, self.record.pending == change else { return }
             let feedback: LaunchFeedback = restore ? .restore : preserveEdit ? .saved : .form
-            self.serial(.launch(candidate, args, feedback)) {
-                try await self.runCandidate(candidate, args: args, replacing: nil, retryCheck: verify)
+            self.serial(.launch(candidate, args, feedback)) { plan in
+                try await self.runCandidate(candidate, args: args, plan: plan, replacing: nil, retryCheck: verify)
             } success: {
                 if !preserveEdit {
                     self.editor = nil
@@ -348,7 +360,7 @@ extension AppModel {
         if restore {
             let mode = candidate.proxy.fixedTarget.map { "固定 TCP 目标：\($0)" } ?? "SOCKS5 / HTTP 代理"
             confirm(Confirmation(symbol: "arrow.counterclockwise", title: "恢复上次配置并启动？",
-                                 detail: "恢复最近成功监听的参数和文件引用，不还原外部文件。\n\(candidate.selectedRoute.map(candidate.routeSummary) ?? "")\n\(mode)",
+                                 detail: "恢复最近成功监听的参数和文件引用，不还原外部文件。\n\(candidate.outbound.map(candidate.title) ?? "")\n\(mode)",
                                  action: "恢复并启动", perform: proceed))
         } else {
             proceed()

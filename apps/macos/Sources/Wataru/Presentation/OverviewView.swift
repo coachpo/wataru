@@ -12,7 +12,7 @@ struct OverviewView: View {
                 .help("刷新本地状态，不检查线路")
                 .disabled(model.busy || model.isRefreshing)
             Menu {
-                Button("管理线路…") { model.navigate(.routes) }
+                Button("管理出口与线路…") { model.navigate(.routes) }
                 if !model.serviceConfig.proxy.isFixed {
                     Button("检查选项…") { model.showProbeOptions = true }
                         .disabled(model.busy || model.probe.isRunning)
@@ -32,17 +32,16 @@ struct OverviewView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         ServiceHeader()
-                        if model.record.wizard != nil && model.config.selectedRoute != nil {
-                            Button("继续配置…", action: model.continueSetup)
+                        if model.record.wizard != nil && model.config.outbound != nil {
+                            Button("继续配置出口…", action: model.continueSetup)
                                 .disabled(!model.canContinueSetup)
                             PendingEditNote()
                         }
-                        if model.serviceConfig.selectedRoute == nil {
-                            ContentUnavailableView("尚未选择线路", systemImage: "arrow.triangle.branch",
-                                                   description: Text("配置出口和线路后，即可启动本地入口。"))
+                        OutboundPicker()
+                        NetworkSummary()
+                        if model.serviceConfig.outbound == nil {
                             CheckSummary()
                         } else {
-                            NetworkSummary()
                             path(narrow: geo.size.width < 540)
                         }
                         statistics(narrow: geo.size.width < 420)
@@ -62,32 +61,18 @@ struct OverviewView: View {
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("检查线路 · \(model.routeLabel)")
+                    Text("检查链路 · \(model.routeLabel)")
                         .font(.headline)
                         .lineLimit(1).truncationMode(.middle)
                         .help(model.routeLabel)
-                    if let route = model.serviceConfig.selectedRoute {
+                    if let route = model.serviceConfig.remoteRoute {
                         RouteHealthView(route: route)
                         if route.transport == .cloudflare {
                             CloudflareStatus(route: route)
                         }
                     }
                 }
-                Spacer()
-                Menu("切换线路") {
-                    ForEach(model.serviceConfig.endpoints) { endpoint in
-                        Section(endpoint.name) {
-                            ForEach(model.serviceConfig.routes.filter { $0.endpointID == endpoint.id }) { route in
-                                Button("\(route.name) · \(route.transport.title)") { model.selectRoute(route) }
-                                    .disabled(model.serviceConfig.selectedRouteID == route.id)
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("管理线路…") { model.navigate(.routes) }
-                }
-                .disabled(!model.canEdit)
-                .fixedSize()
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 12).padding(.top, 12)
             TunnelPath(vertical: narrow)
@@ -241,6 +226,7 @@ private struct TunnelPath: View {
         if model.selectedHealth?.healthy == false { return model.usesUU ? 1 : 0 }
         if model.uuTargetProblem != nil { return 1 }
         if model.latestProbe.passed == true { return 3 }
+        if model.serviceConfig.usesLocal { return 0 }
         switch model.latestProbe.currentStage ?? model.latestProbe.failureStage {
         case "RESPONSE": return 3
         case "OPEN/RESULT", "AUTH": return 2
@@ -250,16 +236,18 @@ private struct TunnelPath: View {
 
     var body: some View {
         let config = model.serviceConfig
-        let route = config.selectedRoute
+        let route = config.remoteRoute
         let layout = vertical ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) :
             AnyLayout(HStackLayout(spacing: 0))
         layout {
             node(.laptop, "本机\(config.proxy.entryName)", 112, 0)
             connector(1)
-            node(route?.transport.artwork ?? .ethernet, route?.transport.title ?? "未选择线路", 100, 1)
-            connector(2)
-            node(.mini, config.selectedEndpoint?.name ?? "出口", 106, 2)
-            connector(3)
+            if let route {
+                node(route.transport.artwork, route.transport.title, 100, 1)
+                connector(2)
+                node(.mini, config.selectedEndpoint?.name ?? "出口", 106, 2)
+                connector(3)
+            }
             node(.globe, config.proxy.isFixed ? "目标服务" : "目标网站", 70, 3)
         }
         .frame(maxWidth: .infinity)
@@ -281,6 +269,7 @@ private struct TunnelPath: View {
 
     private func connector(_ number: Int) -> some View {
         let failed = switch number {
+        case 1 where model.serviceConfig.usesLocal: model.latestProbe.failureStage == ProbeStage.direct.rawValue
         case 1 where model.usesUU: model.uuSummary.status == .failed
         case 1: model.selectedHealth?.healthy == false ||
             (model.latestProbe.failureStage == "TCP/TLS" && model.latestProbe.failure?.code == "ECONNREFUSED")

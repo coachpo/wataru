@@ -14,30 +14,28 @@ struct PolicyTests {
 
     @Test func profileImportIsOrderedAndDoesNotCarryLocalCredentialsOrCaptureState() throws {
         let config = configured()
-        var draft = PolicyDraft(config)
-        #expect(draft.policy.mode == .smart)
-        #expect(draft.policy.unknownAction == .auto)
-        #expect(draft.policy.defaultAction == .proxy)
+        var draft = config.policy
+        #expect(draft.mode == .smart)
+        #expect(draft.unknownAction == .auto)
+        #expect(draft.defaultAction == .proxy)
         let first = PolicyRule(id: "1", type: .app, value: "test.client", endpointID: "e", routeID: "b")
         var second = PolicyRule(id: "2", type: .suffix, value: "example.test", action: .direct)
-        draft.policy.insertOrReplace(second)
-        draft.policy.insertOrReplace(first)
+        draft.insertOrReplace(second)
+        draft.insertOrReplace(first)
         second.enabled = false
-        draft.policy.insertOrReplace(second)
-        #expect(draft.policy.rules == [first, second])
-        let data = try draft.policy.data()
+        draft.insertOrReplace(second)
+        #expect(draft.rules == [first, second])
+        let data = try draft.data()
         let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(Set(object.keys) == ["mode", "defaultAction", "unknownAction", "rules"])
         let supported = try PolicyProfile.read(from: data)
-        #expect(supported == draft.policy)
+        #expect(supported == draft)
         #expect(supported.references(route: config.routes[1]))
         #expect(supported.references(endpoint: config.endpoints[0]))
         #expect(supported.referenceError(in: config) == nil)
-        let updated = draft.applying(to: config)
-        #expect(updated.routes == config.routes)
-        #expect(updated.endpoints == config.endpoints)
-        #expect(updated.capture == config.capture)
-        #expect(updated.launchConfig?.policy == supported)
+        var updated = config
+        updated.policy = supported
+        #expect(updated.launchConfig?.configuration.policy == supported)
         let malformed = try PolicyProfile(rules: [first, first]).data()
         #expect(throws: DesktopError.self) { try PolicyProfile.read(from: malformed) }
         #expect(throws: DecodingError.self) { try PolicyProfile.read(from: Data("{}".utf8)) }
@@ -55,22 +53,27 @@ struct PolicyTests {
         #expect(config.launchConfig == nil)
     }
 
-    @Test func dnsChangesDoNotAlterCaptureAndNeverBecomeFixedMappingParameters() throws {
+    @Test func resolversAreAddressesOnly() throws {
         var config = configured()
-        var draft = PolicyDraft(config)
-        draft.resolvers = "192.0.2.1，2001:db8::1"
-        #expect(draft.resolverError == nil)
-        let changed = draft.applying(to: config)
-        #expect(changed.launchConfig?.dnsServers == ["192.0.2.1", "2001:db8::1"])
-        #expect(changed.capture == config.capture)
-        draft.resolvers = "resolver.test, 2001:db8::1"
-        #expect(draft.resolverError != nil)
-        config.proxy.fixedTarget = "127.0.0.1:8080"
-        draft.policy = PolicyProfile(mode: .direct)
-        let mapping = try #require(draft.applying(to: config).launchConfig)
-        #expect(mapping.fixedTarget == "127.0.0.1:8080")
-        #expect(mapping.policy.mode == .proxy)
-        #expect(mapping.dnsServers == nil)
+        var draft = ResolverDraft(config.dnsServers)
+        draft.text = "192.0.2.1，2001:db8::1"
+        #expect(draft.error == nil && draft.servers == ["192.0.2.1", "2001:db8::1"])
+        config.dnsServers = draft.servers
+        #expect(config.launchConfig?.configuration.dnsServers == ["192.0.2.1", "2001:db8::1"])
+        draft.text = "resolver.test, 2001:db8::1"
+        #expect(draft.error != nil)
+        config.dnsServers = draft.servers
+        #expect(config.launchConfig == nil && config.errors["dnsServers"] != nil)
+    }
+
+    @Test func rejectRulesNeverNameAnExit() throws {
+        let config = configured()
+        var rule = PolicyRule(value: "blocked.test", action: .reject)
+        #expect(rule.referenceError(in: config) == nil && rule.destination(in: config) == "拒绝")
+        rule.endpointID = "e"
+        #expect(rule.referenceError(in: config)?.contains("拒绝规则") == true)
+        let forced = PolicyRule(value: "forced.test", action: .proxy)
+        #expect(forced.destination(in: config) == "默认出口")
     }
 
     @Test func observedRouteIsIndependentOfSelectedRouteAndComponentReadiness() throws {
@@ -192,17 +195,31 @@ struct PolicyTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = ConfigStore(directory: directory, runtime: .init(corePath: try TestCore.path()))
         let model = AppModel(store: store)
-        let profile = PolicyProfile(mode: .custom, defaultAction: .direct, rules: [
+        var config = configured()
+        config.runtime = store.runtime
+        config.policy = PolicyProfile(mode: .custom, defaultAction: .direct, rules: [
             .init(id: "app", type: .app, value: "app.test", action: .proxy, endpointID: "e", routeID: "b"),
             .init(id: "broad", type: .suffix, value: "example.test", action: .direct),
             .init(id: "exact", type: .domain, value: "www.example.test", action: .proxy),
         ])
-        let result = try await model.preview(profile, host: "www.example.test", app: "app.test", port: 443)
+        let result = try await model.preview(config, host: "www.example.test", app: "app.test")
         #expect(!result.version.isEmpty && !result.conflicts.isEmpty)
         #expect(result.decision?.ruleID == "app" && result.decision?.action == .proxy)
-        #expect(result.decision?.routeID == "b" && result.decision?.endpointID == "e")
-        let unowned = try await model.preview(profile, host: "www.example.test")
+        #expect(result.decision?.routeIDs == ["b"] && result.decision?.endpointID == "e")
+        let unowned = try await model.preview(config, host: "www.example.test", app: nil)
         #expect(unowned.decision?.ruleID == "broad" && unowned.decision?.action == .direct)
+
+        // 预览使用整份配置：默认出口改变后，没有指定出口的结论随之改变，明确的规则不变。
+        config.policy = PolicyProfile(mode: .proxy, rules: [
+            .init(id: "block", type: .domain, value: "blocked.test", action: .reject),
+            .init(id: "force", type: .domain, value: "forced.test", action: .proxy, endpointID: "e"),
+        ])
+        #expect(try await model.preview(config, host: "plain.test", app: nil).decision?.routeIDs == ["a", "b"])
+        config.choose(.local)
+        #expect(try await model.preview(config, host: "plain.test", app: nil).decision?.action == .direct)
+        #expect(try await model.preview(config, host: "blocked.test", app: nil).decision?.action == .reject)
+        let forced = try await model.preview(config, host: "forced.test", app: nil).decision
+        #expect(forced?.action == .proxy && forced?.endpointID == "e")
         #expect(model.snapshot.instance == nil)
         #expect(!FileManager.default.fileExists(atPath: store.stateDirectory.appending(path: "client.pid").path))
         #expect(try store.load().version == nil)

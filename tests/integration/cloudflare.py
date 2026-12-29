@@ -23,7 +23,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 from bridge import Channel, exactly
-from console import Console
+from console import Console, configuration
 from edge import Edge
 from tunnel import address
 
@@ -99,15 +99,10 @@ class Lab:
     def instance(self, capture, token=None):
         identity = {"serverName": "localhost", "caFile": str(FIXTURES / "tls-ca.pem"),
                     "tokenFile": str(token or self.token)}
-        cloudflare = {"hostname": EDGE, "helper": str(self.args.cloudflared),
-                      "stateDir": str(self.access)}
-        config = {
-            **identity, "listenHost": LO, "listenPort": 0, "endpointID": "exit", "selectedRouteID": "cf",
-            "routes": [{"id": "cf", "endpointID": "exit", "kind": "cloudflare", **identity, "cloudflare": cloudflare}],
-            "routePolicy": "locked", "policy": {"mode": "proxy"}, "capture": capture, "networkID": "wifi/a",
-            "dnsServers": [LO], "connectTimeoutMs": 10000, "heartbeatTimeoutMs": 30000, "stallTimeoutMs": 30000,
-            "maxConnections": 32,
-        }
+        route = {"id": "cf", "kind": "cloudflare", "cloudflare": {"hostname": EDGE}}
+        components = {"cloudflare": {"helper": str(self.args.cloudflared), "stateDir": str(self.access)}}
+        config = configuration(identity, [route], components=components, capture=capture, dnsServers=[LO],
+                               maxConnections=32)
         self.revision += 1
         running = self.console.call("start", routeID="cf", configRevision=str(self.revision), config=config)
         try:

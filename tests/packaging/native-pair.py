@@ -20,7 +20,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
-from console import Console
+from console import Console, configuration
 
 VERSION = (ROOT / "VERSION").read_text().strip()
 APP = ROOT / "apps/macos/.build/Wataru Loopback.app"
@@ -199,11 +199,11 @@ def client(call, config):
         assert call("stop", expected=runtime)["state"] == "absent"
 
 
-def check_flows(linux, config, call, isolated):
+def check_flows(linux, build, call, isolated):
     with process([*linux.command, "python3", "-IB", "tests/packaging/paired-targets.py"]) as origin:
         targets = read_line(origin)
         challenges = json.loads(targets)
-        fixed = dict(config, capture={"mode": "manual"}, fixedTarget="127.0.0.1:8080", policy={"mode": "direct"})
+        fixed = build(capture={"mode": "manual"}, fixedTarget="127.0.0.1:8080", policy={"mode": "direct"})
         with client(call, fixed) as runtime:
             with socket.create_connection(("127.0.0.1", runtime["boundPort"]), timeout=15) as stream:
                 stream.sendall(b"fixed")
@@ -214,8 +214,8 @@ def check_flows(linux, config, call, isolated):
                         len(response), [(e["kind"], e.get("code"), e.get("stage"), e.get("routeID"))
                                         for e in call("snapshot")["events"]])
         rule = {"id": "test-exit", "type": "app", "value": "test.pair.via-exit", "action": "proxy", "routeID": "pipe"}
-        proxy = dict(config, capture={"mode": "transparent", "dnsProxy": True}, dnsServers=["127.0.0.1"],
-                     policy={"mode": "direct", "rules": [rule]})
+        proxy = build(capture={"mode": "transparent", "dnsProxy": True}, dnsServers=["127.0.0.1"],
+                      policy={"mode": "direct", "rules": [rule]})
         with client(call, proxy) as runtime:
             settings = json.dumps(runtime["bridge"]).encode() + b"\n"
             reply = subprocess.check_output(["./peer", "--flows"], input=settings + targets, timeout=30, **isolated)
@@ -255,22 +255,22 @@ def test(work, linux):
             return console.call(action, **fields)
 
     info = linux.prepare()
-    route = dict(id="pipe", kind="tcp", endpointID="linux", serverName=info["serverName"], dialHost="127.0.0.1")
+    route, identity = dict(id="pipe", kind="tcp", dialHost="127.0.0.1"), dict(serverName=info["serverName"])
     for key in ["caFile", "tokenFile"]:
         path = work / key
         path.write_bytes(linux.run("cat", info[key]))
-        route[key] = str(path)
+        identity[key] = str(path)
     linux.cli("start")
     try:
         assert linux.cli("doctor")["checks"]["server"]["authenticated"]["capabilities"]["ip"]
         with forward(linux, info["port"]) as port:
             route["dialPort"] = port
-            config = dict(**route, listenHost="127.0.0.1", listenPort=0, selectedRouteID="pipe",
-                          routePolicy="locked", routes=[route], policy={"mode": "smart", "rules": []},
-                          networkID="other/pair", capture={"mode": "tun", "mtu": 1500}, bypass=[],
-                          dnsServers=["10.77.0.1", "fd77:7761:7461:7275::1"], maxConnections=16,
-                          connectTimeoutMs=10000, heartbeatTimeoutMs=30000, stallTimeoutMs=30000)
-            questions = check_flows(linux, config, call, isolated)
+
+            def build(**changes):
+                return configuration(identity, [route], networkID="other/pair", maxConnections=16, **changes)
+            questions = check_flows(linux, build, call, isolated)
+            config = build(policy={"mode": "smart", "rules": []}, capture={"mode": "tun", "mtu": 1500},
+                           dnsServers=["10.77.0.1", "fd77:7761:7461:7275::1"])
             with client(call, config) as runtime:
                 results = []
                 for version in (4, 6):

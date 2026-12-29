@@ -146,8 +146,8 @@ struct EntryCollectionTests {
             #expect(reopened.primary.config.selectedRoute?.dialPort == "57725")
             #expect(restored.model.config.selectedRoute?.transport == .tcp)
             #expect(restored.model.config.selectedRoute?.dialPort == "40512")
-            #expect(restored.model.config.launchConfig?.connectTimeoutMs == 45_000)
-            #expect(restored.model.config.launchConfig?.routes.first?.kind == .tcp)
+            #expect(restored.model.config.launchConfig?.inbound.connectTimeoutMs == 45_000)
+            #expect(restored.model.config.launchConfig?.route?.kind == .tcp)
             await reopened.primary.bootstrap()
             await restored.model.bootstrap()
             await restored.model.operation?.value
@@ -157,7 +157,7 @@ struct EntryCollectionTests {
         }
     }
 
-    @Test func entryBarChangesSelectionOnlyAfterDiscardingAnUnsavedForm() async throws {
+    @Test func changingEntryAsksBeforeDiscardingAnUnsavedForm() async throws {
         try await withCollection { collection in
             let first = collection.primary
             let second = try await addSecond(collection)
@@ -165,10 +165,11 @@ struct EntryCollectionTests {
             let route = try #require(first.config.selectedRoute)
             first.editor = .route(route)
             first.dirty = true
-            let ui = MountedConsole(first, content: EntryBar(collection: collection))
+            let ui = MountedConsole(first, content: EntryManager(collection: collection))
             defer { ui.unmount() }
-            try await ui.waitUntil { ui.enabled(second.name) }
-            let button = try #require(ui.button(second.name))
+            let label = "切换到入口 \(second.name)"
+            try await ui.waitUntil { ui.enabled(label) }
+            let button = try #require(ui.button(label))
             try #require(button.accessibilityPerformPress?() == true)
             try await ui.waitUntil { first.confirmation != nil }
             #expect(collection.selected.isPrimary && first.dirty)
@@ -413,7 +414,7 @@ struct EntryCollectionTests {
 
             candidate.routePolicy = .automatic
             candidate.policy.rules = [.init(value: "example.test", action: .proxy, routeID: mapped.id)]
-            #expect(candidate.activeRoutes.map(\.id) == [original, mapped.id])
+            #expect(Participant(planned: candidate).routes.map(\.id) == [original, mapped.id])
             #expect(throws: DesktopError.self) { try collection.reserve(candidate, for: first) }
             #expect(first.captureReview(for: candidate).detail.contains(mapped.address))
             candidate.policy.rules = []
@@ -711,6 +712,7 @@ struct EntryCollectionTests {
             let second = reopened.entries[1].model
             for model in primaryFirst ? [first, second] : [second, first] { await model.bootstrap() }
             await second.operation?.value
+            await first.operation?.value
             #expect(second.snapshot.state == .listening && second.confirmation == nil)
             #expect(first.snapshot.state == .absent && ext.activations == 0)
             #expect(first.confirmation?.detail.contains("192.0.2.20:57725") == true)
@@ -741,15 +743,15 @@ struct EntryCollectionTests {
             main.onPreflight = { for await _ in gate {} }
             first.start()
             second.start()
-            let prompt = second.confirmation
-            #expect(prompt?.detail.contains("192.0.2.21:40512") == true)
-            #expect(peer.actions == [.snapshot])
             defer { resume.finish() }
+            await second.operation?.value
+            #expect(second.confirmation?.detail.contains("192.0.2.21:40512") == true)
+            #expect(peer.actions == [.snapshot, .preflight] && second.reservation == nil)
             try await confirm(second)
             resume.finish()
             await first.operation?.value
             await second.operation?.value
-            #expect(peer.actions == [.snapshot, .preflight, .start])
+            #expect(peer.actions == [.snapshot, .preflight, .preflight, .start])
             #expect(main.actions == [.snapshot, .preflight, .start, .snapshot, .snapshot, .snapshot])
             #expect(ext.sessions.map(\.mode) == [.transparent])
             #expect(first.reservedConfiguration == nil && second.reservedConfiguration == nil)
@@ -841,12 +843,13 @@ struct EntryCollectionTests {
             let peer = try #require(second.control as? SimulatedControl)
             first.apply(transparent(first.config))
             first.start()
+            await first.operation?.value
             try #require(first.confirmation?.detail.contains("192.0.2.21:40512") == true)
             peer.current.runID = UUID().uuidString
             await second.syncStatus()
             try await confirm(first)
             #expect(first.captureReview(for: first.config).needsConfirmation)
-            #expect(main.actions == [.snapshot] && first.snapshot.state == .absent)
+            #expect(main.actions == [.snapshot, .preflight] && first.snapshot.state == .absent)
         }
     }
 
@@ -861,13 +864,14 @@ struct EntryCollectionTests {
             first.apply(config)
             let backup = try ConfigurationBackup.read(collection.exportBackup())
             first.start()
+            await first.operation?.value
             let stale = try #require(first.confirmation)
             try collection.restore(backup)
             #expect(first !== collection.primary && first.confirmation == nil)
             stale.perform()
             await first.operation?.value
             #expect(first.confirmedDirectTCP.isEmpty && first.snapshot.state == .absent)
-            #expect(control.actions == [.snapshot] && !collection.hasBackground)
+            #expect(control.actions == [.snapshot, .preflight] && !collection.hasBackground)
         }
     }
 
@@ -892,19 +896,20 @@ struct EntryCollectionTests {
             try #require(background.model.snapshot.state == .absent)
             try reopened.reserve(transparent, for: reopened.primary)
             await background.model.bootstrap()
+            await background.model.operation?.value
             let control = try #require(background.model.control as? SimulatedControl)
             #expect(background.model.confirmation?.detail.contains("192.0.2.21:40512") == true)
-            #expect(control.actions == [.snapshot, .snapshot] && reopened.selected.isPrimary)
-            let ui = MountedConsole(reopened.primary, content: EntryBar(collection: reopened))
+            #expect(control.actions == [.snapshot, .snapshot, .preflight] && reopened.selected.isPrimary)
+            let ui = MountedConsole(reopened.primary, content: EntryAttention(collection: reopened))
             defer { ui.unmount() }
-            let tab = try #require(ui.button(background.name))
+            let tab = try #require(ui.button("查看入口 \(background.name)"))
             let status: String? = tab.accessibilityValue?()
             #expect(status?.contains("待确认") == true)
             try #require(tab.accessibilityPerformPress?() == true)
             try await ui.waitUntil { reopened.selected.id == background.id }
             try await confirm(background.model)
             #expect(background.model.snapshot.state == .listening)
-            #expect(control.actions == [.snapshot, .snapshot, .preflight, .start])
+            #expect(control.actions == [.snapshot, .snapshot, .preflight, .preflight, .start])
             #expect(reopened.primary.reservedConfiguration == transparent)
         }
     }
@@ -1028,6 +1033,7 @@ struct EntryCollectionTests {
             await first.bootstrap()
             await second.model.bootstrap()
             await first.operation?.value
+            await second.model.operation?.value
             try #require(first.snapshot.state == .listening && second.model.confirmation != nil)
             var opened: UUID?
             reopened.onQuit = { [weak first] in first?.monitoringInBackground = true }

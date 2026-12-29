@@ -5,7 +5,6 @@
 
 use crate::{
     control::{Action, Request, request},
-    files::{create_dir, failed},
     package::{Package, Role},
     service::{Component, Observation, Service},
     settings::Settings,
@@ -24,6 +23,9 @@ use tokio::{
 use wataru_base::{
     Fault, Result,
     clock::{sleep, within},
+};
+use wataru_process::{
+    files::{create_dir, failed},
     instance::{Channel, clear_stale, read_pid},
     log::guard_panics,
 };

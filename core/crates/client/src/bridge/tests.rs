@@ -4,13 +4,18 @@
 mod reset;
 
 use super::*;
-use crate::{events::Publisher, metrics::Metrics};
+use crate::metrics::Metrics;
 use support::{against_raw, channel, read_all, sockets, soon};
 use tokio::{
     net::UdpSocket,
     time::{Instant, advance, pause, resume},
 };
-use wataru_base::{clock::sleep, ipc};
+use wataru_base::{
+    clock::sleep,
+    events::{Notice, Publisher, Subscription},
+};
+use wataru_config::{Configuration, Plan};
+use wataru_routing::{Options, Router};
 use wataru_tls::Protocol as Alpn;
 use wataru_tunnel::{
     Tcp,
@@ -177,23 +182,27 @@ async fn udp_idle_tracks_empty_datagrams_in_both_directions() {
     within(Duration::ZERO, waiting).await.expect("最后一个空报文后的空闲期限已到");
 }
 
-fn flow(protocol: Protocol, meter: &Arc<Meter>) -> (Flow, Arc<Metrics>, ipc::Receiver) {
-    let ((_, events), peer) = ipc::pair().unwrap();
-    let metrics = Metrics::new(Publisher::new(ipc::adopt(peer).unwrap().0));
-    let trace = Trace::begin(Some(&metrics), None, &Target::new("target.test", 53), protocol);
+fn flow(protocol: Protocol, meter: &Arc<Meter>) -> (Flow, Arc<Metrics>, Subscription) {
+    let publisher = Publisher::default();
+    let events = publisher.subscribe();
+    let metrics = Metrics::new(publisher, Tasks::new());
+    let trace = Trace::begin(&metrics, None, &Target::new("target.test", 53), protocol);
     let flow = trace.hand_over(meter, Addresses::default());
     (flow, metrics, events)
 }
 
-async fn finished(metrics: &Metrics, mut events: ipc::Receiver, code: Option<&str>) {
+async fn finished(metrics: &Metrics, mut events: Subscription, code: Option<&str>) {
     assert_eq!(metrics.sample()["activeCount"], 0);
-    let mut event = async || soon(events.recv::<Value>()).await.unwrap()["event"].take();
+    let mut event = async || match soon(events.next()).await {
+        Some(Notice::Event(event)) => Value::from(event),
+        other => panic!("没有得到事件：{other:?}"),
+    };
     let opened = event().await;
     assert_eq!(opened["kind"], "tunnel.opened");
     let ended = event().await;
     assert_eq!(ended["tunnelID"], opened["tunnelID"]);
     assert_eq!(ended["kind"], if code.is_some() { "tunnel.interrupted" } else { "tunnel.closed" });
-    assert_eq!(ended["code"].as_str(), code);
+    assert_eq!(ended.get("code").and_then(Value::as_str), code);
 }
 
 fn proxy(tunnel: Tunnel) -> Datagrams {
@@ -203,6 +212,25 @@ fn proxy(tunnel: Tunnel) -> Datagrams {
 
 fn udp() -> Request {
     Request::Udp(Target::new("target.test", 53))
+}
+
+/// 由规则判为直连的 UDP 会话。
+async fn direct(target: &UdpSocket) -> (Arc<Router>, Datagrams) {
+    let plan = Plan::new(Configuration::local()).unwrap();
+    let router = Router::new(plan, Vec::new(), Options::default(), Arc::new(|_| {})).unwrap();
+    let address = target.local_addr().unwrap();
+    let destination = Destination::from(Target::new(address.ip().to_string(), address.port()));
+    let (request, signal) = (Request::Udp(destination.target.clone()), Abort::new());
+    let opened = router.datagrams(&request, &destination, &signal, &Silent).await.unwrap();
+    assert!(matches!(opened, Datagrams::Direct { .. }));
+    (router, opened)
+}
+
+struct Silent;
+
+impl Watch for Silent {
+    fn stage(&self, _: &'static str) {}
+    fn path(&self, _: Path) {}
 }
 
 async fn extension() -> (Tunnel, TlsStream) {
@@ -272,10 +300,10 @@ async fn udp_idle_waits_for_release_and_cannot_mask_an_earlier_failure() {
     for case in [Case::Failed, Case::Quiet, Case::Direct] {
         let (near, _provider) = extension().await;
         let local = near.observer();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_router, straight) = direct(&target).await;
         let (opened, upstream) = if matches!(case, Case::Direct) {
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            socket.connect(socket.local_addr().unwrap()).await.unwrap();
-            (Datagrams::Direct(socket), None)
+            (straight, None)
         } else {
             let (far, exit) = against_raw(Alpn::Packet, LIFETIME).await;
             let remote = far.observer();

@@ -61,9 +61,13 @@ struct CenterOverrideReview {
         }
         let workspace = collection.primary.store.directory
         let config = entry.model.config
-        var next = config.policy
-        next.insertOrReplace(rule)
-        let preview = try await entry.model.preview(next, host: seed.host, app: seed.signingID, port: seed.port)
+        var next = config
+        next.policy.insertOrReplace(rule)
+        let preview = if let host = seed.host {
+            try await entry.model.preview(next, host: host, app: seed.signingID)
+        } else {
+            try await entry.model.preview(next.policy)
+        }
         let result = preview.decision
         let after = result.map { "\($0.action.title) · \($0.reason)" }
             ?? "\(rule.type.title) · \(rule.value) → \(rule.action.title)"
@@ -88,7 +92,7 @@ struct CenterOverrideReview {
             }
             collection.select(entry)
             guard collection.selected.model === model else { throw ConfigStoreError.conflict }
-            // 普通入口仍走原有草稿、冲突检查和重启确认，不能在连接中心直接重启服务。
+            // 普通入口仍走原有草稿和冲突检查，不能在连接中心直接改动正在使用的规则。
             model.navigate(.policy) { model.policySeed = rule }
         }
     }

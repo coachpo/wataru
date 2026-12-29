@@ -281,12 +281,11 @@ impl Drop for User {
 /// 组装软件包目录。
 pub fn assemble(root: &Path) {
     let program = env!("CARGO_BIN_EXE_wataru-fixture");
-    for directory in ["bin", "lib", "examples"] {
+    for directory in ["bin", "examples"] {
         fs::create_dir_all(root.join(directory)).unwrap();
     }
     fs::hard_link(program, root.join("bin/wataru")).unwrap();
     symlink("wataru", root.join("bin/wataru-server")).unwrap();
-    fs::hard_link(program, root.join("lib/wataru-identity")).unwrap();
     script(&root.join("bin/uu-host"), UU_HOST);
     script(&root.join("bin/cloudflared"), CLOUDFLARED);
     fs::write(root.join("examples/cloudflared.yml"), "{}\n").unwrap();

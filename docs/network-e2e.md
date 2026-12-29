@@ -17,7 +17,7 @@ tun=(--cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw
      --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1)
 "${engine[@]}" build --target connector -t wataru-network -f .github/scripts/ci.Dockerfile .
 "${engine[@]}" run "${isolated[@]}" -v wataru-lab:/out wataru-network bash -ec '
-  cargo build --locked --release --manifest-path core/Cargo.toml -p wataru-app -p wataru-lab
+  cargo build --locked --release --manifest-path hosts/Cargo.toml -p wataru-app -p wataru-lab
   install /build/release/wataru-{core,lab} /out/'
 "${engine[@]}" run "${isolated[@]}" "${tun[@]}" -v wataru-lab:/bin-test:ro \
   --add-host only-at-exit.test:127.0.0.1 \

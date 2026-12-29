@@ -65,7 +65,7 @@ struct CenterSummary: Equatable {
     mutating func include(_ row: CenterRow) {
         total.include(row)
         let action = CenterBucket.Key.action(row.action)
-        let title = RuleAction(rawValue: row.action)?.title ?? (row.action == "reject" ? "拒绝" : "未知")
+        let title = RuleAction(rawValue: row.action)?.title ?? "未知"
         buckets[action, default: CenterBucket(id: action, title: title, subtitle: "动作")].traffic.include(row)
         if let id = row.entryID {
             let key = CenterBucket.Key.entry(id)

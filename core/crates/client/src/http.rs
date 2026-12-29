@@ -14,7 +14,7 @@ use crate::{
     checks::Check,
     connection::{Ends, Local, ends},
     metrics::{Protocol, reject},
-    open::{Applicant, Entry, Opened, open},
+    open::{Applicant, Entry, Opened, Refused, open},
 };
 use bytes::{Bytes, BytesMut};
 use exchange::Request;
@@ -40,6 +40,7 @@ use wataru_base::{
     sock::{self, LINGER},
 };
 use wataru_http1::{Body, BodyReader, ESTABLISHED, HeadReader, RequestHead, error_response};
+use wataru_routing::REJECTED;
 use wataru_tunnel::{Channel, Tcp, proto::status};
 
 /// 一条连接上同时处理的请求数。
@@ -63,7 +64,7 @@ pub async fn serve(entry: Arc<Entry>, local: Local) {
             Ending::Close(last) => close(tcp, last).await,
             Ending::Truncated => {
                 tokio::select! {
-                    () = sock::drained(tcp.stream(), entry.common.stall) => {}
+                    () = sock::drained(tcp.stream(), entry.limits().stall) => {}
                     _ = discard(&tcp) => {}
                 }
                 tcp.reset();
@@ -144,7 +145,7 @@ impl<'a> Session<'a> {
     }
 
     fn reject(&self, protocol: Option<Protocol>, code: &str) {
-        reject(self.entry.metrics.as_ref(), self.check, protocol, code);
+        reject(&self.entry.metrics, self.check, protocol, code);
     }
 
     /// 序号为 `sequence` 的响应写完后，连接不再继续使用。
@@ -297,7 +298,7 @@ impl<'a> Session<'a> {
             return Stop::Late;
         }
         let _all = self.slots.acquire_many(MAX_ACTIVE).await;
-        sleep(self.entry.common.stall).await;
+        sleep(self.entry.limits().stall).await;
         Stop::Idle
     }
 }
@@ -348,8 +349,13 @@ async fn extend(input: &mut BytesMut, more: impl Future<Output = Result<Option<B
     Ok(true)
 }
 
-const fn gateway_status(code: u8) -> u16 {
-    if code == status::TTL_EXPIRED { 504 } else { 502 }
+/// 建链失败时应答给应用的状态码。只有规则拒绝是入口自己的决定，其余都是网关错误。
+fn gateway_status(refused: &Refused) -> u16 {
+    match refused.status {
+        _ if refused.code == REJECTED => 403,
+        status::TTL_EXPIRED => 504,
+        _ => 502,
+    }
 }
 
 /// 写出最后的应答，结束写侧，再读掉应用仍在发送的内容。
@@ -364,17 +370,17 @@ async fn close(tcp: Tcp, last: &'static [u8]) {
 /// 建立 CONNECT 隧道。此后不再解析 HTTP。
 async fn connect(entry: &Entry, local: Local, head: &RequestHead) {
     let Some(target) = parse_authority(&head.target, Some(443)) else {
-        reject(entry.metrics.as_ref(), local.check.as_ref(), Some(Protocol::Connect), BAD_TARGET);
+        reject(&entry.metrics, local.check.as_ref(), Some(Protocol::Connect), BAD_TARGET);
         return close(local.tcp, error_response(400)).await;
     };
     let origin = local.origin(Protocol::Connect);
     let opened = open(entry, origin, &target.clone().into(), local.gone()).await;
     let Opened { channel, flow } = match opened {
         Ok(opened) => opened,
-        Err(refused) => return close(local.tcp, error_response(gateway_status(refused.status))).await,
+        Err(refused) => return close(local.tcp, error_response(gateway_status(&refused))).await,
     };
     // 前面的响应可能还占满发送缓冲。应答没有写完就不能转发，否则应用收到的字节会错位。
-    if let Err(fault) = local.tcp.write(Bytes::from_static(ESTABLISHED), Some(entry.common.stall)).await {
+    if let Err(fault) = local.tcp.write(Bytes::from_static(ESTABLISHED), Some(entry.limits().stall)).await {
         log(format_args!("中断 [CONNECT] {} → {target}: {fault}", local.peer));
         flow.interrupted(&fault);
         local.tcp.reset();

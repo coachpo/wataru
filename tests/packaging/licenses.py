@@ -48,7 +48,8 @@ checker = { path = "../checker" }
 """
 
 
-COPIED = ("VERSION", *notices.LOCKS, "core/Cargo.toml", "packaging/runtime/lock.json", "rules/database.json")
+COPIED = ("VERSION", *notices.LOCKS, "hosts/Cargo.toml", "packaging/runtime/lock.json",
+          "core/resources/rules/database.json")
 
 
 class CloudflaredTests(unittest.TestCase):

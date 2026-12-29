@@ -11,10 +11,7 @@ struct RouteEditor: View {
     }
 
     private var creating: Bool { !model.config.routes.contains { $0.id == original.id } }
-    private var live: Bool {
-        model.snapshot.state == .listening && model.snapshot.routeID == original.id
-            && model.config.selectedRouteID == original.id
-    }
+    private var live: Bool { model.snapshot.state == .listening && model.config.remoteRoute?.id == original.id }
 
     private var candidate: Configuration {
         var config = model.config
@@ -22,7 +19,6 @@ struct RouteEditor: View {
         return config
     }
 
-    private var restart: Bool { model.snapshot.state == .listening && candidate.launchConfig != model.config.launchConfig }
     private var errors: [String: String] {
         var result = model.config.errors(for: draft)
         result["capture"] = candidate.tunnelDNSRequirement
@@ -58,17 +54,17 @@ struct RouteEditor: View {
                             TransportPicker(selection: $draft.transport)
                             ForwardFields(route: $draft, runtime: model.config.runtime, errors: errors)
                             if let message = errors["capture"] {
-                                FieldNote(message + " 请先前往「设置 → 入口」调整。", warning: true)
+                                FieldNote(message + " 请先前往「设置 → 系统接管」调整。", warning: true)
                             }
-                            if restart {
-                                FieldNote("应用更改将重启本地服务，并中断当前连接。", warning: true)
+                            if live {
+                                FieldNote("保存后先确认新的线路可用再切换，已有连接留在原来的线路上。")
                             }
                         }
                     }
                     .disabled(!model.canEditDraft)
-                    .onSubmit { if canSave && !restart { save() } }
+                    .onSubmit { if canSave { save() } }
                 }
-                FormFooter(saveTitle: creating ? "添加线路" : restart ? "保存并重启" : "保存更改",
+                FormFooter(saveTitle: creating ? "添加线路" : "保存更改",
                            canSave: canSave, action: save) {
                     Spacer()
                     Button("取消", action: cancel)
@@ -131,8 +127,7 @@ struct EndpointEditor: View {
     private var creating: Bool { !model.config.endpoints.contains { $0.id == original.id } }
     private var count: Int { model.config.routes.filter { $0.endpointID == original.id }.count }
     private var live: Bool {
-        model.snapshot.state == .listening && model.config.selectedEndpoint?.id == original.id
-            && model.snapshot.routeID == model.config.selectedRouteID
+        model.snapshot.state == .listening && model.runningRoutes.contains { $0.endpointID == original.id }
     }
 
     private var candidate: Configuration {
@@ -153,14 +148,13 @@ struct EndpointEditor: View {
     }
 
     var body: some View {
-        let restart = model.snapshot.state == .listening && candidate.launchConfig != model.config.launchConfig
         ConsolePage(creating ? "新建出口" : "出口身份", back: cancel) {
             if live {
                 Button("重新加载身份文件", systemImage: "arrow.clockwise") {
                     model.apply(model.config, reloadIdentity: true) { model.editor = nil }
                 }
                 .disabled(!model.canEdit || draft != original)
-                .help("在原路径更换证书或凭据后，重新读取文件并重启本地服务")
+                .help("在原路径更换证书或凭据后，重新读取文件。已有连接继续使用原来的身份，直到结束。")
             }
         } content: {
             VStack(spacing: 12) {
@@ -179,9 +173,9 @@ struct EndpointEditor: View {
                         }
                     }
                     .disabled(!model.canEditDraft)
-                    .onSubmit { if canSave && !restart { save() } }
+                    .onSubmit { if canSave { save() } }
                 }
-                FormFooter(saveTitle: creating ? "新建出口" : restart ? "保存并重启" : "保存更改",
+                FormFooter(saveTitle: creating ? "新建出口" : "保存更改",
                            canSave: canSave, action: save) {
                     Spacer()
                     if check.checking {

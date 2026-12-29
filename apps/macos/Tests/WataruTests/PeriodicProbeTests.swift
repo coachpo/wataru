@@ -37,9 +37,9 @@ struct PeriodicProbeTests {
             await model.syncStatus()
             #expect(control.calls.compactMap(\.probe).count == 1)
 
-            model.selectRoute(model.config.routes[1])
+            model.choose(.route(id: model.config.routes[1].id))
             await model.operation?.value
-            try await LifecycleTests().confirm(model)
+            #expect(model.confirmation == nil && model.snapshot.instance?.sharesListener(with: original) == true)
             await model.periodicProbe.task?.value
             let switched = try #require(model.snapshot.instance)
             #expect(switched.routeID != original.routeID)

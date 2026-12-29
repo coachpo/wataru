@@ -1,0 +1,31 @@
+[package]
+name = "wataru-supervisor"
+description = "后台监管：进程生命周期、控制通道、事件记录与启动交接"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+wataru-base.workspace = true
+wataru-config.workspace = true
+wataru-process.workspace = true
+wataru-roles.workspace = true
+wataru-transports.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+# 测试程序会以监管者、入口和组件替身的角色重新执行自己，参数与正式程序相同，因此不能使用标准测试框架的入口。
+[[test]]
+name = "processes"
+harness = false

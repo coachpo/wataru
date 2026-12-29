@@ -15,8 +15,8 @@ case "${1:-all}" in
   performance) if [[ ${2:-} != rules ]]; then require_exit_name; fi ;;
 esac
 if [[ -z "$binaries" ]]; then
-  target=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
-  cargo build --locked --offline --release --manifest-path core/Cargo.toml --target-dir "$target" \
+  target=$(realpath -m "${CARGO_TARGET_DIR:-hosts/target}")
+  cargo build --locked --offline --release --manifest-path hosts/Cargo.toml --target-dir "$target" \
     -p wataru-app -p wataru-lab
   binaries="$target/release"
 fi

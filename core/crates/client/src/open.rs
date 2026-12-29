@@ -16,31 +16,35 @@ use std::{
 use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, until},
-    config::Common,
     log::log,
 };
-use wataru_routing::{Destination, Network, Path, Purpose, Ready, Watch};
-use wataru_tunnel::{
-    Channel,
-    open::{Exit, open_tcp_until, stage},
-    proto::connect_status,
-};
+use wataru_routing::{Destination, Limits, Path, Purpose, Ready, Router, Watch};
+use wataru_tunnel::{Channel, open::stage, proto::connect_status};
 
 /// 入口的运行环境，由全部本地连接共用。
 pub struct Entry {
-    pub common: Common,
-    pub egress: Egress,
+    pub router: Arc<Router>,
     /// 固定 TCP 目标，分流规则不会改变它的去向。
     pub target: Option<Target>,
-    pub metrics: Option<Arc<Metrics>>,
+    /// 不做分流，包括回环在内的全部目标都按默认出口处理。
+    pub unfiltered: bool,
+    pub metrics: Arc<Metrics>,
 }
 
-/// 业务从哪里出去。
-pub enum Egress {
-    /// 全部交给一个出口。
-    Exit(Box<Exit>),
-    /// 按规则和线路状态选择。
-    Network(Arc<Network>),
+impl Entry {
+    /// 普通业务按什么用途建链。
+    pub(crate) fn purpose(fixed: bool, unfiltered: bool) -> Purpose {
+        match (fixed, unfiltered) {
+            (true, _) => Purpose::Fixed,
+            (false, true) => Purpose::Unfiltered,
+            (false, false) => Purpose::Business,
+        }
+    }
+
+    /// 此刻生效的期限。换配置后只影响之后的等待。
+    pub fn limits(&self) -> Limits {
+        self.router.current().limits()
+    }
 }
 
 /// 唤醒通知不保证已经覆盖本轮轮询内发生的复位。取走待决错误即放弃这条本地连接。
@@ -98,8 +102,8 @@ pub async fn open(
 ) -> Result<Opened, Refused> {
     let Origin { peer, ends, check, protocol, applicant } = origin;
     let target = &destination.target;
-    let trace = Trace::begin(entry.metrics.as_ref(), check, target, protocol);
-    let limit = entry.common.connect;
+    let trace = Trace::begin(&entry.metrics, check, target, protocol);
+    let limit = entry.limits().connect;
     let deadline = Tick::now() + limit;
     let (signal, deadline) = match check {
         Some(check) => check.pending(deadline),
@@ -171,20 +175,7 @@ async fn connect(
     deadline: Tick,
     opening: &Opening<'_>,
 ) -> Result<Ready> {
-    let signal = opening.signal;
-    match &entry.egress {
-        Egress::Exit(exit) => {
-            let tunnel =
-                open_tcp_until(exit, &destination.target, signal, deadline, &|stage| opening.stage(stage)).await?;
-            Ok(Ready::from(Channel::Tunnel(tunnel)))
-        }
-        Egress::Network(network) => {
-            let purpose = match entry.target {
-                _ if checking => Purpose::Check,
-                Some(_) => Purpose::Fixed,
-                None => Purpose::Business,
-            };
-            network.tcp(destination, purpose, signal, deadline, opening).await
-        }
-    }
+    let business = Entry::purpose(entry.target.is_some(), entry.unfiltered);
+    let purpose = if checking { Purpose::Check } else { business };
+    entry.router.tcp(destination, purpose, opening.signal, deadline, opening).await
 }

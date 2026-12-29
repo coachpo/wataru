@@ -26,7 +26,7 @@ use tokio::{
 use tokio_rustls::server::TlsStream;
 use wataru_lab::{
     HOST,
-    console::{Console, Scratch},
+    console::{Console, Scratch, merge},
     target::{Tcp, Udp},
     until,
 };
@@ -140,20 +140,23 @@ fn core() -> String {
 
 async fn exercise(scratches: Arc<[Scratch; 2]>) {
     let common = json!({
-        "dnsServers": [HOST], "connectTimeoutMs": 3000, "heartbeatTimeoutMs": 3000, "stallTimeoutMs": 5000,
+        "dnsServers": [HOST],
+        "inbound": {"connectTimeoutMs": 3000, "heartbeatTimeoutMs": 3000, "stallTimeoutMs": 5000},
     });
     let [transparent, tun] = &*scratches;
     let rule = json!({"id": "app", "type": "app", "value": "org.example.proxy", "action": "proxy"});
-    let mut direct = transparent.config(CLOSED, &common);
-    direct["capture"] = json!({"mode": "transparent", "dnsProxy": true});
-    direct["policy"] = json!({"mode": "direct", "rules": [rule]});
-    let mut routed = tun.config(CLOSED, &common);
-    routed["capture"] = json!({"mode": "tun", "dnsProxy": true, "mtu": 1280});
-    // 名称需要在隧道外解析的线路。锁定在另一条线路上，内核不会真的去解析或拨号。
-    let mut named = routed["routes"][0].clone();
-    named["id"] = "named".into();
-    named["dialHost"] = "bootstrap.test".into();
-    routed["routes"].as_array_mut().expect("线路是数组").push(named);
+    let direct = json!({
+        "capture": {"mode": "transparent", "dnsProxy": true}, "policy": {"mode": "direct", "rules": [rule]},
+    });
+    let direct = transparent.config(CLOSED, &merge(common.clone(), &direct));
+    let routed = json!({
+        "capture": {"mode": "tun", "dnsProxy": true, "mtu": 1280},
+        "selection": {"routeID": "tcp", "policy": "automatic"}, "routePolicies": {"other": "locked"},
+    });
+    let mut routed = tun.config(CLOSED, &merge(common, &routed));
+    // 名称需要在隧道外解析的线路。当前网络锁定在另一条线路上，内核不会真的去解析或拨号。
+    let routes = routed["configuration"]["routes"].as_array_mut().expect("线路是数组");
+    routes.push(merge(routes[0].clone(), &json!({"id": "named", "dialHost": "bootstrap.test"})));
 
     let states = [transparent.state(), tun.state()];
     let ((mut console, mut ready), (mut other, tunnel)) =

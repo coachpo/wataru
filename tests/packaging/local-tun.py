@@ -10,7 +10,7 @@ import uuid
 
 HELPERS = Path(sys.argv[1])
 CORE = HELPERS / "wataru-core"
-DATABASE = Path(__file__).resolve().parents[2] / "rules/database.json"
+DATABASE = Path(__file__).resolve().parents[2] / "core/resources/rules/database.json"
 
 
 def call(*command, **request):

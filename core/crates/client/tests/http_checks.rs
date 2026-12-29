@@ -85,7 +85,7 @@ async fn run(lab: &TestEntry, entry: SocketAddr, plan: &Plan, signal: &Abort) ->
 /// 出口只有一个名额。前一项必须正常结束隧道，下一项才能建链，无论目标的应答是否完整。
 #[tokio::test]
 async fn http_checks_finish_their_tunnel_before_the_next_one() {
-    let exit = TestExit::start(&["--max-connections=1"]).await;
+    let exit = TestExit::start(|config| config.common.max_connections = 1).await;
     let refused = unused_port().await;
     for (response, status, code, seen) in [
         ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 200, None, Some(200)),
@@ -120,7 +120,7 @@ async fn http_checks_finish_their_tunnel_before_the_next_one() {
         }
         exit.drained().await;
         // 检查不进入业务统计，也不留下回执。
-        let sample = lab.entry.metrics.as_ref().unwrap().sample();
+        let sample = lab.entry.metrics.sample();
         assert_eq!((&sample["activeCount"], &sample["recentClosed"]), (&json!(0), &json!([])));
     }
 }
@@ -128,7 +128,7 @@ async fn http_checks_finish_their_tunnel_before_the_next_one() {
 /// 网址太长在本机就会被拒绝，不能误报成目标的响应头过大。
 #[tokio::test]
 async fn an_oversized_address_is_refused_locally() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let origin = Origin::start().await;
     let lab = patient(exit.address);
     let (entry, _task) = serve_entry(&lab).await;

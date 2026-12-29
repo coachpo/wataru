@@ -11,7 +11,7 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream},
     task::JoinSet,
 };
-use wataru_base::{Result, clock::Tick, sock};
+use wataru_base::{Abort, Result, clock::Tick, sock};
 use wataru_tunnel::{
     Channel, Protocol, Tcp, Tunnel,
     frame::END_FRAME,
@@ -21,13 +21,18 @@ use wataru_tunnel::{
 
 const PATIENT: Stall = Stall { limit: PATIENCE, tunnels: false };
 
+/// 没有外部取消的转发。
+async fn forward(far: Channel, near: Channel, stall: Stall) -> Result<()> {
+    relay(far, near, stall, &Abort::new()).await
+}
+
 /// 应用 ⇄ [TCP ⇄ 隧道] ⇄ 对端隧道。返回（应用侧套接字，对端隧道，转发结果）。
 async fn bridge(protocol: Protocol, stall: Stall) -> (TcpStream, Tunnel, tokio::task::JoinHandle<Result<()>>) {
     let (near, far) = tunnels(protocol, SECOND, SECOND).await;
     let (app, local) = sockets().await;
     near.monitor();
     far.monitor();
-    let task = tokio::spawn(relay(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), stall));
+    let task = tokio::spawn(forward(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), stall));
     (app, far, task)
 }
 
@@ -71,7 +76,7 @@ async fn a_slow_application_still_gets_everything() {
     // 发送方等待 TLS 关闭的期限就是存活期限，应用要在这之内把积压读到低水位。
     let (near, far) = tunnels(Protocol::Tcp, PATIENCE, PATIENCE).await;
     let (mut app, local) = sockets().await;
-    let task = tokio::spawn(relay(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), PATIENT));
+    let task = tokio::spawn(forward(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), PATIENT));
     app.shutdown().await.unwrap();
     assert_eq!(soon(collect(&far)).await.unwrap(), b"");
     let body = pattern(1_500_000, 13);
@@ -108,10 +113,10 @@ async fn a_reset_right_after_the_data_loses_nothing() {
         let mut relays = JoinSet::new();
         if tunneled {
             let (near, far) = tunnels(Protocol::Tcp, SECOND, SECOND).await;
-            relays.spawn(relay(Channel::Tunnel(near), local, PATIENT));
-            relays.spawn(relay(Channel::Tunnel(far), upstream, PATIENT));
+            relays.spawn(forward(Channel::Tunnel(near), local, PATIENT));
+            relays.spawn(forward(Channel::Tunnel(far), upstream, PATIENT));
         } else {
-            relays.spawn(relay(upstream, local, PATIENT));
+            relays.spawn(forward(upstream, local, PATIENT));
         }
         let (mut sender, mut receiver) = if upward { (app, site) } else { (site, app) };
         // 大块超过发送队列和系统缓冲的余量，复位到达时一部分还停在途中。
@@ -171,7 +176,7 @@ async fn the_tail_outlives_tls_but_not_the_stall_limit() {
         let (mut app, local) = (app.unwrap(), local.unwrap().0);
         SockRef::from(&local).set_send_buffer_size(4096).unwrap();
         let stall = Stall { limit, tunnels: false };
-        let task = tokio::spawn(relay(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), stall));
+        let task = tokio::spawn(forward(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), stall));
         app.shutdown().await.unwrap();
         assert_eq!(soon(collect(&far)).await.unwrap(), b"");
         far.write(body.clone()).await.unwrap();
@@ -197,7 +202,7 @@ async fn the_tail_outlives_tls_but_not_the_stall_limit() {
 async fn truncated_tunnels_reset_the_application() {
     let (tunnel, mut peer) = against_raw(Protocol::Tcp, SECOND).await;
     let (mut app, local) = sockets().await;
-    let task = tokio::spawn(relay(Channel::Tunnel(tunnel), Channel::Tcp(Tcp::new(local)), PATIENT));
+    let task = tokio::spawn(forward(Channel::Tunnel(tunnel), Channel::Tcp(Tcp::new(local)), PATIENT));
     peer.write_all(&[0, 0, 4, b'p', b'a', b'r', b't']).await.unwrap();
     peer.flush().await.unwrap();
     app.read_exact(&mut [0; 4]).await.unwrap();
@@ -264,7 +269,7 @@ async fn half_closed_applications_must_keep_making_progress() {
     let (near, far) = tunnels(Protocol::Tcp, PATIENCE, PATIENCE).await;
     let (mut app, local) = sockets().await;
     let stall = Stall { limit, tunnels: false };
-    let task = tokio::spawn(relay(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), stall));
+    let task = tokio::spawn(forward(Channel::Tunnel(near), Channel::Tcp(Tcp::new(local)), stall));
     let started = Tick::now();
     far.finish();
     assert_eq!(soon(app.read(&mut [0; 1])).await.unwrap(), 0);
@@ -299,7 +304,7 @@ async fn waiting_for_an_answer_is_not_a_stall() {
 async fn a_dead_tunnel_is_noticed_after_the_application_finished_reading() {
     let (tunnel, mut peer) = against_raw(Protocol::Tcp, SECOND).await;
     let (mut app, local) = sockets().await;
-    let task = tokio::spawn(relay(Channel::Tunnel(tunnel), Channel::Tcp(Tcp::new(local)), PATIENT));
+    let task = tokio::spawn(forward(Channel::Tunnel(tunnel), Channel::Tcp(Tcp::new(local)), PATIENT));
     peer.write_all(&END_FRAME).await.unwrap();
     peer.flush().await.unwrap();
     assert_eq!(soon(app.read(&mut [0; 1])).await.unwrap(), 0);
@@ -351,7 +356,7 @@ async fn direct_connections_use_the_same_rules() {
     let (near, far) = (Tcp::new(local), Tcp::new(upstream));
     let meter = far.meter().clone();
     meter.start();
-    let task = tokio::spawn(relay(Channel::Tcp(far), Channel::Tcp(near), PATIENT));
+    let task = tokio::spawn(forward(Channel::Tcp(far), Channel::Tcp(near), PATIENT));
     app.write_all(b"ping").await.unwrap();
     app.shutdown().await.unwrap();
     let mut request = Vec::new();
@@ -366,7 +371,7 @@ async fn direct_connections_use_the_same_rules() {
     assert_eq!((meter.up(), meter.down()), (4, 6));
 
     let ((mut app, local), (upstream, site)) = (sockets().await, sockets().await);
-    let task = tokio::spawn(relay(Channel::Tcp(Tcp::new(upstream)), Channel::Tcp(Tcp::new(local)), PATIENT));
+    let task = tokio::spawn(forward(Channel::Tcp(Tcp::new(upstream)), Channel::Tcp(Tcp::new(local)), PATIENT));
     sock::reset(site, false);
     assert!(soon(app.read(&mut [0; 1])).await.is_err());
     assert_eq!(soon(task).await.unwrap().unwrap_err().code(), "ECONNRESET");
@@ -386,7 +391,7 @@ async fn bridge_bounds_the_last_batch_even_if_no_more_writes_follow() {
     let (mut upstream, local) = sockets().await;
     upstream.shutdown().await.unwrap();
     let stall = Stall { limit: Duration::from_millis(150), tunnels: true };
-    let result = relay(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall);
+    let result = forward(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall);
     let error = tokio::time::timeout(5 * SECOND, result).await.unwrap().unwrap_err();
     assert_eq!(error.code(), "ETIMEDOUT");
 }
@@ -400,7 +405,7 @@ async fn bridge_bounds_a_finite_burst_without_a_fin() {
     let sink = Tunnel::start(tls, &[], wataru_tunnel::link::Framing::Frames, lifetime).unwrap();
     let (mut upstream, local) = sockets().await;
     let stall = Stall { limit: Duration::from_millis(250), tunnels: true };
-    let task = tokio::spawn(relay(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall));
+    let task = tokio::spawn(forward(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall));
     upstream.write_all(&[5; 60_000]).await.unwrap();
     soon(peer.read_exact(&mut [0])).await.unwrap();
     let error = tokio::time::timeout(3 * SECOND, task).await.unwrap().unwrap().unwrap_err();
@@ -421,7 +426,7 @@ async fn a_slow_bridge_renews_its_write_limit_on_partial_flushes() {
     let (mut upstream, local) = sockets().await;
     upstream.shutdown().await.unwrap();
     let stall = Stall { limit: Duration::from_millis(600), tunnels: true };
-    let task = tokio::spawn(relay(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall));
+    let task = tokio::spawn(forward(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall));
     for data in body.chunks(SEND_PAYLOAD) {
         let mut record = vec![0; data.len() + 3];
         soon(peer.read_exact(&mut record)).await.unwrap();
@@ -451,7 +456,7 @@ async fn a_failed_end_flush_keeps_the_reverse_prefix() {
     writer.shutdown().await.unwrap();
     soon(near.failed()).await;
     let stall = Stall { limit: SECOND, tunnels: true };
-    assert!(soon(relay(Channel::Tunnel(far), Channel::Tunnel(near), stall)).await.is_err());
+    assert!(soon(forward(Channel::Tunnel(far), Channel::Tunnel(near), stall)).await.is_err());
     assert_eq!(soon(read_all(&mut reader)).await.0, frame);
 }
 
@@ -472,7 +477,7 @@ async fn a_reset_does_not_restart_the_tail_budget_while_draining() {
     SockRef::from(&local).set_send_buffer_size(4096).unwrap();
     tokio::time::pause();
     let started = Tick::now();
-    let outcome = relay(Channel::Tunnel(tunnel), Channel::Tcp(Tcp::new(local)), PATIENT).await;
+    let outcome = forward(Channel::Tunnel(tunnel), Channel::Tcp(Tcp::new(local)), PATIENT).await;
     assert!(outcome.is_err());
     assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
 }
@@ -492,7 +497,7 @@ async fn reset_during_tunnel_write(reverse: bool, length: usize, resumes: bool) 
     let (mut app, local) = sockets().await;
     let (source, sink) = (Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink));
     let (far, near) = if reverse { (source, sink) } else { (sink, source) };
-    let task = tokio::spawn(relay(far, near, PATIENT));
+    let task = tokio::spawn(forward(far, near, PATIENT));
     let body = pattern(length, 44);
     app.write_all(&body).await.unwrap();
     sock::drained(&app, PATIENCE).await;
@@ -567,7 +572,7 @@ async fn a_half_close_before_failure_does_not_discard_the_blocked_tail() {
     soon(near.ended()).await;
     let left = near.observer();
     let stall = Stall { limit: PATIENCE, tunnels: true };
-    let mut forwarding = std::pin::pin!(relay(Channel::Tunnel(far), Channel::Tunnel(near), stall));
+    let mut forwarding = std::pin::pin!(forward(Channel::Tunnel(far), Channel::Tunnel(near), stall));
     let mut wire = vec![0; 3];
     let disconnect = async {
         reader.read_exact(&mut wire).await.unwrap();
@@ -620,7 +625,7 @@ async fn bridge_reclaims_both_drivers_if_a_peer_breaks_during_tls_shutdown() {
         let (near, mut extension) = against_raw(Protocol::Bridge, PATIENCE).await;
         let observed = [far.observer(), near.observer()];
         let stall = Stall { limit: PATIENCE, tunnels: true };
-        let task = tokio::spawn(relay(Channel::Tunnel(far), Channel::Tunnel(near), stall));
+        let task = tokio::spawn(forward(Channel::Tunnel(far), Channel::Tunnel(near), stall));
         for peer in [&mut exit, &mut extension] {
             peer.write_all(&END_FRAME).await.unwrap();
             peer.flush().await.unwrap();
@@ -645,7 +650,7 @@ async fn bridged_tunnels_are_bounded_in_both_directions() {
     for reverse in [false, true] {
         let (near, extension) = tunnels(Protocol::Tcp, SECOND, SECOND).await;
         let (exit, remote) = tunnels(Protocol::Tcp, SECOND, SECOND).await;
-        let task = tokio::spawn(relay(Channel::Tunnel(exit), Channel::Tunnel(near), Stall { limit, tunnels: true }));
+        let task = tokio::spawn(forward(Channel::Tunnel(exit), Channel::Tunnel(near), Stall { limit, tunnels: true }));
         let source = if reverse { &extension } else { &remote };
         let body = Bytes::from(pattern(1 << 20, 16));
         soon(async { while source.write(body.clone()).await.is_ok() {} }).await;

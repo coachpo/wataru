@@ -84,14 +84,14 @@ impl Session<'_> {
         };
         let Upstream { channel, flow, route, host } = upstream;
         let stalled = || {
-            let limit = self.entry.common.stall.as_millis();
+            let limit = self.entry.limits().stall.as_millis();
             log(format_args!("失败 [HTTP] {route}: 请求无进展（{limit}ms）"));
             flow.response_failed(TIMED_OUT);
         };
 
         let outcome = {
             let transfer = Transfer { channel: &channel, head: &head, host: &host, reply: &reply };
-            self.drive(sequence, &reply, pin!(transfer.run(&mut body))).await
+            self.drive(sequence, &reply, pin!(flow.signal().attempt(transfer.run(&mut body)))).await
         };
         let complete = outcome.is_ok();
         match outcome {
@@ -123,7 +123,7 @@ impl Session<'_> {
             Channel::Tunnel(tunnel) if complete && flow.check().is_none() => Some(tunnel.observer()),
             _ => None,
         };
-        tokio::join!(release(channel, complete, &flow, &route, self.entry.common.stall), async {
+        tokio::join!(release(channel, complete, &flow, &route, self.entry.limits().stall), async {
             let outcome = self.drive(sequence, &reply, pin!(delivered(&reply, &mut body))).await;
             if outcome.is_err()
                 && !reply.is_written()
@@ -160,7 +160,7 @@ impl Session<'_> {
         let origin =
             Origin { peer: self.peer, ends: self.ends, check: self.check, protocol: Protocol::Http, applicant: self };
         let opened = open(self.entry, origin, &target.into(), self.cancelled(sequence)).await;
-        let Opened { channel, flow } = opened.map_err(|refused| gateway_status(refused.status))?;
+        let Opened { channel, flow } = opened.map_err(|refused| gateway_status(&refused))?;
         log(format_args!("隧道 [HTTP] {route}"));
         Ok(Upstream { channel, flow, route, host })
     }
@@ -182,7 +182,7 @@ impl Session<'_> {
             biased;
             _ = self.cancelled(sequence) => Err(Failure::Cancelled),
             result = work => result.map_err(Failure::Broken),
-            () = reply.stalled(self.entry.common.stall) => Err(Failure::Stalled),
+            () = reply.stalled(self.entry.limits().stall) => Err(Failure::Stalled),
         }
     }
 }

@@ -17,7 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 from bridge import Channel, covers
-from console import Console
+from console import Console, configuration
 
 FIXTURES = ROOT / "core/test/fixtures"
 CORE = os.environ["WATARU_CORE"]
@@ -64,14 +64,14 @@ def closed_snapshot(console, tunnel_id):
         time.sleep(0.01)
 
 
-def check_lock(console, config, route):
+def check_lock(console, build, route):
     """换到锁定线路的网络后，原先经备用线承载的 IP 会话不能继续，也不能悄悄换线。"""
     with socket.create_server((LO, 0)) as unavailable:
         # 只监听、从不完成握手的线路。
         locked = {**route, "id": "locked", "dialPort": unavailable.getsockname()[1]}
         unavailable.listen(0)
-        candidate = {**config, "selectedRouteID": "locked", "routes": [locked, route], "connectTimeoutMs": 1500,
-                     "routePolicy": "automatic", "routePolicies": {"metered": "locked"}}
+        candidate = build([locked, route], connectTimeoutMs=1500, routePolicy="automatic",
+                          routePolicies={"metered": "locked"})
         with instance(console, candidate, "locked", "0") as running:
             session = Channel(running["bridge"], "ip")
             routes = Channel(running["bridge"], "routes")
@@ -97,15 +97,17 @@ def main(helper):
         token.write_text(secrets.token_urlsafe(32))
         with exit_service(token, helper) as port, Console(CORE, state) as console:
             identity = {"serverName": "localhost", "caFile": str(FIXTURES / "tls-ca.pem"), "tokenFile": str(token)}
-            route = {"id": "plain", "endpointID": "exit", "kind": "tcp", "dialHost": LO, "dialPort": port, **identity}
-            config = {
-                **identity, "listenHost": LO, "listenPort": 0, "endpointID": "exit", "selectedRouteID": route["id"],
-                "routePolicy": "locked", "routes": [route], "policy": {"mode": "smart", "rules": []},
-                "networkID": "wifi/a", "capture": {"mode": "tun", "mtu": 1500},
-                "bypass": ["2001:db8:20::/64", "192.0.2.33"], "dnsServers": ["10.0.0.4", "fd12::45"],
-                "maxConnections": 16, "connectTimeoutMs": 3000, "heartbeatTimeoutMs": 5000, "stallTimeoutMs": 5000,
-            }
-            check_lock(console, config, route)
+            route = {"id": "plain", "kind": "tcp", "dialHost": LO, "dialPort": port}
+
+            def build(routes, **changes):
+                return configuration(identity, routes, **{
+                    "policy": {"mode": "smart", "rules": []}, "capture": {"mode": "tun", "mtu": 1500},
+                    "bypass": ["2001:db8:20::/64", "192.0.2.33"], "dnsServers": ["10.0.0.4", "fd12::45"],
+                    "maxConnections": 16, "connectTimeoutMs": 3000, "heartbeatTimeoutMs": 5000, "stallTimeoutMs": 5000,
+                    **changes,
+                })
+            check_lock(console, build, route)
+            config = build([route])
             with instance(console, config, route["id"], "1") as running:
                 exchange(console, config, running)
 
@@ -115,15 +117,16 @@ ENDS = {"peerHost", "peerPort", "localHost", "localPort", "realIP"}
 
 
 def exchange(console, config, running):
+    servers = config["configuration"]["dnsServers"]
     session = Channel(running["bridge"], "ip")
     routes = Channel(running["bridge"], "routes")
     plan = session.reply
     assert routes.line() == plan
-    assert plan["mtu"] == 1280 and plan["dnsServers"] == config["dnsServers"], plan
+    assert plan["mtu"] == 1280 and plan["dnsServers"] == servers, plan
     assert plan["includedRoutes"] == ["0.0.0.0/0", "::/0"]
     for address in (LO, "::1", "192.0.2.33", "2001:db8:20::7", "223.5.5.5", "fd12::46"):
         assert covers(plan["excludedRoutes"], address), address
-    for address in ("8.8.8.8", "2606:4700:4700::1111", *config["dnsServers"]):
+    for address in ("8.8.8.8", "2606:4700:4700::1111", *servers):
         assert not covers(plan["excludedRoutes"], address), address
     console.call("networkChanged", networkID="wired/b", expected=console.call("snapshot"))
     assert routes.line() == plan

@@ -1,20 +1,17 @@
-//! 监听、连接名额与停机信号。
+//! 监听与连接名额。
 
 use crate::{
     abort::Abort,
     clock::{Tick, Timer, sleep, within},
     fault::{Fault, Result, errno_name},
-    ipc::Receiver,
     listener::address_text,
     log::{DROP_WINDOW, log},
     resolve::{Resolver, literal},
 };
-use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::{convert::Infallible, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    signal::unix::{Signal, SignalKind, signal},
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
 };
@@ -25,34 +22,9 @@ const EXHAUSTED: Duration = Duration::from_millis(50);
 /// 名额用满时，新连接最多等这么久。对端看到会话结束就可能立即再连，而归还名额的任务也许还没轮到运行。
 const HANDBACK: Duration = Duration::from_millis(100);
 
-/// 受管角色在启动期间失去监管者时返回 `None`。独立角色的通道只用来通知监听结果。
-pub async fn startup<T>(
-    supervised: bool,
-    messages: Option<&mut Receiver>,
-    start: impl Future<Output = T>,
-) -> Option<T> {
-    let Some(parent) = messages.filter(|_| supervised) else { return Some(start.await) };
-    tokio::select! {
-        biased;
-        () = parent.disconnected() => None,
-        started = start => Some(started),
-    }
-}
-
 pub struct Listening {
     pub socket: TcpListener,
     pub address: SocketAddr,
-}
-
-impl Listening {
-    /// 通知父进程已就绪。监管者、Linux 管理器和测试都以它为准，不解析日志。
-    pub fn announcement(&self, host: &str) -> Value {
-        json!({
-            "type": "listening", "host": host, "port": self.address.port(),
-            "boundAddress": address_text(&self.address),
-            "boundFamily": if self.address.is_ipv6() { "IPv6" } else { "IPv4" },
-        })
-    }
 }
 
 /// 绑定一个地址。主机名只取首个非链路本地的结果，`::` 同时接收 IPv4。
@@ -182,94 +154,10 @@ fn code_of(error: &io::Error) -> String {
     error.raw_os_error().and_then(errno_name).map_or_else(|| error.to_string(), str::to_owned)
 }
 
-/// 停机信号。要在报告就绪之前登记：此后随时可能收到信号，按默认处置会被当成异常退出。
-pub struct Signals {
-    interrupt: Signal,
-    terminate: Signal,
-}
-
-impl Signals {
-    pub fn watch() -> Self {
-        Self {
-            interrupt: signal(SignalKind::interrupt()).expect("无法登记 SIGINT"),
-            terminate: signal(SignalKind::terminate()).expect("无法登记 SIGTERM"),
-        }
-    }
-
-    /// 等到需要停机，返回写入日志的原因。`parent` 在父进程通道关闭时完成。
-    pub async fn stop_requested(mut self, parent: Option<impl Future<Output = ()>>) -> &'static str {
-        let disconnected = async {
-            match parent {
-                Some(parent) => parent.await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            _ = self.interrupt.recv() => "SIGINT",
-            _ = self.terminate.recv() => "SIGTERM",
-            () = disconnected => "disconnect",
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc;
-    use std::{io::Write, os::unix::net::UnixStream};
     use tokio::{io::AsyncReadExt, time::timeout};
-
-    #[tokio::test]
-    async fn startup_releases_the_listener_when_the_supervisor_leaves_during_lookup() {
-        let ((reply, mut inbox), channel) = ipc::pair().unwrap();
-        let (supervisor, mut events) = ipc::adopt(channel).unwrap();
-        assert!(supervisor.send(&"network"));
-        assert_eq!(inbox.recv::<String>().await.unwrap(), "network");
-
-        let start = async {
-            let bridge = listen("127.0.0.1", 0).await.unwrap();
-            assert!(reply.send(&bridge.address.port()));
-            std::future::pending::<()>().await;
-            bridge
-        };
-        let leave = async move {
-            let port = events.recv::<u16>().await.unwrap();
-            assert!(supervisor.send(&"routes"));
-            supervisor.flushed().await;
-            drop(supervisor);
-            port
-        };
-        let role = startup(true, Some(&mut inbox), start);
-        let (started, port) = timeout(Duration::from_secs(3), async { tokio::join!(role, leave) })
-            .await
-            .expect("监管者已退出，不能继续等待监听地址解析");
-        assert!(started.is_none());
-        listen("127.0.0.1", port).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn startup_preserves_messages_after_setup_including_an_unfinished_line() {
-        let ((_reply, mut inbox), channel) = ipc::pair().unwrap();
-        let mut supervisor = UnixStream::from(channel);
-        supervisor.write_all(b"\"network\"\n\"routes\"\ninvalid\n\"sample\"\n\"net").unwrap();
-        assert_eq!(inbox.recv::<String>().await.unwrap(), "network");
-        startup(true, Some(&mut inbox), async {}).await.unwrap();
-        supervisor.write_all(b"workChanged\"\n\"probe\"\n").unwrap();
-        drop(supervisor);
-        for expected in ["routes", "sample", "networkChanged", "probe"] {
-            assert_eq!(inbox.recv::<String>().await.unwrap(), expected);
-        }
-        assert!(inbox.recv::<String>().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_closed_notification_channel_does_not_cancel_standalone_startup() {
-        let ((_reply, mut inbox), channel) = ipc::pair().unwrap();
-        drop(channel);
-        assert!(inbox.recv::<Value>().await.is_none());
-        let listening = startup(false, Some(&mut inbox), listen("127.0.0.1", 0)).await.unwrap().unwrap();
-        assert_ne!(listening.address.port(), 0);
-    }
 
     #[tokio::test]
     async fn reports_the_port_that_is_taken() {
@@ -278,8 +166,6 @@ mod tests {
         let fault = listen("127.0.0.1", port).await.err().unwrap();
         assert_eq!(fault.code(), "EADDRINUSE");
         assert_eq!(fault.to_string(), format!("端口 {port} 已被占用"));
-        let message = first.announcement("127.0.0.1");
-        assert_eq!((&message["port"], &message["boundFamily"]), (&json!(port), &json!("IPv4")));
     }
 
     #[tokio::test]

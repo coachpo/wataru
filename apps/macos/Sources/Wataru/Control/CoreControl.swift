@@ -3,26 +3,26 @@ import Foundation
 extension ControlRequest {
     /// 仅在发给内核时补入本次安装的组件位置，绝不随线路导入或从业务配置恢复。
     mutating func attachHelpers(uuClient: URL, cloudflared: URL, store: ConfigStore) {
-        func uuSettings(_ value: inout LaunchConfig.UU?) {
-            value?.helper = uuClient.path
-            value?.stateDir = store.uuDirectory.path
-        }
-        func accessSettings(_ value: inout LaunchConfig.Cloudflare?) {
-            value?.helper = cloudflared.path
-            value?.stateDir = store.cloudflareDirectory.path
-        }
-        if var config {
-            uuSettings(&config.uu)
-            accessSettings(&config.cloudflare)
-            for index in config.routes.indices {
-                uuSettings(&config.routes[index].uu)
-                accessSettings(&config.routes[index].cloudflare)
-            }
-            self.config = config
-        }
+        config?.components = .init(
+            uu: .init(helper: uuClient.path, stateDir: store.uuDirectory.path),
+            cloudflare: .init(helper: cloudflared.path, stateDir: store.cloudflareDirectory.path)
+        )
         uu?.helper = uuClient.path
         uu?.stateDir = store.uuDirectory.path
-        accessSettings(&cloudflare)
+        cloudflare?.helper = cloudflared.path
+        cloudflare?.stateDir = store.cloudflareDirectory.path
+        exit?.connector?.helper = cloudflared.path
+    }
+}
+
+/// 一个适配器管理的后台：本地入口或网络出口。两者的状态目录、进程和日志互不相干。
+struct ControlTarget: Sendable {
+    let stateDirectory: URL
+    var arguments: [String] = []
+
+    static func entry(_ store: ConfigStore) -> Self { Self(stateDirectory: store.stateDirectory) }
+    static func exit(_ store: ExitStore) -> Self {
+        Self(stateDirectory: store.stateDirectory, arguments: ["--role", "server"])
     }
 }
 
@@ -30,13 +30,16 @@ extension ControlRequest {
 @MainActor
 final class CoreControl: DesktopControlling {
     private let store: ConfigStore
+    private let target: ControlTarget
     private let helper: URL
     private let cloudflared: URL
     private var channel: ControlChannel?
 
-    init(store: ConfigStore, helper: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/uu-client"),
+    init(store: ConfigStore, target: ControlTarget? = nil,
+         helper: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/uu-client"),
          cloudflared: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/cloudflared")) {
         self.store = store
+        self.target = target ?? .entry(store)
         self.helper = helper
         self.cloudflared = cloudflared
     }
@@ -49,7 +52,8 @@ final class CoreControl: DesktopControlling {
         request.attachHelpers(uuClient: helper, cloudflared: cloudflared, store: store)
         let previous = channel
         if let previous, previous.connected, previous.runtime == runtime,
-           [.snapshot, .probe, .stop, .clearLearning, .networkChanged, .policyPreview].contains(request.action) {
+           [.snapshot, .probe, .stop, .apply, .checkRoute, .clearLearning, .networkChanged,
+            .policyPreview].contains(request.action) {
             return try await previous.send(request, progress: progress)
         }
         try await awaitAccess(to: runtime.corePath)
@@ -58,7 +62,7 @@ final class CoreControl: DesktopControlling {
         guard FileManager.default.isExecutableFile(atPath: runtime.corePath) else {
             throw DesktopError(code: "ERR_CORE", message: "找不到内置内核，请重新安装 Wataru。", field: "corePath")
         }
-        let fresh = try ControlChannel(runtime: runtime, stateDirectory: store.stateDirectory)
+        let fresh = try ControlChannel(runtime: runtime, target: target)
         let result: T = try await fresh.send(request, progress: progress)
         if request.action == .start || ([.snapshot, .policyPreview].contains(request.action) && channel === previous) {
             channel = fresh
@@ -95,8 +99,8 @@ private struct Response<Payload: Decodable>: Decodable {
 extension ControlRequest {
     // 内核、文件和策略校验沿用普通请求的余量；每条内置线路还会依次执行最长 5 秒的版本检查。
     private var preflightSeconds: Int {
-        let components = config?.routes.count { $0.kind != .tcp } ?? 0
-        return 12 + components * 5
+        let components = config?.configuration.routes.count { $0.kind != .tcp } ?? 0
+        return 12 + (components + (exit?.connector == nil ? 0 : 1)) * 5
     }
 
     /// 只用于适配器无应答，长于它自己对每项操作的期限。
@@ -104,6 +108,8 @@ extension ControlRequest {
         switch action {
         case .probe: 245
         case .preflight: preflightSeconds
+        // 切换和单独检查先预检，再等新线路可用。内核自己最多等 35 秒。
+        case .apply where compare != true, .checkRoute: preflightSeconds + 40
         // 启动会再次预检，交接期限之后仍可能撤销监管者并等待强制回收。
         case .start: preflightSeconds + 15 + 24 + 1
         case .stop: 45 // 写入和应答各有 20 秒。
@@ -130,8 +136,9 @@ private final class ControlChannel {
     private let writer = DispatchQueue(label: "Wataru.commands")
     private(set) var connected = true
 
-    init(runtime: RuntimeConfig, stateDirectory: URL) throws {
+    init(runtime: RuntimeConfig, target: ControlTarget) throws {
         self.runtime = runtime
+        let stateDirectory = target.stateDirectory
         try FileManager.default.createDirectory(
             at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let inbound = Pipe()
@@ -139,7 +146,7 @@ private final class ControlChannel {
         input = outbound.fileHandleForWriting
         process.executableURL = URL(fileURLWithPath: runtime.corePath)
         process.currentDirectoryURL = stateDirectory
-        process.arguments = ["desktop", "--state-dir", stateDirectory.path]
+        process.arguments = ["desktop", "--state-dir", stateDirectory.path] + target.arguments
         // 不继承终端中的代理、动态库注入、信任覆盖或 TUNNEL_* 配置。
         process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
         process.standardInput = outbound

@@ -38,7 +38,8 @@ final class LocalTunHealth {
         let participating = Set(members.map(\.id))
         for entry in collection.entries where participating.contains(entry.localTunID) {
             let id = entry.localTunID
-            if config == self.config, let owner = owners[id], entry.model.snapshot.instance == owner,
+            if config == self.config, let owner = owners[id],
+               entry.model.snapshot.instance?.sharesListener(with: owner) == true,
                let sample = previous[id], sample.belongs(to: entry.model.snapshot) {
                 samples[id] = sample
             }
@@ -127,7 +128,8 @@ final class LocalTunHealth {
         let expected = Dictionary(uniqueKeysWithValues: members.compactMap { member -> (String, HealthOwner)? in
             guard let entry = collection.entries.first(where: { $0.localTunID == member.id }),
                   let owner = HealthOwner.observed(in: entry.model.snapshot),
-                  !periodic || owners[member.id] == owner.instance else { return nil }
+                  // 更换线路后仍是同一个监听，按新线路重新取样；换了监管者或进程就不再是核对过的入口。
+                  !periodic || owners[member.id]?.sharesListener(with: owner.instance) == true else { return nil }
             return (member.id, owner)
         })
         pending = expected

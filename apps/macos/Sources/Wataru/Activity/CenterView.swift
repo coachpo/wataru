@@ -149,7 +149,6 @@ struct CenterView: View {
                     Picker("路径", selection: $connectionFilter.action) {
                         Text("全部路径").tag("")
                         ForEach(RuleAction.allCases, id: \.self) { Text($0.title).tag($0.rawValue) }
-                        Text("拒绝").tag("reject")
                     }
                     Picker("协议", selection: $connectionFilter.method) {
                         Text("全部协议").tag("")

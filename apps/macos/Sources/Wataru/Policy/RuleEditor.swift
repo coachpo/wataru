@@ -67,7 +67,7 @@ struct RuleEditor: View {
                             .labelsHidden()
                             .pickerStyle(.segmented)
                             .onChange(of: rule.action) {
-                                if rule.action == .direct {
+                                if rule.action != .proxy {
                                     rule.endpointID = nil
                                     rule.routeID = nil
                                 }
@@ -75,9 +75,7 @@ struct RuleEditor: View {
                         }
                         if rule.action == .proxy { destination }
                     }
-                    FieldNote(rule.action == .proxy
-                              ? "指定线路不可用时不会改为直连。留空时使用当前出口和线路策略。"
-                              : "明确指定直连后，即使连接失败也不会转用代理。")
+                    FieldNote(rule.action.explanation)
                     if let issue = rule.referenceError(in: model.config) ?? issue { FieldNote(issue, warning: true) }
                 }
                 .controlSize(.large)
@@ -148,7 +146,7 @@ struct RuleEditor: View {
                     rule.routeID = nil
                 }
             )) {
-                Text("当前出口").tag(String?.none)
+                Text("默认出口").tag(String?.none)
                 ForEach(model.config.endpoints) { endpoint in
                     Text("\(endpoint.name) · \(endpoint.serverName)").tag(Optional(endpoint.id))
                 }

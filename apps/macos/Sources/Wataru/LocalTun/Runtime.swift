@@ -339,6 +339,34 @@ final class LocalTunRuntime {
         }
     }
 
+    /// 接管期间入口只能在不改变监听的前提下更换线路。候选不符合入口要求，或者它的外层地址会被接管时拒绝切换，
+    /// 原来的线路和整个接管都不受影响。
+    func checkChange(of model: AppModel, to candidate: Configuration, routes: [Route]) throws {
+        guard ownsCapture else { return }
+        guard isRunning, !busy, let config = current, let collection,
+              let entry = collection.entries.first(where: { $0.model === model }) else {
+            throw CaptureFailure("请等待本地 TUN 操作结束。")
+        }
+        if config.entries.contains(where: { $0.id == entry.localTunID }), !LocalTunSettings.isEligible(candidate) {
+            throw CaptureFailure("本地 TUN 正在使用「\(entry.name)」，它只能在锁定的线路之间切换。请先停止本地 TUN，再改用自动选路、Local 或其他设置。")
+        }
+        guard candidate.capture.mode == .manual else {
+            throw CaptureFailure("本地 TUN 不能与其他网络接管方式同时使用。")
+        }
+        _ = try LocalTunConfig.excluded(LocalTunConfig.outside(of: routes), domains: config.domains)
+        guard !config.networks.isEmpty else { return }
+        // 精确 IP 接管对整机生效，新线路必须是已经确认直连、又不在接管范围内的数字地址。
+        var review = TCPUpstreamReview()
+        review.include(Participant(candidate, using: routes.map(\.id)), of: model, numericOnly: true)
+        guard review.blocker == nil, !review.needsConfirmation else {
+            throw CaptureFailure(review.blocker ?? "按目标 IP 接管期间，只能换到已确认直连出口的线路。请先停止本地 TUN，确认后重新开启。")
+        }
+        let taken = config.networks.map { String($0.prefix { $0 != "/" }) }
+        guard !routes.contains(where: { route in taken.contains { isSameHost($0, route.dialHost) } }) else {
+            throw CaptureFailure("所选线路的地址正被本地 TUN 接管。请先从接管范围中移除，或选用其他线路。")
+        }
+    }
+
     func checkBindings() {
         guard isRunning else { return }
         do { try publishBindings() }
@@ -368,7 +396,7 @@ final class LocalTunRuntime {
                   let proxy = collection.entries.first(where: { $0.localTunID == item.id }),
                   let original = instances[item.id],
                   let live = proxy.model.snapshot.instance,
-                  live == original,
+                  live.sharesListener(with: original),
                   config.workerProof?.contains(where: {
                       $0.id == item.id && $0.pid == proxy.model.snapshot.childPID
                   }) == true,

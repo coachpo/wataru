@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
     os::fd::AsFd,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -23,19 +24,19 @@ use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
+    sync::{mpsc, oneshot},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use wataru_base::{Fault, Target, config::Common, ipc, resolve::Resolver, service::listen, sock};
+use wataru_base::{Fault, Result, Target, resolve::Resolver, service::listen, sock, tasks::Tasks};
 use wataru_client::{
-    bridge,
+    Host, IpSession, bridge,
     connection::Local,
-    desktop::Desktop,
     fixed, http,
     metrics::{self, Metrics},
-    open::{Egress, open},
+    open::open,
     socks5,
 };
-use wataru_routing::{Network, Notify, Options};
+use wataru_routing::{Notify, Options, Router};
 use wataru_tls::BridgeIdentity;
 use wataru_tunnel::Tcp;
 
@@ -141,7 +142,7 @@ async fn addresses_stay_in_the_list_and_never_name_a_relay() {
                 }
             };
             let ((app, opened), upstream) = tokio::join!(opening, accepting);
-            let metrics = lab.entry.metrics.clone().unwrap();
+            let metrics = lab.entry.metrics.clone();
             let live = sample(&metrics);
             let row = &live["tunnels"][0];
             let real = if direct { json!(HOST) } else { Value::Null };
@@ -185,36 +186,22 @@ async fn a_dual_stack_listener_reports_mapped_addresses() {
     let session = gateway.next().await;
     session.grant();
     soon(app.read_exact(&mut [0; 12])).await.unwrap();
-    let live = sample(lab.entry.metrics.as_ref().unwrap());
+    let live = sample(&lab.entry.metrics);
     let mapped = [json!("::ffff:127.0.0.1"), json!(app.local_addr().unwrap().port()), json!(port), Value::Null];
     let [host, own, listener, real] = &mapped;
     assert_eq!(addresses(&live["tunnels"][0]), [host, own, host, listener, real]);
 }
 
 /// 只有一条线路的选路。`mode` 是没有命中规则时的去向，`exit` 是线路的端点，`resolver` 是本机的名称解析。
-fn network(mode: &str, exit: SocketAddr, common: &Common, resolver: Resolver, notify: Option<Notify>) -> Arc<Network> {
-    network_for("transparent", mode, exit, common, resolver, notify)
+fn network(mode: &str, exit: SocketAddr, resolver: Resolver, notify: Option<Notify>) -> Arc<Router> {
+    network_for("transparent", mode, exit, resolver, notify)
 }
 
-fn network_for(
-    capture: &str,
-    mode: &str,
-    exit: SocketAddr,
-    common: &Common,
-    resolver: Resolver,
-    notify: Option<Notify>,
-) -> Arc<Network> {
-    let line =
-        json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": exit.ip(), "dialPort": exit.port()});
-    let profile = json!({
-        "routes": [line], "endpointID": "exit", "selectedRouteID": "tcp", "routePolicy": "locked",
-        "policy": {"mode": mode}, "capture": {"mode": capture},
-    });
-    let mut state = line;
-    (state["state"], state["componentGeneration"]) = (json!("ready"), json!(1));
-    let options = Options { common: common.clone(), identity: Some(identity(TOKEN)), rules_file: None, notify };
-    let states = serde_json::from_value(json!([state])).unwrap();
-    Network::with_resolver(serde_json::from_value(profile).unwrap(), states, options, resolver).unwrap()
+fn network_for(capture: &str, mode: &str, exit: SocketAddr, resolver: Resolver, notify: Option<Notify>) -> Arc<Router> {
+    let limit = millis(LONG);
+    let inbound = json!({"connectTimeoutMs": limit, "heartbeatTimeoutMs": limit, "stallTimeoutMs": limit});
+    let options = json!({"inbound": inbound, "policy": {"mode": mode}, "capture": {"mode": capture, "mtu": 1280}});
+    router_with(plan(exit, options), TOKEN, Options { resolver, notify, ..Options::default() })
 }
 
 /// 线路通知发生在 RESULT 成功后的同一次轮询内。检查本地连接时业务尚未交接。
@@ -222,13 +209,13 @@ async fn interrupted_handoff(change_network: bool) {
     let mut gateway = Gateway::start(LONG).await;
     let mut lab = patient(gateway.address);
     let entry = Arc::get_mut(&mut lab.entry).unwrap();
-    let (leave, departed) = tokio::sync::oneshot::channel();
+    let (leave, departed) = oneshot::channel();
     let leave = Mutex::new(Some(leave));
-    let notify = Box::new(move |_: &str, _| leave.lock().unwrap().take().unwrap().send(()).unwrap());
+    let notify = Arc::new(move |_: &str, _| leave.lock().unwrap().take().unwrap().send(()).unwrap());
     // 文档专用网段不可达，自动模式转向唯一的线路；不启动后台探测。
     let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
-    let network = network("auto", gateway.address, &entry.common, resolver, Some(notify));
-    entry.egress = Egress::Network(network.clone());
+    let network = network("auto", gateway.address, resolver, Some(notify));
+    (entry.router, entry.unfiltered) = (network.clone(), false);
     let (_app, local) = local().await;
     let origin = local.origin(metrics::Protocol::Socks5);
     let destination = Target::new("unreachable.test", 443).into();
@@ -275,10 +262,10 @@ async fn http_rechecks_the_application_at_the_actual_handoff() {
     let (mut app, local) = local().await;
     let witness = local.tcp.stream().as_fd().try_clone_to_owned().unwrap();
     let witness = TcpStream::from_std(witness.into()).unwrap();
-    let (notify, connected) = tokio::sync::oneshot::channel();
+    let (notify, connected) = oneshot::channel();
     let (release, resume) = std::sync::mpsc::channel();
     let gate = Mutex::new(Some((notify, resume)));
-    let notify = Box::new(move |_: &str, _| {
+    let notify = Arc::new(move |_: &str, _| {
         let (notify, resume) = gate.lock().unwrap().take().unwrap();
         // 只扣住本次 HTTP 轮询；同一运行时的 I/O 驱动仍要能通知观察套接字复位。
         tokio::task::block_in_place(|| {
@@ -287,8 +274,9 @@ async fn http_rechecks_the_application_at_the_actual_handoff() {
         });
     });
     let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
-    let network = network("auto", gateway.address, &lab.entry.common, resolver, Some(notify));
-    Arc::get_mut(&mut lab.entry).unwrap().egress = Egress::Network(network.clone());
+    let network = network("auto", gateway.address, resolver, Some(notify));
+    let entry = Arc::get_mut(&mut lab.entry).unwrap();
+    (entry.router, entry.unfiltered) = (network.clone(), false);
     let serving = tokio::spawn(http::serve(lab.entry.clone(), local));
     app.write_all(b"POST http://unreachable.test/ HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nonce").await.unwrap();
     let session = gateway.next().await;
@@ -304,7 +292,7 @@ async fn http_rechecks_the_application_at_the_actual_handoff() {
     assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ABORT_ERR")));
     assert!(soon(session.tunnel.read()).await.is_err(), "应用复位后仍提交了请求");
     assert_eq!(network.sample()["learned"], json!([]));
-    let total = sample(lab.entry.metrics.as_ref().unwrap());
+    let total = sample(&lab.entry.metrics);
     assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
     assert_eq!(total["recentClosed"], json!([]));
     assert_eq!(gateway.connections(), 1);
@@ -324,11 +312,11 @@ async fn reset_during_confirmation(protocol: Protocol) {
     input.extend_from_slice(b"once");
     app.write_all(&input).await.unwrap();
     let reset = reset::reset_now(app, local.tcp.stream());
-    let notify = Box::new(move |_: &str, _| reset());
+    let notify = Arc::new(move |_: &str, _| reset());
     let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
-    let network = network("auto", gateway.address, &lab.entry.common, resolver, Some(notify));
+    let network = network("auto", gateway.address, resolver, Some(notify));
     let entry = Arc::get_mut(&mut lab.entry).unwrap();
-    entry.egress = Egress::Network(network.clone());
+    (entry.router, entry.unfiltered) = (network.clone(), false);
     entry.target = (protocol == Protocol::Tcp).then_some(target.clone());
     let entry = lab.entry.clone();
     let serving = tokio::spawn(async move {
@@ -345,7 +333,7 @@ async fn reset_during_confirmation(protocol: Protocol) {
     assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ABORT_ERR")), "{protocol:?}");
     assert!(soon(session.tunnel.read()).await.is_err(), "应用复位后仍交付了早到数据");
     assert_eq!(network.sample()["learned"], json!([]));
-    let total = sample(lab.entry.metrics.as_ref().unwrap());
+    let total = sample(&lab.entry.metrics);
     assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
     assert_eq!(total["recentClosed"], json!([]));
     assert_eq!(gateway.connections(), 1);
@@ -427,7 +415,7 @@ async fn proxied_names_are_never_looked_up_locally() {
                 Ok(vec!["127.0.0.1:0".parse().unwrap()])
             });
             let entry = Arc::get_mut(&mut lab.entry).unwrap();
-            entry.egress = Egress::Network(network(mode, gateway.address, &entry.common, resolver, None));
+            (entry.router, entry.unfiltered) = (network(mode, gateway.address, resolver, None), false);
             let opening = enter(&mut lab, protocol, "h.test", port);
             let accepting = async {
                 if direct {
@@ -446,27 +434,37 @@ async fn proxied_names_are_never_looked_up_locally() {
     }
 }
 
+/// 扣住外层采样的宿主。
+struct Sampling(mpsc::UnboundedSender<oneshot::Sender<()>>);
+
+impl Host for Sampling {
+    fn refresh_outside(&self, _: IpSession) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        let (reply, answer) = oneshot::channel();
+        self.0.send(reply).unwrap();
+        Box::pin(async { answer.await.map_err(|_| Fault::new("ERR_OUTSIDE", "采样失败")) })
+    }
+}
+
 /// 系统扩展经本机桥接入的一侧。
 struct Extension {
-    metrics: Arc<Metrics>,
-    supervisor: ipc::Sender,
-    messages: ipc::Receiver,
+    lab: TestEntry,
+    /// 等待外层采样的请求，由测试决定何时答复。
+    samples: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     bridge: Value,
+    /// 本机桥随它结束。
+    _tasks: Tasks,
 }
 
 impl Extension {
     /// `mode` 是没有命中规则时的去向，`exit` 是唯一一条线路的端点。
     async fn start(capture: &str, mode: &str, exit: SocketAddr) -> Self {
-        let ((supervisor, messages), peer) = ipc::pair().unwrap();
-        let (sender, inbox) = ipc::adopt(peer).unwrap();
-        let desktop = Desktop::new(sender);
-        let common =
-            Common { host: HOST.into(), port: 0, connect: LONG, heartbeat: LONG, stall: LONG, max_connections: 0 };
-        let network = network_for(capture, mode, exit, &common, Resolver::new(Duration::ZERO), None);
-        tokio::spawn(desktop.clone().listen(inbox, Some(network.clone()), exit, false));
-        let metrics = desktop.metrics.clone();
-        let bridge = bridge::start(&common, network, desktop, 0, &BridgeIdentity::create()).await.unwrap();
-        Self { metrics, supervisor, messages, bridge }
+        let router = network_for(capture, mode, exit, Resolver::new(Duration::ZERO), None);
+        let lab = TestEntry::over(router, None, false);
+        let (requests, samples) = mpsc::unbounded_channel();
+        let (tasks, host) = (Tasks::new(), Arc::new(Sampling(requests)));
+        let identity = BridgeIdentity::create();
+        let bridge = bridge::start(lab.entry.clone(), host, &tasks, 0, 0, &identity).await.unwrap();
+        Self { lab, samples, bridge, _tasks: tasks }
     }
 
     async fn request(&self, request: Value) -> TlsStream<TcpStream> {
@@ -499,12 +497,12 @@ impl Extension {
     }
 
     async fn event(&mut self) -> Value {
-        soon(self.messages.recv::<Value>()).await.unwrap()["event"].take()
+        self.lab.event().await
     }
 }
 
-/// 先接通出口，扣住监管者的外层采样，尚未向扩展确认。
-async fn pending_ip() -> (Extension, TlsStream<TcpStream>, wataru_tunnel::Tunnel, Value) {
+/// 先接通出口，扣住宿主的外层采样，尚未向扩展确认。
+async fn pending_ip() -> (Extension, TlsStream<TcpStream>, wataru_tunnel::Tunnel, oneshot::Sender<()>) {
     use wataru_base::config::Token;
     use wataru_tls::ServerTls;
     use wataru_tunnel::{handshake::admit, packet::Request};
@@ -518,14 +516,13 @@ async fn pending_ip() -> (Extension, TlsStream<TcpStream>, wataru_tunnel::Tunnel
     let tunnel = admit(tls, &Token::parse(TOKEN).unwrap(), LONG, LONG).await.unwrap();
     assert_eq!(soon(Request::read(&tunnel)).await.unwrap(), Request::Ip { mtu: 1280 });
     tunnel.push(&[0, 2, 5, 0][..]).unwrap();
-    let refresh = soon(extension.messages.recv::<Value>()).await.unwrap();
-    assert_eq!(refresh["type"], "refreshOutside");
-    (extension, ip, tunnel, refresh["id"].clone())
+    let sampled = soon(extension.samples.recv()).await.unwrap();
+    (extension, ip, tunnel, sampled)
 }
 
 #[tokio::test]
 async fn ip_end_before_confirmation_refuses_the_bridge_without_waiting_for_outside() {
-    let (mut extension, mut ip, tunnel, _) = pending_ip().await;
+    let (mut extension, mut ip, tunnel, _sampled) = pending_ip().await;
     tunnel.finish();
     let event = extension.event().await;
     assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ERR_TUNNEL_CLOSED")));
@@ -538,7 +535,7 @@ async fn ip_end_before_confirmation_refuses_the_bridge_without_waiting_for_outsi
         let refused = serde_json::from_slice::<Value>(&response).unwrap();
         assert_eq!(refused, json!({"ok": false, "code": "ERR_TUNNEL_CLOSED"}));
     }
-    let metrics = sample(&extension.metrics);
+    let metrics = sample(&extension.lab.entry.metrics);
     assert_eq!(metrics["activeCount"], 0);
     assert_eq!(metrics["recentClosed"], json!([]));
 }
@@ -548,8 +545,8 @@ async fn ip_end_after_confirmation_delivers_the_final_packet_before_closing() {
     use std::io::ErrorKind;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let (mut extension, mut ip, tunnel, id) = pending_ip().await;
-    extension.supervisor.send(&json!({"type": "outside", "id": id, "states": []}));
+    let (mut extension, mut ip, tunnel, sampled) = pending_ip().await;
+    sampled.send(()).unwrap();
     let mut response = String::new();
     soon(BufReader::new(&mut ip).read_line(&mut response)).await.unwrap();
     let plan = serde_json::from_str::<Value>(&response).unwrap();
@@ -577,12 +574,12 @@ async fn ip_end_after_confirmation_delivers_the_final_packet_before_closing() {
     let mut received = Vec::new();
     soon(ip.read_to_end(&mut received)).await.unwrap();
     assert_eq!(received, packet);
-    assert_eq!(sample(&extension.metrics)["activeCount"], 1);
+    assert_eq!(sample(&extension.lab.entry.metrics)["activeCount"], 1);
     ip.shutdown().await.unwrap();
     let closed = soon(routes.read_u8()).await.unwrap_err();
     assert!(matches!(closed.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset), "{closed}");
     assert_eq!(extension.event().await["kind"], "tunnel.closed");
-    let metrics = sample(&extension.metrics);
+    let metrics = sample(&extension.lab.entry.metrics);
     assert_eq!((&metrics["activeCount"], &metrics["downBytes"]), (&json!(0), &json!(20)));
     assert_eq!((&metrics["upBytes"], &metrics["recentClosed"][0]["downBytes"]), (&json!(0), &json!(20)));
 }
@@ -611,14 +608,14 @@ async fn flows_from_the_extension_carry_no_socket_of_their_own() {
             None
         };
         let (tls, session) = tokio::join!(extension.open(request.clone()), granting);
-        let live = sample(&extension.metrics);
+        let live = sample(&extension.lab.entry.metrics);
         let row = &live["tunnels"][0];
         assert_eq!((&row["protocol"], &row["capture"]), (&json!(protocol), &json!("transparent")), "{request}");
         let nothing = &Value::Null;
         assert_eq!(addresses(row), [nothing, nothing, nothing, nothing, &real], "{request}");
         drop((tls, session));
         let events = [extension.event().await, extension.event().await];
-        assert_eq!(sample(&extension.metrics)["recentClosed"], json!([receipt(row, &events[1])]));
+        assert_eq!(sample(&extension.lab.entry.metrics)["recentClosed"], json!([receipt(row, &events[1])]));
         for event in events {
             assert_eq!(addresses(&event), [nothing; 5], "{event}");
         }

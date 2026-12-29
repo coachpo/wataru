@@ -44,7 +44,7 @@ pub async fn serve(entry: &Entry, local: Local) {
         Err(refused) => return local.tcp.close_with(&reply(refused.status)).await,
     };
     // 首次写入不会受阻；失败时由转发报告并取消隧道。
-    let _ = local.tcp.write(reply(status::OK).to_vec().into(), Some(entry.common.stall)).await;
+    let _ = local.tcp.write(reply(status::OK).to_vec().into(), Some(entry.limits().stall)).await;
     log(format_args!("隧道 [SOCKS5] {} → {target}", local.peer));
     local.relay(entry, channel, &flow, Protocol::Socks5, &target).await;
 }
@@ -77,7 +77,7 @@ async fn negotiate(local: &Local) -> Result<Target, Refusal> {
 
 async fn refuse(entry: &Entry, local: Local, refusal: Refusal) {
     let Local { tcp, peer, check } = local;
-    let report = |code| reject(entry.metrics.as_ref(), check.as_ref(), Some(Protocol::Socks5), code);
+    let report = |code| reject(&entry.metrics, check.as_ref(), Some(Protocol::Socks5), code);
     match refusal {
         Refusal::Method => {
             report("ERR_SOCKS_METHOD");
@@ -90,7 +90,7 @@ async fn refuse(entry: &Entry, local: Local, refusal: Refusal) {
             tcp.close_with(&reply(status::COMMAND_NOT_SUPPORTED)).await;
         }
         Refusal::Malformed(_, fault) if fault.is(TIMED_OUT) => {
-            reject(entry.metrics.as_ref(), check.as_ref(), None, TIMED_OUT);
+            reject(&entry.metrics, check.as_ref(), None, TIMED_OUT);
             log(format_args!("拒绝 {peer}: 握手超时（{}ms）", HANDSHAKE.as_millis()));
             tcp.reset();
         }

@@ -131,18 +131,30 @@ struct ConfigurationBackupTests {
                 config.upsert(endpoint)
                 let launch = try #require(config.launchConfig)
                 let route = try #require(config.selectedRoute)
-                #expect(launch.routes.map(\.kind) == [.tcp] && launch.uu == nil && launch.cloudflare == nil)
-                #expect(launch.dialHost == route.dialHost && launch.dialPort == Int(route.dialPort))
+                #expect(launch.route?.kind == .tcp && launch.selection.policy == .locked && !launch.selection.direct)
+                #expect(launch.route?.dialHost == route.dialHost && launch.route?.dialPort == Int(route.dialPort))
             }
             let exported = try reopened.exportBackup()
             let document = try #require(JSONSerialization.jsonObject(with: exported) as? [String: Any])
             #expect(document["format"] as? String == "Wataru")
-            #expect(document["version"] as? Int == 1)
+            #expect(document["version"] as? Int == 2)
             #expect(try ConfigurationBackup.read(exported).items.map(\.config) == configs)
             try reopened.undoRestore()
             #expect(open(base).primary.record == original)
             #expect(!reopened.hasBackground)
         }
+    }
+
+    @Test func newChoicesSurviveABackupWithoutLocalMaterial() throws {
+        var source = pair()
+        source.items[0].config.choose(.local)
+        source.items[0].config.automaticPolicy = .preferUU
+        source.items[0].config.policy.rules.append(PolicyRule(value: "blocked.test", action: .reject))
+        let restored = try ConfigurationBackup.read(source.encoded()).items[0].config
+        #expect(restored.usesLocal && restored.preference == .preferUU)
+        #expect(restored.selectedRouteID == source.items[0].config.selectedRouteID, "保留的远端选择一并恢复")
+        #expect(restored.policy.rules.last?.action == .reject)
+        #expect(restored.endpoints.allSatisfy { $0.tokenFile.isEmpty && $0.caFile.isEmpty })
     }
 
     @Test func foreignPathsCannotSelectLocalCredentialsOrSilentlyChangeTrust() throws {
@@ -178,11 +190,15 @@ struct ConfigurationBackupTests {
             document["format"] = "Unrelated"
             let foreign = try JSONSerialization.data(withJSONObject: document)
             document["format"] = "Wataru"
+            // 更新的版本可能换了结构，仍要说明是版本问题，而不是文件损坏。
             document["version"] = 999
+            document["items"] = "later"
             let unsupported = try JSONSerialization.data(withJSONObject: document)
             for data in [foreign, unsupported, Data(bytes.prefix(80))] {
                 #expect(throws: BackupFailure.self) { try collection.restore(ConfigurationBackup.read(data)) }
             }
+            let failure = #expect(throws: BackupFailure.self) { try ConfigurationBackup.read(unsupported) }
+            #expect(failure?.message.contains("更新版本") == true)
             var conflict = pair()
             conflict.items[1].config.proxy.listenPort = "51001"
             #expect(throws: BackupFailure.self) { try collection.restore(conflict) }

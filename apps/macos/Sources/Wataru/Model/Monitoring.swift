@@ -32,10 +32,11 @@ extension AppModel {
     }
 
     var canStartOnOpen: Bool {
+        // 引导还没有完成的线路不自动启动。
+        let unfinished = record.wizard.map { $0.route.id == config.remoteRoute?.id } ?? false
         // 首次状态返回前就可以打开退出确认框，此时再启动会被退出打断，或留在后台。
-        canEdit && confirmation == nil && capture.issue == nil && snapshot.state == .absent &&
-            config.preferences.startOnOpen && !showWizard && record.wizard?.route.id != config.selectedRouteID &&
-            config.errors.isEmpty
+        return canEdit && confirmation == nil && capture.issue == nil && snapshot.state == .absent &&
+            config.preferences.startOnOpen && !showWizard && !unfinished && config.errors.isEmpty
     }
 
     func refresh() {
@@ -101,12 +102,14 @@ extension AppModel {
         guard canEdit else { return }
         let current = snapshot
         if current.state == .listening, config.capture.mode.usesNetworkExtension,
-           pauseForCaptureReview(config, then: retryCapture) { return }
+           pauseForCaptureReview(config, routes: runningRoutes, then: retryCapture) { return }
         Task {
             guard canEdit, snapshot.instance == current.instance else { return }
             do {
                 if current.state == .listening {
-                    if config.capture.mode != .manual { try captureReview(for: config).validate() }
+                    if config.capture.mode != .manual {
+                        try captureReview(for: config, routes: runningRoutes).validate()
+                    }
                     try await capture.start(config.capture, snapshot: current, fixed: config.proxy.isFixed)
                 } else {
                     try await capture.stop()
@@ -142,9 +145,9 @@ extension AppModel {
                 ControlRequest(action: .snapshot, cursor: cursor), using: store.runtime
             )
             if value.state == .absent { return value }
-            let current = value.configRevision == record.configRevision && value.routeID == record.current.selectedRouteID
+            let current = value.configRevision == record.configRevision && value.routeID == record.current.activeRouteID
             let candidate = pending.map {
-                value.configRevision == $0.configRevision && value.routeID == $0.config.selectedRouteID &&
+                value.configRevision == $0.configRevision && value.routeID == $0.config.activeRouteID &&
                     value.requestID == $0.requestID
             } ?? false
             guard value.instance != nil && (current || candidate) else { throw DesktopError.conflict }
@@ -229,7 +232,9 @@ extension AppModel {
     func reconcile() {
         recovery = nil
         guard let pending = record.pending else { return }
-        if pending.phase == .cancelling && snapshot.state == .absent {
+        if pending.phase == .applying {
+            reconcileSwitch(pending)
+        } else if pending.phase == .cancelling && snapshot.state == .absent {
             recovery = .cancelledStart
             if !saveFailed { discardPending() }
         } else if pending.phase == .cancelling && snapshot.requestID == pending.requestID {
@@ -246,12 +251,42 @@ extension AppModel {
         }
     }
 
+    /// 没有生效的切换不需要用户处理：入口从未离开原来的配置。
+    private func reconcileSwitch(_ pending: PendingChange) {
+        if snapshot.requestID == pending.requestID && snapshot.configRevision == pending.configRevision {
+            // 生效后入口异常退出时，监管者会以新配置重启它，等恢复监听再写回。
+            guard snapshot.state == .listening else { return }
+            recovery = .writeBack
+            commitCandidate(automatically: true)
+            return
+        }
+        // 入口仍在准备这一次切换，或者状态还没有核实，结果未定。
+        guard snapshot.switching?.requestID != pending.requestID,
+              snapshot.state != .unknown, snapshot.state != .loading else { return }
+        // 后台已经停止，无从得知它停止之前有没有生效，交给用户决定重试还是放弃。
+        guard snapshot.state != .absent else {
+            recovery = .candidate
+            return
+        }
+        var next = record
+        next.pending = nil
+        guard persist(next) else {
+            recovery = .previousRunning
+            return
+        }
+        if issue == nil {
+            failedOutbound = pending.config.outbound == record.current.outbound ? nil : pending.config.outbound
+            issue = "上次更改没有生效，仍使用原来的配置。"
+        }
+    }
+
     @discardableResult
     func commitCandidate(automatically: Bool = false) -> Bool {
         guard let change = record.pending, change.phase != .cancelling, change.listener(in: snapshot) != nil else {
             return false
         }
-        if let conflict = listenerConflict(snapshot, for: change) {
+        // 切换沿用已有的监听，不会产生新的占用。
+        if change.phase != .applying, let conflict = listenerConflict(snapshot, for: change) {
             // 重开或重试写回时已不持有在途启动，只记录取消并让用户核对、停止实际实例。
             markStartCancelling()
             recovery = .cancelledStart

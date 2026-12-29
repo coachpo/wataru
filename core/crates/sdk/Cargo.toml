@@ -1,0 +1,31 @@
+[package]
+name = "wataru-sdk"
+description = "Wataru 代理内核的公开接口：本地入口、远端出口和业务配置"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["client", "server"]
+# 本地入口。不依赖出口的实现。
+client = ["dep:wataru-client", "dep:wataru-config", "dep:wataru-policy", "dep:wataru-routing"]
+# 远端出口。不依赖入口、分流规则和规则库。
+server = ["dep:wataru-server"]
+
+[dependencies]
+wataru-base.workspace = true
+wataru-client = { workspace = true, optional = true }
+wataru-config = { workspace = true, optional = true }
+wataru-policy = { workspace = true, optional = true }
+wataru-routing = { workspace = true, optional = true }
+wataru-server = { workspace = true, optional = true }
+wataru-tls.workspace = true
+wataru-tunnel.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

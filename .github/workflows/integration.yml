@@ -22,7 +22,7 @@ jobs:
           mkdir "$RUNNER_TEMP/lab"
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             -v "$RUNNER_TEMP/lab:/out" wataru-integration bash -ec '
-              cargo build --locked --release --manifest-path core/Cargo.toml -p wataru-app -p wataru-lab
+              cargo build --locked --release --manifest-path hosts/Cargo.toml -p wataru-app -p wataru-lab
               cargo build --locked --release --manifest-path transports/uu/Cargo.toml -p uu-client -p uu-host
               cargo build --locked --release --manifest-path transports/uu/Cargo.toml -p uu-rtc --example relay-fixture
               install /build/release/{wataru-core,wataru-lab,uu-client,uu-host,examples/relay-fixture} /out/

@@ -27,10 +27,9 @@ def cf(state):
     return next(route for route in state["metrics"]["routes"] if route["id"] == "cf")
 
 
-def helpers(profile):
+def helpers(joint, profile):
     """Only these two binaries in the lab's own PID namespace."""
-    uu, cf_route = profile["routes"]
-    paths = {uu["uu"]["helper"], cf_route["cloudflare"]["helper"]}
+    paths = {str(joint.helper), profile["components"]["cloudflare"]["helper"]}
     running = set()
     for pid in Path("/proc").iterdir():
         if pid.name.isdigit():
@@ -62,7 +61,7 @@ def manual(joint, edge, profile, primary, backup):
     first = start(joint, profile, capture={"mode": "manual"}, policy={"mode": "smart", "rules": [
         {"id": "proxy", "type": "domain", "value": name, "action": "proxy"},
     ]})
-    processes = helpers(profile)
+    processes = helpers(joint, profile)
     require(len(processes) == 2, "both managed components must be running")
     expected = []
 
@@ -124,9 +123,9 @@ def manual(joint, edge, profile, primary, backup):
     joint.lab.start_host()
     joint.connected(2)
     request("locked-uu", "uu")
-    require(helpers(profile) == processes, "a network outage restarted a managed component")
+    require(helpers(joint, profile) == processes, "a network outage restarted a managed component")
     joint.halt()
-    wait_until(lambda: not helpers(profile), "both manual transport processes to end")
+    wait_until(lambda: not helpers(joint, profile), "both manual transport processes to end")
     require(site.seen == expected, f"replayed or missing requests: {site.seen}")
     print("verified TCP route order, switches and no replay:", site.seen, flush=True)
 
@@ -200,7 +199,7 @@ def tunnel(joint, edge, profile, primary, backup):
     for key in ("proxyUpBytes", "proxyDownBytes"):
         require(state["metrics"][key] == 12800, f"incorrect {key}: {state['metrics'][key]}")
     joint.halt()
-    wait_until(lambda: not helpers(profile), "both IP transport processes to end")
+    wait_until(lambda: not helpers(joint, profile), "both IP transport processes to end")
 
 
 def main():
@@ -226,12 +225,9 @@ def main():
         edge.start()
         joint.lab.start_host()
         joint.sign_in()
-        config = joint.config()
-        identity = {k: config[k] for k in ("serverName", "tokenFile", "caFile")}
-        cloudflare = dict(helper=str(args.cloudflared.resolve(strict=True)), hostname=hostname,
-                          stateDir=str(joint.state / "access"))
-        access = dict(id="cf", kind="cloudflare", endpointID="exit", cloudflare=cloudflare, **identity)
-        profile = dict(routes=[*config["routes"], access], routePolicy="preferUU",
+        access = dict(id="cf", kind="cloudflare", cloudflare={"hostname": hostname})
+        location = dict(helper=str(args.cloudflared.resolve(strict=True)), stateDir=str(joint.state / "access"))
+        profile = dict(routes=[joint.route(), access], components={"cloudflare": location}, routePolicy="preferUU",
                        networkID="wifi/test", routePolicies={"ethernet": "preferCloudflare", "locked": "locked"},
                        connectTimeoutMs=5000)
         manual(joint, edge, profile, primary, backup)

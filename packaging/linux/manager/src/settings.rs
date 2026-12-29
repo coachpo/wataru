@@ -3,8 +3,11 @@
 use crate::package::{Package, Role};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
-use wataru_base::{Fault, Result, config::read_file};
-use wataru_tunnel::packet::DEFAULT_MTU;
+use wataru_base::{
+    Fault, Result,
+    config::{DEFAULT_MTU, read_file},
+};
+use wataru_roles::identity::Files;
 
 /// 只由出口解释的参数，按用户输入的原文保存，与出口的命令行选项同名。
 const LIMITS: [&str; 5] = ["connect-timeout", "heartbeat-timeout", "stall-timeout", "max-connections", "dns-ttl"];
@@ -33,28 +36,6 @@ pub fn kind(key: &str) -> Option<Kind> {
 /// 新设置只能放到别的文件里。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings(Map<String, Value>);
-
-/// 身份目录中的文件。
-pub struct Identity {
-    /// 叶证书在前，可附中间证书。
-    pub cert: PathBuf,
-    pub key: PathBuf,
-    pub token: PathBuf,
-    /// 使用公开受信任的证书时没有。
-    pub ca: PathBuf,
-}
-
-impl Identity {
-    pub fn at(directory: &Path) -> Self {
-        let file = |name| directory.join(name);
-        Self {
-            cert: file("server-chain.pem"),
-            key: file("server-key.pem"),
-            token: file("client.token"),
-            ca: file("ca.pem"),
-        }
-    }
-}
 
 impl Settings {
     pub fn defaults(package: &Package) -> Self {
@@ -141,13 +122,13 @@ impl Settings {
         role == Role::Server || self.is_on(role.name())
     }
 
-    pub fn identity(&self) -> Identity {
-        Identity::at(Path::new(self.text("identity")))
+    pub fn identity(&self) -> Files {
+        Files::at(Path::new(self.text("identity")))
     }
 
     /// 出口的命令行。凭据和私钥只以文件路径出现。
     pub fn server_args(&self, package: &Package) -> Vec<String> {
-        let Identity { cert, key, token, .. } = self.identity();
+        let Files { cert, key, token, .. } = self.identity();
         let path = |path: PathBuf| path.to_string_lossy().into_owned();
         let mut args: Vec<String> = Vec::new();
         let mut add = |name: &str, value: String| args.extend([format!("--{name}"), value]);

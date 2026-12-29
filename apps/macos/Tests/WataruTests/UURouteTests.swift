@@ -34,6 +34,9 @@ struct UURouteTests {
         await model.operation?.value
     }
 
+    private let mismatch = DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套，请重新安装 Wataru。",
+                                        field: "corePath", capability: "uu")
+
     private func settle(_ model: AppModel) async {
         while model.probe.isRunning || model.isRefreshing { await Task.yield() }
     }
@@ -47,7 +50,7 @@ struct UURouteTests {
         try await withFixture { model, control in
             model.start()
             await model.operation?.value
-            #expect(control.calls.last?.config?.uu == .init(deviceID: "device-0001", exitHost: "127.0.0.1", exitPort: 57723))
+            #expect(control.calls.last?.config?.route?.uu == .init(deviceID: "device-0001", exitHost: "127.0.0.1", exitPort: 57723))
             let original = try #require(model.snapshot.instance)
             let saved = model.record
 
@@ -56,11 +59,14 @@ struct UURouteTests {
             model.apply(renamed)
             #expect(model.confirmation == nil && model.snapshot.instance == original)
 
+            // 同一个登录不能同时连接两台设备，内核要求先断开。
+            control.restartReasons = ["uu"]
             var candidate = model.config
             candidate.routes[0].uu = UUDestination(deviceID: "device-0002")
             model.apply(candidate)
             await model.operation?.value
             #expect(model.confirmation?.detail.contains("UU 设备：新名称 → 未命名设备 · 0002") == true)
+            #expect(model.confirmation?.detail.contains("同时只能连接一台设备") == true)
             model.confirmation = nil
             #expect(model.config.routes[0].uu?.deviceID == "device-0001")
             #expect(model.snapshot.instance == original && model.record.configRevision == saved.configRevision)
@@ -73,26 +79,23 @@ struct UURouteTests {
             try await confirm(model)
             #expect(model.snapshot.configRevision != original.configRevision)
             let started = control.calls.last { $0.action == .start }
-            #expect(started?.config?.uu?.deviceID == "device-0002")
+            #expect(started?.config?.route?.uu?.deviceID == "device-0002")
         }
     }
 
     @Test func failedOrUnconfirmedUUPreflightCannotReplaceTheRunningRoute() async throws {
         try await withFixture { model, control in
-            model.selectRoute(model.config.routes[1])
+            model.choose(.route(id: model.config.routes[1].id))
             model.start()
             await model.operation?.value
             let running = try #require(model.snapshot.instance)
-            for error in [nil, DesktopError(code: "ERR_CONTROL", message: "预检失败")] {
-                control.acceptsUU = false
+            for error in [mismatch, DesktopError(code: "ERR_CONTROL", message: "预检失败")] {
                 control.preflightError = error
-                model.selectRoute(model.config.routes[0])
+                model.choose(.route(id: model.config.routes[0].id))
                 await model.operation?.value
-                if let error {
-                    #expect(model.issue == error.message && model.formErrors.isEmpty)
-                } else {
-                    #expect(model.formErrors["corePath"]?.contains("控制组件不配套") == true)
-                }
+                #expect(model.issue == error.message)
+                #expect(model.formErrors == (error.field.map { [$0: error.message] } ?? [:]))
+                #expect(model.failedOutbound == .route(id: model.config.routes[0].id))
                 #expect(model.confirmation == nil && !control.actions.contains(.stop))
                 #expect(model.snapshot.instance == running)
                 #expect(model.config.selectedRouteID == model.config.routes[1].id)
@@ -101,17 +104,16 @@ struct UURouteTests {
         }
     }
 
-    @Test func confirmationRechecksUUSupportWithoutLosingTheOriginalListener() async throws {
+    @Test func anUnsupportedComponentIsNotRetiredByUnrelatedEdits() async throws {
         try await withFixture { model, control in
-            model.selectRoute(model.config.routes[1])
+            model.choose(.route(id: model.config.routes[1].id))
             model.start()
             await model.operation?.value
             let original = try #require(model.snapshot.instance)
             let managed = model.config.routes[0]
-            model.selectRoute(managed)
+            control.preflightError = mismatch
+            model.choose(.route(id: managed.id))
             await model.operation?.value
-            control.acceptsUU = false
-            try await confirm(model)
             #expect(model.snapshot.instance == original && !control.actions.contains(.stop))
             let failure = try #require(model.rejectedField)
             model.repairConfiguration()
@@ -123,11 +125,10 @@ struct UURouteTests {
             #expect(model.formErrors["corePath"] != nil)
             model.reselectRuntime()
             #expect(model.formErrors.isEmpty)
-            control.acceptsUU = true
-            model.selectRoute(managed)
+            control.preflightError = nil
+            model.choose(.route(id: managed.id))
             await model.operation?.value
-            try await confirm(model)
-            #expect(model.snapshot.instance != original && model.usesUU)
+            #expect(model.snapshot.instance?.sharesListener(with: original) == true && model.usesUU)
         }
     }
 
@@ -254,9 +255,8 @@ struct UURouteTests {
 
             // 切到其他线路后不显示遗留的会话。
             control.current.transport = status(.connected)
-            model.selectRoute(model.config.routes[1])
+            model.choose(.route(id: model.config.routes[1].id))
             await model.operation?.value
-            try await confirm(model)
             #expect(!model.usesUU && model.uuStatus == nil && !model.uuNeedsAttention)
         }
     }

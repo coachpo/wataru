@@ -17,159 +17,129 @@ struct RoutesView: View {
 
 private struct RouteList: View {
     private enum Focus: Hashable {
-        case newRoute, newEndpoint, route(String)
+        case newEndpoint, newRoute(String), route(String)
     }
 
     @Environment(AppModel.self) private var model
     @FocusState private var focus: Focus?
 
-    private var endpoint: Endpoint? {
-        model.config.endpoints.first { $0.id == model.browsedEndpointID }
-            ?? model.config.selectedEndpoint
-            ?? model.config.endpoints.first
-    }
-
-    private var routes: [Route] {
-        model.config.routes.filter { $0.endpointID == endpoint?.id }
-    }
+    private var config: Configuration { model.config }
 
     var body: some View {
         ConsolePage("出口与线路") {
-            if let endpoint {
-                Button("添加线路", systemImage: "plus") {
-                    model.editor = .route(Route(endpointID: endpoint.id))
-                }
+            Button("新建出口", systemImage: "plus") { model.editor = .endpoint(Endpoint()) }
                 .foregroundStyle(Palette.accent)
                 .controlSize(.large)
-                .focused($focus, equals: .newRoute)
+                .focused($focus, equals: .newEndpoint)
                 .disabled(!model.canEdit)
-            }
         } content: {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    if let review = model.record.restoreReview {
-                        RestoreChecklist(review: review)
-                    }
-                    if let endpoint {
-                        endpointHeader(endpoint)
-                        Divider()
-                        RoutePolicyPicker()
-                        routeGroup
-                    } else {
-                        ContentUnavailableView {
-                            Label("尚未配置出口", systemImage: "desktopcomputer")
-                        } description: {
-                            Text("先配置出口身份，再添加指向此出口的转发线路。")
-                        } actions: {
-                            Button("新建出口") { model.editor = .endpoint(Endpoint()) }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.large)
-                                .focused($focus, equals: .newEndpoint)
-                                .disabled(!model.canEdit)
+            ScrollViewReader { reader in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        if let review = model.record.restoreReview {
+                            RestoreChecklist(review: review)
                         }
-                        .frame(minHeight: 240)
-                    }
-                    RouteAddressView()
-                }
-            }
-            .onChange(of: routes.map(\.id)) { old, new in
-                guard let missing = old.firstIndex(where: { id in
-                    !model.config.routes.contains { $0.id == id }
-                }) else { return }
-                // 删除仅移动键盘焦点，不替用户选用另一条线路。
-                if new.isEmpty {
-                    focus = endpoint == nil ? .newEndpoint : .newRoute
-                } else {
-                    focus = .route(new[min(missing, new.count - 1)])
-                }
-            }
-        }
-    }
-
-    private func endpointHeader(_ endpoint: Endpoint) -> some View {
-        HStack(spacing: 16) {
-            TunnelArt(.mini, width: 116, height: 56).accessibilityHidden(true)
-            Divider().frame(height: 48)
-            VStack(alignment: .leading, spacing: 4) {
-                Menu {
-                    ForEach(model.config.endpoints) { item in
-                        Button {
-                            if item.id != endpoint.id { model.formErrors = [:] }
-                            model.browsedEndpointID = item.id
-                        } label: {
-                            if item.id == endpoint.id {
-                                Label("\(item.name) · \(item.serverName)", systemImage: "checkmark")
-                            } else {
-                                Text("\(item.name) · \(item.serverName)")
+                        if config.endpoints.isEmpty {
+                            ContentUnavailableView {
+                                Label("尚未配置出口", systemImage: "desktopcomputer")
+                            } description: {
+                                Text("先配置出口身份，再添加通往它的线路。没有出口时也可以使用本机直连。")
                             }
+                            .frame(minHeight: 240)
                         }
+                        ForEach(config.endpoints) { endpoint in
+                            section(endpoint, routes: config.routes(of: endpoint.id)).id(endpoint.id)
+                        }
+                        RouteAddressView()
                     }
-                    Divider()
-                    Button("新建出口…", systemImage: "plus") { model.editor = .endpoint(Endpoint()) }
-                        .disabled(!model.canEdit)
-                } label: {
-                    Text(endpoint.name)
-                        .font(.title2.bold())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
                 }
-                .menuStyle(.borderlessButton)
-                .help("浏览或新建出口")
-                Text(endpoint.serverName)
-                    .foregroundStyle(Palette.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(endpoint.serverName)
+                .onAppear { if let id = model.browsedEndpointID { reader.scrollTo(id, anchor: .top) } }
             }
-            Spacer(minLength: 0)
-            Button("编辑出口") { model.editor = .endpoint(endpoint) }
-                .controlSize(.large)
-                .disabled(!model.canEdit)
-            if routes.isEmpty {
-                Button("删除出口", systemImage: "trash", role: .destructive) {
-                    model.deleteEndpoint(endpoint)
+            .onChange(of: config.routes) { old, new in
+                // 删除后把键盘焦点移到相邻的线路，不替用户选用另一条。
+                guard let missing = old.firstIndex(where: { route in !new.contains { $0.id == route.id } }) else { return }
+                let endpointID = old[missing].endpointID
+                guard config.endpoints.contains(where: { $0.id == endpointID }) else {
+                    focus = .newEndpoint
+                    return
                 }
-                .labelStyle(.iconOnly)
-                .controlSize(.large)
-                .help("删除未使用的出口")
-                .disabled(!model.canEdit)
+                let before = old.prefix(missing).count { $0.endpointID == endpointID }
+                let rest = new.filter { $0.endpointID == endpointID }
+                focus = rest.isEmpty ? .newRoute(endpointID) : .route(rest[min(before, rest.count - 1)].id)
             }
         }
-        .padding(.horizontal, 8)
     }
 
-    private var routeGroup: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            FormCaption("转发线路")
+    private func section(_ endpoint: Endpoint, routes: [Route]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header(endpoint, routes: routes)
             GroupCard {
                 if routes.isEmpty {
-                    ContentUnavailableView {
-                        Label("暂无线路", systemImage: "arrow.triangle.branch")
-                    } description: {
-                        Text("使用右上角的「添加线路」选择连接此出口的方式。")
-                    }
+                    Text("还没有线路。使用「添加线路」选择连接此出口的方式。")
+                        .foregroundStyle(Palette.secondary)
+                        .padding(16)
                 } else {
                     ForEach(routes) { route in
                         if route.id != routes.first?.id { Divider() }
-                        row(route)
+                        row(route, among: routes)
                     }
                 }
             }
             .clipShape(.rect(cornerRadius: 12))
-            if !routes.isEmpty {
-                if model.visibleState == .listening {
-                    FieldNote("切换线路会中断当前连接。")
-                } else if model.visibleState == .absent {
-                    FieldNote("选定线路后，启动本地服务即可使用。")
-                }
-            }
         }
     }
 
-    private func row(_ route: Route) -> some View {
-        let selected = model.config.selectedRouteID == route.id
-        let live = model.visibleState == .listening && model.snapshot.routeID == route.id && selected
-        let address = route.address
+    private func header(_ endpoint: Endpoint, routes: [Route]) -> some View {
+        let automatic = Outbound.automatic(endpointID: endpoint.id)
+        let references = config.policy.rules.count { rule in
+            rule.endpointID == endpoint.id || routes.contains { $0.id == rule.routeID }
+        }
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(endpoint.name).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                Text([endpoint.serverName, references > 0 ? "\(references) 条规则使用" : nil]
+                    .compactMap { $0 }.joined(separator: " · "))
+                    .foregroundStyle(Palette.secondary)
+                if let problem = endpoint.errors.sorted(by: { $0.key < $1.key }).first?.value {
+                    Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(Palette.warning)
+                }
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help("\(endpoint.name) · \(endpoint.serverName)")
+            Spacer(minLength: 0)
+            if config.outbound == automatic {
+                Label("自动选路中", systemImage: "checkmark.circle").fixedSize()
+            } else if !routes.isEmpty {
+                Button("自动选路") { model.choose(automatic) }
+                    .disabled(!model.canChoose)
+                    .help("在此出口的线路之间自动选择")
+                    .accessibilityLabel("使用 \(endpoint.name)，自动选路")
+            }
+            Button("添加线路", systemImage: "plus") { model.editor = .route(Route(endpointID: endpoint.id)) }
+                .focused($focus, equals: .newRoute(endpoint.id))
+                .disabled(!model.canEdit)
+                .accessibilityLabel("为 \(endpoint.name) 添加线路")
+            Menu {
+                Button("编辑出口…", systemImage: "pencil") { model.editor = .endpoint(endpoint) }
+                Divider()
+                Button("删除出口…", systemImage: "trash", role: .destructive) { model.deleteEndpoint(endpoint) }
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 28, height: 28)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(!model.canEdit)
+            .accessibilityLabel("\(endpoint.name) 的更多操作")
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private func row(_ route: Route, among routes: [Route]) -> some View {
+        let outbound = Outbound.route(id: route.id)
+        let selected = config.outbound == outbound
+        let status = model.status(of: route)
         return HStack(spacing: 16) {
             TransportMark(kind: route.transport, compact: true)
                 .frame(width: 64)
@@ -177,31 +147,28 @@ private struct RouteList: View {
             Divider().frame(height: 40)
             VStack(alignment: .leading, spacing: 4) {
                 Text(route.name).font(.headline)
-                Text("\(route.transport.title) · \(address)").foregroundStyle(Palette.secondary).monospacedDigit()
-                RouteHealthView(route: route)
+                Text("\(route.transport.title) · \(route.address)").foregroundStyle(Palette.secondary).monospacedDigit()
+                OutboundStatusLabel(status: status)
             }
             .lineLimit(1)
             .truncationMode(.middle)
-            .help("\(route.name) · \(route.transport.title) · \(address)")
+            .help("\(route.name) · \(route.transport.title) · \(route.address)")
             Spacer(minLength: 0)
+            Button("检查") { model.checkRoute(route) }
+                .disabled(!model.canCheckRoutes || status.level == .progress)
+                .help(model.canCheckRoutes ? "核对出口身份并完成认证，不访问任何目标" : "启动代理后可以检查线路")
+                .accessibilityLabel("检查线路 \(route.name)")
             if selected {
-                Label(live && model.config.routePolicy == .locked ? "已锁定" : "已选", systemImage: "checkmark.circle")
-                    .foregroundStyle(Palette.text)
-                    .fixedSize()
+                Label("使用中", systemImage: "checkmark.circle").foregroundStyle(Palette.text).fixedSize()
             } else {
-                Button(model.visibleState == .listening ? "切换" : "选用") {
-                    model.selectRoute(route)
-                }
-                .controlSize(.large)
-                .disabled(!model.canEdit)
-                .accessibilityLabel("选用线路 \(route.name) · \(address)")
+                Button("使用") { model.choose(outbound) }
+                    .disabled(!model.canChoose)
+                    .accessibilityLabel("使用线路 \(route.name) · \(route.address)")
             }
-            Divider().frame(height: 28)
             Menu {
                 Button("编辑线路…", systemImage: "pencil") { model.editor = .route(route) }
                 Divider()
                 Button("删除线路…", systemImage: "trash", role: .destructive) { model.deleteRoute(route) }
-                    .disabled(route.id == model.snapshot.routeID && model.visibleState != .absent)
             } label: {
                 Image(systemName: "ellipsis").frame(width: 28, height: 28)
             }

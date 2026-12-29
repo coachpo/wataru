@@ -10,10 +10,7 @@ use crate::proto::{CAPABILITY, Exact, TARGET, encode_target, read_target, status
 pub use framer::{Framer, payload_length, payloads};
 use serde::Serialize;
 pub use session::{relay, relay_device};
-use wataru_base::{Fault, Result, Target};
-
-pub const DEFAULT_MTU: u16 = 1280;
-const MAX_MTU: u16 = 9000;
+use wataru_base::{Fault, Result, Target, config::valid_mtu};
 
 /// 报文违反协议。
 pub const PROTOCOL: &str = "ERR_PACKET_PROTOCOL";
@@ -29,10 +26,6 @@ pub const DNS_FAILURE: u8 = 10;
 const PROBE: u8 = 0;
 const UDP: u8 = 1;
 const IP: u8 = 2;
-
-pub fn valid_mtu(mtu: u64) -> bool {
-    (u64::from(DEFAULT_MTU)..=u64::from(MAX_MTU)).contains(&mtu)
-}
 
 fn protocol(message: impl Into<wataru_base::fault::Text>) -> Fault {
     Fault::new(PROTOCOL, message)

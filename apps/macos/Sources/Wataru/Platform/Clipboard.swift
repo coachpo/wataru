@@ -58,8 +58,9 @@ func authority(_ host: String, _ port: Int) -> String {
 }
 
 extension AppModel {
+    /// 更换出口时监听不变，地址仍可复制。
     var address: String? {
-        busy ? nil : entryAddress
+        busy && phase != .switching ? nil : entryAddress
     }
 
     // 校验新参数期间仍可显示旧实例的实际监听地址，但复制动作要等变更结束。
@@ -91,7 +92,7 @@ extension AppModel {
     }
 
     func copyValue(_ kind: CopyKind) -> String? {
-        busy ? nil : entryValue(kind)
+        address == nil ? nil : entryValue(kind)
     }
 
     func copyProxy(_ kind: CopyKind) {

@@ -179,7 +179,7 @@ class PackageTests(unittest.TestCase):
                 if action == "snapshot":
                     events = [{**failed, **change}] if fields.get("cursor") == current["cursor"] else []
                     return dict(current, gap=False, events=events)
-                return dict(preflight={"selectedRouteID": "tcp"}, start=current, stop={"state": "absent"})[action]
+                return dict(preflight={"routeID": "tcp"}, start=current, stop={"state": "absent"})[action]
 
             with mock.patch.object(self.package, "call", call), \
                     mock.patch("socket.create_connection", side_effect=connect_error), \

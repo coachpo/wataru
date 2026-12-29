@@ -46,11 +46,11 @@ struct ControlRecoveryTests {
         }
         await model.bootstrap()
         model.start()
+        await model.operation?.value
         if mode.usesNetworkExtension {
             #expect(model.confirmation?.detail.contains(alternative.address) == true)
             try await LifecycleTests().confirm(model)
         }
-        await model.operation?.value
         await model.capture.finishReconciliation()
         try #require(model.snapshot.state == .listening && model.capture.issue == nil)
         try await body(model, control, system, ext)
@@ -347,14 +347,14 @@ struct ControlRecoveryTests {
 }
 
 extension ControlRecoveryTests {
-    @Test func menuRequiresExplicitDNSConsentForTunnelWithManagedBackup() async throws {
+    @Test func menuRequiresExplicitDNSConsentForTunnelOverAManagedLine() async throws {
         try await LifecycleTests().withFixture { model, control in
             var configured = model.config
-            configured.routes[1].transport = .cloudflare
-            configured.routes[1].hostname = "edge.example.test"
+            configured.routes[0].transport = .cloudflare
+            configured.routes[0].hostname = "edge.example.test"
             model.apply(configured)
             model.chooseCapture(.tun)
-            #expect(model.page == .settings && model.settingsTab == .proxy && model.captureDraftMode == .tun)
+            #expect(model.page == .settings && model.settingsTab == .capture && model.captureDraftMode == .tun)
             let ui = MountedConsole(model, content: SettingsView())
             defer { ui.unmount() }
             try await ui.waitUntil { model.dirty && model.captureDraftMode == nil }
@@ -374,7 +374,7 @@ extension ControlRecoveryTests {
             model.apply(configured)
             model.chooseCapture(.tun)
             #expect(model.config.capture.mode == .tun && model.config.capture.dnsProxy)
-            #expect(model.config.launchConfig?.capture.mode == .tun)
+            #expect(model.config.launchConfig?.configuration.capture.mode == .tun)
             model.chooseCapture(.manual)
             #expect(!model.config.capture.dnsProxy)
             #expect(control.actions == [.snapshot])

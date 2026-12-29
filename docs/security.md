@@ -1,9 +1,9 @@
 # 安全边界
 
 > **读取时机**：改动出口信任、授权范围或身份轮换之前
-> **适用路径**：`core/crates/base/src/config.rs`、`core/crates/tls/**`、`core/crates/tunnel/src/handshake.rs`、`packaging/linux/identity/**`、`packaging/linux/manager/src/check.rs`、`packaging/linux/manager/src/settings.rs`、`packaging/linux/manager/src/setup.rs`
+> **适用路径**：`core/crates/base/src/config.rs`、`core/crates/tls/**`、`core/crates/tunnel/src/handshake.rs`、`hosts/roles/src/identity.rs`、`hosts/control/src/exit.rs`、`packaging/linux/manager/src/check.rs`、`packaging/linux/manager/src/settings.rs`、`packaging/linux/manager/src/setup.rs`
 
-[架构与专题](../ARCHITECTURE.md) · [身份配置](../core/docs/identity.md) · [协议定义](../core/docs/tcp.md)
+[架构与专题](../ARCHITECTURE.md) · [身份配置](../hosts/docs/identity.md) · [协议定义](../core/docs/tcp.md)
 
 ## 谁能看到什么
 
@@ -18,17 +18,19 @@
 | 本地 TUN | 普通用户的栈可处理已接管的 IP 包；应用归属、分流结果和进程信息供当前控制台查看 | 只有受限系统服务管理网络，不交付出口身份，按[租约](local-tun.md#接管与授权)核验调用方 |
 | 规则订阅 | 规则来源可见下载请求；用户同意后，指定解析器可见查询的主机名 | 不把订阅地址、批准信息或凭据写入业务事件、导出规则或生效快照；见[来源边界](rule-sources.md) |
 
-代理分支的隧道 TLS 在内核的入口（`client` 角色）和出口（`server` 角色）之间建立。无论 Cloudflare 路由还是 TCP 映射，中间转发器都不能代替隧道身份检查。转发器可以中断、拖延或拒绝传输。直连分支不经过此隧道，机密性取决于应用协议。项目不隐藏流量特征，不保证匿名性。
+代理分支的隧道 TLS 在内核的入口和出口之间建立。无论 Cloudflare 路由还是 TCP 映射，中间转发器都不能代替隧道身份检查。转发器可以中断、拖延或拒绝传输。直连分支不经过此隧道，机密性取决于应用协议。项目不隐藏流量特征，不保证匿名性。
 
 ## 身份与授权
 
 - 客户端要求 TLS 1.3、可信服务器证书、匹配的 DNS 名或 IP SAN 及精确 ALPN。DNS 身份用于 SNI，IP 身份不发送为 SNI。显式 CA 文件（`--ca-file` 或 `TUNNEL_TLS_CA_FILE`）定义客户端使用的信任集合；省略时使用随程序发布的公共根证书，不读取系统信任库或 `SSL_CERT_FILE` 等通用环境变量。校验失败时终止，禁止发送客户端凭据。证书链和名称的判断分别见[信任判断](../core/crates/tls/src/trust.rs)和[身份匹配](../core/crates/tls/src/names.rs)。
 - 服务器私钥只在出口。客户端持有的是独立、随机的 32 字节凭据，以规范的 43 字符 base64url 文本保存。格式不能证明熵。文件比进程环境更容易控制分发和读取范围。
+- 每个出口使用自己的 CA、证书和凭据，Linux 出口与 [Mac 网络出口](../apps/macos/docs/exit.md)之间、同一台 Mac 的客户端与出口之间都不共用。`wataru setup` 和 Mac 应用调用同一个[签发函数](../hosts/roles/src/identity.rs)，在新目录里写出整套文件，只有当前用户可以读取。Mac 出口的私钥只由出口进程读取，不进入适配器应答、导出的客户端材料、配置备份、诊断和日志。
+- 更换默认出口时，候选出口先通过证书和认证核对，凭据只提交给证书相符的那个出口。用不到的出口不读取身份文件。
 - 服务器在 TLS 内用恒定时间比较验证固定长度凭据。没有 mTLS，TLS 握手成功不能作为应用认证结果。通过 AUTH 且完整取得 OPEN 前不得解析或连接应用目标。
-- 默认情况下，一份凭据对应共享出口访问权，持有者可访问出口可达的网络。客户端 `--target` 不缩小此权限。服务端 `--allow-target` 才能把经该实例的 TCP 请求限制为单个目标；它与 `--udp 1`、`--tun-helper` 互斥。没有按用户撤销或多租户隔离。凭据泄露时更换两端凭据并重启，私钥泄露时按签发体系撤销或替换证书和私钥。
+- 默认情况下，一份凭据对应共享出口访问权，持有者可访问出口可达的网络，Mac 出口还包括它所在的局域网。Mac 出口默认只监听回环地址，监听局域网须由用户选择。客户端 `--target` 不缩小此权限。服务端 `--allow-target` 才能把经该实例的 TCP 请求限制为单个目标；它与 `--udp 1`、`--tun-helper` 互斥。没有按用户撤销或多租户隔离。凭据泄露时更换两端凭据并重启，私钥泄露时按签发体系撤销或替换证书和私钥。
 - UDP 会话只与协商的目标收发报文。IP 隧道的访问范围还取决于出口网络的路由、转发与防火墙设置。权限仅授予专用 TUN 组件，不让出口进程以管理员身份运行。操作和恢复见 [Linux IP 出口](linux-tun.md)。
 - 目标检查要求端口相同，IPv6 按地址比较，域名忽略大小写，其余拼写不作别名转换。`localhost:8080` 与 `127.0.0.1:8080` 不等价。允许域名并不固定解析结果；若只允许出口 IPv4 回环服务，两端都填写 `127.0.0.1:8080`。拒绝不依赖 DNS。
-- `core/bin/tunnel` 会在 Bash 中执行配置文件。只使用受信任的文件和私有状态目录。运行进程不会在正常日志中输出客户端凭据或转发正文。日志仍可能包含敏感的网络与诊断信息。
+- `hosts/bin/tunnel` 会在 Bash 中执行配置文件。只使用受信任的文件和私有状态目录。运行进程不会在正常日志中输出客户端凭据或转发正文。日志仍可能包含敏感的网络与诊断信息。
 - UU 线路的访问范围由 UU 账号和 `uu-host` 决定。能用这个账号连接该设备的主控端，可以经 `uu-host` 访问 Linux 可达的任意 TCP 地址，不受 `--allow-target` 限制。`--allow-target` 只约束经过该出口实例的请求。
 - [macOS 控制台](../apps/macos/docs/operations.md) 使用包内的内核和辅助组件。配置和草稿保存证书及凭据文件路径，不保存文件内容；检查网址及预期片段属于本地配置，不应包含密钥。结构化事件和原始日志可能包含目标、应用标识和路径；内置报告与事件摘要只复制允许的诊断字段。代理配置复制功能则会按命令类型写入地址或测试网址。
 - [本机控制接口](control.md)与扩展的 `wataru/local-1` 回环数据通道不是对外代理。扩展只信任固定的本代回环叶证书。在发送目标元数据之前，先核对 TLS 1.3 及协议，再单独向入口提交会话令牌并取得确认。不公开包含密钥的原始控制快照，不把它当作出口凭据、UU 登录或 Access 会话。

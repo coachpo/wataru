@@ -22,6 +22,8 @@ struct CaptureProfile: Codable, Equatable, Sendable {
     var dnsProxy = false
     var mtu = 1280
 
+    var isManual: Bool { mode == .manual && !dnsProxy }
+
     var validationError: String? {
         if mode == .system && serviceIDs.isEmpty { return "请至少选择一项网络服务。" }
         if dnsProxy && !mode.usesNetworkExtension { return "独立 DNS 代理需配合透明代理或远端 IP 隧道。" }

@@ -55,7 +55,7 @@ extension EntryCollection {
             do {
                 let saved = try model.store.load()
                 guard !model.loadFailed, saved.version == model.record.version else { throw ConfigStoreError.conflict }
-            } catch ConfigStoreError.invalid where model.loadFailed {
+            } catch let error as ConfigStoreError where model.loadFailed && (error == .invalid || error == .newer) {
                 // 只允许另建工作区，不导出、不重写损坏的原件，也不跳过上面的租约和 PID 核对。
                 continue
             }

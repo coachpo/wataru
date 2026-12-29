@@ -14,7 +14,7 @@ use support::*;
 
 #[tokio::test]
 async fn each_request_on_a_connection_goes_to_its_own_target() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     for cut in CUTS {
         let lab = patient(exit.address);
         let (a, b) = (Origin::start().await, Origin::start().await);
@@ -62,7 +62,7 @@ async fn each_request_on_a_connection_goes_to_its_own_target() {
 
 #[tokio::test]
 async fn chunked_uploads_and_trailers_do_not_swallow_the_next_request() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     for cut in CUTS {
         for method in ["DELETE", "GET"] {
             let lab = patient(exit.address);
@@ -110,7 +110,7 @@ async fn chunked_uploads_and_trailers_do_not_swallow_the_next_request() {
 
 #[tokio::test]
 async fn a_large_body_right_behind_the_head_is_not_limited() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let lab = patient(exit.address);
     let origin = Origin::start().await;
     let mut app = App::open(&lab).await;
@@ -141,7 +141,7 @@ async fn ipv6_literals_are_dialed_without_brackets() {
         Ok(origin) => origin,
         Err(error) => return eprintln!("本机没有 IPv6 回环，跳过：{error}"),
     };
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let lab = patient(exit.address);
     let mut app = App::open(&lab).await;
     app.send(format!("GET http://[0:0:0:0:0:0:0:1]:{}/v6 HTTP/1.1\r\nHost: h\r\n\r\n", origin.port)).await;
@@ -180,7 +180,7 @@ async fn names_are_normalized_before_they_leave() {
 
 #[tokio::test]
 async fn thousands_of_fields_and_large_cookies_pass_through() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let lab = patient(exit.address);
     let origin = Origin::start().await;
     let mut app = App::open(&lab).await;
@@ -202,7 +202,7 @@ async fn thousands_of_fields_and_large_cookies_pass_through() {
 /// 每收到一段就写给应用，不等后面的内容。
 #[tokio::test]
 async fn streamed_parts_arrive_one_by_one() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let lab = patient(exit.address);
     let origin = Origin::start().await;
     for (head, wrap) in [
@@ -238,7 +238,7 @@ async fn streamed_parts_arrive_one_by_one() {
 
 #[tokio::test]
 async fn old_clients_get_a_body_they_can_delimit() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     for cut in CUTS {
         let lab = patient(exit.address);
         let origin = Origin::start().await;
@@ -273,7 +273,7 @@ async fn old_clients_get_a_body_they_can_delimit() {
 
 #[tokio::test]
 async fn responses_without_a_body_leave_the_connection_aligned() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let lab = patient(exit.address);
     let origin = Origin::start().await;
     let mut app = App::open(&lab).await;
@@ -296,7 +296,7 @@ async fn responses_without_a_body_leave_the_connection_aligned() {
 
 #[tokio::test]
 async fn waiting_uploads_are_invited_before_the_origin_answers() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     for cut in CUTS {
         let lab = patient(exit.address);
         let origin = Origin::start().await;
@@ -322,7 +322,7 @@ async fn waiting_uploads_are_invited_before_the_origin_answers() {
 
 #[tokio::test]
 async fn protocol_upgrades_are_answered_as_ordinary_requests() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let lab = patient(exit.address);
     let origin = Origin::start().await;
     let mut app = App::open(&lab).await;
@@ -378,7 +378,7 @@ async fn connect_carries_bytes_that_arrive_before_the_target_answers() {
 /// 一条连接在普通请求之后仍可以改作隧道。
 #[tokio::test]
 async fn connect_follows_ordinary_requests_on_the_same_connection() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let lab = patient(exit.address);
     let origin = Origin::start().await;
     let mut app = App::open(&lab).await;
@@ -401,7 +401,7 @@ async fn connect_follows_ordinary_requests_on_the_same_connection() {
 /// 不带 `check` 的业务请求完成后，出口的名额也要很快释放，即使源站不肯关闭。
 #[tokio::test]
 async fn upstreams_are_released_as_soon_as_the_response_is_complete() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let lab = patient(exit.address);
     let origin = Origin::start().await;
     let mut app = App::open(&lab).await;

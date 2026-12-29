@@ -6,6 +6,11 @@ extension WizardDraft {
                   capture: configuration.capture, bypass: configuration.bypass)
     }
 
+    /// 出口和线路都还没有填写。
+    var isBlank: Bool {
+        endpoint == Endpoint(id: endpoint.id) && route == Route(id: route.id, endpointID: endpoint.id)
+    }
+
     func canSubmit(check: Bool) -> Bool {
         routeErrors.isEmpty && (!check || hasCheckTarget)
     }
@@ -38,6 +43,7 @@ extension WizardDraft {
         }
         candidate.upsert(endpoint)
         candidate.upsert(route)
+        candidate.direct = nil
         candidate.selectedRouteID = route.id
         return candidate
     }
@@ -169,6 +175,20 @@ extension AppModel {
         formErrors = [:]
     }
 
+    /// 不配置出口，先由本机直接连接。代理地址和之后添加的出口都沿用这个入口，没有填写过的引导不再保留。
+    func startLocally() {
+        guard canEdit, !config.proxy.isFixed else { return }
+        var candidate = config
+        candidate.runtime = wizard.runtime
+        candidate.choose(.local)
+        let untouched = wizard == WizardDraft(step: wizard.step, runtime: wizard.runtime, endpoint: wizard.endpoint,
+                                              route: wizard.route, proxy: config.proxy, capture: config.capture,
+                                              bypass: config.bypass) && wizard.isBlank
+        submit(candidate, launch: snapshot.state == .absent) {
+            if untouched { self.finishWizard() } else { self.deferWizard() }
+        }
+    }
+
     var wizardCandidate: Configuration {
         wizard.applying(to: config)
     }
@@ -194,16 +214,15 @@ extension AppModel {
     func matchesDraft(_ candidate: Configuration) -> Bool {
         candidate.runtime == wizard.runtime && candidate.proxy == wizard.proxy &&
             candidate.capture == wizard.capture && candidate.bypass == wizard.bypass &&
-            candidate.selectedRoute == wizard.route && candidate.selectedEndpoint == wizard.endpoint &&
+            candidate.remoteRoute == wizard.route && candidate.selectedEndpoint == wizard.endpoint &&
             (wizard.proxy.isFixed || candidate.probes.connect == wizard.probes.connect)
     }
 
     // 检查目标和显示名称不参与启动；监听只证明该线路的运行参数，不能证明检查已通过。
     var wizardListenerIsCurrent: Bool {
         guard snapshot.state == .listening, snapshot.routeID == wizard.route.id,
-              config.runtime == wizard.runtime, config.selectedEndpoint?.id == wizard.endpoint.id,
-              let args = config.launchConfig else { return false }
-        return args == wizardCandidate.launchConfig
+              config.runtime == wizard.runtime, config.selectedEndpoint?.id == wizard.endpoint.id else { return false }
+        return config.operational == wizardCandidate.operational
     }
 
     var wizardCheckIsCurrent: Bool {

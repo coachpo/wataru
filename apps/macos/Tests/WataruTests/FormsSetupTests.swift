@@ -48,11 +48,11 @@ struct FormsSetupTests {
         model.wizard = draft
         #expect(draft.usesFixedProxy(in: model.config) == preset)
         let expected = try #require(model.wizardCandidate.launchConfig)
-        #expect(expected.policy.mode == (preset ? .proxy : .smart))
-        #expect(expected.routePolicy == (preset ? .locked : .automatic))
-        #expect(expected.connectTimeoutMs == (preset ? 45_000 : 15_000))
-        #expect(expected.listenPort == 41902 && expected.dialHost == host && expected.dialPort == 41901)
-        #expect(expected.uu == nil && expected.cloudflare == nil)
+        #expect(expected.configuration.policy.mode == (preset ? .proxy : .smart))
+        #expect(expected.selection.policy == (preset ? .locked : .automatic) && !expected.selection.direct)
+        #expect(expected.inbound.connectTimeoutMs == (preset ? 45_000 : 15_000))
+        #expect(expected.inbound.listenPort == 41902)
+        #expect(expected.route?.dialHost == host && expected.route?.dialPort == 41901 && expected.route?.kind == .tcp)
         model.launchWizard(check: true)
         await model.operation?.value
         let saved = try store.load()
@@ -117,13 +117,13 @@ struct FormsSetupTests {
         draft = try JSONDecoder().decode(WizardDraft.self, from: JSONEncoder().encode(draft))
         #expect(draft.usesFixedProxy(in: config))
         let launch = try #require(draft.applying(to: config).launchConfig)
-        #expect(launch.policy.mode == .proxy && launch.routePolicy == .locked)
-        #expect(launch.connectTimeoutMs == 45_000 && launch.dialPort == nil)
-        #expect((launch.uu != nil) == (transport == .uu))
-        #expect((launch.cloudflare != nil) == (transport == .cloudflare))
+        #expect(launch.configuration.policy.mode == .proxy && launch.selection.policy == .locked)
+        #expect(launch.inbound.connectTimeoutMs == 45_000 && launch.route?.dialPort == nil)
+        #expect((launch.route?.uu != nil) == (transport == .uu))
+        #expect((launch.route?.cloudflare != nil) == (transport == .cloudflare))
         draft.route.transport = .tcp
         #expect(draft.usesFixedProxy(in: config))
-        let tcp = try #require(draft.applying(to: config).launchConfig)
+        let tcp = try #require(draft.applying(to: config).launchConfig?.route)
         #expect(tcp.uu == nil && tcp.cloudflare == nil && tcp.dialPort == 57725)
         draft.fixedProxy = false
         draft.route.transport = transport

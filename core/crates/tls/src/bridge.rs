@@ -1,6 +1,6 @@
 //! 本机桥的服务器身份。
 
-use aws_lc_rs::rand::fill;
+use crate::random;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, KeyPair, SerialNumber};
 use serde::{Deserialize, Serialize};
@@ -53,12 +53,6 @@ fn extension(oid: &[u64], critical: bool, content: &[u8]) -> CustomExtension {
     let mut extension = CustomExtension::from_oid_content(oid, content.to_vec());
     extension.set_criticality(critical);
     extension
-}
-
-fn random<const N: usize>() -> [u8; N] {
-    let mut bytes = [0; N];
-    fill(&mut bytes).expect("系统随机数可用");
-    bytes
 }
 
 impl fmt::Debug for BridgeIdentity {

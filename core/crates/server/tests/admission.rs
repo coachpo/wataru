@@ -10,7 +10,6 @@ use tokio::{
     net::UdpSocket,
 };
 use wataru_base::{Fault, Target, config::Token};
-use wataru_lab::route::Direction;
 use wataru_tls::{Protocol, ServerTls};
 use wataru_tunnel::{
     frame::{CANCEL_FRAME, END_FRAME, data_header},
@@ -63,7 +62,7 @@ async fn cancel_auth(before_offer: bool) {
     .unwrap();
     let peer = Site::start().await;
     for protocol in [Protocol::Tcp, Protocol::Packet] {
-        let (hop, view) = mapping(peer.port).await;
+        let (hop, view) = mapped(peer.port).await;
         let cancel = signal();
         let target = Target::new("target.test", 53);
         let opening = async {
@@ -89,9 +88,9 @@ async fn cancel_auth(before_offer: bool) {
                 .await;
                 return;
             }
-            hop.swallow(&[Direction::In]);
+            hop.swallow_replies();
             let tunnel = admit(stream, &view.identity.token, view.heartbeat, view.connect).await.unwrap();
-            wataru_lab::until("扣住 AUTH 应答", view.connect, || hop.lost() > 0).await;
+            eventually("扣住 AUTH 应答", view.connect, || hop.lost() > 0).await;
             cancel.abort(Fault::aborted("撤销认证"));
             released_without_fin(&hop, async {
                 let fault = tunnel.read().await.unwrap_err();
@@ -110,7 +109,11 @@ async fn cancel_auth(before_offer: bool) {
 #[tokio::test]
 async fn a_request_sent_with_an_invalid_login_is_never_acted_upon() {
     let helper = Helper::new("printf '\\000\\000'; exec cat");
-    let exit = TestExit::start(&["--udp=1", &helper.argument()]).await;
+    let exit = TestExit::start(|config| {
+        config.udp = true;
+        config.tun_helper = helper.path();
+    })
+    .await;
     let (site, datagrams) = (Site::start().await, UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let stream = data(&[&encode_target(&Target::new("target.test", site.port)).unwrap()[..], b"early"].concat());
     let udp = Target::new("target.test", datagrams.local_addr().unwrap().port());
@@ -140,7 +143,11 @@ async fn a_request_sent_with_an_invalid_login_is_never_acted_upon() {
 #[tokio::test]
 async fn an_incomplete_or_unknown_request_is_never_acted_upon() {
     let helper = Helper::new("printf '\\000\\000'; exec cat");
-    let exit = TestExit::start(&["--udp=1", &helper.argument()]).await;
+    let exit = TestExit::start(|config| {
+        config.udp = true;
+        config.tun_helper = helper.path();
+    })
+    .await;
     let site = Site::start().await;
     let target = Target::new("target.test", site.port);
     let (stream, udp) = (encode_target(&target).unwrap(), Request::Udp(target).encode().unwrap());
@@ -176,7 +183,7 @@ async fn an_unfinished_request_is_dropped_after_the_idle_limit() {
     use std::time::Duration;
     use wataru_base::config::HANDSHAKE;
 
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let open = encode_target(&Target::new("target.test", 80)).unwrap();
     let mut tls = exit.raw(false).await;
     tls.write_all(&[hello(1, TOKEN, LIFETIME), data(&open[..5])].concat()).await.unwrap();
@@ -199,7 +206,7 @@ async fn an_unfinished_request_is_dropped_after_the_idle_limit() {
 /// 独立客户端可以不等认证应答。已经收到的请求和数据不得丢失，也不得要求重发。
 #[tokio::test]
 async fn a_request_sent_with_a_valid_login_is_served() {
-    let exit = TestExit::start(&["--udp=1"]).await;
+    let exit = TestExit::start(|config| config.udp = true).await;
     let site = Site::start().await;
     let open = encode_target(&Target::new("only-at-exit.test", site.port)).unwrap();
     let mut tls = exit.raw(false).await;

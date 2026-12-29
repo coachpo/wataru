@@ -28,7 +28,7 @@ async fn granted(gateway: &mut Gateway, path: &str) -> (Session, usize) {
 }
 
 fn sample(lab: &TestEntry) -> Value {
-    lab.entry.metrics.as_ref().unwrap().sample().into()
+    lab.entry.metrics.sample().into()
 }
 
 fn kinds(events: &[Value]) -> Vec<&str> {
@@ -37,7 +37,7 @@ fn kinds(events: &[Value]) -> Vec<&str> {
 
 /// 此后一小段时间内没有新的事件。
 async fn no_more_events(lab: &mut TestEntry) {
-    let more = tokio::time::timeout(PAUSE, lab.events.recv::<Value>()).await;
+    let more = tokio::time::timeout(PAUSE, lab.events.next()).await;
     assert!(more.is_err(), "多余的事件：{more:?}");
 }
 

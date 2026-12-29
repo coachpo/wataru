@@ -3,7 +3,6 @@
 use crate::{
     cloudflared,
     command::spawn_failed,
-    files::{create_dir, open_log},
     package::{Package, Role},
     settings::Settings,
     uu,
@@ -26,8 +25,10 @@ use tokio::{
 use wataru_base::{
     Result,
     clock::{iso_now, within},
-    ipc,
-    process::signal_name,
+};
+use wataru_process::{
+    files::{create_dir, open_log},
+    ipc, signal_name,
 };
 
 /// 要求停止之后，超过此时长仍未退出则强制结束。

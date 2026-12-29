@@ -128,24 +128,6 @@ pub async fn finish(mut stream: TcpStream, last: &[u8]) {
     .await;
 }
 
-/// 把打开文件数的软上限提高到系统允许的最大值。每条连接至少占两个描述符，
-/// macOS 图形程序的默认值只有 256。必须在启动子进程之前调用，由它们继承。
-pub fn raise_file_limit() {
-    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-    let limit = getrlimit(Resource::Nofile);
-    let Some(current) = limit.current else { return };
-    // macOS 报告的硬上限可能高于内核实际接受的值，逐级回退。
-    let ceiling = limit.maximum.unwrap_or(1 << 20).min(1 << 20);
-    for target in [ceiling, 65_536, 10_240] {
-        if target > current
-            && target <= limit.maximum.unwrap_or(u64::MAX)
-            && setrlimit(Resource::Nofile, Rlimit { current: Some(target), maximum: limit.maximum }).is_ok()
-        {
-            return;
-        }
-    }
-}
-
 pub fn peer_text(stream: &TcpStream) -> Result<String> {
     let peer = stream.peer_addr()?;
     Ok(format!("{}:{}", crate::listener::address_text(&peer), peer.port()))

@@ -40,24 +40,33 @@ struct ConfigurationBackup {
         }
     }
 
+    /// 版本 2 增加了本机直连、拒绝规则和线路偏好。版本 1 只缺少这些可选内容，读入后含义不变。
+    private static let version = 2
+
+    private struct Header: Decodable {
+        var format: String
+        var version: Int
+    }
+
     private struct Document: Codable {
         var format = "Wataru"
-        var version = 1
+        var version = ConfigurationBackup.version
         var items: [Item]
     }
 
     var items: [Item]
 
     static func read(_ data: Data) throws -> Self {
-        let document: Document
-        do {
-            document = try JSONDecoder().decode(Document.self, from: data)
-        } catch {
-            throw BackupFailure("无法识别备份。请选取 Wataru 导出的完整配置文件，而非分流规则。")
-        }
-        guard document.format == "Wataru", document.version == 1 else {
+        let unknown = BackupFailure("无法识别备份。请选取 Wataru 导出的完整配置文件，而非分流规则。")
+        // 先核对格式和版本，更新版本里不认识的内容才不会被说成文件损坏。
+        guard let header = try? JSONDecoder().decode(Header.self, from: data) else { throw unknown }
+        guard header.format == "Wataru", header.version >= 1 else {
             throw BackupFailure("不支持此备份格式，请选择 Wataru 导出的完整配置文件。")
         }
+        guard header.version <= version else {
+            throw BackupFailure("备份由更新版本的 Wataru 导出，请先更新应用。")
+        }
+        guard let document = try? JSONDecoder().decode(Document.self, from: data) else { throw unknown }
         let backup = Self(items: document.items.map(\.portable))
         try backup.validate()
         return backup

@@ -5,24 +5,16 @@ use crate::{
     command::spawn_failed,
     control::{Action, manage},
     package::{Package, Role},
-    settings::{Identity, Settings},
+    settings::Settings,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::{fs, path::Path, process::Stdio, time::Duration};
+use std::{fs, path::Path, process::Stdio};
 use tokio::process::Command;
-use wataru_base::{
-    Abort, Fault, Result, Target,
-    config::{Env, HEARTBEAT, load_token},
-    listener::{address_text, local_host},
-    resolve::Resolver,
-};
-use wataru_tunnel::{
-    open::{self, Exit, open_packet},
-    packet::{Capabilities, Request},
-};
+use wataru_base::{Fault, Result, listener::address_text};
+use wataru_roles::identity::probe;
+use wataru_tunnel::packet::Capabilities;
 
-const PROBE_LIMIT: Duration = Duration::from_secs(5);
 const TUN_DEVICE: &str = "/dev/net/tun";
 const TUN_MTU: &str = "/sys/class/net/wataru0/mtu";
 
@@ -58,7 +50,7 @@ pub async fn doctor(package: &Package) -> Result<(Value, bool)> {
 async fn examine(package: &Package, settings: &Settings, role: Role, listening: &Value) -> Result<Value> {
     let mut report = check(package, settings, role).await?;
     if role == Role::Server && !listening.is_null() {
-        report["authenticated"] = json!(probe(settings, listening).await?);
+        report["authenticated"] = json!(authenticate(settings, listening).await?);
     }
     Ok(report)
 }
@@ -74,23 +66,11 @@ struct Authenticated {
 }
 
 /// 以客户端的身份完成 TLS、认证和能力协商，不访问任何业务目标。
-async fn probe(settings: &Settings, listening: &Value) -> Result<Authenticated> {
-    let Identity { token, ca, .. } = settings.identity();
-    let token = load_token(Some(&token.to_string_lossy()), &Env::default())?;
-    let ca = ca.exists().then(|| ca.to_string_lossy());
-    let host = local_host(listening["host"].as_str().unwrap_or_default());
+async fn authenticate(settings: &Settings, listening: &Value) -> Result<Authenticated> {
+    let host = listening["host"].as_str().unwrap_or_default();
     let port = listening["port"].as_u64().and_then(|port| port.try_into().ok()).unwrap_or_default();
-    let exit = Exit {
-        server: Target::new(host, port),
-        resolver: Resolver::new(Duration::ZERO),
-        identity: open::Identity::load(settings.text("name"), ca.as_deref(), token)?,
-        avoid: None,
-        connect: PROBE_LIMIT,
-        heartbeat: HEARTBEAT,
-        stall: wataru_base::config::STALL,
-    };
-    let (tunnel, grant) = open_packet(&exit, &Request::Probe, &Abort::new(), &|_| {}).await?;
-    Ok(Authenticated { capabilities: grant.capabilities, mtu: grant.mtu, peer_address: address_text(&tunnel.peer()) })
+    let (grant, peer) = probe(&settings.identity(), settings.text("name"), host, port).await?;
+    Ok(Authenticated { capabilities: grant.capabilities, mtu: grant.mtu, peer_address: address_text(&peer) })
 }
 
 /// IP 出口的准备情况。`helper_ready` 只说明权限和设备具备，不代表接口空闲或已配置回程。

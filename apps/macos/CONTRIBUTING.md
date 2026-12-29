@@ -18,7 +18,7 @@ bin/build-macos --loopback --dmg
 
 两者默认使用临时签名。Loopback 的 `uu-client` 仅使用合成回环应用，不能登录真实 UU；这不是对其他程序的网络隔离。不要给测试应用导入真实配置或账号。可选的 `--dmg` 生成带 `-local-` 或 `-Loopback-` 标记的本地测试镜像；已有同名镜像时先移走旧文件。临时签名包包含扩展以便检查，但不能据此启用系统扩展或分发。
 
-构建使用[内核](../../core/Cargo.lock)和 [UU](../../transports/uu/Cargo.lock) 各自的 Cargo.lock，以及 [cloudflared 锁定清单](../../packaging/runtime/lock.json)。首次在线构建会获取依赖；可将 `WATARU_RUNTIME_CACHE` 指向专用缓存目录。为兼容 macOS 14，Darwin 的 cloudflared 按[构建来源说明](../../docs/runtime.md)由官方源码构建，不修改最低系统版本。准备好当前架构的缓存和 Cargo 依赖后，使用 `WATARU_RUNTIME_OFFLINE=1 CARGO_NET_OFFLINE=true bin/build-macos --loopback` 离线组装。锁定产物缺失或校验失败会中止。
+构建使用[内核宿主](../../hosts/Cargo.lock)和 [UU](../../transports/uu/Cargo.lock) 各自的 Cargo.lock，以及 [cloudflared 锁定清单](../../packaging/runtime/lock.json)。首次在线构建会获取依赖；可将 `WATARU_RUNTIME_CACHE` 指向专用缓存目录。为兼容 macOS 14，Darwin 的 cloudflared 按[构建来源说明](../../docs/runtime.md)由官方源码构建，不修改最低系统版本。准备好当前架构的缓存和 Cargo 依赖后，使用 `WATARU_RUNTIME_OFFLINE=1 CARGO_NET_OFFLINE=true bin/build-macos --loopback` 离线组装。锁定产物缺失或校验失败会中止。
 
 程序、扩展和五个辅助程序采用独立签名标识，都启用[强化运行时](https://developer.apple.com/documentation/security/hardened-runtime)且不申请例外权限。`wataru-core`、`uu-client`、`cloudflared`、`LocalTunOwner` 的标识是应用标识加文件名，例如 `local.wataru.app.wataru-core`；特权服务 `LocalTunService` 的后缀是 `localtun`。[组装脚本](../../bin/build-macos)决定包内容，内核由[单独的脚本](../../packaging/macos/build-core.sh)构建。编译和嵌入不激活扩展。可写配置留在应用包外，升级前先停止后台。
 
@@ -34,7 +34,7 @@ bin/build-macos --loopback --dmg
 
 ```bash
 # 原生测试离线构建内核和测试对端，依赖须先按锁文件取得。
-cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path core/Cargo.toml
+cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')" --manifest-path hosts/Cargo.toml
 bin/test-macos
 bin/build-macos --loopback --dmg
 bash tests/packaging/macos.sh "apps/macos/.build/Wataru Loopback.app"

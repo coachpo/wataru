@@ -6,9 +6,10 @@
 |---|---|---|
 | 内核与协议 | [TCP、数据报与取消](protocol-e2e.md) | 身份与授权顺序、首帧、截断、排空、半关闭 |
 | 线路 | [UU 与双线路](uu-e2e.md)、[UU 传输](../transports/uu/docs/transport-e2e.md) | 组件监管、路径、授信、目标交接与恢复 |
-| 代理策略 | [分流和选路](routing-e2e.md)、[DNS](dns-e2e.md) | 实际落点、强制规则、解析隔离、不重放 |
+| 独立内核 | [bin/test-sdk](../bin/test-sdk) | 脱离仓库构建、外部工程收发、引擎释放、入口与出口互不依赖 |
+| 代理策略 | [分流和选路](routing-e2e.md)、[DNS](dns-e2e.md) | 实际落点、切换前后的落点、强制规则、解析隔离、不重放 |
 | 本地 TUN | [规则、订阅与连接](local-tun-e2e.md) | 虚拟包、真实用户态栈、入口归属、租约与失效 |
-| macOS | [应用和镜像](macos-e2e.md)、[入口与换机](entries-e2e.md)、[系统扩展](extensions-e2e.md) | 原生构建、独立进程、本机桥、备份恢复 |
+| macOS | [应用和镜像](macos-e2e.md)、[切换、入口、换机与本机出口](entries-e2e.md)、[系统扩展](extensions-e2e.md) | 原生构建、独立进程、出口切换、旧配置迁移、本机桥、备份恢复 |
 | Linux | [软件包](linux-e2e.md)、[IP 出口](linux-tun-e2e.md) | 普通用户安装、组件、身份、设备和转发 |
 | 跨端 | [两端成品互通](native-pair-e2e.md)、[网络与性能](network-e2e.md) | 双栈、QUIC、故障恢复、长连接与资源释放 |
 | 实际系统 | [现场清单](live-e2e.md)、[官方 UU Remote 被控端](../transports/uu/docs/official-macos.md) | 签名、权限、真实账号、网络和回退；须另行授权 |

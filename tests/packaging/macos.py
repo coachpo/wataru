@@ -15,7 +15,7 @@ import threading
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "support"))
-from console import Console
+from console import Console, configuration
 
 HOST = "127.0.0.1"
 BODY = b"Wataru-package\n"
@@ -107,19 +107,14 @@ def probe_bridge(settings):
 
 def exercise(exit_port, target_port, token, scenario):
     fixed = scenario in ("fixed", "denied")
-    identity = {"endpointID": "test-exit", "serverName": "localhost",
-                "caFile": str(Path("tls-ca.pem").resolve()), "tokenFile": str(token)}
-    route = {"id": "tcp", "kind": "tcp", **identity, "dialHost": HOST, "dialPort": exit_port}
-    config = {
-        **identity, "listenHost": HOST, "listenPort": 0, "selectedRouteID": route["id"], "routes": [route],
-        "routePolicy": "locked", "routePolicies": {}, "policy": POLICY,
-        "capture": {"mode": "transparent" if scenario == "bridge" else "manual", "dnsProxy": False, "mtu": 1280},
-        "networkID": f"other/{uuid.uuid4()}", "dnsServers": [], "bypass": [],
-        "connectTimeoutMs": 5000, "heartbeatTimeoutMs": 10000, "stallTimeoutMs": 10000, "maxConnections": 16,
-    }
-    if fixed:
-        config["fixedTarget"] = f"{HOST}:{target_port}"
-    assert call("preflight", config=config)["selectedRouteID"] == route["id"]
+    identity = {"serverName": "localhost", "caFile": str(Path("tls-ca.pem").resolve()), "tokenFile": str(token)}
+    route = {"id": "tcp", "kind": "tcp", "dialHost": HOST, "dialPort": exit_port}
+    destination = f"{HOST}:{target_port}"
+    settings = {"fixedTarget": destination} if fixed else {}
+    config = configuration(identity, [route], networkID=f"other/{uuid.uuid4()}", policy=POLICY,
+                           capture={"mode": "transparent" if scenario == "bridge" else "manual"},
+                           connectTimeoutMs=5000, maxConnections=16, **settings)
+    assert call("preflight", config=config)["routeID"] == route["id"]
     started = call("start", routeID=route["id"], configRevision=str(uuid.uuid4()), config=config)
     try:
         current = call("snapshot")
@@ -129,7 +124,7 @@ def exercise(exit_port, target_port, token, scenario):
             probe_bridge(current["bridge"])
             return
         assert "bridge" not in current
-        path = "/fixed" if fixed else f"http://{HOST}:{target_port}/proxy"
+        path = "/fixed" if fixed else f"http://{destination}/proxy"
         denied = scenario == "denied"
         fetch(current["boundPort"], path, denied=denied)
         if denied:
@@ -139,7 +134,7 @@ def exercise(exit_port, target_port, token, scenario):
             assert len(events) == 1, events
             event = events[0]
             assert all(event[k] == current[k] for k in ("supervisorID", "runID")), event
-            assert (event["protocol"], event["target"]) == ("TCP", config["fixedTarget"]), event
+            assert (event["protocol"], event["target"]) == ("TCP", destination), event
             assert (event["kind"], event["stage"], event["code"]) == ("tunnel.failed", "AUTH", "ERR_TUNNEL_AUTH"), event
     finally:
         assert call("stop", expected=call("snapshot"))["state"] == "absent"

@@ -21,7 +21,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     time::{Duration, timeout},
 };
-use wataru_base::sock::raise_file_limit;
+use wataru_process::raise_file_limit;
 
 fn invalid() -> io::Error {
     io::Error::other("invalid local tunnel session")

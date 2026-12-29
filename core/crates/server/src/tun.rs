@@ -16,7 +16,8 @@ use tokio::{
 use wataru_base::{Fault, Result, clock::within, sock::LINGER};
 use wataru_tunnel::{
     Tunnel,
-    packet::{Framer, TUN_DEVICE, relay_device},
+    meter::Meter,
+    packet::{Framer, TUN_DEVICE, payloads, relay_device},
 };
 
 pub struct Tun {
@@ -61,11 +62,15 @@ async fn ready(child: &mut Child) -> Result<ChildStdout> {
 
 impl Tun {
     /// 转发到任一方结束。组件排空输入并以 0 退出之后才算正常结束。
-    pub async fn relay(self, tunnel: Tunnel, stall: Duration) -> Result<()> {
+    /// `meter` 按完整的 IP 包计，不含长度前缀。
+    pub async fn relay(self, tunnel: Tunnel, stall: Duration, meter: &Meter) -> Result<()> {
         let Self { mut child, input, output, mtu } = self;
         let ended = AtomicBool::new(false);
         let forwarding = async {
-            tokio::try_join!(to_device(&tunnel, input, mtu, stall, &ended), from_device(output, &tunnel, mtu, &ended))?;
+            tokio::try_join!(
+                to_device(&tunnel, input, mtu, stall, &ended, meter),
+                from_device(output, &tunnel, mtu, &ended, meter)
+            )?;
             let status = child.wait().await?;
             if status.success() { Ok(()) } else { Err(failed("TUN 组件未正常完成转发")) }
         };
@@ -90,11 +95,13 @@ async fn to_device(
     mtu: u16,
     stall: Duration,
     ended: &AtomicBool,
+    meter: &Meter,
 ) -> Result<()> {
     let mut framer = Framer::ip(mtu);
     while let Some(chunk) = tunnel.take(usize::MAX).await? {
         let batch = framer.accept(chunk)?;
         write_batch(&mut input, &batch, stall).await?;
+        payloads(batch).for_each(|packet| meter.add_up(packet.len()));
     }
     framer.finish()?;
     ended.store(true, Relaxed);
@@ -113,7 +120,13 @@ async fn write_batch(input: &mut (impl AsyncWrite + Unpin), mut batch: &[u8], st
     Ok(())
 }
 
-async fn from_device(mut output: ChildStdout, tunnel: &Tunnel, mtu: u16, ended: &AtomicBool) -> Result<()> {
+async fn from_device(
+    mut output: ChildStdout,
+    tunnel: &Tunnel,
+    mtu: u16,
+    ended: &AtomicBool,
+    meter: &Meter,
+) -> Result<()> {
     let mut framer = Framer::ip(mtu);
     let mut buffer = BytesMut::new();
     loop {
@@ -124,6 +137,7 @@ async fn from_device(mut output: ChildStdout, tunnel: &Tunnel, mtu: u16, ended: 
             return if ended.load(Relaxed) { framer.finish() } else { Err(failed("TUN 组件意外退出")) };
         }
         let batch = framer.accept(buffer.split().freeze())?;
+        payloads(batch.clone()).for_each(|packet| meter.add_down(packet.len()));
         tunnel.write(batch).await?;
     }
 }

@@ -207,7 +207,7 @@ struct FormsNavigationTests {
             model.editor = .route(first)
             model.dirty = true
             model.formErrors = ["dialPort": "端口冲突"]
-            model.selectRoute(second)
+            model.choose(.route(id: second.id))
             #expect(model.confirmation?.destructive == true)
             model.confirmation = nil
             #expect(model.dirty)
@@ -215,7 +215,7 @@ struct FormsNavigationTests {
             #expect(model.formErrors["dialPort"] != nil)
             #expect(model.config.selectedRouteID == first.id)
 
-            model.selectRoute(second)
+            model.choose(.route(id: second.id))
             try confirm(model)
             #expect(model.editor == nil)
             #expect(!model.dirty)
@@ -230,18 +230,18 @@ struct FormsNavigationTests {
             config.proxy.listenPort = second.dialPort
             model.apply(config)
             let before = try model.store.load()
-            model.selectRoute(second)
+            model.choose(.route(id: second.id))
             #expect(model.config.selectedRouteID == first.id)
             #expect(try model.store.load() == before)
             #expect(model.issue?.contains("冲突") == true)
             model.editor = .endpoint(config.endpoints[0])
-            model.selectRoute(second)
+            model.choose(.route(id: second.id))
             #expect(model.offersConfigurationRepair && model.failedRouteID == second.id)
             model.repairConfiguration()
             #expect(model.editor == .route(second))
             model.dirty = true
             model.editor = .route(first)
-            model.selectRoute(second)
+            model.choose(.route(id: second.id))
             #expect(model.confirmation == nil)
             #expect(model.dirty && model.editor == .route(first))
         }
@@ -262,7 +262,7 @@ struct FormsNavigationTests {
     @Test func repairActionDisappearsWhenItsDestinationIsVisible() throws {
         try withRoutes { model, _, _ in
             for (field, tab) in [("listenPort", SettingsTab.proxy), ("listenHost", .proxy),
-                                 ("fixedTarget", .proxy), ("corePath", .advanced)] {
+                                 ("fixedTarget", .advanced), ("corePath", .advanced)] {
                 model.navigate(.overview)
                 model.showError(DesktopError(code: "ERR_CONFIG", message: "输入错误", field: field))
                 #expect(model.offersConfigurationRepair)
@@ -279,9 +279,10 @@ struct FormsNavigationTests {
             var next = model.record
             next.wizard = WizardDraft(step: 2, endpoint: Endpoint(name: "稍后配置"))
             try #require(model.persist(next))
+            model.choose(.route(id: first.id))
             model.deleteRoute(first)
             try confirm(model)
-            try #require(model.config.selectedRoute == nil && model.config.routes == [second])
+            try #require(model.config.outbound == nil && model.config.routes == [second])
             model.navigate(.overview)
             _ = NSApplication.shared
             let view = NSHostingView(rootView: CheckSummary().environment(model).environment(\.accessibilityEnabled, true))
@@ -307,11 +308,15 @@ struct FormsNavigationTests {
         }
     }
 
-    @Test func deletionDoesNotActivateAnAdjacentRouteOrDropItsSharedIdentity() throws {
+    @Test(arguments: [true, false])
+    func deletionPreservesSharedIdentityAndRespectsTheLineSelection(locked: Bool) throws {
         try withRoutes { model, first, second in
+            if locked { model.choose(.route(id: first.id)) }
             let identity = try #require(model.config.selectedEndpoint)
             model.deleteEndpoint(identity)
-            #expect(model.confirmation == nil)
+            #expect(model.confirmation?.detail.contains("2 条线路") == true)
+            model.confirmation = nil
+            #expect(try model.store.load().current.routes == [first, second])
             model.deleteRoute(first)
             model.confirmation = nil
             #expect(try model.store.load().current.selectedRouteID == first.id)
@@ -319,7 +324,8 @@ struct FormsNavigationTests {
             model.deleteRoute(first)
             try confirm(model)
             let after = try model.store.load().current
-            #expect(after.selectedRouteID == nil)
+            #expect(after.selectedRouteID == (locked ? nil : second.id))
+            #expect(after.outbound == (locked ? nil : Outbound.automatic(endpointID: identity.id)))
             #expect(after.routes == [second])
             #expect(after.endpoints == [identity])
             model.deleteRoute(second)
@@ -334,19 +340,21 @@ struct FormsNavigationTests {
 
     @Test func transitionsAndUncertainOwnershipBlockRouteChanges() throws {
         try withRoutes { model, first, second in
+            // 明确选定的线路是默认业务唯一的去向，运行期间不能删除。
+            model.choose(.route(id: first.id))
             let original = model.record
             model.deleteRoute(first)
             model.snapshot = ServiceSnapshot(state: .listening, routeID: first.id)
             try confirm(model)
             #expect(model.record == original)
             model.deleteRoute(first)
-            #expect(model.confirmation == nil)
+            #expect(model.confirmation == nil && model.issue?.contains("默认出口") == true)
 
             for state in [ServiceState.loading, .unknown, .starting, .backoff, .stopping] {
                 model.snapshot = ServiceSnapshot(state: state)
                 #expect(!model.canEdit)
                 model.deleteRoute(first)
-                model.selectRoute(second)
+                model.choose(.route(id: second.id))
                 #expect(model.confirmation == nil)
                 #expect(model.record == original)
             }
