@@ -351,7 +351,8 @@ impl Session {
         };
         if !matches!(within(limit, signal.run(ending)).await, Some(Ok(()))) {
             registration.abort();
-            within(PROXY_DRAIN, registration.finished()).await;
+            // 撤销通知由驱动限时发送。不能用另一轮排空计时代替实际释放。
+            registration.finished().await;
         }
     }
 }

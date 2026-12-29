@@ -121,6 +121,9 @@ pub async fn open(
                 Channel::Tcp(tcp) => tcp.stream().peer_addr().ok(),
                 Channel::Tunnel(_) => None,
             };
+            if let Some(check) = check {
+                check.hand_over(&channel);
+            }
             let flow = trace.hand_over(channel.meter(), Addresses { ends, upstream });
             Ok(Opened { channel, flow })
         }

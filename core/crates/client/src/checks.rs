@@ -6,13 +6,11 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::watch;
 use wataru_base::{Abort, Fault, clock::Tick, fault::Text};
+use wataru_tunnel::{Channel, link};
 
 /// 接入侧报告的一步进度。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,7 +40,8 @@ pub struct Check {
     /// 检查结束时中止仍未收尾的接入侧会话。
     signal: Abort,
     deadline: Tick,
-    handed_over: AtomicBool,
+    /// 每项只交接一次。直连随会话释放，只有隧道还需要等独立的 TLS 驱动。
+    upstream: OnceLock<Option<link::Observer>>,
     finished: watch::Sender<bool>,
 }
 
@@ -57,14 +56,24 @@ impl Check {
         (self.observer)(progress);
     }
 
-    /// 隧道已交给本项检查，结束后需要等它释放出口名额。
-    pub(crate) fn hand_over(&self) {
-        self.handed_over.store(true, Relaxed);
+    /// 在报告接通之前登记本项专属的上游。
+    pub(crate) fn hand_over(&self, channel: &Channel) {
+        self.upstream.get_or_init(|| match channel {
+            Channel::Tunnel(tunnel) => Some(tunnel.observer()),
+            Channel::Tcp(_) => None,
+        });
     }
 
-    /// 运行接入侧会话，检查结束时中止它。会话释放后才通知检查侧，此时两端的名额都已归还。
+    /// 运行接入侧会话，等本地连接和专属隧道都释放后才通知检查侧。
     pub async fn supervise(&self, session: impl Future<Output = ()>) {
-        let _ = self.signal.run(session).await;
+        let outcome = self.signal.run(session).await;
+        if let Some(Some(tunnel)) = self.upstream.get() {
+            // 双向 END 后丢弃会话只会让驱动继续等待 TLS 关闭，检查撤销时不能等满存活期限。
+            if let Err(reason) = outcome {
+                tunnel.destroy(reason);
+            }
+            tunnel.closed().await;
+        }
         self.finished.send_replace(true);
     }
 }
@@ -104,7 +113,7 @@ impl Checks {
             observer: Box::new(observer),
             signal: signal.child(),
             deadline,
-            handed_over: AtomicBool::new(false),
+            upstream: OnceLock::new(),
             finished: watch::channel(false).0,
         });
         let key = (canonical(local), canonical(entry));
@@ -131,9 +140,9 @@ impl Registration {
         let _ = self.claimed.wait_for(|claimed| *claimed).await;
     }
 
-    /// 是否已经建立过隧道。目标 TLS 或 HTTP 失败时，出口可能仍占着名额。
+    /// 是否已经交接过上游。目标 TLS 或 HTTP 失败时，出口可能仍占着名额。
     pub fn handed_over(&self) -> bool {
-        self.check.handed_over.load(Relaxed)
+        self.check.upstream.get().is_some()
     }
 
     /// 立即中止接入侧会话。

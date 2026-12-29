@@ -346,7 +346,6 @@ impl Trace {
         let business = match self.kind {
             Observed::Nothing => return Flow(Kind::Nothing),
             Observed::Check(check) => {
-                check.hand_over();
                 check.report(if self.protocol == Protocol::Tcp {
                     Progress::Connected
                 } else {
