@@ -10,7 +10,7 @@ use tokio::{
     net::UdpSocket,
     time::{Instant, advance, pause, resume},
 };
-use wataru_base::ipc;
+use wataru_base::{clock::sleep, ipc};
 use wataru_tls::Protocol as Alpn;
 use wataru_tunnel::{
     Tcp,
@@ -73,7 +73,7 @@ async fn a_provider_that_stops_reading_the_initial_routes_releases_the_session()
 }
 
 #[tokio::test(start_paused = true)]
-async fn quiet_sessions_end_within_a_quarter_after_the_limit() {
+async fn udp_idle_expires_one_limit_after_the_last_datagram() {
     let limit = Duration::from_secs(8);
     for last in [0, 1, 1999, 5000] {
         let (meter, started) = (Meter::default(), Instant::now());
@@ -84,16 +84,52 @@ async fn quiet_sessions_end_within_a_quarter_after_the_limit() {
             std::future::pending::<()>().await;
         };
         tokio::select! {
-            () = idle(&meter, limit) => {}
+            () = meter.idle(limit) => {}
             () = traffic => unreachable!(),
         }
         let quiet = started.elapsed() - last;
-        assert!((limit..=limit * 5 / 4).contains(&quiet), "{last:?}: {quiet:?}");
+        assert_eq!(quiet, limit, "{last:?}");
     }
 }
 
 const STALL: Duration = Duration::from_secs(8);
 const LIFETIME: Duration = Duration::from_secs(60);
+
+#[tokio::test(start_paused = true)]
+async fn udp_idle_expires_on_the_first_poll_after_suspension() {
+    let meter = Meter::default();
+    let mut waiting = pin!(meter.idle(STALL));
+    assert!(within(Duration::ZERO, &mut waiting).await.is_none());
+    advance(STALL * 2).await;
+    within(Duration::ZERO, waiting).await.expect("唤醒后仍在等待空闲期限");
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_idle_does_not_renew_a_datagram_from_before_suspension() {
+    let meter = Meter::default();
+    let mut waiting = pin!(meter.idle(STALL));
+    assert!(within(Duration::ZERO, &mut waiting).await.is_none());
+    advance(STALL / 2).await;
+    meter.add_up(1);
+    advance(STALL * 2).await;
+    within(Duration::ZERO, waiting).await.expect("停顿前的报文在唤醒时重新计时");
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_idle_tracks_empty_datagrams_in_both_directions() {
+    let meter = Meter::default();
+    let mut waiting = pin!(meter.idle(STALL));
+    assert!(within(Duration::ZERO, &mut waiting).await.is_none());
+    advance(STALL * 3 / 4).await;
+    meter.add_up(0);
+    advance(STALL / 2).await;
+    assert!(within(Duration::ZERO, &mut waiting).await.is_none());
+    meter.add_down(0);
+    advance(STALL * 3 / 4).await;
+    assert!(within(Duration::ZERO, &mut waiting).await.is_none());
+    advance(STALL / 4).await;
+    within(Duration::ZERO, waiting).await.expect("最后一个空报文后的空闲期限已到");
+}
 
 fn flow(protocol: Protocol, meter: &Arc<Meter>) -> (Flow, Arc<Metrics>, ipc::Receiver) {
     let ((_, events), peer) = ipc::pair().unwrap();

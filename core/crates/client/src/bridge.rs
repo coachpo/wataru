@@ -23,7 +23,7 @@ use tokio::{
 use wataru_base::{
     Abort, Fault, Result, Target,
     addr::is_ip,
-    clock::{sleep, within},
+    clock::within,
     config::{Common, HANDSHAKE},
     log::log,
     profile::CaptureMode,
@@ -305,21 +305,25 @@ impl Bridge {
                 }
             }
         });
-        let outcome = tokio::select! {
-            biased;
-            outcome = &mut relaying => outcome,
-            () = idle(meter, stall), if matches!(request, Request::Udp(_)) => {
-                // 任一方向结束后由转发自己的排空期限收尾。空闲只能发起撤销，不能代替转发
-                // 等待两端释放，也不能把已经发生的失败当成正常关闭。
-                let stopped = Fault::aborted("UDP 会话空闲");
-                if meter.phase() == Phase::Forwarding {
-                    provider.destroy(stopped.clone());
-                }
-                match relaying.await {
-                    Err(fault) if fault == stopped => Ok(()),
-                    outcome => outcome,
+        let outcome = if matches!(request, Request::Udp(_)) {
+            tokio::select! {
+                biased;
+                outcome = &mut relaying => outcome,
+                () = meter.idle(stall) => {
+                    // 任一方向结束后由转发自己的排空期限收尾。空闲只能发起撤销，不能代替转发
+                    // 等待两端释放，也不能把已经发生的失败当成正常关闭。
+                    let stopped = Fault::aborted("UDP 会话空闲");
+                    if meter.phase() == Phase::Forwarding {
+                        provider.destroy(stopped.clone());
+                    }
+                    match relaying.await {
+                        Err(fault) if fault == stopped => Ok(()),
+                        outcome => outcome,
+                    }
                 }
             }
+        } else {
+            relaying.await
         };
         // 切网后按新的锁定条件主动结束会话，不是线路中断。
         if let Err(fault) = outcome
@@ -415,16 +419,6 @@ async fn refuse(tls: TlsStream, fault: &Fault) {
 
 async fn reply(tls: TlsStream, message: &Value) {
     finish(tls, format!("{message}\n").as_bytes()).await;
-}
-
-/// 在 `limit` 到 1.25 倍 `limit` 之间发现没有任何收发。
-async fn idle(meter: &Meter, limit: Duration) {
-    let mut seen = (meter.moves(), 0);
-    while seen.1 < 4 {
-        sleep(limit / 4).await;
-        let moves = meter.moves();
-        seen = if moves == seen.0 { (moves, seen.1 + 1) } else { (moves, 0) };
-    }
 }
 
 /// 目标和域名取自同一条系统流，不从反向 DNS 或共享的地址缓存猜测。
