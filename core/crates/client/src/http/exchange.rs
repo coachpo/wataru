@@ -117,9 +117,20 @@ impl Session<'_> {
             Err(Failure::Cancelled) => {}
         }
 
-        // 释放上游与写出响应互不等待。
+        // 上游应答完整不等于已交给应用。排队或写出期间仍可能撤销，不能把等待 TLS 收尾
+        // 的驱动留到存活期限。已经写完的响应则按正常关闭处理。
+        let settling = match &channel {
+            Channel::Tunnel(tunnel) if complete && flow.check().is_none() => Some(tunnel.observer()),
+            _ => None,
+        };
         tokio::join!(release(channel, complete, &flow, &route, self.entry.common.stall), async {
             let outcome = self.drive(sequence, &reply, pin!(delivered(&reply, &mut body))).await;
+            if outcome.is_err()
+                && !reply.is_written()
+                && let Some(tunnel) = settling
+            {
+                tunnel.destroy(Fault::aborted("HTTP 响应未能交付"));
+            }
             match outcome {
                 Err(Failure::Stalled) => {
                     stalled();

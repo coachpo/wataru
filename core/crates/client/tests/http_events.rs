@@ -9,6 +9,11 @@ use lab::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 use support::*;
+use tokio::{
+    io::{copy, copy_bidirectional},
+    net::{TcpListener, TcpStream},
+    time::{advance, pause, resume, timeout},
+};
 
 fn request(method: &str, extra: &str) -> String {
     format!("{method} http://h.test:8080/ HTTP/1.1\r\nHost: h\r\n{extra}\r\n")
@@ -118,20 +123,8 @@ async fn leaving_an_idle_connection_is_not_a_rejection() {
     no_more_events(&mut lab).await;
 }
 
-/// 出口随响应立即结束，回程的 TLS 关闭仍须等入口的 END 走完一轮。
-#[tokio::test]
-async fn a_delayed_tls_close_after_the_response_is_not_an_interruption() {
-    use tokio::{
-        io::copy,
-        net::{TcpListener, TcpStream},
-        time::{advance, pause, resume},
-    };
-
-    let mut gateway = Gateway::start(LONG).await;
-    let hop = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut lab = patient(hop.local_addr().unwrap());
-    let mut app = App::open(&lab).await;
-    app.send(request("GET", "")).await;
+/// 扣住入口发出的 END，直到调用方决定恢复上行或断开映射。
+async fn delayed_close(hop: &TcpListener, gateway: &mut Gateway, path: &str, resume: impl Future<Output = bool>) {
     let (mut client, _) = soon(hop.accept()).await.unwrap();
     let mut exit = TcpStream::connect(gateway.address).await.unwrap();
     let (mut request_bytes, mut to_client) = client.split();
@@ -139,29 +132,82 @@ async fn a_delayed_tls_close_after_the_response_is_not_an_interruption() {
     let through = async {
         let mut upload = std::pin::pin!(copy(&mut request_bytes, &mut to_exit));
         let (session, _) = tokio::select! {
-            connected = granted(&mut gateway, "/") => connected,
+            connected = granted(gateway, path) => connected,
             result = &mut upload => panic!("请求未发完就结束：{result:?}"),
         };
         // 暂停上行，确保入口收到完整正文与 END，但出口尚未收到对向 END。
         session.send(answer("ok"));
         session.tunnel.finish();
-        app.expect(&answered("ok")).await;
-        pause();
-        advance(Duration::from_millis(250)).await;
-        tokio::task::yield_now().await;
-        resume();
+        if !resume.await {
+            return false;
+        }
         let (copied, ()) = tokio::join!(&mut upload, async {
             assert_eq!(soon(session.tunnel.read()).await, Ok(None));
             soon(session.tunnel.closed()).await.unwrap();
         });
         copied.unwrap();
+        true
     };
-    let ((), copied) = soon(async { tokio::join!(through, copy(&mut response_bytes, &mut to_client)) }).await;
-    copied.unwrap();
+    let (resumed, copied) = soon(async { tokio::join!(through, copy(&mut response_bytes, &mut to_client)) }).await;
+    if resumed {
+        copied.unwrap();
+    }
+}
+
+/// 出口随响应立即结束，回程的 TLS 关闭仍须等入口的 END 走完一轮。
+#[tokio::test]
+async fn a_delayed_tls_close_after_the_response_is_not_an_interruption() {
+    let mut gateway = Gateway::start(LONG).await;
+    let hop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut lab = patient(hop.local_addr().unwrap());
+    let mut app = App::open(&lab).await;
+    app.send(request("GET", "")).await;
+    delayed_close(&hop, &mut gateway, "/", async {
+        app.expect(&answered("ok")).await;
+        pause();
+        advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+        resume();
+        true
+    })
+    .await;
     let events = [lab.event().await, lab.event().await];
     assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.closed"], "{events:?}");
     assert_eq!(sample(&lab)["activeCount"], 0);
     app.leave().await;
+}
+
+/// 后序响应已经收全但还没有写给应用。应用离开时不能等失联的出口完成 TLS 关闭。
+#[tokio::test]
+async fn leaving_with_an_undelivered_response_cancels_pending_tls_shutdown() {
+    let mut gateway = Gateway::start(LONG).await;
+    let hop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut lab = patient(hop.local_addr().unwrap());
+    let mut app = App::open(&lab).await;
+    app.send(request("GET", "")).await;
+    let (mut client, _) = soon(hop.accept()).await.unwrap();
+    let mut exit = TcpStream::connect(gateway.address).await.unwrap();
+    let forwarding = tokio::spawn(async move { copy_bidirectional(&mut client, &mut exit).await });
+    let (first, _) = granted(&mut gateway, "/").await;
+    app.send(request("GET", "").replace("h.test", &host("/queued"))).await;
+    delayed_close(&hop, &mut gateway, "/queued", async {
+        soon(async {
+            while sample(&lab)["tunnels"][1]["phase"] != "draining" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        app.quiet().await;
+        timeout(Duration::from_secs(2), app.leave()).await.expect("未交付的响应仍在等待 TLS 关闭");
+        assert_eq!(sample(&lab)["activeCount"], 0);
+        false
+    })
+    .await;
+    first.cancelled().await;
+    let _ = soon(forwarding).await.unwrap();
+    let events = [lab.event().await, lab.event().await, lab.event().await, lab.event().await];
+    assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.opened", "tunnel.interrupted", "tunnel.interrupted"]);
+    assert!(events[2..].iter().all(|event| event["code"] == "ABORT_ERR"));
 }
 
 /// 响应定界独立于隧道收尾。出口没有发 END 就中断时，应用仍得到完整响应，下一条请求照常处理。
