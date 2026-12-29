@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// 用测试输入代替系统交付的流、应用标识或 packetFlow。只构造设置，不应用到系统。
 @main
@@ -24,6 +25,9 @@ struct PacketPeer {
         case ["--probe"]:
             _ = try await channel.open(BridgeRequest(.probe))
             print("OK")
+        case ["--probe-rejected"]:
+            try await expectTokenRejection(config)
+            print("REJECTED")
         case ["--flows"]:
             try await flows(config)
             print("OK")
@@ -36,6 +40,27 @@ struct PacketPeer {
             try await packets(config, channel: channel)
         default:
             throw BridgeFailure.configuration
+        }
+    }
+
+    // Channel.open 将拒绝和握手中断统一为 identity；这里要区分两者，且不能发送探测请求。
+    static func expectTokenRejection(_ config: BridgeConfiguration) async throws {
+        let connection = BridgeTLS.socket(config)
+        defer { connection.cancel() }
+        try await BridgeTLS.authenticate(connection)
+        try await withCheckedThrowingContinuation { (sent: CheckedContinuation<Void, Error>) in
+            connection.send(content: config.token, completion: .contentProcessed { error in
+                if let error { sent.resume(throwing: error) }
+                else { sent.resume() }
+            })
+        }
+        // 对无消息边界的 TLS 流，receiveMessage 等到对方关闭才返回完整内容。
+        try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+            connection.receiveMessage { bytes, _, complete, error in
+                if let error { reply.resume(throwing: error) }
+                else if complete && bytes == Data([1]) { reply.resume() }
+                else { reply.resume(throwing: BridgeFailure.framing) }
+            }
         }
     }
 

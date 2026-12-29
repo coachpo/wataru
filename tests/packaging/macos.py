@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import contextmanager
+import errno
 import http.client
 import http.server
 import json
@@ -33,8 +34,14 @@ class Target(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self):
+        self.connections = 0
         self.visits = []
         super().__init__((HOST, 0), Page)
+
+    def get_request(self):
+        request = super().get_request()
+        self.connections += 1
+        return request
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -49,12 +56,18 @@ class Page(http.server.BaseHTTPRequestHandler):
         self.wfile.write(BODY)
 
 
-def fetch(port, path):
+def fetch(port, path, *, denied=False):
     connection = http.client.HTTPConnection(HOST, port, timeout=8)
+    # 入口必须先接通；连接阶段的错误不能证明出口拒绝了凭据。
+    connection.connect()
     try:
         connection.request("GET", path)
         response = connection.getresponse()
-        assert (response.status, response.read()) == (200, BODY)
+    except ConnectionResetError as error:
+        # RemoteDisconnected 也是 ConnectionResetError，但普通 EOF 不是 TCP 复位。
+        assert denied and error.errno == errno.ECONNRESET, error
+    else:
+        assert not denied and (response.status, response.read()) == (200, BODY)
     finally:
         connection.close()
 
@@ -86,10 +99,10 @@ def probe_bridge(settings):
     assert len(token) == 32
     token[0] ^= 1
     stale = {**settings, "token": base64.b64encode(token).decode()}
-    for bridge, accepted in ((stale, False), (settings, True)):
-        result = subprocess.run(["./peer", "--probe"], input=json.dumps(bridge) + "\n", text=True,
+    for bridge, mode, reply in ((stale, "--probe-rejected", "REJECTED\n"), (settings, "--probe", "OK\n")):
+        result = subprocess.run(["./peer", mode], input=json.dumps(bridge) + "\n", text=True,
                                 capture_output=True, timeout=15)
-        assert (result.returncode == 0 and result.stdout == "OK\n") == accepted, result
+        assert (result.returncode, result.stdout) == (0, reply), result
 
 
 def exercise(exit_port, target_port, token, scenario):
@@ -117,12 +130,17 @@ def exercise(exit_port, target_port, token, scenario):
             return
         assert "bridge" not in current
         path = "/fixed" if fixed else f"http://{HOST}:{target_port}/proxy"
-        try:
-            fetch(current["boundPort"], path)
-        except (ConnectionError, http.client.RemoteDisconnected):
-            assert scenario == "denied"
-        else:
-            assert scenario != "denied"
+        denied = scenario == "denied"
+        fetch(current["boundPort"], path, denied=denied)
+        if denied:
+            snapshot = call("snapshot", cursor=current["cursor"])
+            assert not snapshot["gap"] and all(snapshot[k] == current[k] for k in ("supervisorID", "runID", "state"))
+            events = [e for e in snapshot["events"] if e["kind"] in ("tunnel.failed", "tunnel.opened")]
+            assert len(events) == 1, events
+            event = events[0]
+            assert all(event[k] == current[k] for k in ("supervisorID", "runID")), event
+            assert (event["protocol"], event["target"]) == ("TCP", config["fixedTarget"]), event
+            assert (event["kind"], event["stage"], event["code"]) == ("tunnel.failed", "AUTH", "ERR_TUNNEL_AUTH"), event
     finally:
         assert call("stop", expected=call("snapshot"))["state"] == "absent"
         assert not (STATE / "client.pid").exists()
@@ -159,6 +177,7 @@ def main():
         token.write_text(secrets.token_urlsafe(32))
         exercise(exit_port, port, token, "denied")
     target.shutdown()
+    assert target.connections == 2, target.connections
     assert target.visits == [f"http://{HOST}:{port}/proxy", "/fixed"], target.visits
     print("独立应用中的桌面控制、后台重接、扩展桥认证、HTTP、固定 TCP 及停机回收通过")
 
