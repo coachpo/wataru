@@ -78,14 +78,12 @@ struct State {
     round: u64,
     /// 已有 IP 会话取过外层地址。此后切网要先重新采集，再通知。
     packet_routes: bool,
-    collecting: Option<Batch>,
+    /// 切网或有新的 IP 会话时，旧批次的等待者随同结果通道转到新批次。
+    collecting: Option<watch::Sender<Vec<RouteStatus>>>,
 }
 
-/// 一次外层地址采集。
-struct Batch {
-    network: u64,
-    result: watch::Sender<Option<Vec<RouteStatus>>>,
-}
+/// 守卫返回的线路下标、组件代次和外层地址。
+type Sample = (usize, u64, Vec<String>);
 
 struct Entry {
     route: Route,
@@ -189,6 +187,14 @@ impl Entry {
 
     fn cleanup_failed(&self) -> bool {
         self.status.state == RouteState::Failed && self.status.code.as_deref() == Some(cloudflare::CLEANUP)
+    }
+
+    fn apply_uu_outside(&mut self) {
+        if let Some(Link::Uu(link)) = &self.link
+            && let Some(outside) = link.take_outside()
+        {
+            self.outside = outside;
+        }
     }
 
     /// 只对退出的进程退避。UU 会话中断由组件自己恢复，不能再开一个重连循环。
@@ -349,7 +355,7 @@ impl Pool {
     /// 切换网络后立即重试退避中的线路，并更新其余线路的状态。
     pub async fn network_changed(&self) {
         let shared = &self.0;
-        let (network, packet_routes) = {
+        let (network, pending) = {
             let mut state = shared.lock();
             if !shared.is_running() {
                 return;
@@ -360,14 +366,17 @@ impl Pool {
                 if let Some(early) = entry.early.take() {
                     entry.begin(RouteState::Starting);
                     let _ = early.send(());
-                } else if !packet_routes && let Some(Link::Uu(link)) = &entry.link {
-                    link.ask();
+                } else if (!packet_routes || entry.status.state != RouteState::Ready)
+                    && let Some(Link::Uu(link)) = &entry.link
+                {
+                    link.ask_outside();
                 }
             }
-            (state.network, packet_routes)
+            // 切网和启动新批次共用一次加锁，旧批次不能在两者之间发布地址。
+            (state.network, packet_routes.then(|| shared.collect(&mut state)))
         };
-        if packet_routes {
-            self.refresh_outside().await;
+        if let Some(mut result) = pending {
+            result.changed().await.expect("采集任务总会交付结果");
         }
         // 期间又切换过网络时，由最新的一次通知。
         let latest = shared.lock().network == network;
@@ -417,21 +426,13 @@ impl Pool {
                 return shared.snapshot(&state);
             }
             state.packet_routes = true;
-            let network = state.network;
-            let batch = match state.collecting.take() {
-                Some(batch) if batch.network == network && !fresh => batch,
-                stale => {
-                    state.round += 1;
-                    tokio::spawn(shared.clone().collect(state.round));
-                    // 沿用旧批次的结果通道，为旧网络等待的请求随之改为等待新批次。
-                    let result = stale.map_or_else(|| watch::Sender::new(None), |batch| batch.result);
-                    Batch { network, result }
-                }
-            };
-            state.collecting.insert(batch).result.subscribe()
+            match &state.collecting {
+                Some(batch) if !fresh => batch.subscribe(),
+                _ => shared.collect(&mut state),
+            }
         };
-        let finished = result.wait_for(Option::is_some).await.expect("采集任务总会交付结果");
-        finished.clone().expect("已经等到结果")
+        result.changed().await.expect("采集任务总会交付结果");
+        result.borrow().clone()
     }
 
     /// 经某条线路的本地端点真实建链成功，清除 cloudflared 留下的旧提示。端点已经更换时不生效。
@@ -608,8 +609,8 @@ impl Shared {
             match event {
                 Event::State(report) => {
                     // 采集期间保留在用的排除项，由批次一次替换。
-                    if !collecting && let Some(outside) = &report.outside {
-                        entry.outside.clone_from(outside);
+                    if !collecting {
+                        entry.apply_uu_outside();
                     }
                     let uu = report.status();
                     let status = entry.enter(RouteState::Ready);
@@ -691,26 +692,36 @@ impl Shared {
         self.changed();
     }
 
-    /// 为一个网络代次采集各组件的外层地址，全部返回后一次替换。失败的组件保留旧值，空集则清除旧值。
-    async fn collect(self: Arc<Self>, round: u64) {
+    /// 按批次创建顺序发出 UU 索取，不能让异步任务的调度次序决定哪次索取属于新网络。
+    fn collect(self: &Arc<Self>, state: &mut State) -> watch::Receiver<Vec<RouteStatus>> {
+        state.round += 1;
+        let round = state.round;
         let mut sampling = JoinSet::new();
-        for (index, entry) in self.lock().entries.iter().enumerate() {
-            let generation = entry.status.component_generation;
-            if entry.status.state == RouteState::Ready
-                && let Some(link) = entry.link.clone()
-            {
-                sampling.spawn(async move {
-                    match link {
-                        // 地址随状态一起交付。
-                        Link::Uu(link) => {
-                            link.refresh().await;
-                            None
-                        }
-                        Link::Cloudflare(link) => Some((index, generation, link.outside(round).await?)),
-                    }
-                });
+        for (index, entry) in state.entries.iter().enumerate() {
+            if entry.status.state != RouteState::Ready {
+                continue;
+            }
+            match entry.link.clone() {
+                Some(Link::Uu(link)) => {
+                    let Some(number) = link.ask_outside() else { continue };
+                    sampling.spawn(async move {
+                        link.wait_for(number).await;
+                        None
+                    });
+                }
+                Some(Link::Cloudflare(link)) => {
+                    let generation = entry.status.component_generation;
+                    sampling.spawn(async move { Some((index, generation, link.outside(round).await?)) });
+                }
+                None => {}
             }
         }
+        tokio::spawn(self.clone().finish(round, sampling));
+        state.collecting.get_or_insert_with(|| watch::Sender::new(Vec::new())).subscribe()
+    }
+
+    /// 全部返回后一次替换。失败的组件保留旧值，空集则清除旧值。
+    async fn finish(self: Arc<Self>, round: u64, sampling: JoinSet<Option<Sample>>) {
         let samples = sampling.join_all().await;
         let mut state = self.lock();
         // 网络又变了或有新 IP 会话，由接替的批次交付结果。
@@ -728,14 +739,10 @@ impl Shared {
                 }
             }
             for entry in &mut state.entries {
-                if let Some(Link::Uu(link)) = &entry.link
-                    && let Some(outside) = link.outside()
-                {
-                    entry.outside = outside;
-                }
+                entry.apply_uu_outside();
             }
         }
-        batch.result.send_replace(Some(self.snapshot(&state)));
+        batch.send_replace(self.snapshot(&state));
     }
 }
 

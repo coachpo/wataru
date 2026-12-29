@@ -1,7 +1,7 @@
 //! 守卫的应答与换代、切网和停止交错的情形，主要是外层地址的采集批次。守卫由木偶扮演，应答的次序完全由
 //! 用例决定。
 
-use crate::stage::{Fake, Frozen, Puppet, Run, Stage, cloudflare_route, settle, state, uu_route};
+use crate::stage::{Fake, Frozen, Puppet, Run, Stage, cloudflare_route, guard, settle, state, uu_route};
 use serde_json::json;
 use std::time::Duration;
 use tokio::time::advance;
@@ -223,13 +223,69 @@ async fn hints_are_not_used_when_the_guard_dies_before_confirming_them() {
 }
 
 #[tokio::test]
+async fn a_uu_answer_from_the_old_network_cannot_fill_in_for_a_timed_out_sample() {
+    late_uu_answer(true).await;
+}
+
+#[tokio::test]
+async fn a_uu_answer_from_the_old_network_cannot_replace_exclusions_after_the_batch() {
+    late_uu_answer(false).await;
+}
+
+async fn late_uu_answer(during_batch: bool) {
+    let stage = Stage::new();
+    let _clock = Frozen::new();
+    let uu = stage.fake("uu-client", "");
+    let mut run = Run::new(vec![uu_route("uu", &uu.path, &stage.path("UU"))], guard());
+    let pool = run.pool.clone();
+    let mut client = uu.started().await;
+    let session =
+        |asked, generation, address: &str| state(4000, asked, json!({"outside": [address], "generation": generation}));
+    client.print(session(0, 1, "192.0.2.1")).await;
+    run.until(are_ready).await;
+    let before = run.history().len();
+    let delayed = async |client: &mut Puppet, run: &mut Run| {
+        client.print(session(1, 2, "192.0.2.2")).await;
+        // 会话仍然更新，但不能把旧网络的地址交给路由。
+        run.until(|states| states[0].uu.as_ref().unwrap().generation == 2).await;
+    };
+    let change = async {
+        assert_eq!(client.heard().await.as_deref(), Some(""));
+        tokio::join!(pool.network_changed(), async {
+            assert_eq!(client.heard().await.as_deref(), Some(""));
+            if during_batch {
+                delayed(&mut client, &mut run).await;
+            }
+            advance(Duration::from_millis(1_001)).await;
+        });
+    };
+    let (result, ()) = tokio::join!(pool.refresh_outside(), change);
+    if !during_batch {
+        delayed(&mut client, &mut run).await;
+    }
+    assert_eq!(outside(&result), [["192.0.2.1"]]);
+    assert_eq!(outside(&pool.snapshot()), [["192.0.2.1"]]);
+    for states in &run.history()[before..] {
+        assert_eq!(outside(states), [["192.0.2.1"]]);
+    }
+
+    // 新网络的答复和之后的实时变化共用同一个 asked。
+    for (generation, address) in [(3, "192.0.2.3"), (4, "192.0.2.4")] {
+        client.print(session(2, generation, address)).await;
+        let updated = run.until(|states| states[0].uu.as_ref().unwrap().generation == generation).await;
+        assert_eq!(outside(&updated), [[address]]);
+        assert_eq!(run.history().last(), Some(&updated));
+    }
+}
+
+#[tokio::test]
 async fn uu_addresses_follow_the_session_but_wait_for_a_running_batch() {
     let stage = Stage::new();
     let (guard, uu) = (stage.fake("guard", ""), stage.fake("uu-client", ""));
     let routes =
         vec![uu_route("uu", &uu.path, &stage.path("UU")), cloudflare_route("cf", "/bin/false", &stage.path("Access"))];
     let _clock = Frozen::new();
-    let mut run = Run::new(routes, guard.program());
+    let mut run = Run::eager(routes, guard.program());
     let (mut client, mut tunnel) = tokio::join!(uu.started(), guard.started());
     // 尚未就绪的组件没有地址，也不会应答，采集不等它们。
     assert_eq!(outside(&run.pool.refresh_outside().await), [vec![], vec!["cf.example.test"]]);
@@ -250,6 +306,39 @@ async fn uu_addresses_follow_the_session_but_wait_for_a_running_batch() {
     };
     let (states, ()) = tokio::join!(pool.refresh_outside(), batch);
     assert_eq!(outside(&states), [vec!["192.0.2.2"], vec!["cf.example.test", "198.51.100.1"]]);
+
+    // UU 已应答，等待其他组件期间切网。新网络的采样失败时不能采用上一批暂存的地址。
+    let change = async {
+        sampled(&mut tunnel, 3).await;
+        assert_eq!(client.heard().await.as_deref(), Some(""));
+        client.print(session(2, "192.0.2.99")).await;
+        run.until(|states| states[0].uu.as_ref().unwrap().generation == 3).await;
+        tokio::join!(pool.network_changed(), async {
+            sampled(&mut tunnel, 4).await;
+            assert_eq!(client.heard().await.as_deref(), Some(""));
+            tunnel.print(json!({"outside": [3, []]})).await;
+            tunnel.print(json!({"outside": [4, null]})).await;
+            advance(Duration::from_millis(1_001)).await;
+        });
+    };
+    let (unchanged, ()) = tokio::join!(pool.refresh_outside(), change);
+    assert_eq!(outside(&unchanged), outside(&states));
+
+    // 采集中途换代，新组件从 asked:0 开始，不能继承旧组件的索取次数或地址。
+    let restart = async {
+        sampled(&mut tunnel, 5).await;
+        assert_eq!(client.heard().await.as_deref(), Some(""));
+        client.print(session(4, "192.0.2.100")).await;
+        client.exit(1).await;
+        let mut successor = uu.started().await;
+        successor.print(session(0, "192.0.2.3")).await;
+        let states = run.until(|states| states[0].component_generation == 2 && are_ready(states)).await;
+        assert!(states[0].outside.is_empty());
+        tunnel.print(json!({"outside": [5, []]})).await;
+        successor
+    };
+    let (states, _successor) = tokio::join!(pool.refresh_outside(), restart);
+    assert_eq!(outside(&states), [["192.0.2.3"], ["cf.example.test"]]);
 }
 
 #[tokio::test]
