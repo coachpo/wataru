@@ -20,11 +20,41 @@ private actor RecommendedRecorder {
 }
 
 @MainActor
+private final class RecommendedProbeControl: DesktopControlling {
+    var failing = false
+
+    func call<T: Decodable & Sendable>(
+        _ request: ControlRequest, using runtime: RuntimeConfig, progress: ProgressHandler?
+    ) async throws -> T {
+        try #require(request.action == .probe)
+        if failing { throw DesktopError.offline }
+        let probe = try #require(request.probe)
+        let item = try #require(probe.cases.first)
+        let result = ProbeProgress(probeID: probe.probeID, caseID: item.caseID, protocol: item.protocol,
+                                   stage: .response, outcome: .succeeded, httpStatus: 200, elapsedMs: 42)
+        return try #require(ProbeResponse(probeID: probe.probeID, results: [result]) as? T)
+    }
+}
+
+private struct PublishedProbe: Decodable, Equatable {
+    let id: String
+    let seq: Int
+    let checkedAtMs: Int
+    let ok: Bool
+    let available: Bool
+
+    static func read(from file: URL) throws -> [Self] {
+        try JSONDecoder().decode([Self].self, from: Data(contentsOf: file))
+    }
+}
+
+@MainActor
 @Suite(.timeLimit(.minutes(1)))
 struct RecommendedTests {
     private func fixtures(
         primary: Route = Route(name: "Cloudflare", transport: .cloudflare, hostname: "edge.test"),
         secondary: Route = Route(name: "UU 远程", transport: .uu, uu: UUDestination(deviceID: "device")),
+        control: (any DesktopControlling)? = nil,
         _ body: (ConfigStore, EntryCollection, RecommendedStore, RecommendedRecorder) async throws -> Void
     ) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -40,7 +70,7 @@ struct RecommendedTests {
             config.routePolicy = .locked
             _ = try destination.save(ConfigRecord(current: config, configRevision: UUID().uuidString))
         }
-        let collection = EntryCollection(store: store) { AppModel(store: $0, control: SimulatedControl()) }
+        let collection = EntryCollection(store: store) { AppModel(store: $0, control: control ?? SimulatedControl()) }
         defer { collection.endMonitoring() }
         try #require(collection.entries.count == 2)
         for (index, entry) in collection.entries.enumerated() {
@@ -212,11 +242,7 @@ struct RecommendedTests {
     }
 
     @Test func switchingRecommendedGroupsKeepsProbeSequenceWithinOneCapture() async throws {
-        try await fixtures { store, collection, managed, _ in
-            struct Published: Decodable {
-                let id: String
-                let seq: Int
-            }
+        try await fixtures(control: RecommendedProbeControl()) { store, collection, managed, _ in
             let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"))
             try config.save(to: store, replacing: .init())
             let health = collection.localTun.health
@@ -227,19 +253,99 @@ struct RecommendedTests {
             let auto = RecommendedGroups.target(.auto)
             let stable = RecommendedGroups.target(.stable)
             let entries = try plan.settings.resolve(in: collection, additionalTargets: [auto])
-            let changes: [(Set<String>, Int?)] = [([auto], 1), ([stable], 2), ([], nil), ([auto], 3)]
-            for (targets, sequence) in changes {
+            let changes: [(Set<String>, Int?, Int)] = [([auto], 1, 1), ([stable], 2, 2), ([], nil, 0), ([auto], 3, 1)]
+            for (targets, sequence, successes) in changes {
                 let selected = plan.healthSettings(additionalTargets: targets)
                 try health.activate(settings: selected, in: collection, file: file, entries: entries)
                 await health.round?.value
-                let samples = try JSONDecoder().decode([Published].self, from: Data(contentsOf: file))
+                let samples = try PublishedProbe.read(from: file)
                 if let sequence {
                     #expect(Set(samples.map(\.id)) == Set(entries.map(\.id)))
                     #expect(samples.allSatisfy { $0.seq == sequence })
+                    #expect(health.samples["primary"]?.successes == successes)
                 } else {
-                    #expect(!health.periodic && samples.isEmpty)
+                    #expect(!health.periodic && samples.isEmpty && health.samples.isEmpty)
                 }
             }
+            var changed = config
+            changed.target.url = "https://probe.test/other"
+            try changed.save(to: store, replacing: config)
+            let selected = plan.healthSettings(additionalTargets: [stable])
+            try health.activate(settings: selected, in: collection, file: file, entries: entries)
+            #expect(try PublishedProbe.read(from: file).isEmpty)
+            await health.round?.value
+            #expect(health.samples["primary"]?.seq == 4 && health.samples["primary"]?.successes == 1)
+
+            let nextFile = store.directory.appending(path: "next-health.json")
+            try health.activate(settings: selected, in: collection, file: nextFile, entries: entries)
+            #expect(try PublishedProbe.read(from: nextFile).isEmpty)
+            await health.round?.value
+            #expect(health.samples["primary"]?.seq == 1 && health.samples["primary"]?.successes == 1)
+
+            try LocalTunHealthConfig().save(to: store, replacing: changed)
+            try health.activate(settings: selected, in: collection, file: nextFile, entries: entries)
+            #expect(!health.periodic && health.samples.isEmpty)
+            #expect(try PublishedProbe.read(from: nextFile).isEmpty)
+        }
+    }
+
+    @Test func switchingRecommendedGroupsPreservesRecoveryOnlyForContinuousInstances() async throws {
+        let control = RecommendedProbeControl()
+        try await fixtures(control: control) { store, collection, managed, _ in
+            let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"),
+                                              thresholds: LocalTunHealthPolicy(failures: 2, recoveries: 2))
+            try config.save(to: store, replacing: .init())
+            let health = collection.localTun.health
+            defer { health.stop() }
+            let file = store.directory.appending(path: "health.json")
+            let custom = LocalTunGroup(name: "自建", members: ["primary"])
+            let settings = LocalTunSettings(defaultEntry: custom.target, fakeIP: true, domains: ["site.test"],
+                                            groups: [custom])
+            let plan = try managed.plan(for: settings, in: collection)
+            let auto = plan.healthSettings(additionalTargets: [RecommendedGroups.target(.auto)])
+            let stable = plan.healthSettings(additionalTargets: [RecommendedGroups.target(.stable)])
+            let entries = try plan.settings.resolve(in: collection, additionalTargets: [RecommendedGroups.target(.auto)])
+
+            try health.activate(settings: auto, in: collection, file: file, entries: entries)
+            await health.round?.value
+            control.failing = true
+            try health.refresh(settings: auto, in: collection, using: config)
+            await health.round?.value
+            let unstable = try PublishedProbe.read(from: file)
+            #expect(unstable.count == 2 && unstable.allSatisfy { $0.seq == 2 && !$0.ok && $0.available })
+
+            try health.activate(settings: stable, in: collection, file: file, entries: entries)
+            #expect(try PublishedProbe.read(from: file) == unstable)
+            await health.round?.value
+            let failed = try PublishedProbe.read(from: file)
+            #expect(failed.count == 2 && failed.allSatisfy { $0.seq == 3 && !$0.ok && !$0.available })
+
+            control.failing = false
+            let secondary = collection.entries[1]
+            secondary.model.snapshot.runID = UUID().uuidString
+            try health.activate(settings: auto, in: collection, file: file, entries: entries)
+            #expect(try PublishedProbe.read(from: file) == failed.filter { $0.id == "primary" })
+            await health.round?.value
+            let recovering = try PublishedProbe.read(from: file)
+            #expect(recovering.count == 2 && recovering.allSatisfy { $0.seq == 4 && $0.ok })
+            #expect(recovering.first { $0.id == "primary" }?.available == false)
+            #expect(recovering.first { $0.id == secondary.localTunID }?.available == true)
+
+            try health.activate(settings: stable, in: collection, file: file, entries: entries)
+            await health.round?.value
+            let recovered = try PublishedProbe.read(from: file)
+            #expect(recovered.count == 2 && recovered.allSatisfy { $0.seq == 5 && $0.ok && $0.available })
+            #expect(health.samples["primary"]?.successes == 2)
+
+            let primaryOnly = plan.healthSettings(additionalTargets: [])
+            try health.activate(settings: primaryOnly, in: collection, file: file, entries: entries)
+            let cancelled = health.round
+            #expect(try PublishedProbe.read(from: file) == recovered.filter { $0.id == "primary" })
+            try health.activate(settings: auto, in: collection, file: file, entries: entries)
+            await cancelled?.value
+            await health.round?.value
+            #expect(health.samples["primary"]?.seq == 6 && health.samples["primary"]?.successes == 3)
+            #expect(health.samples[secondary.localTunID]?.successes == 1)
         }
     }
 

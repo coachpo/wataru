@@ -20,20 +20,37 @@ final class LocalTunHealth {
 
     func activate(settings: LocalTunSettings, in collection: EntryCollection, file: URL,
                   entries: [LocalTunEntry]) throws {
+        let store = collection.primary.store
+        let continuing = periodic && self.file == file
+        let previous = continuing && workspace == store.directory ? samples : [:]
         reset(for: file)
-        workspace = collection.primary.store.directory
-        let config = try LocalTunHealthConfig.load(from: collection.primary.store)
+        workspace = store.directory
+        let config = try LocalTunHealthConfig.load(from: store)
         let ids = Set(settings.groups.filter(\.enabled).flatMap(\.members))
         members = entries.filter { ids.contains($0.id) }
-        guard config.enabled else { return }
-        try LocalTunFiles.publish(Data("[]".utf8), to: file)
-        guard !members.isEmpty else { return }
-        for entry in collection.entries where ids.contains(entry.localTunID) {
-            owners[entry.localTunID] = entry.model.snapshot.instance
+        guard config.enabled else {
+            if continuing { try publish(to: file) }
+            return
         }
+        // 切组不打断同代组员的连续失败和恢复计数，也不刷新上次探测的有效期。
+        let participating = Set(members.map(\.id))
+        for entry in collection.entries where participating.contains(entry.localTunID) {
+            let id = entry.localTunID
+            let owner = entry.model.snapshot.instance
+            owners[id] = owner
+            if config == self.config, let sample = previous[id], sample.belongs(to: owner) {
+                samples[id] = sample
+            }
+        }
+        try publish(to: file)
+        guard !members.isEmpty else { return }
         self.config = config
         periodic = true
         startRound(in: collection)
+    }
+
+    private func publish(to file: URL) throws {
+        try LocalTunFiles.publish(JSONEncoder().encode(samples.values.sorted { $0.id < $1.id }), to: file)
     }
 
     func stop() {
@@ -119,7 +136,7 @@ final class LocalTunHealth {
             issue = nil
             guard periodic, let file else { return }
             do {
-                try LocalTunFiles.publish(JSONEncoder().encode(next.values.sorted { $0.id < $1.id }), to: file)
+                try publish(to: file)
             } catch {
                 issue = "无法发布检测结果。请核对本地 TUN 运行目录。"
             }
