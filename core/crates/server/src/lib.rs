@@ -15,7 +15,7 @@ use wataru_base::{
     ipc::inherited,
     listener::address_text,
     log::{exit, fail, guard_panics, log},
-    service::{Signals, Slots, listen, serve},
+    service::{Signals, Slots, listen, serve, startup},
     sock::raise_file_limit,
 };
 
@@ -45,15 +45,16 @@ fn run_cli(command: &str, args: impl IntoIterator<Item = String>) -> ! {
 }
 
 async fn run(config: Config) -> ! {
-    let channel = inherited().and_then(Result::ok);
-    let listening = listen(&config.common.host, config.common.port).await.unwrap_or_else(|fault| fail(fault));
+    let supervised = std::env::var_os("WATARU_SUPERVISED").is_some_and(|value| value == "1");
+    let (sender, mut receiver) = inherited().and_then(Result::ok).unzip();
+    let binding = listen(&config.common.host, config.common.port);
+    let Some(result) = startup(supervised, receiver.as_mut(), binding).await else { exit(0) };
+    let listening = result.unwrap_or_else(|fault| fail(fault));
     let signals = Signals::watch();
     describe(&config, listening.address.port());
-    let (sender, mut receiver) = channel.unzip();
     if let Some(sender) = &sender {
         sender.send(&listening.announcement(&config.common.host));
     }
-    let supervised = std::env::var_os("WATARU_SUPERVISED").is_some_and(|value| value == "1");
     let parent = receiver
         .as_mut()
         .filter(|_| supervised)

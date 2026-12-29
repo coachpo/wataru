@@ -26,7 +26,7 @@ use wataru_base::{
     log::{exit, fail, guard_panics, log, on_skipped},
     profile::{self, Capture, CaptureMode, Route, RouteKind, RoutePolicy, RouteState, RouteStatus},
     resolve::{Resolver, literal},
-    service::{Signals, Slot, Slots, listen, serve},
+    service::{Signals, Slot, Slots, listen, serve, startup},
     sock::{raise_file_limit, tune},
 };
 use wataru_routing::{Network, Options};
@@ -72,7 +72,15 @@ async fn run(args: Vec<String>) -> ! {
     if let Some(desktop) = desktop.clone() {
         on_skipped(move |count| desktop.logs_skipped(count));
     }
-    let started = start(config, managed, desktop.as_ref(), receiver.as_mut()).await;
+    let setup = if managed {
+        // 监管者在交出配置之前断开，说明启动已被撤销。
+        let Some(setup) = receiver.as_mut().expect("由监管者启动").recv().await else { exit(1) };
+        Some(setup)
+    } else {
+        None
+    };
+    let starting = start(config, setup, desktop.as_ref());
+    let Some(started) = startup(supervised, receiver.as_mut(), starting).await else { exit(0) };
     let Started { entry, listening, network, signals } = match started {
         Ok(started) => started,
         Err(fault) => give_up(desktop.as_deref(), fault).await,
@@ -127,20 +135,10 @@ struct Started {
     signals: Signals,
 }
 
-async fn start(
-    config: Config,
-    managed: bool,
-    desktop: Option<&Arc<Desktop>>,
-    receiver: Option<&mut Receiver>,
-) -> Result<Started> {
+async fn start(config: Config, setup: Option<Setup>, desktop: Option<&Arc<Desktop>>) -> Result<Started> {
     let Config { common, server, server_text, target, policy_file, identity } = config;
     let mut bridging = None;
-    let network = if managed {
-        // 监管者在交出配置之前断开，说明启动已被撤销。
-        let setup = receiver.expect("由监管者启动").recv().await;
-        let Some(Setup::Network { profile, states, rules_file, bridge_port, bridge_identity }) = setup else {
-            exit(1);
-        };
+    let network = if let Some(Setup::Network { profile, states, rules_file, bridge_port, bridge_identity }) = setup {
         bridging = bridge_identity.map(|identity| (bridge_port.unwrap_or_default(), identity));
         let desktop = desktop.expect("由监管者启动").clone();
         let notify = move |route: &str, port| {

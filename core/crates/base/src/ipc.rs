@@ -5,6 +5,7 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    collections::VecDeque,
     fs::File,
     io,
     os::{
@@ -37,7 +38,10 @@ pub struct Sender {
     pending: Arc<AtomicUsize>,
 }
 
-pub struct Receiver(Lines<BufReader<OwnedReadHalf>>);
+pub struct Receiver {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    buffered: VecDeque<String>,
+}
 
 /// 父进程一端，以及交给子进程的描述符。
 pub fn pair() -> io::Result<((Sender, Receiver), OwnedFd)> {
@@ -80,7 +84,8 @@ fn open(stream: StdUnixStream) -> io::Result<(Sender, Receiver)> {
     let pending = Arc::new(AtomicUsize::new(0));
     let (queued, _) = watch::channel(0);
     tokio::spawn(write_lines(write, queue, pending.clone(), queued.clone()));
-    Ok((Sender { lines, queued, pending }, Receiver(BufReader::new(read).lines())))
+    let receiver = Receiver { lines: BufReader::new(read).lines(), buffered: VecDeque::new() };
+    Ok((Sender { lines, queued, pending }, receiver))
 }
 
 async fn write_lines(
@@ -131,14 +136,24 @@ impl Sender {
 }
 
 impl Receiver {
+    /// 等待读端 EOF，启动完成后仍按原序交付期间收到的消息。半行留在可取消的 `next_line` 中。
+    pub(crate) async fn disconnected(&mut self) {
+        while let Ok(Some(line)) = self.lines.next_line().await {
+            self.buffered.push_back(line);
+        }
+    }
+
     /// 下一条可识别的消息。`None` 表示对端已关闭通道。
     pub async fn recv<T: DeserializeOwned>(&mut self) -> Option<T> {
-        while let Ok(Some(line)) = self.0.next_line().await {
+        loop {
+            let line = match self.buffered.pop_front() {
+                Some(line) => line,
+                None => self.lines.next_line().await.ok().flatten()?,
+            };
             if let Ok(message) = serde_json::from_str(&line) {
                 return Some(message);
             }
         }
-        None
     }
 }
 
