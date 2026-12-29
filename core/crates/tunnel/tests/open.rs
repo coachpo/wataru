@@ -159,12 +159,18 @@ async fn packet_sessions_monitor_silence_from_handover() {
 #[tokio::test]
 async fn packet_sessions_honor_the_callers_abort_after_handover() {
     for request in [Request::Udp(Target::new("a.test", 53)), Request::Ip { mtu: 1280 }] {
-        let reply = message(&[0, 3, 5, 0], &[]);
+        let reply = message(&[0, 3, 5, 0], &message(&[0, 1, 7], &[]));
         let (exit, serving) = scripted_exit(reply, Then::WaitForCancel { expect_heartbeat: false }).await;
         let signal = Abort::new();
         let (tunnel, _) = soon(open_packet(&exit, &request, &signal, &|_| {})).await.unwrap();
         let reason = Fault::aborted("调用方已离开");
         signal.abort(reason.clone());
+        // 不交还调度权：撤销已生效，不能再交付已缓存的报文或接受新的报文、END。
+        assert_eq!(tunnel.write(vec![0, 1, 8]).await, Err(reason.clone()));
+        assert_eq!(tunnel.push(vec![0, 1, 9]), Err(reason.clone()));
+        assert_eq!(tunnel.read().await, Err(reason.clone()));
+        assert_eq!(tunnel.flush().await, Err(reason.clone()));
+        tunnel.finish();
         assert_eq!(soon(tunnel.closed()).await, Err(reason));
         soon(serving).await.unwrap();
     }

@@ -204,15 +204,9 @@ pub async fn open_packet_with_pending(
             return Err(Fault::new(RESET, "数据报会话在交接前已关闭"));
         } else {
             pending.check()?;
+            lifetime.check()?;
             tunnel.monitor();
-            let session = tunnel.observer();
-            let lifetime = lifetime.clone();
-            let stall = exit.stall;
-            tokio::spawn(async move {
-                if let Err(fault) = lifetime.run(session.packet_closed(stall)).await {
-                    session.destroy(fault);
-                }
-            });
+            tunnel.guard_packet(lifetime.clone(), exit.stall);
         }
         Ok((tunnel, grant))
     };

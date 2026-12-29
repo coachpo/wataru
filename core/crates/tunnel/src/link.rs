@@ -27,7 +27,7 @@ use tokio::{
     sync::Notify,
 };
 use wataru_base::{
-    Fault, Result,
+    Abort, Fault, Result,
     clock::{Tick, Timer, within},
     service::Slot,
     sock::LINGER,
@@ -96,6 +96,8 @@ struct State {
     /// 扩展和数据报设备没有另一侧的 TCP 读写任务替它们判断消费是否停滞。
     write_limit: Option<(Duration, &'static str)>,
     monitoring: bool,
+    /// 已交接数据报会话只随调用方撤销，不再受临时拨号信号约束。
+    packet_lifetime: Option<Abort>,
     /// 上层主动取消。
     cancellation: Option<Cancellation>,
     /// 上层已完成双向交接并离开，驱动不能再依赖上层的排空计时器。
@@ -139,19 +141,28 @@ impl State {
 
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("隧道状态锁")
+        let mut state = self.state.lock().expect("隧道状态锁");
+        // 后台监听负责唤醒空闲隧道；连续的读写和 END 不能等它得到调度才观察到撤销。
+        if !state.closed
+            && state.failure.is_none()
+            && let Some(reason) = state.packet_lifetime.as_ref().and_then(Abort::reason)
+        {
+            self.cancel(&mut state, reason, Cancellation::Ordinary);
+        }
+        state
     }
 
     fn destroy(&self, reason: Fault, cancellation: Cancellation) {
-        {
-            let mut state = self.state();
-            if state.closed || state.failure.is_some() {
-                return;
-            }
-            state.cancellation = Some(cancellation);
-            state.fail(reason);
-            State::wake(&mut state.driver);
+        let mut state = self.state();
+        if !state.closed && state.failure.is_none() {
+            self.cancel(&mut state, reason, cancellation);
         }
+    }
+
+    fn cancel(&self, state: &mut State, reason: Fault, cancellation: Cancellation) {
+        state.cancellation = Some(cancellation);
+        state.fail(reason);
+        State::wake(&mut state.driver);
         self.changed.notify_waiters();
     }
 
@@ -213,6 +224,16 @@ impl Tunnel {
         let mut state = self.shared.state();
         state.monitoring = true;
         State::wake(&mut state.driver);
+    }
+
+    pub(crate) fn guard_packet(&self, lifetime: Abort, stall: Duration) {
+        self.shared.state().packet_lifetime = Some(lifetime.clone());
+        let session = self.observer();
+        tokio::spawn(async move {
+            if let Err(fault) = lifetime.run(session.packet_closed(stall)).await {
+                session.destroy(fault);
+            }
+        });
     }
 
     /// 由这条连接持有接入名额，直到它关闭。
@@ -332,7 +353,7 @@ impl Tunnel {
     /// 已排队的数据之后发送 END，之后仍可读取。
     pub fn finish(&self) {
         let mut state = self.shared.state();
-        if state.local_end {
+        if state.local_end || state.cancellation.is_some() {
             return;
         }
         state.local_end = true;
@@ -436,7 +457,7 @@ impl Observer {
     }
 
     /// 数据报没有独立半关闭。任一方结束后只给在途报文一次排空机会。
-    pub(crate) async fn packet_closed(&self, stall: Duration) {
+    async fn packet_closed(&self, stall: Duration) {
         self.0.settled(|s| (s.local_end || s.received_end || s.closed).then_some(())).await;
         if within(stall, self.closed()).await.is_none() {
             self.destroy(Fault::timed_out("等待数据报会话结束超时"));
