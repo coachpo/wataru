@@ -6,7 +6,7 @@
 
 use crate::address::{Range, bits};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::{Compression, bufread::GzDecoder, write::GzEncoder};
+use flate2::{Compression, bufread::MultiGzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -84,7 +84,7 @@ pub fn unpack<T>(
 ) -> Result<T> {
     let bytes = STANDARD.decode(chunks.concat()).map_err(|_| Fault::plain("规则库分组不是有效的 Base64"))?;
     let mut text = Vec::new();
-    GzDecoder::new(&*bytes).read_to_end(&mut text).map_err(|_| Fault::plain("规则库分组无法解压"))?;
+    MultiGzDecoder::new(&*bytes).read_to_end(&mut text).map_err(|_| Fault::plain("规则库分组无法解压"))?;
     let text = String::from_utf8_lossy(&text);
     let body = text.strip_prefix(&header(version, kind, region)).filter(|body| !body.is_empty());
     read(body.ok_or_else(|| Fault::plain("规则库版本或分组不一致"))?)
@@ -93,7 +93,7 @@ pub fn unpack<T>(
 /// 一个分组的条目数。首行不是条目，最后一条之后没有换行，因此换行数就是条目数。解开后不得超过 `limit` 字节。
 pub fn count_lines(chunks: &[String], limit: u64) -> Result<usize> {
     let bytes = STANDARD.decode(chunks.concat()).map_err(|_| Fault::plain("规则库分组不是有效的 Base64"))?;
-    let mut rows = GzDecoder::new(&*bytes).take(limit + 1);
+    let mut rows = MultiGzDecoder::new(&*bytes).take(limit + 1);
     let (mut count, mut size, mut buffer) = (0, 0, [0; 8192]);
     loop {
         let read = rows.read(&mut buffer).map_err(|_| Fault::plain("规则库分组无法解压"))?;
@@ -165,6 +165,25 @@ fn read_key(text: &str) -> Option<(u128, u128)> {
 mod tests {
     use super::*;
     use crate::address::cidrs;
+
+    #[test]
+    fn every_gzip_member_contributes_to_the_group_and_its_limits() {
+        let chunks = pack("v1", "geosite", Region::Foreign, "a.test");
+        let mut bytes = STANDARD.decode(chunks.concat()).unwrap();
+        let mut member = GzEncoder::new(Vec::new(), Compression::default());
+        member.write_all(b"\nb.test").unwrap();
+        bytes.extend(member.finish().unwrap());
+        let read = |encoded: &str| unpack("v1", "geosite", Region::Foreign, &[encoded], |s| Ok(s.to_owned()));
+        let encoded = STANDARD.encode(&bytes);
+        assert_eq!(read(&encoded).unwrap(), "a.test\nb.test");
+        let limit = u64::try_from(b"v1 geosite:foreign\na.test\nb.test".len()).unwrap();
+        assert_eq!(count_lines(std::slice::from_ref(&encoded), limit).unwrap(), 2);
+        assert!(count_lines(&[encoded], limit - 1).is_err());
+        bytes.pop();
+        let truncated = STANDARD.encode(&bytes);
+        assert!(read(&truncated).is_err());
+        assert!(count_lines(&[truncated], limit).is_err());
+    }
 
     #[test]
     fn a_group_opens_only_under_its_own_version_and_name() {
