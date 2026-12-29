@@ -20,7 +20,16 @@ impl Headers {
 
     /// 把同名字段合起来看作逗号分隔的列表，判断其中有没有 `token`，忽略大小写。
     pub fn has_token(&self, name: &str, token: &str) -> bool {
-        self.all(name).flat_map(items).any(|item| item.eq_ignore_ascii_case(token.as_bytes()))
+        let matches = |item: &[u8]| item.eq_ignore_ascii_case(token.as_bytes());
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            self.transfer_codings().any(matches)
+        } else {
+            self.all(name).flat_map(items).any(matches)
+        }
+    }
+
+    pub(crate) fn transfer_codings(&self) -> impl Iterator<Item = &[u8]> {
+        self.all("transfer-encoding").flat_map(codings).filter(|item| !item.is_empty())
     }
 
     /// 在末尾追加。名和值会原样写进报文，调用方保证其中没有换行等控制字符。
@@ -53,6 +62,40 @@ impl fmt::Debug for Headers {
 /// 逗号分隔的各项，去掉两侧空白。
 pub(crate) fn items(value: &[u8]) -> impl Iterator<Item = &[u8]> {
     value.split(|byte| *byte == b',').map(<[u8]>::trim_ascii)
+}
+
+/// 传输编码的参数可含引号内的逗号，不能像 Connection 的字段名列表一样直接切开。
+pub(crate) fn codings(value: &[u8]) -> Codings<'_> {
+    Codings { rest: Some(value), quoted: false }
+}
+
+pub(crate) struct Codings<'a> {
+    rest: Option<&'a [u8]>,
+    /// 扫描完仍在引号中时不能追加编码，追加的分帧声明会变成参数的一部分。
+    pub quoted: bool,
+}
+
+impl<'a> Iterator for Codings<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let value = self.rest.take()?;
+        let mut bytes = value.iter().enumerate();
+        while let Some((at, byte)) = bytes.next() {
+            match byte {
+                b'"' => self.quoted = !self.quoted,
+                b'\\' if self.quoted => {
+                    bytes.next();
+                }
+                b',' if !self.quoted => {
+                    self.rest = Some(&value[at + 1..]);
+                    return Some(value[..at].trim_ascii());
+                }
+                _ => {}
+            }
+        }
+        Some(value.trim_ascii())
+    }
 }
 
 pub(crate) fn write_fields<'a>(fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, out: &mut BytesMut) {

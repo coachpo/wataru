@@ -1,7 +1,7 @@
 //! 报文头的增量解析，以及由它决定的正文定界。
 
 use crate::{
-    headers::{Headers, items},
+    headers::{Headers, codings, items},
     invalid,
     scan::{Scan, fits, is_authority, is_text, is_token, line_end},
     truncated,
@@ -358,7 +358,8 @@ fn declared(headers: &Headers, request: bool) -> Result<Option<Framing>> {
             if value.is_empty() {
                 return bad("Empty Transfer-Encoding");
             }
-            for coding in items(value) {
+            let mut list = codings(value);
+            for coding in &mut list {
                 // 请求里 chunked 只能出现一次，并且在最后。源站重复声明的情况则实际存在，只解一层。
                 if request && found == Some(Framing::Chunked) {
                     return bad("Invalid `Transfer-Encoding` header value");
@@ -369,6 +370,9 @@ fn declared(headers: &Headers, request: bool) -> Result<Option<Framing>> {
                     _ if coding.eq_ignore_ascii_case(b"chunked") => Framing::Chunked,
                     _ => Framing::Close,
                 });
+            }
+            if list.quoted {
+                return bad("Unterminated quoted string in Transfer-Encoding");
             }
         }
     }

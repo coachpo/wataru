@@ -8,6 +8,7 @@ use crate::{
 use bytes::BytesMut;
 use std::{cmp::Ordering, fmt::Write, time::SystemTime};
 use time::{OffsetDateTime, macros::format_description};
+use wataru_base::{Fault, Result};
 
 /// 收到 `Expect: 100-continue` 后的临时响应。
 pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
@@ -50,9 +51,16 @@ pub fn request_out(head: &RequestHead, host: &str, out: &mut BytesMut) -> BodyWr
 }
 
 /// 写出发给客户端的响应头。第二项表示响应结束后是否保持连接；为 `false` 时必须关闭，正文可能靠它定界。
-pub fn response_out(head: &ResponseHead, request: &RequestHead, out: &mut BytesMut) -> (BodyWriter, bool) {
+/// HTTP/1.0 客户端无法接收剩余的传输编码，此时返回错误且不写入任何内容。
+pub fn response_out(head: &ResponseHead, request: &RequestHead, out: &mut BytesMut) -> Result<(BodyWriter, bool)> {
     // HTTP/1.0 客户端不认识分块，没有长度时只能靠关闭定界。
     let modern = request.version == Version::Http11;
+    if !modern
+        && head.framing != Framing::None
+        && head.headers.transfer_codings().any(|coding| !coding.eq_ignore_ascii_case(b"chunked"))
+    {
+        return Err(Fault::plain("无法向 HTTP/1.0 客户端转发尚未解码的传输编码"));
+    }
     let chunked = modern && matches!(head.framing, Framing::Chunked | Framing::Close);
     let length = match head.framing {
         Framing::None | Framing::Length(_) => head.headers.get("content-length"),
@@ -80,7 +88,7 @@ pub fn response_out(head: &ResponseHead, request: &RequestHead, out: &mut BytesM
     }
     write_field(b"Connection", if keep { b"keep-alive" } else { b"close" }, out);
     out.extend_from_slice(b"\r\n");
-    (BodyWriter { chunked }, keep)
+    Ok((BodyWriter { chunked }, keep))
 }
 
 /// 可以转发的字段：去掉逐跳字段、代理认证和 `Connection` 点名的字段。
@@ -119,8 +127,7 @@ fn write_length(length: u64, out: &mut BytesMut) {
 
 /// 声明分块写法和尾部字段。入口只解开分块这一层，其余传输编码仍在正文里，声明要保留。
 fn write_chunked(headers: &Headers, out: &mut BytesMut) {
-    let mut codings: Vec<_> =
-        headers.all("transfer-encoding").flat_map(items).filter(|item| !item.is_empty()).collect();
+    let mut codings: Vec<_> = headers.transfer_codings().collect();
     while codings.pop_if(|last| last.eq_ignore_ascii_case(b"chunked")).is_some() {}
     codings.push(b"chunked");
     write_field(b"Transfer-Encoding", &codings.join(&b", "[..]), out);
