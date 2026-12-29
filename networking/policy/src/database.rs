@@ -24,6 +24,8 @@ use wataru_base::{Abort, Fault, Result, config::file_fault};
 /// 随程序发布的规则库文件，与仓库中的 `rules/database.json` 逐字节相同。
 pub static BUNDLED_FILE: &str = include_str!("../../../rules/database.json");
 
+const INVALID_DATABASE: &str = "ERR_POLICY_DATABASE";
+
 /// 规则库的不可变快照。克隆只增加引用；文件被替换后，旧句柄仍是完整的旧内容。
 #[derive(Clone)]
 pub struct Database(Arc<Index>);
@@ -84,7 +86,7 @@ impl Database {
     pub fn parse(text: &[u8]) -> Result<Self> {
         index(text)
             .map(|index| Self(Arc::new(index)))
-            .map_err(|cause| Fault::new("ERR_POLICY_DATABASE", format!("规则库无效：{cause}")).with_field("policy"))
+            .map_err(|cause| Fault::new(INVALID_DATABASE, format!("规则库无效：{cause}")).with_field("policy"))
     }
 
     pub fn version(&self) -> &str {
@@ -251,21 +253,31 @@ fn install(cache: &mut Cache, file: &Path, text: &str, mask: u32) -> Result<Data
     }
 }
 
+/// 只允许在线更新修复已确认损坏的内容。读文件失败时无法排除已有更新版本。
+fn read_for_update(cache: &mut Cache, file: &Path) -> Result<Option<Database>> {
+    match read(cache, file) {
+        Ok(database) => Ok(Some(database)),
+        Err(fault) if fault.is(INVALID_DATABASE) => Ok(None),
+        Err(fault) => Err(fault),
+    }
+}
+
 /// 在线更新。已是最新版本，或下载期间装入了更新的版本时，返回当前规则库。失败和取消都不改动文件。
 pub async fn update_database(file: &Path, fetch: &impl Fetch, signal: &Abort) -> Result<Database> {
     signal.check()?;
-    // 旧文件读不出来时按没有当前版本处理，在线更新是用户修复它的途径。
-    let current = read_database(Some(file)).ok();
+    let current = read_for_update(&mut cache(), file)?;
     let release = fetch_release(fetch, current.as_ref().map(Database::version), signal).await?;
     signal.check()?;
+    let Some(release) = release else {
+        return read_database(Some(file));
+    };
     let mut cache = cache();
-    let current = read(&mut cache, file);
-    match release {
-        Some(release) if !current.as_ref().is_ok_and(|current| is_current(current.version(), &release.version)) => {
-            install(&mut cache, file, &release.to_json(), 0)
-        }
-        _ => current,
+    if let Some(current) = read_for_update(&mut cache, file)?
+        && is_current(current.version(), &release.version)
+    {
+        return Ok(current);
     }
+    install(&mut cache, file, &release.to_json(), 0)
 }
 
 #[cfg(test)]

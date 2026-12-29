@@ -592,6 +592,43 @@ async fn cancellation_and_the_overall_deadline_drop_every_transfer_in_flight() {
 }
 
 #[tokio::test]
+async fn a_read_error_prevents_even_the_metadata_request() {
+    let state = State::empty();
+    let server = serve(&Published::new(), |_| Step::Serve);
+    let fault = update_database(&state.0, &server, &Abort::new()).await.unwrap_err();
+    assert_eq!(fault.code(), "EISDIR");
+    assert_eq!(server.count(), 0);
+}
+
+#[tokio::test]
+async fn a_read_error_after_downloading_prevents_replacement() {
+    let state = State::new();
+    let file = state.file();
+    let server = serve(&Published::new(), |call| {
+        if call.asset == Some("geoip.dat") {
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+            // root 仍能读文件，改用同样无法打开、却能被原子替换的自环链接。
+            if fs::File::open(&file).is_ok() {
+                fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(&file, &file).unwrap();
+            }
+        }
+        Step::Serve
+    });
+    let fault = update_database(&file, &server, &Abort::new()).await.unwrap_err();
+    assert_eq!(read_database(Some(&file)).unwrap_err(), fault);
+    if file.is_symlink() {
+        assert_eq!(fault.code(), "ELOOP");
+        assert_eq!(fs::read_link(&file).unwrap(), file);
+    } else {
+        assert_eq!(fault.code(), "EACCES");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), old().to_string());
+    }
+    assert_eq!(state.names(), ["rules.json"]);
+}
+
+#[tokio::test]
 async fn a_corrupted_file_is_reported_and_can_be_repaired_by_updating() {
     let state = State::new();
     let file = state.file();
