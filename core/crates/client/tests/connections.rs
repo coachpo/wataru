@@ -22,9 +22,17 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use wataru_base::{Target, config::Common, ipc, resolve::Resolver, service::listen};
-use wataru_client::{bridge, connection::Local, desktop::Desktop, fixed, http, metrics::Metrics, open::Egress, socks5};
-use wataru_routing::{Network, Options};
+use wataru_base::{Fault, Target, config::Common, ipc, resolve::Resolver, service::listen};
+use wataru_client::{
+    bridge,
+    connection::Local,
+    desktop::Desktop,
+    fixed, http,
+    metrics::{self, Metrics},
+    open::{Egress, open},
+    socks5,
+};
+use wataru_routing::{Network, Notify, Options};
 use wataru_tls::BridgeIdentity;
 use wataru_tunnel::Tcp;
 
@@ -181,7 +189,7 @@ async fn a_dual_stack_listener_reports_mapped_addresses() {
 }
 
 /// 只有一条线路的选路。`mode` 是没有命中规则时的去向，`exit` 是线路的端点，`resolver` 是本机的名称解析。
-fn network(mode: &str, exit: SocketAddr, common: &Common, resolver: Resolver) -> Arc<Network> {
+fn network(mode: &str, exit: SocketAddr, common: &Common, resolver: Resolver, notify: Option<Notify>) -> Arc<Network> {
     let line =
         json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": exit.ip(), "dialPort": exit.port()});
     let profile = json!({
@@ -190,9 +198,43 @@ fn network(mode: &str, exit: SocketAddr, common: &Common, resolver: Resolver) ->
     });
     let mut state = line;
     (state["state"], state["componentGeneration"]) = (json!("ready"), json!(1));
-    let options = Options { common: common.clone(), identity: Some(identity(TOKEN)), rules_file: None, notify: None };
+    let options = Options { common: common.clone(), identity: Some(identity(TOKEN)), rules_file: None, notify };
     let states = serde_json::from_value(json!([state])).unwrap();
     Network::with_resolver(serde_json::from_value(profile).unwrap(), states, options, resolver).unwrap()
+}
+
+/// 线路通知发生在 RESULT 成功后的同一次轮询内。应用此时离开，业务还没有交接。
+#[tokio::test]
+async fn departure_during_the_final_poll_neither_opens_nor_teaches_a_path() {
+    let mut gateway = Gateway::start(LONG).await;
+    let mut lab = patient(gateway.address);
+    let entry = Arc::get_mut(&mut lab.entry).unwrap();
+    let (leave, departed) = tokio::sync::oneshot::channel();
+    let leave = Mutex::new(Some(leave));
+    let notify = Box::new(move |_: &str, _| leave.lock().unwrap().take().unwrap().send(()).unwrap());
+    // 文档专用网段不可达，自动模式转向唯一的线路；不启动后台探测。
+    let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
+    let network = network("auto", gateway.address, &entry.common, resolver, Some(notify));
+    entry.egress = Egress::Network(network.clone());
+    let (_app, local) = local().await;
+    let origin = local.origin(metrics::Protocol::Socks5);
+    let destination = Target::new("unreachable.test", 443).into();
+    let opening = open(entry, origin, &destination, async {
+        departed.await.unwrap();
+        Fault::aborted("应用离开")
+    });
+    let granting = async {
+        let session = gateway.next().await;
+        session.grant();
+        session
+    };
+    let (result, session) = tokio::join!(opening, granting);
+    assert_eq!(result.err().expect("应用离开后仍交接了业务").code, "ABORT_ERR");
+    assert_eq!(network.sample()["learned"], json!([]));
+    let event = lab.event().await;
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ABORT_ERR")));
+    session.cancelled().await;
+    assert_eq!(gateway.connections(), 1);
 }
 
 /// 交给代理的名称只由出口解析。本机哪怕多查一次，用户访问的域名就会泄漏给当地的解析器。
@@ -216,7 +258,7 @@ async fn proxied_names_are_never_looked_up_locally() {
                 Ok(vec!["127.0.0.1:0".parse().unwrap()])
             });
             let entry = Arc::get_mut(&mut lab.entry).unwrap();
-            entry.egress = Egress::Network(network(mode, gateway.address, &entry.common, resolver));
+            entry.egress = Egress::Network(network(mode, gateway.address, &entry.common, resolver, None));
             let opening = enter(&mut lab, protocol, "h.test", port);
             let accepting = async {
                 if direct {
@@ -249,7 +291,7 @@ impl Extension {
         let desktop = Desktop::new(ipc::adopt(peer).unwrap().0);
         let common =
             Common { host: HOST.into(), port: 0, connect: LONG, heartbeat: LONG, stall: LONG, max_connections: 0 };
-        let network = network(mode, exit, &common, Resolver::new(Duration::ZERO));
+        let network = network(mode, exit, &common, Resolver::new(Duration::ZERO), None);
         let metrics = desktop.metrics.clone();
         let bridge = bridge::start(&common, network, desktop, 0, &BridgeIdentity::create()).await.unwrap();
         Self { metrics, messages, bridge }

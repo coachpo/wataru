@@ -7,7 +7,12 @@ use crate::{
     connection::Ends,
     metrics::{Addresses, Flow, Metrics, Protocol, Trace},
 };
-use std::{pin::pin, sync::Arc};
+use std::{
+    future::poll_fn,
+    pin::{Pin, pin},
+    sync::Arc,
+    task::{Poll, ready},
+};
 use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, until},
@@ -61,6 +66,21 @@ pub struct Refused {
     pub code: String,
 }
 
+/// 先检查本地连接再提交工作；最后一次轮询本身也可能触发撤销，交接前再检查一次，不等待。
+pub(crate) async fn before_departure<T>(
+    mut gone: Pin<&mut impl Future>,
+    mut work: Pin<&mut impl Future<Output = T>>,
+) -> Option<T> {
+    poll_fn(|cx| {
+        if gone.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        let result = ready!(work.as_mut().poll(cx));
+        Poll::Ready(gone.as_mut().poll(cx).is_pending().then_some(result))
+    })
+    .await
+}
+
 /// 建立一条业务通道。`gone` 在本地连接已不可用时完成。
 pub async fn open(
     entry: &Entry,
@@ -78,18 +98,23 @@ pub async fn open(
         None => (Abort::new(), deadline),
     };
     let outcome = {
-        let mut work = pin!(until(deadline, connect(entry, destination, check.is_some(), &signal, deadline, &trace)));
-        tokio::select! {
-            biased;
-            _ = gone => {
-                signal.abort(Fault::aborted("本地连接已关闭，取消建链"));
-                work.await
+        let work = pin!(until(deadline, connect(entry, destination, check.is_some(), &signal, deadline, &trace)));
+        match before_departure(pin!(gone), work).await {
+            Some(Some(result)) => result,
+            Some(None) => Err(Fault::timed_out(format!("建链超时（{}ms）", limit.as_millis()))),
+            None => {
+                let fault = Fault::aborted("本地连接已关闭，取消建链");
+                signal.abort(fault.clone());
+                Err(fault)
             }
-            result = &mut work => result,
         }
     };
-    let expired = || Err(Fault::timed_out(format!("建链超时（{}ms）", limit.as_millis())));
-    match outcome.unwrap_or_else(expired) {
+    // 只检查已报告的失败，不读取 TCP、取走复位原因或把合法的半关闭当成断开。
+    let outcome = signal.check().and(outcome).and_then(|ready| match ready.channel.refusal() {
+        Some(fault) => Err(fault),
+        None => Ok(ready),
+    });
+    match outcome {
         Ok(Ready { channel, learned }) => {
             learned.commit();
             let upstream = match &channel {

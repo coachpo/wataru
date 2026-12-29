@@ -8,14 +8,14 @@ use crate::{
     desktop::Desktop,
     ip_routes::{IpRoutes, with_ok},
     metrics::{Addresses, Flow, Protocol, Trace},
-    open::{Egress, Entry, Opened, Origin, open},
+    open::{Egress, Entry, Opened, Origin, before_departure, open},
 };
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::BytesMut;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io::ErrorKind, sync::Arc, time::Duration};
+use std::{io::ErrorKind, pin::pin, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -353,12 +353,8 @@ async fn while_connected<T>(
     limit: Duration,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::select! {
-        biased;
-        () = abandoned(tls) => Err(gone()),
-        result = work => result,
-        () = sleep(limit) => Err(expired()),
-    }
+    let outcome = before_departure(pin!(abandoned(tls)), pin!(within(limit, work))).await.ok_or_else(gone)?;
+    outcome.ok_or_else(expired)?
 }
 
 /// 确认接管之前扩展无权发送业务数据，也没有半关闭。此时收到任何内容或结束都表示它已放弃。
@@ -437,6 +433,17 @@ mod tests {
         let (result, ()) = tokio::join!(biased; while_connected(&mut bridge, Duration::from_secs(1), work), abandon);
         assert!(!submitted, "扩展放弃后仍然提交了请求");
         assert_eq!(result.unwrap_err().code(), "ABORT_ERR");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_leaving_during_the_final_poll_prevents_handover() {
+        let (mut bridge, mut provider) = tokio::io::duplex(1);
+        let opening = async {
+            provider.shutdown().await.unwrap();
+            Ok(())
+        };
+        let fault = while_connected(&mut bridge, Duration::ZERO, opening).await.unwrap_err();
+        assert_eq!(fault.code(), "ABORT_ERR");
     }
 
     #[tokio::test(start_paused = true)]
