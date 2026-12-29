@@ -170,6 +170,20 @@ async fn truncated_bodies_are_connection_failures() {
 }
 
 #[tokio::test]
+async fn a_malformed_response_on_a_reused_connection_is_not_retried() {
+    let site = Site::start(&[
+        ("/first", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1".into()),
+        ("/invalid", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n2".into()),
+    ])
+    .await;
+    let client = client();
+    assert_eq!(get(&client, &site.url("/first")).await.unwrap().body, b"1");
+    let fault = get(&client, &site.url("/invalid")).await.err().unwrap();
+    assert_eq!(fault.code(), "HPE_UNEXPECTED_CONTENT_LENGTH");
+    assert_eq!(site.paths(), [["/first", "/invalid"]]);
+}
+
+#[tokio::test]
 async fn a_stale_idle_connection_is_replaced() {
     let site = Site::start(&[
         ("/kept", "HTTP/1.1 200 OK\r\nX-Then: close\r\nContent-Length: 1\r\n\r\n1".into()),

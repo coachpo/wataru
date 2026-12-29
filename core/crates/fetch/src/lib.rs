@@ -14,6 +14,7 @@ use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, with_deadline, within},
     dial::Dial,
+    fault::{RESET, TIMED_OUT},
     resolve::Resolver,
 };
 use wataru_http1::ResponseHead;
@@ -151,9 +152,14 @@ impl<R: Route> Https<R> {
         // 排队和重定向可能耗尽整次更新的期限。空闲连接失效后只重置响应头期限。
         check_deadline(deadline)?;
         if let Some(idle) = self.reuse(&target)
-            && let Some(Ok((head, connection))) = within(HEAD_LIMIT, idle.get(url, &fields, MAX_HEAD)).await
+            && let Some(response) = within(HEAD_LIMIT, idle.get(url, &fields, MAX_HEAD)).await
         {
-            return Ok((head, connection, target));
+            match response {
+                Ok((head, connection)) => return Ok((head, connection, target)),
+                // 复用时读写都可能先发现连接已断。TLS 或 HTTP 协议错误不能重试。
+                Err(fault) if matches!(fault.code(), RESET | TIMED_OUT | "EPIPE" | "ENOTCONN" | "ECONNABORTED") => {}
+                Err(fault) => return Err(fault),
+            }
         }
         let mut connected = false;
         let fresh = async |head_deadline: Tick| {
