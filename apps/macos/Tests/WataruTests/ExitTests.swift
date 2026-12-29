@@ -5,6 +5,7 @@ import Testing
 /// 出口适配器的替身。身份文件由它写出，与内核一样只交还客户端可用的部分。
 @MainActor
 private final class ExitControl: DesktopControlling {
+    static let credential = "fixture-client-credential"
     var current = ExitSnapshot(state: .absent)
     var calls: [ControlRequest] = []
     var failure: DesktopError?
@@ -21,7 +22,7 @@ private final class ExitControl: DesktopControlling {
             let directory = URL(filePath: try #require(request.directory))
             if request.action == .issue {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-                try Data("token".utf8).write(to: directory.appending(path: "client.token"))
+                try Data(Self.credential.utf8).write(to: directory.appending(path: "client.token"))
                 try Data("certificate".utf8).write(to: directory.appending(path: "ca.pem"))
                 try Data("-----BEGIN PRIVATE KEY-----".utf8).write(to: directory.appending(path: "server-key.pem"))
             }
@@ -171,7 +172,11 @@ struct ExitTests {
                 #expect(mode as? Int == 0o600)
             }
             // 说明里没有凭据内容，已有的文件夹不会被覆盖。
-            #expect(!exit.connectionNotes.contains("token\n") && exit.connectionNotes.contains("mac.wataru.internal"))
+            let notes = try String(contentsOf: folder.appending(path: "连接说明.txt"), encoding: .utf8)
+            let token = try String(contentsOf: folder.appending(path: "client.token"), encoding: .utf8)
+            #expect(token == ExitControl.credential)
+            #expect(notes.contains("client.token") && notes.contains("mac.wataru.internal"))
+            #expect(!notes.contains(ExitControl.credential))
             #expect(throws: (any Error).self) { try exit.exportMaterial(to: folder) }
             // 配置备份只含代理配置，不带出口的任何内容。
             let backup = String(decoding: try collection.exportBackup(), as: UTF8.self)

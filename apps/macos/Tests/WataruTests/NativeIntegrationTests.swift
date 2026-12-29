@@ -1203,6 +1203,8 @@ struct NativeIntegrationTests {
             settings.port = String(try freePort())
             exit.issueIdentity(for: settings)
             try await settled()
+            try await wait(for: "首次读取出口状态") { exit.snapshot.state != .loading }
+            try #require(exit.canStart)
             exit.start()
             try await settled()
             let owner = try #require(exit.snapshot.instance)
@@ -1235,7 +1237,6 @@ struct NativeIntegrationTests {
                     model.runCheck()
                     try await wait(for: "经这台 Mac 的出口访问目标") { !model.probe.isRunning && !model.isRefreshing }
                     try #require(model.probe.passed == true)
-                    exit.startMonitoring()
                     try await wait(for: "出口一侧的计量") { (exit.snapshot.metrics?.totals.connections ?? 0) > 0 }
                     let served = try #require(exit.snapshot.metrics?.totals)
                     #expect(served.upBytes > 0 && served.downBytes > 0)
@@ -1268,7 +1269,7 @@ struct NativeIntegrationTests {
 
     @Test(.enabled(if: TestCore.isAvailable))
     func wizardProbesBusinessSwitchAndReopen() async throws {
-        try await withFixture(checkProxy)
+        try await withFixture(namedExit: true, checkProxy)
     }
 
     private func checkProxy(store: ConfigStore, runtime: RuntimeConfig, fixtureID: Endpoint,
@@ -1281,7 +1282,9 @@ struct NativeIntegrationTests {
         let site = "https://127.0.0.1:\(ports.secure)"
         let quick = ProbeOptions(connect: ProbeTarget(url: site + "/ok", expectedText: "local-fixture"))
         let draft = WizardDraft(step: 3, runtime: runtime, endpoint: fixtureID, route: route, proxy: proxy, probes: quick)
-        _ = try store.save(ConfigRecord(current: Configuration(runtime: runtime), wizard: draft))
+        var initial = Configuration(runtime: runtime)
+        initial.policy.mode = .proxy
+        _ = try store.save(ConfigRecord(current: initial, wizard: draft))
         let model = AppModel(store: store)
         await model.bootstrap()
         #expect(model.showWizard)
@@ -1337,11 +1340,13 @@ struct NativeIntegrationTests {
         try await wait(for: "目标收到取消") { fs.fileExists(atPath: path("cancelled")) }
         #expect(model.probe.cancelled)
         try #require(model.saveProbes(quick))
-        try input.fileHandleForWriting.write(contentsOf: Data("\(port)\n".utf8))
+        try input.fileHandleForWriting.write(contentsOf: Data("named \(port)\n".utf8))
         try await wait(for: "业务收到正文") { fs.fileExists(atPath: path("business")) && !model.isRefreshing }
         await model.syncStatus()
         let active = try #require(model.snapshot.metrics)
         #expect(active.activeCount == 1)
+        let business = try #require(active.tunnels.first)
+        try #require(business.routeID == route.id)
         #expect(active.tunnels.first?.port == ports.plain)
         #expect(active.upBytes > 0 && active.downBytes > 0)
 
@@ -1374,6 +1379,7 @@ struct NativeIntegrationTests {
         #expect(model.probe.passed == true && model.probe.status(at: .direct) == .passed)
         await model.syncStatus()
         #expect(model.snapshot.metrics?.activeCount == 1)
+        #expect(model.snapshot.metrics?.tunnels.first?.tunnelID == business.tunnelID)
         #expect(model.snapshot.metrics?.tunnels.first?.routeID == route.id)
 
         model.choose(.automatic(endpointID: fixtureID.id))
