@@ -12,9 +12,13 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinSet,
+};
 use wataru_base::{
     Abort, Fault, Result,
+    abort::AbortOnDrop,
     addr::{ip_text, is_ip, split_zone},
     clock::{Tick, within},
     resolve::Resolver,
@@ -64,9 +68,9 @@ impl IpRoutes {
 
     /// 登记刚建立的 IP 会话并返回初始投影。传输连接已经建立、路由尚未安装，此时核对一次真实外层地址。
     pub async fn activate(&self, tunnel: &Tunnel, mtu: u16) -> Result<Plan> {
-        self.desktop.refresh_outside().await?;
+        self.desktop.refresh_outside(tunnel.peer()).await?;
         let session = Session { peer: tunnel.peer().ip().to_canonical(), mtu, tunnel: tunnel.observer() };
-        let plan = self.plan(&session).await?;
+        let plan = self.plan(&session, &mut self.network.changes()).await?;
         if let Some(fault) = tunnel.failure() {
             return Err(fault);
         }
@@ -77,7 +81,27 @@ impl IpRoutes {
         Ok(plan)
     }
 
-    async fn plan(&self, session: &Session) -> Result<Plan> {
+    /// 首份投影和订阅更新都不能交付解析期间失效的快照。换代立即重算，但不续期。
+    async fn plan(&self, session: &Session, changes: &mut watch::Receiver<u64>) -> Result<Plan> {
+        let deadline = Tick::now() + self.names.budget;
+        loop {
+            changes.borrow_and_update();
+            tokio::select! {
+                biased;
+                _ = changes.changed() => {}
+                plan = self.project(session, deadline) => {
+                    if !changes.has_changed().unwrap_or_default() {
+                        return plan;
+                    }
+                }
+            }
+            if Tick::now() >= deadline {
+                return Err(Fault::timed_out("路由投影持续变化"));
+            }
+        }
+    }
+
+    async fn project(&self, session: &Session, deadline: Tick) -> Result<Plan> {
         let profile = self.network.profile();
         let mut outside: BTreeSet<String> = profile.bypass.iter().flatten().cloned().collect();
         outside.insert(ip_text(session.peer));
@@ -93,7 +117,7 @@ impl IpRoutes {
                 names.insert(host);
             }
         }
-        outside.extend(self.names.addresses(names).await);
+        outside.extend(self.names.addresses(names, deadline).await);
         let projection = self.network.routes(&outside.into_iter().collect::<Vec<_>>())?;
         if !projection.unsupported.is_empty() {
             return Err(Fault::new("ERR_POLICY", "当前策略无法投影为 IP 路由"));
@@ -116,25 +140,22 @@ impl IpRoutes {
         extension.write("{\"ok\":true}\n").await?;
         let updates = async {
             loop {
-                changes.borrow_and_update();
-                let plan = self.plan(&session).await?;
-                if !changes.has_changed().unwrap_or_default() {
-                    let mut line = serde_json::to_vec(&with_ok(&plan)).expect("路由都可序列化");
-                    line.push(b'\n');
-                    // 两次投影之间可能长期没有变化，不能等下一次写入才能察觉停读。
-                    let send = async {
-                        extension.write(line).await?;
-                        extension.flush().await
-                    };
-                    if let Some(result) = within(self.stall, send).await {
-                        result?;
-                    } else {
-                        let fault = Fault::timed_out("路由更新未被接收");
-                        extension.destroy(fault.clone());
-                        return Err(fault);
-                    }
-                    let _ = changes.changed().await;
+                let plan = self.plan(&session, &mut changes).await?;
+                let mut line = serde_json::to_vec(&with_ok(&plan)).expect("路由都可序列化");
+                line.push(b'\n');
+                // 两次投影之间可能长期没有变化，不能等下一次写入才能察觉停读。
+                let send = async {
+                    extension.write(line).await?;
+                    extension.flush().await
+                };
+                if let Some(result) = within(self.stall, send).await {
+                    result?;
+                } else {
+                    let fault = Fault::timed_out("路由更新未被接收");
+                    extension.destroy(fault.clone());
+                    return Err(fault);
                 }
+                let _ = changes.changed().await;
             }
         };
         tokio::select! {
@@ -149,16 +170,19 @@ impl IpRoutes {
 
 impl OuterNames {
     /// 离线线路的查询失败和超时不阻塞其他线路；期限过后不再启动排队中的查询。
-    async fn addresses(&self, names: BTreeSet<String>) -> Vec<String> {
+    async fn addresses(&self, names: BTreeSet<String>, deadline: Tick) -> Vec<String> {
+        if names.is_empty() || Tick::now() >= deadline {
+            return Vec::new();
+        }
         let signal = Abort::new();
         let mut lookups = JoinSet::new();
+        let cancel = AbortOnDrop::new(signal.clone(), Fault::aborted("外层地址解析已撤销"));
         for name in names {
             let resolver = self.resolver.clone();
             let pending = signal.clone();
             lookups.spawn(async move { resolver.lookup(&name, false, &pending).await });
         }
         let mut found = Vec::new();
-        let deadline = Tick::now() + self.budget;
         while !lookups.is_empty() {
             let Some(result) = within(deadline.saturating_since(Tick::now()), lookups.join_next()).await else {
                 signal.abort(Fault::timed_out("外层地址解析超时"));
@@ -168,6 +192,7 @@ impl OuterNames {
                 found.extend(addresses.into_iter().map(|address| ip_text(address.ip())));
             }
         }
+        cancel.release();
         found
     }
 }
@@ -181,7 +206,134 @@ pub fn with_ok(plan: &Plan) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::{net::SocketAddr, sync::mpsc};
+    use wataru_base::{
+        Target,
+        config::{Common, Token},
+        dial::Dial,
+        ipc,
+        profile::RouteStatus,
+    };
+    use wataru_routing::Options;
+    use wataru_tls::{ClientTls, ServerTls, TlsDial, TlsStream, Trust};
+    use wataru_tunnel::{
+        link::{Framing, Lifetime},
+        open::Identity,
+    };
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    fn status(outside: &[&str]) -> RouteStatus {
+        serde_json::from_value(json!({
+            "id": "tcp", "endpointID": "exit", "kind": "tcp", "componentGeneration": 1,
+            "state": "ready", "outside": outside,
+        }))
+        .unwrap()
+    }
+
+    /// 真实回环 TLS 与监管通道；由测试决定外层查询何时返回。
+    async fn session(resolver: Resolver) -> (Arc<IpRoutes>, Tunnel, TlsStream) {
+        let host = "127.0.0.1";
+        let listener = tokio::net::TcpListener::bind((host, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = ServerTls::new(
+            include_bytes!("../../../test/fixtures/tls-server.pem"),
+            include_bytes!("../../../test/fixtures/tls-server-key.pem"),
+        )
+        .unwrap();
+        let tls = ClientTls::new(&Trust::from_pem(include_bytes!("../../../test/fixtures/tls-ca.pem")));
+        let dial = Dial {
+            target: &Target::new(host, address.port()),
+            resolver: &Resolver::new(Duration::ZERO),
+            timeout: LIMIT,
+            avoid: None,
+            signal: &Abort::new(),
+        };
+        let connecting = TlsDial { dial, name: "localhost", tls: &tls, packet: true };
+        let accepting = async { server.accept(listener.accept().await.unwrap().0).await.unwrap().0 };
+        let (client, peer) = tokio::join!(connecting.connect(), accepting);
+        let lifetime = Lifetime { own: LIMIT, peer: LIMIT };
+        let tunnel = Tunnel::start(client.unwrap(), &[], Framing::Frames, lifetime).unwrap();
+        let profile = json!({
+            "routes": [{"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": host, "dialPort": address.port()}],
+            "endpointID": "exit", "selectedRouteID": "tcp", "routePolicy": "locked",
+            "policy": {"mode": "proxy"}, "capture": {"mode": "tun"},
+        });
+        let common =
+            Common { host: host.into(), port: 0, connect: LIMIT, heartbeat: LIMIT, stall: LIMIT, max_connections: 0 };
+        let identity = Identity { name: "localhost".into(), tls, token: Token::new([1; 32]) };
+        let options = Options { common, identity: Some(identity), rules_file: None, notify: None };
+        let network = Network::new(serde_json::from_value(profile).unwrap(), Vec::new(), options).unwrap();
+        let ((reply, mut requests), fd) = ipc::pair().unwrap();
+        let (sender, messages) = ipc::adopt(fd).unwrap();
+        let desktop = Desktop::new(sender);
+        tokio::spawn(desktop.clone().listen(messages, Some(network.clone()), address, false));
+        tokio::spawn(async move {
+            let request = requests.recv::<Value>().await.unwrap();
+            assert_eq!(request["peer"], json!(address));
+            let states = [status(&["192.0.2.1", "outer.test"])];
+            reply.send(&json!({"type": "outside", "id": request["id"], "states": states}));
+        });
+        let mut routes = IpRoutes::new(network, desktop, LIMIT, LIMIT);
+        Arc::get_mut(&mut routes).unwrap().names.resolver = resolver;
+        (routes, tunnel, peer)
+    }
+
+    #[tokio::test]
+    async fn activation_discards_a_network_snapshot_superseded_during_lookup() {
+        let (started, mut queries) = tokio::sync::mpsc::unbounded_channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let resolver = Resolver::with_lookup(Duration::ZERO, move |_, _| {
+            let gate = gate.lock().unwrap();
+            let _ = started.send(());
+            let last = if gate.recv().is_ok() { 2 } else { 4 };
+            Ok(vec![SocketAddr::from(([192, 0, 2, last], 0))])
+        });
+        let (routes, tunnel, _peer) = session(resolver).await;
+        let activation = routes.activate(&tunnel, 1280);
+        tokio::pin!(activation);
+        tokio::select! {
+            _ = &mut activation => panic!("外层地址尚未确认"),
+            signal = queries.recv() => signal.unwrap(),
+        }
+        routes.network.network_changed(None);
+        release.send(()).unwrap();
+        drop(release);
+        let plan = activation.await.unwrap();
+        assert!(plan.excluded_routes.contains(&"192.0.2.1/32".to_owned()));
+        assert!(!plan.excluded_routes.contains(&"192.0.2.2/32".to_owned()));
+        assert!(plan.excluded_routes.contains(&"192.0.2.4/32".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn updating_during_activation_does_not_restart_the_lookup_budget() {
+        let (started, mut queries) = tokio::sync::mpsc::unbounded_channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let resolver = Resolver::with_lookup(Duration::ZERO, move |_, _| {
+            let _ = started.send(());
+            let _ = gate.lock().unwrap().recv();
+            Ok(Vec::new())
+        });
+        let (routes, tunnel, _peer) = session(resolver).await;
+        let activation = routes.activate(&tunnel, 1280);
+        tokio::pin!(activation);
+        tokio::select! {
+            _ = &mut activation => panic!("外层地址尚未确认"),
+            signal = queries.recv() => signal.unwrap(),
+        }
+        tokio::time::pause();
+        let began = Tick::now();
+        tokio::time::advance(LIMIT / 3).await;
+        routes.network.update(vec![status(&["192.0.2.8", "another.test"])]);
+        let plan = activation.await.unwrap();
+        assert!(!plan.excluded_routes.contains(&"192.0.2.1/32".to_owned()));
+        assert!(plan.excluded_routes.contains(&"192.0.2.8/32".to_owned()));
+        assert!(began.elapsed() <= LIMIT / 2 + Duration::from_millis(1), "{:?}", began.elapsed());
+        drop(release);
+    }
 
     /// 离线的备选线路一直解析不出来，不能拖住其他线路的排除项，迟到的结果也不再采用。
     #[tokio::test]
@@ -202,7 +354,7 @@ mod tests {
         });
         let names = ["first.test", "missing.test", "second.test", "stuck.test"].map(str::to_owned).into();
         let (started, budget) = (Tick::now(), Duration::from_millis(500));
-        let mut found = OuterNames { resolver, budget }.addresses(names).await;
+        let mut found = OuterNames { resolver, budget }.addresses(names, started + budget).await;
         assert!((budget..budget * 10).contains(&started.elapsed()), "{:?}", started.elapsed());
         found.sort();
         assert_eq!(found, ["192.0.2.7", "192.0.2.8"]);
@@ -222,11 +374,11 @@ mod tests {
         let names = OuterNames { resolver, budget: Duration::from_secs(10) };
         let first = (0..4).map(|id| format!("route-{id}.test")).collect();
         tokio::select! {
-            _ = names.addresses(first) => panic!("系统查询尚未结束"),
+            _ = names.addresses(first, Tick::now() + names.budget) => panic!("系统查询尚未结束"),
             () = async { for _ in 0..4 { seen.recv().await.unwrap(); } } => {}
         }
         tokio::time::pause();
-        assert!(names.addresses(["next.test".to_owned()].into()).await.is_empty());
+        assert!(names.addresses(["next.test".to_owned()].into(), Tick::now() + names.budget).await.is_empty());
         drop(names);
         drop(release);
         assert_eq!(seen.recv().await, None);

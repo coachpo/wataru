@@ -13,7 +13,8 @@ use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
-use tokio::sync::broadcast;
+use tokio::sync::oneshot;
+use uuid::Uuid;
 use wataru_base::{
     Abort, Fault, Result,
     ipc::{Receiver, Sender},
@@ -31,6 +32,7 @@ enum Message {
     },
     /// 对 `refreshOutside` 的应答，没有 `states` 表示采样失败。
     Outside {
+        id: String,
         states: Option<Vec<RouteStatus>>,
     },
     Sample {
@@ -63,7 +65,7 @@ pub struct Desktop {
     pub metrics: Arc<Metrics>,
     pub checks: Checks,
     /// `refreshOutside` 的结果，成功时选路已经采用新的状态。
-    outside: broadcast::Sender<bool>,
+    outside: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     running: Mutex<HashMap<String, Abort>>,
 }
 
@@ -74,7 +76,7 @@ impl Desktop {
             sender,
             metrics,
             checks: Checks::default(),
-            outside: broadcast::channel(4).0,
+            outside: Mutex::default(),
             running: Mutex::default(),
         })
     }
@@ -90,11 +92,13 @@ impl Desktop {
         self.sender.flushed().await;
     }
 
-    /// 请监管者采集组件此刻的外层地址，等到选路已经采用。
-    pub async fn refresh_outside(&self) -> Result<()> {
-        let mut answers = self.outside.subscribe();
-        self.send(&json!({"type": "refreshOutside"}));
-        if answers.recv().await.unwrap_or_default() {
+    /// 请监管者核对本次 IP 会话实际使用的拨号端点，等到选路已经采用本次采样。
+    pub async fn refresh_outside(&self, peer: SocketAddr) -> Result<()> {
+        let id = Uuid::new_v4().to_string();
+        let (reply, answer) = oneshot::channel();
+        self.outside.lock().expect("采样登记锁").insert(id.clone(), reply);
+        self.send(&json!({"type": "refreshOutside", "id": id, "peer": peer}));
+        if answer.await.unwrap_or_default() {
             return Ok(());
         }
         Err(Fault::new("ERR_OUTSIDE", "无法确认传输线路的路由排除项"))
@@ -131,10 +135,12 @@ impl Desktop {
                         signal.abort(Fault::aborted("检查已取消"));
                     }
                 }
-                (Message::Outside { states }, network) => {
-                    // 与 `Routes` 按到达的次序采用，旧的采样不能盖掉随后的状态。
+                (Message::Outside { id, states }, network) => {
+                    // 与 Routes 按到达次序采用；已撤销会话的迟到采样不能覆盖之后的状态。
+                    let reply = self.outside.lock().expect("采样登记锁").remove(&id);
+                    let Some(reply) = reply.filter(|reply| !reply.is_closed()) else { continue };
                     let adopted = states.zip(network.as_ref()).map(|(states, network)| network.update(states));
-                    let _ = self.outside.send(adopted.is_some());
+                    let _ = reply.send(adopted.is_some());
                 }
                 (Message::Routes { states }, Some(network)) => network.update(states),
                 (Message::NetworkChanged { id, network_id }, Some(network)) => {
@@ -149,6 +155,7 @@ impl Desktop {
                 (_, None) => {}
             }
         }
+        self.outside.lock().expect("采样登记锁").clear();
     }
 
     fn sample(&self, id: &Value, network: Option<&Network>) {
@@ -239,4 +246,42 @@ fn probe_summary(plan: &Plan, results: &[Report], cancelled: bool) -> Map<String
         "source": "probe", "kind": "probe.summary", "probeID": plan.id, "passedCount": passed, "totalCount": total,
         "level": level, "outcome": outcome, "message": format!("{title}{label} · {passed}/{total}"),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wataru_base::ipc::{adopt, pair};
+
+    #[tokio::test]
+    async fn a_late_outside_reply_cannot_confirm_the_next_ip_session() {
+        let ((sender, inbox), channel) = pair().unwrap();
+        let (supervisor, mut requests) = adopt(channel).unwrap();
+        let desktop = Desktop::new(sender);
+        let peer = "127.0.0.1:51001".parse().unwrap();
+        let listening = tokio::spawn(desktop.clone().listen(inbox, None, peer, false));
+        let previous = tokio::select! {
+            _ = desktop.refresh_outside(peer) => panic!("尚未收到第一份应答"),
+            request = requests.recv::<Value>() => request.unwrap(),
+        };
+        assert_eq!(previous["peer"], "127.0.0.1:51001");
+        let next = desktop.refresh_outside(peer);
+        tokio::pin!(next);
+        let current = tokio::select! {
+            _ = &mut next => panic!("尚未收到第二份应答"),
+            request = requests.recv::<Value>() => request.unwrap(),
+        };
+        assert_ne!(previous["id"], current["id"]);
+        supervisor.send(&json!({"type": "outside", "id": previous["id"]}));
+        supervisor.send(&json!({"type": "sample", "id": "barrier"}));
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("错误采用了第一份应答"),
+            reply = requests.recv::<Value>() => assert_eq!(reply.unwrap()["id"], "barrier"),
+        }
+        supervisor.send(&json!({"type": "outside", "id": current["id"]}));
+        assert_eq!(next.await.unwrap_err().code(), "ERR_OUTSIDE");
+        drop(supervisor);
+        listening.await.unwrap();
+    }
 }

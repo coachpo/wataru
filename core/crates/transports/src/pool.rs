@@ -11,6 +11,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
+    net::{Ipv4Addr, SocketAddr},
     path::{Component as Part, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
@@ -73,6 +74,8 @@ struct State {
     entries: Vec<Entry>,
     /// 网络代次，每次切网加一。
     network: u64,
+    /// 每次发起新采样都递增，即使仍在同一个网络。
+    round: u64,
     /// 已有 IP 会话取过外层地址。此后切网要先重新采集，再通知。
     packet_routes: bool,
     collecting: Option<Batch>,
@@ -91,6 +94,8 @@ struct Entry {
     diagnostics: Report,
     /// 组件正在使用的外层地址。
     outside: Vec<String>,
+    /// 最后一次确认 Cloudflare 外层地址的采样轮次。
+    confirmed: u64,
     /// 正在运行的组件。
     link: Option<Link>,
     /// 退避期间用于提前重启。取走它的一方负责换代。
@@ -161,7 +166,7 @@ impl Entry {
     fn new(route: Route) -> Self {
         let status = blank(&route, 0, RouteState::Stopped);
         let (diagnostics, outside) = (Report::new(), Vec::new());
-        Self { route, status, diagnostics, outside, link: None, early: None, failures: 0 }
+        Self { route, status, diagnostics, outside, confirmed: 0, link: None, early: None, failures: 0 }
     }
 
     /// 换成新的状态，只保留线路标识和代次。
@@ -265,7 +270,7 @@ impl Pool {
             delays: (RESTART, MAX_RESTART),
             on_change: Box::new(on_change),
             delivery: Mutex::new(()),
-            state: Mutex::new(State { entries, network: 0, packet_routes: false, collecting: None }),
+            state: Mutex::new(State { entries, network: 0, round: 0, packet_routes: false, collecting: None }),
             phase: watch::Sender::new(Phase::Idle),
         }))
     }
@@ -375,6 +380,36 @@ impl Pool {
     ///
     /// 采集期间网络又变化时，等到新网络的结果才返回，调用方不会带着已失效的地址装载路由。
     pub async fn refresh_outside(&self) -> Vec<RouteStatus> {
+        self.refresh(false).await
+    }
+
+    /// 接管前核对 IP 会话实际使用的受管监听，不以首选线路代替。正在承载会话的 cloudflared
+    /// 必须在建链后确认活动对端；其他线路的单次采样失败只保留原排除项。
+    pub async fn refresh_for(&self, peer: SocketAddr) -> Option<Vec<RouteStatus>> {
+        let required = self.0.lock().entries.iter().enumerate().find_map(|(index, entry)| {
+            let status = &entry.status;
+            (status.kind == RouteKind::Cloudflare
+                && peer.ip().to_canonical() == Ipv4Addr::LOCALHOST
+                && status.dial_port == Some(peer.port()))
+            .then_some((index, status.component_generation))
+        });
+        self.refresh(required.is_some()).await;
+        // 采集结束到本任务恢复之间可能已经换代，交付前重新核对并取最新状态。
+        let state = self.0.lock();
+        if let Some((index, generation)) = required {
+            let entry = &state.entries[index];
+            if !self.0.is_running()
+                || entry.status.component_generation != generation
+                || entry.confirmed != state.round
+                || entry.outside.is_empty()
+            {
+                return None;
+            }
+        }
+        Some(self.0.snapshot(&state))
+    }
+
+    async fn refresh(&self, fresh: bool) -> Vec<RouteStatus> {
         let shared = &self.0;
         let mut result = {
             let mut state = shared.lock();
@@ -384,9 +419,10 @@ impl Pool {
             state.packet_routes = true;
             let network = state.network;
             let batch = match state.collecting.take() {
-                Some(batch) if batch.network == network => batch,
+                Some(batch) if batch.network == network && !fresh => batch,
                 stale => {
-                    tokio::spawn(shared.clone().collect(network));
+                    state.round += 1;
+                    tokio::spawn(shared.clone().collect(state.round));
                     // 沿用旧批次的结果通道，为旧网络等待的请求随之改为等待新批次。
                     let result = stale.map_or_else(|| watch::Sender::new(None), |batch| batch.result);
                     Batch { network, result }
@@ -656,7 +692,7 @@ impl Shared {
     }
 
     /// 为一个网络代次采集各组件的外层地址，全部返回后一次替换。失败的组件保留旧值，空集则清除旧值。
-    async fn collect(self: Arc<Self>, network: u64) {
+    async fn collect(self: Arc<Self>, round: u64) {
         let mut sampling = JoinSet::new();
         for (index, entry) in self.lock().entries.iter().enumerate() {
             let generation = entry.status.component_generation;
@@ -670,21 +706,25 @@ impl Shared {
                             link.refresh().await;
                             None
                         }
-                        Link::Cloudflare(link) => Some((index, generation, link.outside().await?)),
+                        Link::Cloudflare(link) => Some((index, generation, link.outside(round).await?)),
                     }
                 });
             }
         }
         let samples = sampling.join_all().await;
         let mut state = self.lock();
-        // 网络又变了，由接替的批次交付结果。
-        let Some(batch) = state.collecting.take_if(|batch| batch.network == network) else { return };
+        // 网络又变了或有新 IP 会话，由接替的批次交付结果。
+        if round != state.round {
+            return;
+        }
+        let Some(batch) = state.collecting.take() else { return };
         if self.is_running() {
             for (index, generation, outside) in samples.into_iter().flatten() {
                 let entry = &mut state.entries[index];
                 // 采样期间退出或换代的组件，地址已经不再使用。
                 if entry.status.component_generation == generation && entry.link.is_some() {
                     entry.outside = outside;
+                    entry.confirmed = round;
                 }
             }
             for entry in &mut state.entries {

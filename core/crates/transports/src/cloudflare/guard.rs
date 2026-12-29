@@ -10,7 +10,6 @@ use tokio::{
     io::AsyncReadExt,
     process::{Child, ChildStderr, Command},
     signal::unix::{SignalKind, signal},
-    task::JoinSet,
 };
 use wataru_base::{
     clock::{Timer, sleep},
@@ -27,7 +26,7 @@ const LISTENER_POLL: Duration = Duration::from_millis(50);
 pub(super) enum Request {
     Stop,
     /// 采集外层对端地址。
-    Outside,
+    Outside(u64),
     /// 交出此刻之前的全部提示，再以同一序号应答。
     Sync(u64),
 }
@@ -39,7 +38,7 @@ pub(super) enum Notice {
     Code(String),
     Sync(u64),
     /// `None` 表示采样失败，与没有连接不同。
-    Outside(Option<Vec<String>>),
+    Outside(u64, Option<Vec<String>>),
     /// cloudflared 已经回收，这是最后一条。只有登录成功时没有错误码。
     Done(Option<String>),
 }
@@ -85,7 +84,8 @@ async fn supervise(
     let mut stderr = Stderr::new(child.stderr.take().expect("已接管标准错误"));
     let mut owned = Owned { child, login, channel, stopping: false, force: None, failure: None };
     let mut listener = pin!(find_listener(pid));
-    let mut samples = JoinSet::new();
+    let mut sample = pin!(sockets::outside(pid));
+    let (mut round, mut sampling) = (0, false);
     let (mut connected, mut searching) = (true, !login);
     let status = loop {
         tokio::select! {
@@ -97,10 +97,12 @@ async fn supervise(
                     owned.report(stderr.drain());
                     channel.send(&Notice::Sync(number));
                 }
-                Some(Request::Outside) if owned.stopping => {}
-                Some(Request::Outside) => {
-                    samples.spawn(sockets::outside(pid));
+                Some(Request::Outside(number)) if !owned.stopping && number > round => {
+                    // 切网和超时重采时丢弃上一轮查询，不积压 lsof 子进程。
+                    sample.set(sockets::outside(pid));
+                    (round, sampling) = (number, true);
                 }
+                Some(Request::Outside(_)) => {}
                 Some(Request::Stop) => owned.stop(),
                 None => {
                     connected = false;
@@ -113,8 +115,9 @@ async fn supervise(
                 searching = false;
                 channel.send(&Notice::Port(port));
             }
-            Some(sample) = samples.join_next(), if !owned.stopping => {
-                channel.send(&Notice::Outside(sample.expect("采样任务不会崩溃")));
+            addresses = &mut sample, if sampling && !owned.stopping => {
+                sampling = false;
+                channel.send(&Notice::Outside(round, addresses));
             }
             () = expired(&mut owned.force) => {
                 owned.force = None;

@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::{
     process::{Child, Command},
-    sync::{Mutex, mpsc, watch},
+    sync::watch,
 };
 use wataru_base::{
     Abort, Fault, Result,
@@ -49,6 +49,8 @@ pub(crate) const CLEANUP: &str = "ERR_CLOUDFLARE_CLEANUP";
 const VERSION_LIMIT: Duration = Duration::from_secs(5);
 const LOGIN_LIMIT: Duration = Duration::from_secs(305);
 const SYNC_LIMIT: Duration = Duration::from_secs(1);
+/// 守卫内的 lsof 查询最多一秒，另给守卫通道留出调度时间。
+const SAMPLE_LIMIT: Duration = Duration::from_secs(2);
 /// 等系统回收整个进程组的期限。被 SIGKILL 的进程通常立即消失，只有系统极度繁忙时才需要这么久。
 const RECLAIM_LIMIT: Duration = Duration::from_secs(10);
 const RECLAIM_POLL: Duration = Duration::from_millis(20);
@@ -164,8 +166,7 @@ pub(crate) struct Link {
     channel: Sender,
     syncs: AtomicU64,
     synced: watch::Receiver<u64>,
-    /// 同一时刻只有一次采样。切网时旧的查询可能尚未返回，新网络不能复用它的结果，也不并行启动多份探测。
-    samples: Mutex<mpsc::UnboundedReceiver<Option<Vec<String>>>>,
+    samples: watch::Receiver<(u64, Option<Vec<String>>)>,
 }
 
 impl Link {
@@ -180,18 +181,19 @@ impl Link {
 
     /// cloudflared 此刻的外层对端地址。`None` 表示采样失败或守卫已经退出，与没有连接不同。
     ///
-    /// 应答不带标识，中途放弃等待会使下一次取到这一次的结果，因此必须等到返回。
-    pub async fn outside(&self) -> Option<Vec<String>> {
-        let mut samples = self.samples.lock().await;
-        self.channel.send(&Request::Outside);
-        samples.recv().await.flatten()
+    /// 守卫失联时也要结束本轮。切网后的新批次可以抢先完成，但不能跨轮次交付结果。
+    pub async fn outside(&self, round: u64) -> Option<Vec<String>> {
+        let mut samples = self.samples.clone();
+        self.channel.send(&Request::Outside(round));
+        let sample = within(SAMPLE_LIMIT, samples.wait_for(|(number, _)| *number >= round)).await?.ok()?;
+        if sample.0 == round { sample.1.clone() } else { None }
     }
 }
 
 /// 把守卫的应答交给等待者。
 struct Replies {
     synced: watch::Sender<u64>,
-    samples: mpsc::UnboundedSender<Option<Vec<String>>>,
+    samples: watch::Sender<(u64, Option<Vec<String>>)>,
 }
 
 /// 一个守卫进程。丢弃它和它的句柄会断开通道，守卫随即回收 cloudflared。
@@ -234,8 +236,8 @@ impl Session {
             .spawn()?;
         let group = guard.id().and_then(|id| Pid::from_raw(id as i32)).expect("刚启动的守卫尚未回收");
         let (synced, seen) = watch::channel(0);
-        let (samples, received) = mpsc::unbounded_channel();
-        let link = Link { channel, syncs: AtomicU64::new(0), synced: seen, samples: Mutex::new(received) };
+        let (samples, received) = watch::channel((0, None));
+        let link = Link { channel, syncs: AtomicU64::new(0), synced: seen, samples: received };
         let replies = Some(Replies { synced, samples });
         Ok(Self { guard, group, inbox, link: Arc::new(link), replies, exit: None, lost_reply: false })
     }
@@ -251,8 +253,14 @@ impl Session {
                 Some(Notice::Port(port)) => return Event::Port(port),
                 Some(Notice::Code(code)) => return Event::Code(code),
                 Some(Notice::Sync(number)) => replies.synced.send_modify(|seen| *seen = number.max(*seen)),
-                Some(Notice::Outside(addresses)) => {
-                    let _ = replies.samples.send(addresses);
+                Some(Notice::Outside(number, addresses)) => {
+                    replies.samples.send_if_modified(|current| {
+                        if number <= current.0 {
+                            return false;
+                        }
+                        *current = (number, addresses);
+                        true
+                    });
                 }
                 Some(Notice::Done(code)) => self.exit = Some(Exit { code, fatal: false }),
                 None => self.replies = None,

@@ -202,11 +202,12 @@ pub async fn the_selected_session_is_reported_apart_from_outside_addresses() {
     assert_eq!((&transport["id"], &transport["path"]), (&json!("uu"), &json!("p2p")));
     assert_eq!((&transport["generation"], transport.get("problem")), (&json!(1), None));
     // 外层地址只用于防环：交给入口，并在快照中单独列出，不混入会话状态、事件和日志。
-    let replies = json!([{"type": "refreshOutside"}, {"type": "probeResult", "data": {}}]);
+    let replies = json!([{"type": "refreshOutside", "peer": "192.0.2.1:1"}, {"type": "probeResult", "data": {}}]);
     let ask =
         Control { expected: Some(live.clone()), probe: Some(json!({"replies": replies})), ..fixture.control("probe") };
     fixture.send(ask).await.unwrap();
     let outside = eventually("外层地址", async || fixture.received("outside").pop()).await;
+    assert_eq!(outside["id"], fixture.received("probe")[0]["id"]);
     assert_eq!(outside["states"][0]["outside"], json!(["198.51.100.7"]));
     assert!(transport.get("outside").is_none());
     let mut shown = fixture.snapshot().await;

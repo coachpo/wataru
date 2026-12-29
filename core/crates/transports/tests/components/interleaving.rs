@@ -3,6 +3,8 @@
 
 use crate::stage::{Fake, Frozen, Puppet, Run, Stage, cloudflare_route, settle, state, uu_route};
 use serde_json::json;
+use std::time::Duration;
+use tokio::time::advance;
 use wataru_base::profile::{RouteState, RouteStatus};
 use wataru_transports::Report;
 
@@ -15,8 +17,8 @@ fn are_ready(states: &[RouteStatus]) -> bool {
 }
 
 /// 守卫收到一次采样请求。
-async fn sampled(guard: &mut Puppet) {
-    assert_eq!(guard.heard().await.as_deref(), Some("\"outside\""));
+async fn sampled(guard: &mut Puppet, round: u64) {
+    assert_eq!(guard.heard().await, Some(json!({"outside": round}).to_string()));
 }
 
 /// 两条已就绪的 Cloudflare 线路，各有自己的假守卫。
@@ -36,41 +38,87 @@ async fn pair(stage: &Stage) -> (Run, Fake, Puppet, Puppet) {
 }
 
 #[tokio::test]
+async fn a_silent_guard_releases_the_batch_and_cannot_answer_for_the_next_one() {
+    let stage = Stage::new();
+    let _clock = Frozen::new();
+    let (run, _, mut first, mut second) = pair(&stage).await;
+    let limit = Duration::from_secs(3);
+    let peer = "127.0.0.1:57725".parse().unwrap();
+    let waiting = tokio::time::timeout(limit, run.pool.refresh_for(peer));
+    let (pending, ()) = tokio::join!(waiting, async {
+        sampled(&mut first, 1).await;
+        sampled(&mut second, 1).await;
+        advance(Duration::from_millis(2_001)).await;
+        settle().await;
+        advance(limit).await;
+    });
+    assert!(pending.expect("失联的守卫不能无限阻塞下一批采样").is_none());
+    assert_eq!(outside(&run.pool.snapshot()), [["first.example.test"], ["second.example.test"]]);
+    let next = async {
+        for guard in [&mut first, &mut second] {
+            sampled(guard, 2).await;
+            guard.print(json!({"outside": [1, ["192.0.2.99"]]})).await;
+            guard.print(json!({"outside": [2, ["192.0.2.1"]]})).await;
+        }
+    };
+    let (current, ()) = tokio::join!(run.pool.refresh_for(peer), next);
+    assert_eq!(outside(&current.unwrap()), [["first.example.test", "192.0.2.1"], ["second.example.test", "192.0.2.1"]]);
+}
+
+#[tokio::test]
+async fn only_the_forwarder_carrying_the_ip_session_requires_a_current_peer() {
+    let stage = Stage::new();
+    let (run, _, mut first, mut second) = pair(&stage).await;
+    let peer = "127.0.0.1:57726".parse().unwrap();
+    for (round, sample, ready) in [(1, json!(["192.0.2.1"]), true), (2, json!(null), false), (3, json!([]), false)] {
+        let (result, ()) = tokio::join!(run.pool.refresh_for(peer), async {
+            sampled(&mut first, round).await;
+            sampled(&mut second, round).await;
+            first.print(json!({"outside": [round, null]})).await;
+            second.print(json!({"outside": [round, sample]})).await;
+        });
+        assert_eq!(result.is_some(), ready, "核对实际承载会话的第二条线路");
+        let expected = if round == 3 { vec!["second.example.test"] } else { vec!["second.example.test", "192.0.2.1"] };
+        assert_eq!(outside(&run.pool.snapshot())[1], expected, "失败保留旧值，空集清除旧值");
+    }
+}
+
+#[tokio::test]
 async fn a_new_network_replaces_all_addresses_at_once_and_ignores_late_samples() {
     let stage = Stage::new();
     let (run, _, mut first, mut second) = pair(&stage).await;
     let original = async {
-        sampled(&mut first).await;
-        sampled(&mut second).await;
-        first.print(json!({"outside": ["192.0.2.10", "192.0.2.10"]})).await;
-        second.print(json!({"outside": ["2001:db8::1"]})).await;
+        sampled(&mut first, 1).await;
+        sampled(&mut second, 1).await;
+        first.print(json!({"outside": [1, ["192.0.2.10", "192.0.2.10"]]})).await;
+        second.print(json!({"outside": [1, ["2001:db8::1"]]})).await;
     };
     // 同一网络的并发请求共用一次采集。
     let (original, same, ()) = tokio::join!(run.pool.refresh_outside(), run.pool.refresh_outside(), original);
     assert_eq!(outside(&original), [["first.example.test", "192.0.2.10"], ["second.example.test", "2001:db8::1"]]);
     assert_eq!(same, original);
     assert_eq!(run.pool.snapshot(), original);
+    assert!(first.is_quiet().await && second.is_quiet().await);
 
     // 旧网络的采样返回之前就切换了网络。
     let before = run.history().len();
     let pending = run.pool.refresh_outside();
     let change = async {
-        sampled(&mut first).await;
-        sampled(&mut second).await;
+        sampled(&mut first, 2).await;
+        sampled(&mut second, 2).await;
         let answers = async {
-            // 应答不带标识。每个守卫同时只有一次采样，看到新的请求就说明旧的结果已经送达。
-            settle().await;
-            assert!(first.is_quiet().await && second.is_quiet().await);
+            // 新轮次不等待旧应答。先后送到的旧地址都不能混入新批次。
             for (guard, address) in [(&mut first, "192.0.2.99"), (&mut second, "2001:db8::99")] {
-                guard.print(json!({"outside": [address]})).await;
-                sampled(guard).await;
+                sampled(guard, 3).await;
+                guard.print(json!({"outside": [2, [address]]})).await;
             }
-            first.print(json!({"outside": ["192.0.2.11"]})).await;
+            first.print(json!({"outside": [3, ["192.0.2.11"]]})).await;
+            first.print(json!({"outside": [2, ["192.0.2.100"]]})).await;
             first.assert_running().await;
             assert_eq!(run.pool.snapshot(), original, "全部返回之前保留在用的地址");
             assert_eq!(run.history().len(), before);
             // 采样失败的组件保留旧值。
-            second.print(json!({"outside": null})).await;
+            second.print(json!({"outside": [3, null]})).await;
         };
         tokio::join!(run.pool.network_changed(), answers);
     };
@@ -83,8 +131,8 @@ async fn a_new_network_replaces_all_addresses_at_once_and_ignores_late_samples()
     // 空集是有效的结果。
     let cleared = async {
         for guard in [&mut first, &mut second] {
-            sampled(guard).await;
-            guard.print(json!({"outside": []})).await;
+            sampled(guard, 4).await;
+            guard.print(json!({"outside": [4, []]})).await;
         }
     };
     tokio::join!(run.pool.network_changed(), cleared);
@@ -97,16 +145,16 @@ async fn the_sample_of_a_dead_component_never_reaches_its_successor() {
     let (mut run, guard, mut first, mut second) = pair(&stage).await;
     let pool = run.pool.clone();
     let restart = async {
-        sampled(&mut first).await;
-        sampled(&mut second).await;
-        first.print(json!({"outside": ["192.0.2.10"]})).await;
+        sampled(&mut first, 1).await;
+        sampled(&mut second, 1).await;
+        first.print(json!({"outside": [1, ["192.0.2.10"]]})).await;
         // 守卫没有回报就退出，线路随即换代。
         first.exit(1).await;
         let mut successor = guard.started().await;
         successor.print(json!({"port": 57_727})).await;
         let states = run.until(are_ready).await;
         assert_eq!((states[0].component_generation, states[0].dial_port), (2, Some(57_727)));
-        second.print(json!({"outside": ["2001:db8::1"]})).await;
+        second.print(json!({"outside": [1, ["2001:db8::1"]]})).await;
         successor
     };
     let (states, mut successor) = tokio::join!(pool.refresh_outside(), restart);
@@ -114,18 +162,18 @@ async fn the_sample_of_a_dead_component_never_reaches_its_successor() {
     assert_eq!(pool.snapshot(), states);
 
     let (states, ()) = tokio::join!(pool.refresh_outside(), async {
-        sampled(&mut successor).await;
-        successor.print(json!({"outside": ["192.0.2.11"]})).await;
-        sampled(&mut second).await;
-        second.print(json!({"outside": null})).await;
+        sampled(&mut successor, 2).await;
+        successor.print(json!({"outside": [2, ["192.0.2.11"]]})).await;
+        sampled(&mut second, 2).await;
+        second.print(json!({"outside": [2, null]})).await;
     });
     assert_eq!(outside(&states), [["first.example.test", "192.0.2.11"], ["second.example.test", "2001:db8::1"]]);
     // 没有应答就退出的守卫算作采样失败，不会让整批一直等待。
     let (states, ()) = tokio::join!(pool.refresh_outside(), async {
-        sampled(&mut successor).await;
+        sampled(&mut successor, 3).await;
         successor.exit(1).await;
-        sampled(&mut second).await;
-        second.print(json!({"outside": ["2001:db8::2"]})).await;
+        sampled(&mut second, 3).await;
+        second.print(json!({"outside": [3, ["2001:db8::2"]]})).await;
     });
     assert_eq!(outside(&states)[1], ["second.example.test", "2001:db8::2"]);
     // 它用过的地址在退出处理完后作废，不带给下一代。
@@ -139,16 +187,16 @@ async fn only_the_latest_of_several_network_changes_is_announced() {
     let (run, _, mut first, mut second) = pair(&stage).await;
     tokio::join!(run.pool.refresh_outside(), async {
         for guard in [&mut first, &mut second] {
-            sampled(guard).await;
-            guard.print(json!({"outside": []})).await;
+            sampled(guard, 1).await;
+            guard.print(json!({"outside": [1, []]})).await;
         }
     });
     let before = run.history().len();
     tokio::join!(run.pool.network_changed(), run.pool.network_changed(), async {
         for guard in [&mut first, &mut second] {
-            for address in ["192.0.2.1", "192.0.2.2"] {
-                sampled(guard).await;
-                guard.print(json!({"outside": [address]})).await;
+            for (round, address) in [(2, "192.0.2.1"), (3, "192.0.2.2")] {
+                sampled(guard, round).await;
+                guard.print(json!({"outside": [round, [address]]})).await;
             }
         }
     });
@@ -193,12 +241,12 @@ async fn uu_addresses_follow_the_session_but_wait_for_a_running_batch() {
 
     let pool = run.pool.clone();
     let batch = async {
-        sampled(&mut tunnel).await;
+        sampled(&mut tunnel, 2).await;
         assert_eq!(client.heard().await.as_deref(), Some(""));
         client.print(session(1, "192.0.2.2")).await;
         let states = run.until(|states| states[0].uu.as_ref().unwrap().generation == 2).await;
         assert_eq!(outside(&states), [["192.0.2.1"], ["cf.example.test"]], "采集期间保留在用的地址");
-        tunnel.print(json!({"outside": ["198.51.100.1"]})).await;
+        tunnel.print(json!({"outside": [2, ["198.51.100.1"]]})).await;
     };
     let (states, ()) = tokio::join!(pool.refresh_outside(), batch);
     assert_eq!(outside(&states), [vec!["192.0.2.2"], vec!["cf.example.test", "198.51.100.1"]]);
@@ -227,7 +275,7 @@ async fn stopping_releases_a_request_that_is_still_waiting() {
     let stage = Stage::new();
     let (run, _, mut first, second) = pair(&stage).await;
     let stop = async {
-        sampled(&mut first).await;
+        sampled(&mut first, 1).await;
         let stop = async {
             assert_eq!(first.heard().await.as_deref(), Some("\"stop\""));
             first.print(json!({"done": "ERR_CLOUDFLARE_HELPER"})).await;

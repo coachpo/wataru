@@ -49,7 +49,7 @@ pub struct Owner {
 /// 采集期间的线路通知仍含旧的外层地址。采集结果必须排在它们之后，并且只交还给发起采集的入口。
 enum RouteUpdate {
     Changed(Vec<RouteStatus>),
-    Outside { messages: ipc::Sender, states: Vec<RouteStatus> },
+    Outside { messages: ipc::Sender, id: String, states: Option<Vec<RouteStatus>> },
 }
 
 /// 由监管者管理线路的会话才有的配置。
@@ -412,8 +412,8 @@ impl Session {
     fn route_update(&mut self, update: RouteUpdate) {
         let states = match update {
             RouteUpdate::Changed(states) => states,
-            RouteUpdate::Outside { messages, states } => {
-                messages.send(&ToWorker::Outside { states: &states });
+            RouteUpdate::Outside { messages, id, states } => {
+                messages.send(&ToWorker::Outside { id: &id, states: states.as_deref() });
                 return;
             }
         };
@@ -450,14 +450,13 @@ impl Session {
                     managed.pool.connected(&route_id, dial_port);
                 }
             }
-            FromWorker::RefreshOutside => {
+            FromWorker::RefreshOutside { id, peer } => {
                 if let (Some(managed), Some(worker)) = (&self.managed, &self.worker) {
                     let (pool, messages) = (managed.pool.clone(), worker.messages.clone());
                     let updates = managed.updates.clone();
                     tokio::spawn(async move {
-                        pool.refresh_outside().await;
-                        // 采集结束到本任务恢复之间可能又有变化。在监管线程上取最新状态并立即入队。
-                        let _ = updates.send(RouteUpdate::Outside { messages, states: pool.snapshot() });
+                        let states = pool.refresh_for(peer).await;
+                        let _ = updates.send(RouteUpdate::Outside { messages, id, states });
                     });
                 }
             }
@@ -880,12 +879,16 @@ mod tests {
         // 两份不同的排除项都还在排队。暂停监管循环，先让采集任务运行到完成。
         pool.start();
         pool.stop().await.unwrap();
-        stage.session.receive(FromWorker::RefreshOutside);
+        let request = json!({"type": "refreshOutside", "id": "request", "peer": "192.0.2.1:1"});
+        stage.session.receive(serde_json::from_value(request).unwrap());
         tokio::time::sleep(Duration::from_millis(1)).await;
         stage.pass(Duration::from_millis(1)).await;
         for (kind, addresses) in [("routes", json!(["192.0.2.1"])), ("routes", json!([])), ("outside", json!([]))] {
             let message = inbox.next().await;
             assert_eq!((&message["type"], &message["states"][0]["outside"]), (&json!(kind), &addresses));
+            if kind == "outside" {
+                assert_eq!(message["id"], "request");
+            }
         }
     }
 

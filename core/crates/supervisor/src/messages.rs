@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::net::SocketAddr;
 use wataru_base::profile::{Network, RouteStatus};
 pub use wataru_transports::Report;
 
@@ -33,7 +34,10 @@ pub enum FromWorker {
         dial_port: Option<u16>,
     },
     /// 配置系统路由之前，请求重新采集外层地址。
-    RefreshOutside,
+    RefreshOutside {
+        id: String,
+        peer: SocketAddr,
+    },
     Event {
         event: Report,
     },
@@ -81,7 +85,10 @@ pub enum ToWorker<'a> {
         states: &'a [RouteStatus],
     },
     Outside {
-        states: &'a [RouteStatus],
+        id: &'a str,
+        /// 缺少本次 IP 会话必需的排除项时不提供状态，入口拒绝接管。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        states: Option<&'a [RouteStatus]>,
     },
     Sample {
         id: &'a str,
@@ -156,7 +163,8 @@ mod tests {
         assert!(matches!(listening, FromWorker::Listening(l) if (l.host.as_str(), l.port) == ("::", 57724)));
         let connected = parse(json!({"type": "connected", "routeID": "cf", "dialPort": 4000}));
         assert!(matches!(connected, FromWorker::Connected { route_id, dial_port: Some(4000) } if route_id == "cf"));
-        assert!(matches!(parse(json!({"type": "refreshOutside"})), FromWorker::RefreshOutside));
+        let outside = parse(json!({"type": "refreshOutside", "id": "1", "peer": "127.0.0.1:4000"}));
+        assert!(matches!(outside, FromWorker::RefreshOutside { id, peer } if id == "1" && peer.port() == 4000));
         let failed = parse(json!({"type": "startupError", "code": "EADDRINUSE"}));
         assert!(matches!(failed, FromWorker::StartupError { code } if code == "EADDRINUSE"));
         let bridge = parse(json!({"type": "bridge", "bridge": {"bridgePort": 1}}));
@@ -179,7 +187,8 @@ mod tests {
         let probe = json!({"mode": "quick"});
         for (message, wire) in [
             (ToWorker::Routes { states: &[] }, json!({"type": "routes", "states": []})),
-            (ToWorker::Outside { states: &[] }, json!({"type": "outside", "states": []})),
+            (ToWorker::Outside { id: "1", states: Some(&[]) }, json!({"type": "outside", "id": "1", "states": []})),
+            (ToWorker::Outside { id: "2", states: None }, json!({"type": "outside", "id": "2"})),
             (ToWorker::Sample { id: "1" }, json!({"type": "sample", "id": "1"})),
             (
                 ToWorker::Probe { id: "1", probe: probe.as_object().unwrap() },
