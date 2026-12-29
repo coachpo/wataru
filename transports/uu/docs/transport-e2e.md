@@ -52,6 +52,8 @@ run expiry
 run credit
 for route in direct udp tcp tls; do run traffic --route "$route"; done
 run far --route udp
+run far-host-150 --route udp
+run far-host-300 --route udp
 run faults
 run frozen --route tcp
 ```
@@ -61,7 +63,8 @@ run frozen --route tcp
 | `login`、`expiry` | 登录取消、授权和实例互斥、重新授权与退出、设备列表、日志不泄露账号内容；过期时在途连接失败，不自动扫码或重放。 |
 | `credit` | 在目标暂停读取 24 MiB 上传时验证另一条流仍能回显，放行后核对总字节、摘要、会话代次与授信计数。 |
 | `traffic` | 实际路径、并发大流量逐字节比对、慢读、半关闭、短连接、拒连恢复与资源回收。 |
-| `far`、`faults`、`frozen` | 主控到 TURN/UDP 的长时延协商、进程退出、信令丢失和 TURN/TCP 发送阻塞；恢复后只交付新请求。 |
+| `far`、`far-host-150`、`far-host-300` | 分别只延迟主控（往返 150 ms）或主机（往返 150、300 ms）到 TURN/UDP 的路径，首次协商须选中中继并完整传输 1 MiB。 |
+| `faults`、`frozen` | 进程退出、信令丢失和 TURN/TCP 发送阻塞；恢复后只交付新请求。 |
 | `soak` | 可选 Linux 长测：`run soak --seconds 1800 --route direct` 或 `--route tls`，比对长短连接载荷和相同活动连接数下的 CPU、常驻内存及描述符。 |
 
 ## 真实 UU

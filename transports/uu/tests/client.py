@@ -388,19 +388,22 @@ def faults(lab, stack):
             f"repeated or unexpected requests: {seen}")
 
 
-def detour(lab, through):
-    """Give the client alone another way to the same TURN server."""
-    (server,) = lab.rooms.ice["iceServers"]
+def detour(ice, through):
+    """Route one peer through a different path to the same TURN server."""
+    (server,) = ice["iceServers"]
     (url,) = server["urls"]
     scheme, host, rest = url.split(":", 2)
     port, _, query = rest.partition("?")
     urls = [f"{scheme}:%s:%d?{query}" % through((host, int(port)))]
-    lab.rooms.viewer_ice = {**lab.rooms.ice, "iceServers": [{**server, "urls": urls}]}
+    return {**ice, "iceServers": [{**server, "urls": urls}]}
 
 
-def far(lab, stack):
+def far(lab, stack, *, host_rtt_ms=None):
     """A TURN server further away than one connectivity check may take."""
-    detour(lab, lambda server: distant(stack, server, 0.075))
+    if host_rtt_ms is None:
+        lab.rooms.viewer_ice = detour(lab.rooms.viewer_ice, lambda server: distant(stack, server, 0.075))
+    else:
+        lab.rooms.ice = detour(lab.rooms.ice, lambda server: distant(stack, server, host_rtt_ms / 2000))
     lab.start_host()
     lab.sign_in()
     target = Target().start(stack)
@@ -418,7 +421,7 @@ def frozen(lab, stack):
     largest = Path("/proc/sys/net/ipv4/tcp_wmem").read_text().split()[2]
     require(int(largest) <= 65536, "limit send buffers: docker run --sysctl net.ipv4.tcp_wmem='4096 16384 65536'")
     path = Forward().start(stack)
-    detour(lab, path.to)
+    lab.rooms.viewer_ice = detour(lab.rooms.viewer_ice, path.to)
     lab.start_host()
     lab.sign_in()
     target = Target().start(stack)
@@ -532,7 +535,9 @@ def soak(lab, stack, seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     groups = {"login": sign_in, "expiry": expiry, "traffic": traffic, "faults": faults, "far": far, "frozen": frozen,
-              "credit": negotiation}
+              "credit": negotiation,
+              "far-host-150": lambda lab, stack: far(lab, stack, host_rtt_ms=150),
+              "far-host-300": lambda lab, stack: far(lab, stack, host_rtt_ms=300)}
     parser.add_argument("group", choices=[*groups, "soak"])
     parser.add_argument("--host", type=Path, required=True, help="uu-host to interoperate with")
     parser.add_argument("--client", type=Path, required=True)

@@ -27,9 +27,9 @@ use webrtc_ice::{
 };
 
 /// Nothing passes a TURN server before it has permitted the remote address.
-/// The agent asks with its first check, but gives up any write after 100 ms.
-/// Behind a longer round trip no check over a relay would ever leave, so the
-/// viewer asks for each remote address without that limit.
+/// ICE cancels UDP checks after 100 ms, including the first permission request.
+/// Both peers must prime each relay independently of that deadline, whichever
+/// of the local relay and remote candidate arrives first.
 #[derive(Default)]
 struct Permits {
     relays: Vec<session::IceCandidate>,
@@ -69,7 +69,7 @@ pub(crate) struct Ice {
     pub route: watch::Receiver<Route>,
     pub outside: watch::Receiver<Vec<String>>,
     trickle: AtomicBool,
-    permits: Option<Arc<Mutex<Permits>>>,
+    permits: Arc<Mutex<Permits>>,
 }
 
 /// Bound to one signaling generation. Clones do not keep the ICE agent alive.
@@ -211,6 +211,9 @@ impl Ice {
             net,
             multicast_dns_mode: MulticastDnsMode::Disabled,
             is_controlling: controlling,
+            // Either peer can exhaust the default checks while waiting for
+            // a distant relay or a late remote candidate.
+            max_binding_requests: Some(100),
             network_types: vec![NetworkType::Udp4, NetworkType::Udp6],
             ..Default::default()
         };
@@ -223,9 +226,6 @@ impl Ice {
             settings.candidate_types = vec![CandidateType::Relay];
         }
         if controlling {
-            // The default gives up on a pair after about a second of checks,
-            // which a slow relay or a late remote candidate can exceed.
-            settings.max_binding_requests = Some(100);
             settings.failed_timeout = Some(GIVE_UP);
         }
         let agent = Agent::new(settings).await.map_err(|_| Error::Ice)?;
@@ -262,7 +262,7 @@ impl Ice {
             route,
             outside,
             trickle: AtomicBool::new(false),
-            permits: controlling.then(Arc::default),
+            permits: Arc::default(),
         })
     }
 
@@ -280,8 +280,8 @@ impl Ice {
     }
 
     pub fn submit(&self, candidate: &session::IceCandidate) -> Result<(), Error> {
-        if let Some(permits) = &self.permits {
-            let mut permits = permits.lock().unwrap();
+        {
+            let mut permits = self.permits.lock().unwrap();
             for relay in &permits.relays {
                 permit(relay.clone(), candidate.clone());
             }
@@ -304,7 +304,7 @@ impl Ice {
             if candidate.is_none() {
                 sender.take();
             }
-            if let (Some(permits), Some(relay)) = (&permits, &candidate)
+            if let Some(relay) = &candidate
                 && relay.candidate_type() == CandidateType::Relay
             {
                 let mut permits = permits.lock().unwrap();

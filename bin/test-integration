@@ -50,6 +50,8 @@ for route in direct udp tcp tls; do
   check client traffic --route "$route"
 done
 check client far --route udp
+check client far-host-150 --route udp
+check client far-host-300 --route udp
 check client faults
 check client frozen --route tcp
 check four_process managed
