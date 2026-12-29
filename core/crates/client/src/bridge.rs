@@ -97,8 +97,13 @@ pub async fn start(
     });
     let listening = listen("127.0.0.1", port).await?;
     let port = listening.address.port();
-    // 多留一个名额给路由订阅。
-    let limit = if common.max_connections == 0 { 0 } else { common.max_connections + 1 };
+    // 同开独立 DNS 代理时，常驻的 IP 会话和路由订阅都不能占用 DNS 查询名额。
+    let capture = &bridge.network.profile().capture;
+    let limit = match common.max_connections {
+        0 => 0,
+        max if capture.mode == CaptureMode::Tun && capture.dns_proxy => max + 2,
+        max => max + 1,
+    };
     tokio::spawn(async move {
         let slots = Slots::new(limit);
         let accept = |stream, _, slot| {

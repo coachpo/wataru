@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT / "tests/support"))
 from bridge import Channel, authenticate, connect, exactly
 from console import Console
 import dns
-from tunnel import CANCEL, END, TCP_ALPN, Exit, data, frame, secret
+from tunnel import CANCEL, END, TCP_ALPN, Exit, address, data, frame, secret
 
 FIXTURES = ROOT / "core/test/fixtures"
 CERTIFICATE, KEY, CA = (str(FIXTURES / name) for name in ("tls-server.pem", "tls-server-key.pem", "tls-ca.pem"))
@@ -384,6 +384,41 @@ def tcp_query(peer):
     return exactly(peer, size)
 
 
+def ip_with_dns(lab):
+    """单连接上限下，常驻 IP 和路由订阅不挤占 DNS 查询。"""
+    token = secret(lab.token.read_text())
+    query = dns.query("proxy.test")
+    answer = dns.response(query, [dns.address()])
+
+    async def script(session):
+        await session.greet(token)
+        if session.alpn == TCP_ALPN:
+            target = address(LO, 53)
+            assert await session.read(len(target)) == target
+            await session.write(data(b"\0"))
+            assert await session.read(2 + len(query)) == struct.pack("!H", len(query)) + query
+            await session.write(data(struct.pack("!H", len(answer)) + answer) + frame(END))
+            assert await session.rest() == b""
+            return
+        opening = await session.read(3)
+        assert opening in (b"\0\0\0", b"\2\5\0"), opening
+        await session.write(data(b"\0\3\5\0"))
+        if opening[0] == 0:
+            assert await session.rest() == b""
+            return await session.write(frame(END))
+        await session.reader.read()
+
+    capture = {"mode": "tun", "mtu": 1280, "dnsProxy": True}
+    with Exit(CERTIFICATE, KEY, script) as exit, lab.instance(
+            lab.route("a", exit.port), capture=capture, policy={"mode": "proxy"}, maxConnections=1) as running:
+        settings = running["bridge"]
+        with closing(Channel(settings, "ip")) as ip, closing(Channel(settings, "routes")) as routes:
+            assert routes.line() == ip.reply
+            assert dns_request(settings, query) == {"ok": True, "answer": base64.b64encode(answer).decode()}
+            lab.console.call("networkChanged", networkID="ethernet/b", expected=lab.snapshot())
+            assert routes.line() == ip.reply
+
+
 def names(lab):
     """同一域名按应用与规则重载改变 DNS 落点，切网重查，出口失败不直连。"""
     rules = [{"id": "site", "type": "suffix", "value": "overseas.test", "action": "proxy"},
@@ -486,7 +521,7 @@ def main():
     with site_address(), tempfile.TemporaryDirectory(prefix="wataru-bridge-") as work:
         lab = Lab(args.core, Path(work))
         with lab.console:
-            for check in (admission, applications, http_posts, abandoned, identity, names):
+            for check in (admission, applications, http_posts, abandoned, identity, ip_with_dns, names):
                 check(lab)
                 print("通过", check.__doc__.split("；")[0].split("。")[0], flush=True)
 
