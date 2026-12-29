@@ -671,11 +671,8 @@ pub async fn open(network: &Network, destination: &Destination, purpose: Purpose
 /// 提交一次完整的请求，返回应答者的名称和报告过的过程。
 pub async fn post(network: &Network, destination: &Destination, body: &'static str) -> (Result<String>, Recorder) {
     let watch = Recorder::default();
-    let reply = match open(network, destination, Purpose::Business, &watch).await {
-        Ok(ready) => {
-            ready.learned.commit();
-            soon(exchange(&ready.channel, body)).await
-        }
+    let reply = match open(network, destination, Purpose::Business, &watch).await.and_then(Ready::hand_over) {
+        Ok(channel) => soon(exchange(&channel, body)).await,
         Err(fault) => Err(fault),
     };
     (reply, watch)

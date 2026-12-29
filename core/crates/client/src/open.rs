@@ -109,14 +109,8 @@ pub async fn open(
             }
         }
     };
-    // 只检查已报告的失败，不读取 TCP、取走复位原因或把合法的半关闭当成断开。
-    let outcome = signal.check().and(outcome).and_then(|ready| match ready.channel.refusal() {
-        Some(fault) => Err(fault),
-        None => Ok(ready),
-    });
-    match outcome {
-        Ok(Ready { channel, learned }) => {
-            learned.commit();
+    match signal.check().and(outcome).and_then(Ready::hand_over) {
+        Ok(channel) => {
             let upstream = match &channel {
                 Channel::Tcp(tcp) => tcp.stream().peer_addr().ok(),
                 Channel::Tunnel(_) => None,

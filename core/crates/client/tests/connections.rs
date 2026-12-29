@@ -203,9 +203,8 @@ fn network(mode: &str, exit: SocketAddr, common: &Common, resolver: Resolver, no
     Network::with_resolver(serde_json::from_value(profile).unwrap(), states, options, resolver).unwrap()
 }
 
-/// 线路通知发生在 RESULT 成功后的同一次轮询内。应用此时离开，业务还没有交接。
-#[tokio::test]
-async fn departure_during_the_final_poll_neither_opens_nor_teaches_a_path() {
+/// 线路通知发生在 RESULT 成功后的同一次轮询内。检查本地连接时业务尚未交接。
+async fn interrupted_handoff(change_network: bool) {
     let mut gateway = Gateway::start(LONG).await;
     let mut lab = patient(gateway.address);
     let entry = Arc::get_mut(&mut lab.entry).unwrap();
@@ -221,6 +220,11 @@ async fn departure_during_the_final_poll_neither_opens_nor_teaches_a_path() {
     let destination = Target::new("unreachable.test", 443).into();
     let opening = open(entry, origin, &destination, async {
         departed.await.unwrap();
+        if change_network {
+            network.network_changed(Some("metered/b".into()));
+            // 应用仍然在线，只有选路所依据的网络已经失效。
+            return std::future::pending().await;
+        }
         Fault::aborted("应用离开")
     });
     let granting = async {
@@ -229,12 +233,23 @@ async fn departure_during_the_final_poll_neither_opens_nor_teaches_a_path() {
         session
     };
     let (result, session) = tokio::join!(opening, granting);
-    assert_eq!(result.err().expect("应用离开后仍交接了业务").code, "ABORT_ERR");
+    let code = if change_network { "ERR_NETWORK_CHANGED" } else { "ABORT_ERR" };
+    assert_eq!(result.err().expect("已撤销的业务仍然交接成功").code, code);
     assert_eq!(network.sample()["learned"], json!([]));
     let event = lab.event().await;
-    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ABORT_ERR")));
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!(code)));
     session.cancelled().await;
     assert_eq!(gateway.connections(), 1);
+}
+
+#[tokio::test]
+async fn departure_during_the_final_poll_neither_opens_nor_teaches_a_path() {
+    interrupted_handoff(false).await;
+}
+
+#[tokio::test]
+async fn a_network_change_during_the_final_poll_cancels_the_unclaimed_connection() {
+    interrupted_handoff(true).await;
 }
 
 /// 交给代理的名称只由出口解析。本机哪怕多查一次，用户访问的域名就会泄漏给当地的解析器。

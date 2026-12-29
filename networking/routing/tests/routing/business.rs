@@ -157,12 +157,25 @@ async fn an_unused_connection_teaches_nothing() {
         // 交接之前已经清空过，这次的结论不再写入。
         let stale = open(&network, &destination, Purpose::Business, &watch).await.unwrap();
         network.clear_learning();
-        stale.learned.commit();
+        drop(stale.hand_over().unwrap());
         assert_eq!(network.sample()["learned"], json!([]));
-        open(&network, &destination, Purpose::Business, &watch).await.unwrap().learned.commit();
+        drop(open(&network, &destination, Purpose::Business, &watch).await.unwrap().hand_over().unwrap());
         assert_eq!(network.sample()["learned"][0]["action"], action);
         network.clear_learning();
     }
+}
+
+/// 直连刚接通，尚未把通道交给入口。切网必须撤销旧通道，即使又切回同名网络。
+#[tokio::test]
+async fn a_connected_direct_stream_remains_pending_until_handoff() {
+    let (site, names) = (Site::start().await, Names::default());
+    let network = network(&[line("plain", "tcp", 1)], &names, json!({"policy": {"mode": "auto"}}));
+    let destination = target("reachable.test", site.port);
+    let ready = open(&network, &destination, Purpose::Business, &Recorder::default()).await.unwrap();
+    network.network_changed(Some("wired/two".into()));
+    network.network_changed(Some("wifi/one".into()));
+    assert_eq!(ready.hand_over().err().unwrap().code(), "ERR_NETWORK_CHANGED");
+    assert_eq!(network.sample()["learned"], json!([]));
 }
 
 /// 自动模式只在网络不通时改走代理。目标明确拒绝、名称解析失败和回指本地都不行。
@@ -221,7 +234,7 @@ async fn fixed_mappings_always_leave_through_the_exit() {
     let watch = Recorder::default();
     let destination = target(LOCAL, site.port);
     let ready = open(&network, &destination, Purpose::Fixed, &watch).await.unwrap();
-    assert_eq!(soon(exchange(&ready.channel, "fixed")).await.as_deref(), Ok("exit"));
+    assert_eq!(soon(exchange(&ready.hand_over().unwrap(), "fixed")).await.as_deref(), Ok("exit"));
     assert_eq!(watch.path()["reason"], "固定 TCP · 出口目标");
     exit.set(|behaviour| _ = behaviour.refused.insert(LOCAL.into(), status::NOT_ALLOWED));
     let fault = open(&network, &destination, Purpose::Fixed, &watch).await.err().unwrap();
@@ -408,7 +421,7 @@ async fn a_silent_line_cannot_use_up_the_budget_of_the_others() {
     let github = target("github.com", 443);
     let opening = network.tcp(&github, Purpose::Business, &signal, started + limit, &watch);
     let ready = tokio::time::timeout(limit, opening).await.expect("超过总期限").unwrap();
-    assert_eq!(exchange(&ready.channel, "once").await.as_deref(), Ok("good"));
+    assert_eq!(exchange(&ready.hand_over().unwrap(), "once").await.as_deref(), Ok("good"));
     assert_eq!(network.sample()["activeRouteID"], "two");
     assert_eq!(bodies(&good), [b"once"]);
     // 被业务抢占的探测不留下结论；随后的建链超时才说明线路不通。

@@ -4,10 +4,10 @@
 //! 分流规则。
 
 use crate::{
-    Destination, Learned, Path, Watch,
+    Destination, Path, Watch,
     connect::{Session, Stream, Wanted, check_deadline},
     faults::NETWORK_CHANGED,
-    learning::{Learning, Subject},
+    learning::{Learned, Learning, Subject},
     selection::Selection,
 };
 use bytes::{BufMut, Bytes, BytesMut};
@@ -107,15 +107,32 @@ pub enum Purpose {
     Check,
 }
 
-/// 已接通、尚未交接的通道。
+/// 已接通、尚未交接的通道。丢弃它不会留下学习记录。
 pub struct Ready {
-    pub channel: Channel,
-    pub learned: Learned,
+    channel: Channel,
+    learned: Learned,
+    pending: Option<Abort>,
 }
 
 impl From<Channel> for Ready {
     fn from(channel: Channel) -> Self {
-        Self { channel, learned: Learned::default() }
+        Self { channel, learned: Learned::default(), pending: None }
+    }
+}
+
+impl Ready {
+    /// 本地连接仍有效时交接。直连和代理都必须保留选路时的网络代次直到这一步，
+    /// 交接后切网不再中止这条 TCP 连接。
+    pub fn hand_over(self) -> Result<Channel> {
+        if let Some(pending) = self.pending {
+            pending.check()?;
+        }
+        // 只检查已经报告的错误，不读取 TCP、取走复位原因或把合法 FIN 当成断开。
+        if let Some(fault) = self.channel.refusal() {
+            return Err(fault);
+        }
+        self.learned.commit();
+        Ok(self.channel)
     }
 }
 
@@ -274,7 +291,7 @@ impl Network {
         let known = subject.as_ref().and_then(|subject| self.learning.read(subject));
         let ready = |channel, action| {
             let learned = subject.clone().map(|subject| self.learning.learned(revision, subject, action));
-            Ready { channel, learned: learned.unwrap_or_default() }
+            Ready { channel, learned: learned.unwrap_or_default(), pending: Some(signal.clone()) }
         };
         if known.is_some() {
             path.reason = "当前网络近期建链成功".into();

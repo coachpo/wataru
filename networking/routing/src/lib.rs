@@ -12,6 +12,5 @@ mod selection;
 #[cfg(test)]
 mod testing;
 
-pub use learning::Learned;
 pub use network::{Datagrams, Network, Notify, Options, Purpose, Ready};
 pub use path::{Destination, Path, Watch};

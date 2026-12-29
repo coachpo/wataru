@@ -99,7 +99,7 @@ async fn direct_and_undecided_questions_return_to_the_original_resolver() {
     // 这个应用已经只能经代理到达该域名，查询随之走代理；别的应用不受影响。
     let destination = from_app("org.test.viewer", "Unreachable.test", 443);
     let watch = Recorder::default();
-    open(&network, &destination, Purpose::Business, &watch).await.unwrap().learned.commit();
+    drop(open(&network, &destination, Purpose::Business, &watch).await.unwrap().hand_over().unwrap());
     let packet = query("unreachable.test", A, 1);
     assert_eq!(ask(&network, &packet, app).await.unwrap(), answer(&packet, 2));
     assert_eq!(ask(&network, &packet, UDP).await.unwrap_err().code(), "ERR_DNS_LOCAL");

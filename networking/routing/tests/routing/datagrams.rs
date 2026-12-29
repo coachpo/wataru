@@ -188,7 +188,8 @@ async fn sessions_follow_the_lock_of_the_new_network() {
     let watch = Recorder::default();
     let datagram = session(udp(&network, &target("a.test", 7), &watch).await.unwrap());
     let packets = session(ip(&network).await.unwrap());
-    let stream = open(&network, &target("a.test", 80), Purpose::Business, &watch).await.unwrap();
+    let ready = open(&network, &target("a.test", 80), Purpose::Business, &watch).await.unwrap();
+    let stream = ready.hand_over().unwrap();
     network.network_changed(Some("wired/next".into()));
     network.update(vec![lines[1].status(json!({"outside": ["192.0.2.1"]}))]);
     assert!(echoes(&datagram, b"still here").await);
@@ -205,7 +206,7 @@ async fn sessions_follow_the_lock_of_the_new_network() {
     }
     network.network_changed(Some("metered/next".into()));
     // 已交接的 TCP 不迁移也不中断。
-    assert_eq!(soon(exchange(&stream.channel, "tcp")).await.as_deref(), Ok("standby"));
+    assert_eq!(soon(exchange(&stream, "tcp")).await.as_deref(), Ok("standby"));
     assert_eq!(ip(&network).await.err().unwrap().code(), "ERR_ROUTE_UNAVAILABLE");
     standby.drained().await;
 }

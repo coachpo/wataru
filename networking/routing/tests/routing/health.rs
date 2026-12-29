@@ -196,7 +196,7 @@ async fn a_stuck_probe_gives_way_without_blaming_the_line() {
     let opening = network.tcp(&destination, Purpose::Business, &signal, started + Duration::from_secs(9), &watch);
     let ready = soon(opening).await.unwrap();
     assert!(started.elapsed() >= Duration::from_secs(3));
-    assert_eq!(exchange(&ready.channel, "one").await.as_deref(), Ok("exit"));
+    assert_eq!(exchange(&ready.hand_over().unwrap(), "one").await.as_deref(), Ok("exit"));
     stuck.drained().await;
     let route = sample(&network, "stuck");
     assert!(route.get("healthy").is_none() && route.get("code").is_none(), "{route}");
