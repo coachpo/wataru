@@ -51,16 +51,13 @@ def output(*command):
     return subprocess.check_output(command, cwd=ROOT, text=True)
 
 
-def digest(*contents):
-    total = hashlib.sha256()
-    for content in contents:
-        total.update(hashlib.sha256(content).digest())
-    return total.hexdigest()
-
-
 def inputs():
     paths = sorted(path for pattern in INPUTS for path in ROOT.glob(pattern))
-    return digest(*(part for path in paths for part in (str(path.relative_to(ROOT)).encode(), path.read_bytes())))
+    total = hashlib.sha256()
+    for path in paths:
+        for part in (str(path.relative_to(ROOT)).encode(), path.read_bytes()):
+            total.update(hashlib.sha256(part).digest())
+    return total.hexdigest()
 
 
 def listed(content):
@@ -190,7 +187,7 @@ Go 模块的源码在 https://pkg.go.dev/名称@版本 。
 Wataru 自己的代码不在此列，同目录的 uu-*-LICENSE 是 UU 组件的许可证。
 
 依赖和登记内容 sha256:{source_digest}
-以下内容 sha256:{digest(body.encode())}"""
+以下内容 sha256:{hashlib.sha256(body.encode()).hexdigest()}"""
 
 
 def check(package):

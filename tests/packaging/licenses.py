@@ -1,5 +1,6 @@
 """用合成的 Cargo 工作区和程序检查第三方许可证声明的生成与核对。需要锁定的 Rust 工具链，不联网。"""
 
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -214,6 +215,13 @@ class NoticeTests(unittest.TestCase):
         _, content = self.declaration()
         notices.document(self.package).write_text(content.replace(MIT, ""), encoding="utf-8")
         self.rejects(notices.check, "不完整")
+
+    def test_published_body_digest_matches_the_packaged_bytes(self):
+        notices.write(self.package)
+        document = notices.document(self.package).read_bytes()
+        header, body = document.split(b"\n\n[", 1)
+        expected = hashlib.sha256(b"[" + body).hexdigest()
+        self.assertEqual(header.decode().splitlines()[-1], f"以下内容 sha256:{expected}")
 
     def test_edited_header_is_rejected_even_with_both_digests_intact(self):
         _, content = self.declaration()
