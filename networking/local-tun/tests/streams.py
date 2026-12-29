@@ -276,6 +276,9 @@ def entry(args, upstream, token):
 def pending_auth(args):
     """真实入口已经收到 CONNECT，但出口还没有允许它提交 OPEN。"""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if not ssl.HAS_TLSv1_3 or not ssl.HAS_ALPN or not any(c["name"] == tunnel.CIPHER for c in context.get_ciphers()):
+        raise SystemExit(f"{sys.executable}: 验证内核需要支持 TLS 1.3、ALPN 和 {tunnel.CIPHER} 的 Python")
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.load_cert_chain(FIXTURES / "tls-server.pem", FIXTURES / "tls-server-key.pem")
     context.set_alpn_protocols([tunnel.TCP_ALPN])
     context.num_tickets = 0

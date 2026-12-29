@@ -30,7 +30,7 @@ bin/build-macos --loopback --dmg
 
 按[线路验收场景](../../docs/product-acceptance.md#c--三种线路类型)分别验证 UU 远程、Cloudflare、通用 TCP 直连及复用已有映射。锁定通用 TCP 后不应触发 UU、Access 或受管转发组件；停用入口后独立转发器仍应可用。映射成功不代表内置组件可用。
 
-仅在获准运行原生测试的机器上执行：
+仅在获准运行原生测试的机器上执行。普通包的持续传输检查用 Python 充当测试出口；请让 `PATH` 中的 `python3` 支持 TLS 1.3、ALPN 和 `TLS_CHACHA20_POLY1305_SHA256`。验包脚本在隔离子进程环境前确定解释器路径。
 
 ```bash
 # 原生测试离线构建内核和测试对端，依赖须先按锁文件取得。

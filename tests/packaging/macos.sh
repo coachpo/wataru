@@ -14,7 +14,9 @@ if [ "$#" -ne 1 ]; then
 fi
 bundle=$1
 root=$(cd "$(dirname "$0")/../.." && pwd)
-python3 -IB "$root/packaging/macos/verify.py" --native-arch >/dev/null
+# 固定调用方选定的原生测试解释器。隔离子进程的 PATH 后不能换成不支持 TLS 1.3 的系统 Python。
+python=$(python3 -IB -c 'import sys; print(sys.executable)')
+"$python" -IB "$root/packaging/macos/verify.py" --native-arch >/dev/null
 target=aarch64-apple-darwin
 # 应用包检查只需要从源码构建充当出口的测试工具，内核一律取自应用包。
 build="${CARGO_TARGET_DIR:-$root/core/target}/macos-test"
@@ -23,11 +25,11 @@ MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --offline --target-dir "$buil
   --manifest-path "$root/core/Cargo.toml" -p wataru-lab
 lab="$build/$target/debug/wataru-lab"
 work=$(mktemp -d /private/tmp/wataru-package.XXXXXXXX)
-trap 'python3 -IB "$root/tests/packaging/detach-metal.py" "$work/user"; rm -rx -- "$work"' EXIT
+trap '"$python" -IB "$root/tests/packaging/detach-metal.py" "$work/user"; rm -rx -- "$work"' EXIT
 app="$work/$name.app"
 ditto "$bundle" "$app"
 cd "$root"
-python3 -IB packaging/macos/verify.py "$app" "$application" LOCALBUILD
+"$python" -IB packaging/macos/verify.py "$app" "$application" LOCALBUILD
 contents="$app/Contents"
 if find "$contents/Resources" \( -name '*.pem' -o -name '*.token' -o -name tunnel.env -o -name test -o -name fixtures \
     -o -name '*.js' \) | grep .; then
@@ -46,7 +48,7 @@ env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LANG=en_US.UTF-8 ${SDKROOT:+SDKROOT="$
 check() {
   env -i PATH=/usr/bin:/bin LANG=en_US.UTF-8 HOME="$work/user" TMPDIR="$work/tmp" \
     CFFIXED_USER_HOME="$work/user" XDG_STATE_HOME="$work/xdg" TUNNEL_STATE_DIR="$work/state" TUNNEL_ENV="$work/unused" \
-    python3 -B "$root/$1" "${@:2}"
+    "$python" -B "$root/$1" "${@:2}"
 }
 core="$contents/Helpers/wataru-core"
 check tests/packaging/macos.py "$core"
