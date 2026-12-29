@@ -164,6 +164,54 @@ async fn an_early_response_reaches_an_application_whose_upload_is_blocked() {
     app.leave().await;
 }
 
+/// 应用发完才读，源站拒收后只写不读。响应也写不动时，仍须按报文边界排空上传。
+#[tokio::test]
+async fn a_large_refusal_reaches_an_application_that_finishes_uploading_before_reading() {
+    let mut gateway = Gateway::start(LONG).await;
+    let lab = TestEntry::with(gateway.address, TOKEN, None, LONG, Duration::from_secs(3));
+    let mut app = App::cramped(&lab).await;
+    let upload = pattern(24 << 20);
+    app.send(request("POST", "/upload", &format!("Content-Length: {}\r\n", upload.len()))).await;
+    let session = granted(&mut gateway, "POST /upload").await;
+    let sent = app.fill_up(&upload).await;
+    assert!(sent < upload.len(), "上传应当已经堵住");
+    let response = pattern(2 << 20);
+    let head = format!("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: {}\r\n", response.len());
+    session.send(format!("{head}\r\n"));
+    session.send(&response);
+    app.send(&upload[sent..]).await;
+    app.send(get("/next")).await;
+    app.expect(&format!("{head}Connection: keep-alive\r\n\r\n")).await;
+    assert!(app.take(response.len()).await == response);
+    granted(&mut gateway, "GET /next").await.reply(answer("next")).await;
+    app.expect(&answered("next")).await;
+    assert_eq!(gateway.connections(), 2);
+    app.leave().await;
+}
+
+/// 源站可以边读边写，连错误详情也可能取决于剩余的上传。
+#[tokio::test]
+async fn a_response_can_stream_while_the_upload_continues() {
+    let mut gateway = Gateway::start(LONG).await;
+    for status in ["200 OK", "422 Unprocessable Content", "500 Internal Server Error"] {
+        let before = gateway.connections();
+        let lab = TestEntry::with(gateway.address, TOKEN, None, LONG, Duration::from_secs(3));
+        let mut app = App::open(&lab).await;
+        app.send(request("POST", "/echo", "Content-Length: 6\r\n") + "one").await;
+        let mut session = granted(&mut gateway, "POST /echo").await;
+        assert_eq!(session.take(3).await, b"one");
+        let head = format!("HTTP/1.1 {status}\r\nDate: now\r\nContent-Length: 6\r\n");
+        session.send(format!("{head}\r\none"));
+        app.expect(&format!("{head}Connection: keep-alive\r\n\r\none")).await;
+        app.send("two").await;
+        assert_eq!(session.take(3).await, b"two");
+        session.reply("two").await;
+        app.expect("two").await;
+        app.leave().await;
+        assert_eq!(gateway.connections(), before + 1);
+    }
+}
+
 /// 很多客户端发完整个请求才开始读。最后一条响应还没送达时也要接收剩余的上传，否则双方互相等待。
 #[tokio::test]
 async fn an_application_may_send_everything_before_it_reads_the_last_response() {
@@ -483,5 +531,63 @@ async fn an_invitation_to_upload_waits_for_its_turn() {
             app.expect(&answered("stored")).await;
             app.leave().await;
         }
+    }
+}
+
+/// 只有还在等邀请的上传才能暂停计时；正文已发或根本没有正文时，静默源站仍然会超时。
+#[tokio::test]
+async fn a_queued_invitation_only_pauses_the_wait_for_the_first_body_bytes() {
+    let mut gateway = Gateway::start(LONG).await;
+    let stall = Duration::from_secs(3);
+    let cases = [(4, "", false), (4, "", true), (4, "bo", false), (4, "body", false), (0, "", false)];
+    for (length, early, streaming) in cases {
+        let before = gateway.connections();
+        let lab = TestEntry::with(gateway.address, TOKEN, None, LONG, stall);
+        let mut app = App::open(&lab).await;
+        let fields = format!("Expect: 100-continue\r\nContent-Length: {length}\r\n");
+        app.send(get("/slow") + &request("GET", "/upload", &fields) + early).await;
+        let slow = granted(&mut gateway, "GET /slow").await;
+        let mut upload = granted(&mut gateway, "GET /upload").await;
+        assert_eq!(upload.take(early.len()).await, early.as_bytes());
+        let detail = "HTTP/1.1 422 Unprocessable Content\r\nDate: now\r\nContent-Length: 8\r\n";
+        if streaming {
+            upload.send(format!("{detail}\r\nbad:"));
+        }
+        slow.send("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: 3\r\n\r\n");
+        app.expect("HTTP/1.1 200 OK\r\nDate: now\r\nContent-Length: 3\r\nConnection: keep-alive\r\n\r\n").await;
+        for _ in 0..2 {
+            tokio::time::pause();
+            tokio::time::advance(stall * 2 / 3).await;
+            tokio::time::resume();
+            slow.send("x");
+            app.expect("x").await;
+        }
+        let waiting = length > 0 && early.is_empty();
+        if !waiting {
+            upload.cancelled().await;
+        }
+        slow.send("x");
+        app.expect("xHTTP/1.1 100 Continue\r\n\r\n").await;
+        if waiting {
+            if streaming {
+                app.expect(&format!("{detail}Connection: keep-alive\r\n\r\nbad:")).await;
+            }
+            app.quiet().await;
+            app.send("body").await;
+            assert_eq!(upload.take(4).await, b"body");
+            if streaming {
+                upload.reply("body").await;
+                app.expect("body").await;
+            } else {
+                upload.reply(answer("stored")).await;
+                app.expect(&answered("stored")).await;
+            }
+            app.leave().await;
+        } else {
+            app.expect(&refusal("504 Gateway Timeout")).await;
+            app.ends(Ended::Fin).await;
+            app.released().await;
+        }
+        assert_eq!(gateway.connections(), before + 2);
     }
 }

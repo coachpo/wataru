@@ -174,12 +174,25 @@ impl Tcp {
     }
 
     /// 写完整段数据。给出 `stall` 时，期限内没有写出任何字节即失败。
-    pub async fn write(&self, mut data: Bytes, stall: Option<Duration>) -> Result<()> {
+    pub async fn write(&self, data: Bytes, stall: Option<Duration>) -> Result<()> {
+        self.write_with_progress(data, stall, || {}).await
+    }
+
+    /// 同 `write`，每次向 TCP 写出非空的一段就报告进展，不等整段数据写完。
+    pub async fn write_with_progress(
+        &self,
+        mut data: Bytes,
+        stall: Option<Duration>,
+        mut progress: impl FnMut(),
+    ) -> Result<()> {
         while !data.is_empty() {
             match self.stream.try_write(&data[..data.len().min(WRITE_SIZE)]) {
                 Ok(count) => {
                     data.advance(count);
                     self.meter.add_up(count);
+                    if count > 0 {
+                        progress();
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let writable = self.stream.writable();
@@ -303,9 +316,21 @@ impl Channel {
 
     /// 写完整段数据，不设期限。
     pub async fn write(&self, data: Bytes) -> Result<()> {
+        self.write_with_progress(data, || {}).await
+    }
+
+    /// 向 TCP 每次写入或向隧道一次交出非空数据时报告进展。等待可写不算进展。
+    pub async fn write_with_progress(&self, data: Bytes, mut progress: impl FnMut()) -> Result<()> {
         match self {
-            Self::Tunnel(tunnel) => tunnel.write(data).await,
-            Self::Tcp(tcp) => tcp.write(data, None).await,
+            Self::Tunnel(tunnel) => {
+                let empty = data.is_empty();
+                tunnel.write(data).await?;
+                if !empty {
+                    progress();
+                }
+                Ok(())
+            }
+            Self::Tcp(tcp) => tcp.write_with_progress(data, None, progress).await,
         }
     }
 

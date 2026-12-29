@@ -152,6 +152,27 @@ async fn a_broken_upload_is_never_completed() {
     }
 }
 
+/// HTTP/1.0 客户端无法辨认分块之外的传输编码，不能去掉声明却把编码后的内容当作成功响应。
+#[tokio::test]
+async fn an_old_client_never_gets_a_body_with_undeclared_transfer_codings() {
+    let lab = direct();
+    let origin = Origin::start().await;
+    for (coding, body) in [
+        ("gzip", "encoded"),
+        ("gzip, chunked", "7\r\nencoded\r\n0\r\n\r\n"),
+        ("GZip\r\nTransfer-Encoding: , Chunked,", "7\r\nencoded\r\n0\r\n\r\n"),
+    ] {
+        let mut app = App::open(&lab).await;
+        app.send(format!("GET {} HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", origin.url("/"))).await;
+        let (mut site, _) = origin.request().await;
+        site.send(format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {coding}\r\n\r\n{body}")).await;
+        drop(site);
+        app.expect(&refusal("502 Bad Gateway")).await;
+        app.ends(Ended::Fin).await;
+        app.released().await;
+    }
+}
+
 /// 源站没有给出完整的响应：没有任何内容时回 502，否则复位。FIN 会让应用把前缀当成全部。
 #[tokio::test]
 async fn truncated_responses_are_never_presented_as_complete() {

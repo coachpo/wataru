@@ -11,22 +11,19 @@ use crate::{
 };
 use bytes::BytesMut;
 use std::{
-    convert::Infallible,
     mem,
     pin::{Pin, pin},
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{SemaphorePermit, mpsc};
+use tokio::sync::{Notify, SemaphorePermit, mpsc};
 use wataru_base::{
     Fault, Result,
     fault::{ABORTED, TIMED_OUT},
     log::log,
     sock::LINGER,
 };
-use wataru_http1::{
-    Body, BodyReader, BodyWriter, CONTINUE, Expect, HeadReader, RequestHead, request_out, response_out,
-};
+use wataru_http1::{Body, BodyReader, BodyWriter, Expect, HeadReader, RequestHead, request_out, response_out};
 use wataru_tunnel::Channel;
 
 /// 源站没有给出完整的响应。
@@ -71,7 +68,7 @@ impl Session<'_> {
     pub async fn exchange(&self, request: Request<'_>) {
         let Request { sequence, head, mut body, reply, permit } = request;
         if head.expect == Expect::Continue {
-            reply.push(|out| out.extend_from_slice(CONTINUE));
+            reply.invite();
         }
         // 建链的状态远大于转发，用完即释放。
         let upstream = match Box::pin(self.open(sequence, &head)).await {
@@ -180,12 +177,14 @@ impl Session<'_> {
 
 /// 等到响应写完且请求体读完。应用可能要发完请求才开始读响应，两者必须同时进行。
 async fn delivered(reply: &Reply, body: &mut mpsc::Receiver<Body>) -> Result<()> {
-    tokio::join!(reply.written(), async {
-        while body.recv().await.is_some() {
-            reply.touch();
-        }
-    });
+    tokio::join!(reply.written(), drain(reply, body));
     Ok(())
+}
+
+async fn drain(reply: &Reply, body: &mut mpsc::Receiver<Body>) {
+    while body.recv().await.is_some() {
+        reply.uploaded();
+    }
 }
 
 /// 释放上游。响应不完整时取消，让出口立即断开源站。
@@ -208,43 +207,56 @@ struct Transfer<'a> {
 }
 
 impl Transfer<'_> {
-    /// 把请求发给源站，同时把响应排入队列。源站可以不等请求体就应答，此后不再上传剩余部分。
+    /// 源站可能边读边应答；明确拒收或写入失败后不能再等它接收，否则发完才读的应用和大响应会互相等待。
     async fn run(&self, body: &mut mpsc::Receiver<Body>) -> Result<End> {
+        let rejected = Notify::new();
+        let mut response = pin!(self.receive(&rejected));
         tokio::select! {
             biased;
-            end = self.receive() => end,
-            never = self.send(body) => match never {},
+            end = &mut response => return end,
+            () = rejected.notified() => {}
+            () = self.send(body) => {}
+        }
+        // 不再向源站写入，已交接的部分不会重发。沿用同一个响应读取进度。
+        tokio::select! {
+            biased;
+            end = &mut response => end,
+            () = drain(self.reply, body) => response.await,
         }
     }
 
     /// 写不进去不等于请求失败：源站可能已经应答并停止接收，结果由读取一侧判断。
-    async fn send(&self, body: &mut mpsc::Receiver<Body>) -> Infallible {
+    async fn send(&self, body: &mut mpsc::Receiver<Body>) {
         let mut out = BytesMut::new();
         let writer = request_out(self.head, self.host, &mut out);
+        let mut invited = self.head.expect == Expect::Continue;
         loop {
             // 已经到达的正文与前面的内容一次写出，没有更多内容时必须先写完再等。
             let item = match body.try_recv() {
                 Ok(item) => item,
                 Err(_) => {
                     if !out.is_empty() {
-                        if self.channel.write(mem::take(&mut out).freeze()).await.is_err() {
+                        let data = mem::take(&mut out).freeze();
+                        if self.channel.write_with_progress(data, || self.reply.touch()).await.is_err() {
                             break;
                         }
-                        self.reply.touch();
                     }
                     let Some(item) = body.recv().await else { break };
                     item
                 }
             };
+            if invited {
+                self.reply.uploaded();
+                invited = false;
+            }
             match item {
                 Body::Data(data) => encode(writer, &data, &mut out),
                 Body::End(trailers) => writer.end(&trailers, &mut out),
             }
         }
-        std::future::pending().await
     }
 
-    async fn receive(&self) -> Result<End> {
+    async fn receive(&self, rejected: &Notify) -> Result<End> {
         let mut input = BytesMut::new();
         let mut heads = HeadReader::new(None);
         let head = loop {
@@ -255,7 +267,11 @@ impl Transfer<'_> {
                 return Err(Fault::new(INCOMPLETE, "源站没有返回响应"));
             }
         };
-        let (writer, keep) = self.reply.start(|out| response_out(&head, self.head, out));
+        let (writer, keep) = self.reply.start(|out| response_out(&head, self.head, out))?;
+        // 413 明确拒收请求体；不能由错误类别推断拒收，错误详情也可能取决于余下的上传。
+        if head.status == 413 {
+            rejected.notify_one();
+        }
         let mut body = BodyReader::new(head.framing, None);
         loop {
             let item = match body.next(&mut input)? {
@@ -298,7 +314,7 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
     };
-    use wataru_base::sock;
+    use wataru_base::{clock::within, sock};
     use wataru_tunnel::Tcp;
 
     async fn sockets() -> (TcpStream, TcpStream) {
@@ -341,6 +357,81 @@ mod tests {
         fn transfer(&self) -> Transfer<'_> {
             let Self { channel, head, reply } = self;
             Transfer { channel, head, host: "h", reply }
+        }
+    }
+
+    // macOS 会自行扩大套接字缓冲，无法保证一段内容必须分几次才能写完。
+    #[cfg(target_os = "linux")]
+    mod progress {
+        use super::*;
+        use tokio::{net::TcpSocket, time};
+
+        /// 每次确认又有一部分写入后才推进时间。尚未写完整段时，总耗时就已超过期限。
+        async fn slow_reader(upload: bool) {
+            let listener = TcpSocket::new_v4().unwrap();
+            listener.set_recv_buffer_size(4096).unwrap();
+            listener.bind(([127, 0, 0, 1], 0).into()).unwrap();
+            let listener = listener.listen(1).unwrap();
+            let sender = TcpSocket::new_v4().unwrap();
+            sender.set_send_buffer_size(4096).unwrap();
+            let (sender, receiver) = tokio::join!(sender.connect(listener.local_addr().unwrap()), listener.accept());
+            let mut reader = receiver.unwrap().0;
+            let tcp = Tcp::new(sender.unwrap());
+            tcp.meter().start();
+            let channel = Channel::Tcp(tcp);
+
+            let request =
+                format!("PUT http://h/ HTTP/1.1\r\nHost: h\r\nContent-Length: {BUFFER}\r\nConnection: close\r\n\r\n");
+            let head = HeadReader::new(None).request(&mut request.as_bytes().into()).unwrap().unwrap();
+            let reply = Reply::new();
+            let payload = vec![7; BUFFER];
+            let writing = async {
+                if upload {
+                    let (tx, mut body) = mpsc::channel(1);
+                    tx.send(Body::Data(payload.clone().into())).await.unwrap();
+                    let transfer = Transfer { channel: &channel, head: &head, host: "h", reply: &reply };
+                    transfer.run(&mut body).await.unwrap();
+                } else {
+                    let Channel::Tcp(tcp) = &channel else { unreachable!() };
+                    reply.push(|out| out.extend_from_slice(&payload));
+                    reply.write_to(tcp).await.unwrap();
+                }
+            };
+            let limit = Duration::from_secs(6);
+            let reading = async {
+                let expected = if upload { [request.as_bytes(), &payload].concat() } else { payload.clone() };
+                let mut received = vec![0; expected.len()];
+                reader.read_exact(&mut received[..1]).await.unwrap();
+                let mut read = 1;
+                for _ in 0..2 {
+                    let written = channel.meter().up() as usize;
+                    assert!(written < BUFFER, "已经写完整段");
+                    time::pause();
+                    time::advance(limit * 2 / 3).await;
+                    time::resume();
+                    // 比刚才已经写出的内容多读一个字节，确保期间至少又成功写入一次。
+                    reader.read_exact(&mut received[read..=written]).await.unwrap();
+                    read = written + 1;
+                }
+                reader.read_exact(&mut received[read..]).await.unwrap();
+                assert!(received == expected);
+            };
+            tokio::select! {
+                biased;
+                () = reply.stalled(limit) => panic!("写入仍有进展"),
+                () = writing => panic!("报文尚未结束"),
+                () = reading => {}
+            }
+        }
+
+        #[tokio::test]
+        async fn partial_writes_to_the_application_refresh_the_limit() {
+            slow_reader(false).await;
+        }
+
+        #[tokio::test]
+        async fn partial_writes_to_the_origin_refresh_the_limit() {
+            slow_reader(true).await;
         }
     }
 
@@ -393,6 +484,13 @@ mod tests {
                         let _ = upload.try_send(Body::Data(vec![1; 1000].into()));
                         tokio::task::yield_now().await;
                     }
+                    // 只等响应已经写出才排空上传，会与发完才读的应用互相等待。
+                    let rest = async {
+                        for _ in 0..2 {
+                            upload.send(Body::Data(vec![1; 1000].into())).await.unwrap();
+                        }
+                    };
+                    within(Duration::from_secs(3), rest).await.expect("拒收后应排空上传");
                 }
                 let mut received = Vec::new();
                 let _ = tokio::join!(direct.reply.write_to(&local), app.read_to_end(&mut received));
