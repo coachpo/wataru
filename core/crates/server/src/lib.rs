@@ -19,12 +19,21 @@ use wataru_base::{
     sock::raise_file_limit,
 };
 
-/// 角色入口。
+/// Linux 软件包中的独立出口命令。
 pub fn main(args: impl IntoIterator<Item = String>) -> ! {
+    run_cli("wataru-server", args)
+}
+
+/// 内核的出口角色。
+pub fn role(args: impl IntoIterator<Item = String>) -> ! {
+    run_cli("wataru-core server", args)
+}
+
+fn run_cli(command: &str, args: impl IntoIterator<Item = String>) -> ! {
     let config = match Config::load(args, &Env::process()) {
         Ok(Some(config)) => config,
         Ok(None) => {
-            print!("{HELP}");
+            print!("用法: {command} [选项]\n\n{HELP}");
             exit(0);
         }
         Err(fault) => fail(fault),

@@ -49,7 +49,7 @@ fn main() {
     let role = args.next().unwrap_or_default();
     match role.as_str() {
         "client" => wataru_client::main(args),
-        "server" => wataru_server::main(args),
+        "server" => wataru_server::role(args),
         "daemon" => wataru_supervisor::main(kernel(), args.collect()),
         "supervise" => wataru_supervisor::hosted(kernel()),
         "desktop" => wataru_control::main(kernel(), guard(), args.collect()),
@@ -59,9 +59,17 @@ fn main() {
         "local-tun" => wataru_local_tun::main(args.collect()),
         "subscription" => subscription(&args.collect::<Vec<_>>()),
         "recommended" => wataru_rule_sources::recommended::main(),
-        "loopback" => println!("{}", local_host(&args.next().unwrap_or_default())),
+        "loopback" => match args.next().as_deref().unwrap_or_default() {
+            "--help" | "-h" => {
+                println!("用法: wataru-core loopback <监听地址>\n\n将通配监听地址换成同族回环地址，其他地址原样输出。")
+            }
+            address => println!("{}", local_host(address)),
+        },
         "rules" => build_rules(args.collect()).unwrap_or_else(|fault| fail(fault)),
-        "version" => println!("{}", env!("CARGO_PKG_VERSION")),
+        "version" => match args.next().as_deref() {
+            Some("--help" | "-h") => println!("用法: wataru-core version\n\n显示内核版本。"),
+            _ => println!("{}", env!("CARGO_PKG_VERSION")),
+        },
         "help" | "--help" | "-h" => print!("{USAGE}"),
         _ => {
             eprint!("{USAGE}");
@@ -115,10 +123,15 @@ fn subscription(args: &[String]) -> ! {
 
 /// 生成随包规则库。给出目录时使用其中的发行数据，否则在线获取最新一版。
 fn build_rules(args: Vec<String>) -> Result<()> {
+    const USAGE: &str = "用法: wataru-core rules 输出文件 [本地发行数据目录]";
+    if args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+        println!("{USAGE}\n\n从发行数据生成离线规则库。省略目录时在线下载最新发行版。");
+        return Ok(());
+    }
     let (output, directory) = match &args[..] {
         [output] => (output, None),
         [output, directory] => (output, Some(directory)),
-        _ => return Err(Fault::plain("用法：wataru-core rules 输出文件 [本地发行数据目录]")),
+        _ => return Err(Fault::plain(USAGE)),
     };
     let release = match directory {
         Some(directory) => source::local_release(Path::new(directory))?,

@@ -5,7 +5,12 @@ use crate::{
     fault::{Fault, Result, errno_name},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use std::{collections::HashMap, fmt, io, time::Duration};
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    fmt, io,
+    time::Duration,
+};
 
 /// 握手阶段的期限：TLS 握手为绝对期限，协商与认证为空闲期限。
 pub const HANDSHAKE: Duration = Duration::from_secs(30);
@@ -17,19 +22,24 @@ pub const TOKEN_LENGTH: usize = 32;
 
 /// 进程环境的快照。测试传入自己的变量，不改写整个进程的环境。
 #[derive(Clone, Debug, Default)]
-pub struct Env(HashMap<String, String>);
+pub struct Env(HashMap<OsString, OsString>);
 
 impl Env {
     pub fn process() -> Self {
-        Self(std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect())
+        std::env::vars_os().collect()
     }
 
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.get(name).map(String::as_str)
+    /// 命令行未指定时才检查环境值的编码。无法解码的限制不能当作没有设置。
+    pub fn pick<'a>(&'a self, option: Option<&'a str>, name: &str) -> Result<Option<&'a str>> {
+        if option.is_some() {
+            return Ok(option);
+        }
+        let Some(value) = self.0.get(OsStr::new(name)) else { return Ok(None) };
+        value.to_str().map(Some).ok_or_else(|| Fault::plain(format!("环境变量 {name} 的值不是有效的 UTF-8")))
     }
 }
 
-impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for Env {
+impl<K: Into<OsString>, V: Into<OsString>> FromIterator<(K, V)> for Env {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(items: I) -> Self {
         Self(items.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
     }
@@ -83,11 +93,11 @@ pub fn file_fault(error: &io::Error, path: &str) -> Fault {
 
 /// 凭据文件优先于环境变量中的凭据。文件只去掉末尾一个换行，其余字节参与格式校验。
 pub fn load_token(file: Option<&str>, env: &Env) -> Result<Token> {
-    let text = if let Some(path) = file.or_else(|| env.get("TUNNEL_TOKEN_FILE")) {
+    let text = if let Some(path) = env.pick(file, "TUNNEL_TOKEN_FILE")? {
         let text = String::from_utf8_lossy(&read_file(path)?).into_owned();
         let trimmed = text.strip_suffix('\n').map(|text| text.strip_suffix('\r').unwrap_or(text));
         trimmed.unwrap_or(&text).to_owned()
-    } else if let Some(text) = env.get("TUNNEL_TOKEN") {
+    } else if let Some(text) = env.pick(None, "TUNNEL_TOKEN")? {
         text.to_owned()
     } else {
         return Err(Fault::plain("必须设置客户端凭据（--token-file / TUNNEL_TOKEN_FILE / TUNNEL_TOKEN）"));
@@ -116,15 +126,15 @@ pub struct Common {
 }
 
 pub fn load_common(options: &Options, env: &Env, default_port: u16, port_name: &str) -> Result<Common> {
-    let pick = |key: &str, name: &str| options.get(key).or_else(|| env.get(name));
-    let host = pick("host", "TUNNEL_HOST").unwrap_or("127.0.0.1").to_owned();
+    let pick = |key, name| env.pick(options.get(key), name);
+    let host = pick("host", "TUNNEL_HOST")?.unwrap_or("127.0.0.1").to_owned();
     if host.is_empty() {
         // 空串在系统接口里表示全部地址。没有写明的地址不能扩大监听范围。
         return Err(Fault::plain("监听地址不能为空").with_field("listenHost"));
     }
-    let port = pick("port", "TUNNEL_PORT").map_or(Ok(default_port), |value| parse_port(value, port_name))?;
+    let port = pick("port", "TUNNEL_PORT")?.map_or(Ok(default_port), |value| parse_port(value, port_name))?;
     let limit = |key, name, default: Duration, label| {
-        pick(key, name).map_or(Ok(default), |value| parse_timeout(value, label).map(Duration::from_millis))
+        pick(key, name)?.map_or(Ok(default), |value| parse_timeout(value, label).map(Duration::from_millis))
     };
     Ok(Common {
         host,
@@ -132,7 +142,7 @@ pub fn load_common(options: &Options, env: &Env, default_port: u16, port_name: &
         connect: limit("connectTimeoutMs", "TUNNEL_CONNECT_TIMEOUT_MS", CONNECT, "连接超时(毫秒)")?,
         heartbeat: limit("heartbeatTimeoutMs", "TUNNEL_HEARTBEAT_TIMEOUT_MS", HEARTBEAT, "隧道存活超时(毫秒)")?,
         stall: limit("stallTimeoutMs", "TUNNEL_STALL_TIMEOUT_MS", STALL, "无进展超时(毫秒)")?,
-        max_connections: pick("maxConnections", "TUNNEL_MAX_CONNECTIONS").map_or(
+        max_connections: pick("maxConnections", "TUNNEL_MAX_CONNECTIONS")?.map_or(
             Ok::<_, Fault>(MAX_CONNECTIONS),
             |value| {
                 let count = parse_integer(value, "连接上限")?;

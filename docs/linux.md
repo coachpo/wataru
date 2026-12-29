@@ -85,7 +85,8 @@ Mac 客户端的选择独立于 Linux 上由谁管理转发器：
 - `wataru status` 通过私有控制套接字核对运行目录与安装来源。退出码 0 表示所选本地进程在运行、出口已报告监听（如已选择），3 表示全部停止或没有启用的组件，1 表示故障或部分不可用。进程存活不等于线路可用。UU 的 `waiting_login` 表示待扫码，`unmanagedUU` 只报告管理器之外的账号状态；Cloudflare 的 `edgeReady` 来自本代连接器的[本机就绪接口](https://developers.cloudflare.com/tunnel/observability/)，未知时为 `null`。即使为 `true` 也不证明应用路由、Access、内层 TLS 或目标可达。
 - `wataru doctor` 检查配置和组件；本管理器的出口已监听时进行本机 TLS 身份、认证及协议能力探测。不拨业务目标，不代表远程线路实测。若启用 IP，还会以当前用户核对 helper 权限、设备和双栈转发；`wataru ip status` 单独查看这些信息和活动 MTU。检查不创建接口，`helperReady` 不代表接口未被占用或已配置回程。
 - `wataru stop` 后用 `wataru setup` 变更选项，未指定项保留。使用 `--no-uu`、`--no-cloudflare` 停用内置线路。仅需代理特定 TCP 服务时可用 `--allow-target 127.0.0.1:8080`；用 `--unrestricted` 显式解除。TCP 限制和 UDP/IP 不可同时启用。更多参数见 `wataru --help`。
-- TCP 使用 `wataru/tcp-1`，能力探测、UDP 和 IP 使用 `wataru/packet-1`。需要按目标的 UDP 会话时启用 `--udp`。完整 IP 隧道另外启用 `--tun`，务必先按 [Linux IP 出口](linux-tun.md) 配置权限、回程和恢复方案；普通启停不修改全局转发或防火墙。需要单独由其他进程管理器运行内层出口时使用 `wataru-server --help` 查看原参数；不要同时用两种方式绑定同一端口。
+- TCP 使用 `wataru/tcp-1`，能力探测、UDP 和 IP 使用 `wataru/packet-1`。需要按目标的 UDP 会话时启用 `--udp`。完整 IP 隧道另外启用 `--tun`，务必先按 [Linux IP 出口](linux-tun.md) 配置权限、回程和恢复方案；普通启停不修改全局转发或防火墙。
+- 由其他进程管理器单独运行内层出口时，执行 `wataru-server --help` 查看参数，直接用 `wataru-server` 加选项启动，不加 `server` 子命令。不要同时用两种方式绑定同一端口。
 
 ## 存储与 systemd
 

@@ -75,22 +75,23 @@ impl Config {
         if options.has("help") {
             return Ok(None);
         }
-        let pick = |key: &str, name: &str| options.get(key).or_else(|| env.get(name));
-        let server_text = pick("server", "TUNNEL_SERVER").unwrap_or_default().to_owned();
-        let server = match server_text.as_str() {
-            _ if managed => None,
-            "" => return Err(Fault::plain("缺少服务器地址：--server <主机[:端口]>")),
-            text => Some(
-                parse_authority(text, Some(DEFAULT_SERVER_PORT))
-                    .ok_or_else(|| Fault::plain(format!("服务器地址不合法: {text}")))?,
-            ),
+        let pick = |key, name| env.pick(options.get(key), name);
+        let (server, server_text) = if managed {
+            (None, String::new())
+        } else {
+            let text = pick("server", "TUNNEL_SERVER")?
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| Fault::plain("缺少服务器地址：--server <主机[:端口]>"))?;
+            let server = parse_authority(text, Some(DEFAULT_SERVER_PORT))
+                .ok_or_else(|| Fault::plain(format!("服务器地址不合法: {text}")))?;
+            (Some(server), text.to_owned())
         };
-        let target = pick("target", "TUNNEL_TARGET").map(|text| parse_fixed_target(text, "--target")).transpose()?;
+        let target = pick("target", "TUNNEL_TARGET")?.map(|text| parse_fixed_target(text, "--target")).transpose()?;
         let common = load_common(&options, env, DEFAULT_PORT, "本地监听端口")?;
         let token = load_token(options.get("tokenFile"), env)?;
         let host = server.as_ref().map(|server| server.host.as_str());
-        let name = pick("servername", "TUNNEL_TLS_SERVER_NAME").or(host).unwrap_or_default();
-        let ca_file = pick("caFile", "TUNNEL_TLS_CA_FILE").filter(|path| !path.is_empty());
+        let name = pick("servername", "TUNNEL_TLS_SERVER_NAME")?.or(host).unwrap_or_default();
+        let ca_file = pick("caFile", "TUNNEL_TLS_CA_FILE")?.filter(|path| !path.is_empty());
         let identity = Identity::load(name, ca_file, token)?;
         let policy_file = options.get("policyFile").map(str::to_owned);
         Ok(Some(Self { common, server, server_text, target, policy_file, identity }))

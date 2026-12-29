@@ -55,13 +55,12 @@ enum Setup {
 }
 
 async fn run(args: Vec<String>) -> ! {
-    let env = Env::process();
-    let enabled = |name| env.get(name) == Some("1");
+    let enabled = |name| std::env::var_os(name).is_some_and(|value| value == "1");
     let supervised = enabled("WATARU_SUPERVISED");
     let (sender, mut receiver) = inherited().and_then(Result::ok).unzip();
     let desktop = sender.clone().filter(|_| supervised && enabled("WATARU_DESKTOP")).map(Desktop::new);
     let managed = desktop.is_some() && enabled("WATARU_NETWORK");
-    let config = match Config::load(args, &env, managed) {
+    let config = match Config::load(args, &Env::process(), managed) {
         Ok(Some(config)) => config,
         Ok(None) => {
             print!("{HELP}");

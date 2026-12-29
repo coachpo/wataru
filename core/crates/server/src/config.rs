@@ -35,8 +35,6 @@ const FLAGS: &[(&str, &str)] = &[
 ];
 
 pub const HELP: &str = "\
-用法: wataru-core server [选项]
-
 Wataru 出口：认证后转发 TCP、可选 UDP 或原始 IP 包。不提供本地 SOCKS5/HTTP 代理。
 
   -p, --port <端口>             监听端口（默认 57723）
@@ -82,10 +80,10 @@ impl Config {
             return Ok(None);
         }
         let common = load_common(&options, env, DEFAULT_PORT, "端口")?;
-        let pick = |key: &str, name: &str| options.get(key).or_else(|| env.get(name));
+        let pick = |key, name| env.pick(options.get(key), name);
         let dns_ttl =
-            pick("dnsTtl", "TUNNEL_DNS_TTL").map_or(Ok(DNS_TTL), |value| parse_integer(value, "DNS 缓存有效期"))?;
-        let allow_target = pick("allowTarget", "TUNNEL_ALLOW_TARGET")
+            pick("dnsTtl", "TUNNEL_DNS_TTL")?.map_or(Ok(DNS_TTL), |value| parse_integer(value, "DNS 缓存有效期"))?;
+        let allow_target = pick("allowTarget", "TUNNEL_ALLOW_TARGET")?
             .map(|text| parse_fixed_target(text, "--allow-target"))
             .transpose()?;
         let udp = match options.get("udp") {
@@ -107,9 +105,9 @@ impl Config {
             access(helper, Access::EXEC_OK).map_err(|error| file_fault(&io::Error::from(error), helper))?;
         }
         let token = load_token(options.get("tokenFile"), env)?;
-        let identity = [("certFile", "TUNNEL_TLS_CERT_FILE"), ("keyFile", "TUNNEL_TLS_KEY_FILE")]
-            .map(|(key, name)| pick(key, name).filter(|path| !path.is_empty()));
-        let [Some(cert), Some(key)] = identity else {
+        let cert = pick("certFile", "TUNNEL_TLS_CERT_FILE")?.filter(|path| !path.is_empty());
+        let key = pick("keyFile", "TUNNEL_TLS_KEY_FILE")?.filter(|path| !path.is_empty());
+        let (Some(cert), Some(key)) = (cert, key) else {
             return Err(Fault::plain(
                 "TLS 服务器必须设置 --cert-file / --key-file（或 TUNNEL_TLS_CERT_FILE / TUNNEL_TLS_KEY_FILE）",
             ));
