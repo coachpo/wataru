@@ -70,6 +70,46 @@ async fn failed_probes_name_the_step_that_failed() {
     assert_eq!((&route["code"], &route["stage"]), (&json!("ECONNREFUSED"), &json!("TCP/TLS")));
 }
 
+/// 探测与业务都已提交 OPEN，但只有业务可能访问了目标。探测中断要更新健康和新连接的次序。
+#[tokio::test]
+async fn a_reset_before_the_probe_result_overrides_a_previous_success() {
+    let (main, backup, names) = (Exit::start("main").await, Exit::start("backup").await, Names::default());
+    let relay = Relay::start(&main).await;
+    let lines = [line("main", "uu", relay.port), line("backup", "tcp", backup.port)];
+    let network = network(&lines, &names, json!({"routePolicy": "preferUU"}));
+    let destination = target("a.test", 80);
+    assert_eq!(post(&network, &destination, "before").await.0.as_deref(), Ok("main"));
+    assert!(healthy(&sample(&network, "main")));
+
+    main.set(|behaviour| behaviour.hold_probes = true);
+    bind(&network);
+    main.probed(1).await;
+    relay.cut();
+    // 同一出口的下一条线路完成探测时，第一条的结果一定已经处理。
+    settled(&network, "backup", healthy).await;
+    let route = sample(&network, "main");
+    assert_eq!((&route["healthy"], &route["code"]), (&json!(false), &json!("ECONNRESET")));
+    assert_eq!(route["stage"], "TCP/TLS");
+    assert_eq!(post(&network, &destination, "after").await.0.as_deref(), Ok("backup"));
+    assert_eq!(main.opened(), ["a.test:80"]);
+}
+
+/// 协议错误会使探测失败，但不是外层连接故障，不能据此改变线路偏好。
+#[tokio::test]
+async fn a_malformed_probe_result_is_reported_without_demoting_the_line() {
+    let (main, backup, names) = (Exit::start("main").await, Exit::start("backup").await, Names::default());
+    let lines = [line("main", "uu", main.port), line("backup", "tcp", backup.port)];
+    let network = network(&lines, &names, json!({"routePolicy": "preferUU"}));
+    main.set(|behaviour| behaviour.probe_result = Some([0, 4, 0, 0])); // 未定义的能力位
+    bind(&network);
+    settled(&network, "backup", healthy).await;
+    let route = sample(&network, "main");
+    assert_eq!((&route["healthy"], &route["code"]), (&json!(false), &json!("ERR_PACKET_PROTOCOL")));
+    assert_eq!(route["stage"], "TCP/TLS");
+    assert!(main.business().is_empty());
+    assert_eq!(post(&network, &target("a.test", 80), "once").await.0.as_deref(), Ok("main"));
+}
+
 /// 没有探测过的线路，由第一次成功的业务证明它已接通。认证没有通过时两种途径都不得上报。
 #[tokio::test]
 async fn only_an_authenticated_connection_is_reported() {

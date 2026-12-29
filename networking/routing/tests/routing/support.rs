@@ -101,6 +101,8 @@ pub struct Behaviour {
     pub hold: Option<Step>,
     /// 只对探测停住。
     pub hold_probes: bool,
+    /// 用指定的 RESULT 代替正常的能力探测应答。
+    pub probe_result: Option<[u8; 4]>,
     pub capabilities: Capabilities,
     /// 拒绝连接的目标主机及其 RESULT。
     pub refused: HashMap<String, u8>,
@@ -156,6 +158,7 @@ impl Exit {
             behaviour: watch::Sender::new(Behaviour {
                 hold: None,
                 hold_probes: false,
+                probe_result: None,
                 capabilities: Capabilities { udp: true, ip: true },
                 refused: HashMap::new(),
                 resolver: Upstream::Answers,
@@ -358,7 +361,11 @@ impl Shared {
             tunnel.settle(Duration::from_secs(1)).await;
             return Ok(());
         }
-        tunnel.push(Bytes::copy_from_slice(&grant.encode(status::OK)))?;
+        let result = match request {
+            Request::Probe => self.behaviour.borrow().probe_result,
+            _ => None,
+        };
+        tunnel.push(Bytes::copy_from_slice(&result.unwrap_or_else(|| grant.encode(status::OK))))?;
         if *request == Request::Probe {
             tunnel.settle(Duration::from_secs(5)).await;
             return Ok(());

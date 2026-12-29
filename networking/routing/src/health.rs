@@ -3,7 +3,10 @@
 //! 每次探测都完成一次真实的 TLS 与认证，得到耗时和出口能力，不访问任何目标。同一出口的探测依次进行，
 //! 不与正在建链的业务争用出口名额。
 
-use crate::selection::{Selection, State};
+use crate::{
+    faults::is_before_target,
+    selection::{Selection, State},
+};
 use std::{convert::Infallible, mem, time::Duration};
 use wataru_base::{
     Abort, Result,
@@ -75,8 +78,11 @@ impl Selection {
                     current.verified(elapsed, capabilities);
                     verified = Some(port);
                 }
-                // 到期说明整次探测没有完成。即使停在等待能力应答，也是线路不通，不能当成目标的失败而忽略。
-                Err(fault) if fault.is(TIMED_OUT) => current.failed(elapsed, &fault.with_stage(stage::CONNECT)),
+                // 探测的 OPEN 不携带目标。能力应答和关闭期间的错误与整次探测超时一样归到建链，
+                // 仍按原错误码区分线路中断和协议错误。
+                Err(fault) if fault.is(TIMED_OUT) || !is_before_target(&fault) => {
+                    current.failed(elapsed, &fault.with_stage(stage::CONNECT));
+                }
                 Err(fault) => current.failed(elapsed, &fault),
             }
         }
