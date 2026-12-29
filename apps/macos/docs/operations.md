@@ -4,7 +4,15 @@ Wataru.app 提供一个固定的本地代理地址，在它背后随时更换网
 
 ## 安装和首次配置
 
-需要搭载 Apple 芯片（arm64）的 Mac，运行 macOS 14 或更高版本。核对安装包校验值，将 **Wataru.app** 拖入「应用程序」，推出磁盘镜像后从应用程序目录打开。不要使用开发用的 Loopback 包登录真实 UU。系统扩展依赖匹配的签名、能力和系统批准，临时签名不能代替正式安装。见[正式分发](#developer-id-分发)。第三方组件的许可证见应用包内的 `Contents/Resources/THIRD-PARTY-LICENSES.txt`。
+需要搭载 Apple 芯片（arm64）的 Mac，运行 macOS 14 或更高版本。从 [最新正式版](https://github.com/coachpo/wataru/releases/latest) 的 **Assets** 下载 `Wataru-v<版本>-macos-arm64.dmg` 和同名 `.sha256`。无需安装开发工具。把这一对文件单独放入新目录，在该目录执行：
+
+```bash
+shasum -a 256 -c Wataru-v*-macos-arm64.dmg.sha256
+```
+
+确认目标 DMG 显示 `OK` 后打开镜像，将 **Wataru.app** 拖入「应用程序」，推出磁盘镜像后从应用程序目录打开。已有安装时先看[升级与回退](migration.md#升级回退与恢复)。
+
+[CI 测试镜像](../../../docs/ci.md#下载和手动构建)的 `local` 和 `Loopback` 都是临时签名，不能替代[正式分发](#developer-id-分发)或用于系统扩展部署。前者含正式 UU 描述并与普通版共用数据目录，后者只支持回环 UU。不要在日常账号环境打开测试应用或绕过系统安全检查。第三方组件的许可证见应用包内的 `Contents/Resources/THIRD-PARTY-LICENSES.txt`。
 
 1. 打开引导，确认内置组件可用。还没有出口时点「先使用本机直连」，代理立即可用，以后再添加出口，代理地址不变。换机请先看[配置备份与恢复](backup.md)；从独立客户端切换请先看[逐路切换](migration.md#独立命令行客户端逐路切换)。
 2. **出口身份**：给出口命名，填写其证书里的服务器名称，例如 `exit.wataru.test`。选择出口提供的私有 CA 证书和客户端凭据文件；只有证书链受内核自带的公共根证书信任时才可省略 CA，系统钥匙串中的根证书不起作用。服务器私钥只留在出口服务器。证书名称、UU 设备和 Cloudflare 主机名是不同概念。
@@ -119,7 +127,7 @@ UU 的设备选择按设备 ID 保存，登录状态独立于线路。同一份�
 
 以下是构建与分发流程，不是使用应用的前提命令。获准后按[构建要求](../CONTRIBUTING.md)准备原生工具链，在仓库根执行。
 
-直接分发采用 [System Extension](https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment)。正式签名、提交 Apple 公证、发布和真实激活各自需要授权；本地构建或 CI 不会自动提交公证或发布。
+直接分发采用 [System Extension](https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment)。正式签名、提交 Apple 公证、发布和真实激活各自需要授权；本地构建或普通 CI 不会自动提交公证或发布。[标签发布流程](../../../docs/ci.md#正式发布)复用已验收的普通包二进制，按以下相同的签名和公证规则交付。
 
 分发检查按 [Apple TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) 分别核对两个描述文件的有效期、设备范围、实际签名叶证书、团队与应用标识，以及签名和描述文件中三类网络扩展能力与 App 的安装权限。它使用可读的 plist 做构建诊断，不替代系统对 DER 描述文件的验证。可在隔离容器内运行 `python3 -IB tests/packaging/macos-profiles.py`，仅用合成描述文件和公开测试证书检查拒绝分支。
 

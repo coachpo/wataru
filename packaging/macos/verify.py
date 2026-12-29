@@ -19,7 +19,7 @@ import notices
 
 VERSION = (ROOT / "VERSION").read_text().strip()
 LOCK = json.loads((ROOT / "packaging/runtime/lock.json").read_text())
-CS_RUNTIME = 0x00010000  # XNU kern/cs_blobs.h
+CS_ADHOC, CS_RUNTIME = 0x2, 0x00010000  # XNU kern/cs_blobs.h
 # 文件名 → 签名标识的后缀。系统服务的标识写在它自己的安装记录里。
 HELPERS = {"wataru-core": "wataru-core", "cloudflared": "cloudflared", "uu-client": "uu-client",
            "LocalTunOwner": "LocalTunOwner", "LocalTunService": "localtun"}
@@ -54,6 +54,7 @@ def inspect_binary(binary, identifier, arch, team):
     require(f"Identifier={identifier}" in details, f"{binary}: 签名标识不符")
     flags = re.search(r"^CodeDirectory\b.*\bflags=(0x[0-9a-fA-F]+)\b", signature, re.M)
     require(flags and int(flags[1], 16) & CS_RUNTIME, f"{binary}: 签名未启用强化运行时")
+    require(bool(int(flags[1], 16) & CS_ADHOC) == (team == "LOCALBUILD"), f"{binary}: 临时签名标志与构建类型不符")
     if team != "LOCALBUILD":
         require(f"TeamIdentifier={team}" in details
                 and any(line.startswith("Authority=Developer ID Application:") for line in details),

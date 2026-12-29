@@ -10,6 +10,7 @@ identifier=local.wataru.app
 application=service
 label=Wataru-local
 distribution=0
+from_service=0
 dmg=0
 for option in "$@"; do
   case "$option" in
@@ -19,10 +20,12 @@ for option in "$@"; do
       application=loopback
       label=Wataru-Loopback ;;
     --distribution) distribution=1 ;;
+    --from-service) from_service=1 ;;
     --dmg) dmg=1 ;;
-    *) echo "用法: bin/build-macos [--loopback | --distribution] [--dmg]" >&2; exit 2 ;;
+    *) echo "用法: bin/build-macos [--loopback | --distribution [--from-service]] [--dmg]" >&2; exit 2 ;;
   esac
 done
+if (( from_service && !distribution )); then echo "--from-service 仅用于分发组装" >&2; exit 2; fi
 
 team=LOCALBUILD
 sign=(--force --options runtime --sign - --timestamp=none)
@@ -46,31 +49,38 @@ if (( dmg )) && [[ -e "$image" || -L "$image" ]]; then
   exit 1
 fi
 
-swift build --package-path "$project" -c release
-products=$(swift build --package-path "$project" -c release --show-bin-path)
+mkdir -p "$project/.build"
 app="$project/.build/$name.app"
 work=$(mktemp -d "$project/.build/assemble.XXXXXXXX")
 trap 'rm -r -- "$work"' EXIT
 bundle="$work/$name.app"
 contents="$bundle/Contents"
 extension="$contents/Library/SystemExtensions/$identifier.network.systemextension"
-mkdir -p "$contents/MacOS" "$contents/Resources" "$extension/Contents/MacOS"
-cp "$products/Wataru" "$contents/MacOS/"
-cp "$products/WataruNetwork" "$extension/Contents/MacOS/"
-cp -R "$products/Wataru_Wataru.bundle" "$contents/Resources/"
-cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
-python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
-cp "$products/LocalTunService" "$products/LocalTunOwner" "$contents/Helpers/"
-cargo fetch --locked --target "$target" --manifest-path hosts/Cargo.toml
-bash packaging/macos/build-core.sh "$contents/Helpers/wataru-core"
+if (( from_service )); then
+  # 复用已验收的二进制和声明。下面重新生成两份 plist，嵌入描述文件并逐层正式签名。
+  bash packaging/macos/extract.sh "dist/Wataru-local-v$version-macos-$arch.dmg" "$bundle"
+  python3 -IB packaging/macos/verify.py "$bundle" service LOCALBUILD
+else
+  swift build --package-path "$project" -c release
+  products=$(swift build --package-path "$project" -c release --show-bin-path)
+  mkdir -p "$contents/MacOS" "$contents/Resources" "$extension/Contents/MacOS"
+  cp "$products/Wataru" "$contents/MacOS/"
+  cp "$products/WataruNetwork" "$extension/Contents/MacOS/"
+  cp -R "$products/Wataru_Wataru.bundle" "$contents/Resources/"
+  cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
+  python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
+  cp "$products/LocalTunService" "$products/LocalTunOwner" "$contents/Helpers/"
+  cargo fetch --locked --target "$target" --manifest-path hosts/Cargo.toml
+  bash packaging/macos/build-core.sh "$contents/Helpers/wataru-core"
 
-(
-  cd "$transport"
-  cargo fetch --locked --target "$target"
-  if [ "$application" = loopback ]; then set -- --loopback; else set --; fi
-  bash scripts/package-macos.sh "$@" "$contents/Helpers/uu-client"
-)
-python3 -IB packaging/licenses/notices.py "$contents"
+  (
+    cd "$transport"
+    cargo fetch --locked --target "$target"
+    if [ "$application" = loopback ]; then set -- --loopback; else set --; fi
+    bash scripts/package-macos.sh "$@" "$contents/Helpers/uu-client"
+  )
+  python3 -IB packaging/licenses/notices.py "$contents"
+fi
 
 # Bundle 身份、系统扩展名和 NEMachServiceName 必须作为整体切换。
 cp "$project/Info.plist" "$contents/"
@@ -109,8 +119,8 @@ codesign "${sign[@]}" --identifier "$identifier.localtun" "$contents/Helpers/Loc
 if (( distribution )); then
   render App.entitlements "$work/App.entitlements"
   render Network.entitlements "$work/Network.entitlements"
-  cp "$WATARU_APP_PROFILE" "$contents/embedded.provisionprofile"
-  cp "$WATARU_NETWORK_PROFILE" "$extension/Contents/embedded.provisionprofile"
+  install -m 644 "$WATARU_APP_PROFILE" "$contents/embedded.provisionprofile"
+  install -m 644 "$WATARU_NETWORK_PROFILE" "$extension/Contents/embedded.provisionprofile"
   plutil -replace WataruNetworkProvisioned -bool YES "$contents/Info.plist"
   codesign "${sign[@]}" --entitlements "$work/Network.entitlements" "$extension"
   codesign "${sign[@]}" --entitlements "$work/App.entitlements" "$bundle"

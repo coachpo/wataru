@@ -14,6 +14,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/runtime/*/cloudflared-darwin-arm64
+          key: runtime-darwin-arm64-${{ hashFiles('packaging/runtime/lock.json', 'packaging/runtime/fetch.py') }}
       - name: Prepare the locked toolchain and verified runtime archives
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rust-src --component rustfmt --component clippy
@@ -50,26 +54,16 @@ jobs:
         run: |
           bin/build-macos --dmg
           bin/test-macos --with-local-tun --filter LocalTunRuntimeTests
-          bash tests/packaging/macos.sh --service "apps/macos/.build/Wataru.app"
+          bash tests/packaging/macos.sh --service "dist/Wataru-local-v$(cat VERSION)-macos-arm64.dmg"
+      - uses: ./.github/actions/archive
+        with:
+          kind: macos-arm64-local
+          directory: dist
       - name: Build and verify the ad hoc Loopback app
         run: |
           bin/build-macos --loopback --dmg
-          bash tests/packaging/macos.sh "apps/macos/.build/Wataru Loopback.app"
-      - name: Verify and hash both test images for this Mac
-        working-directory: dist
-        run: |
-          version=$(cat ../VERSION)
-          for variant in local Loopback; do
-            file="Wataru-$variant-v$version-macos-arm64.dmg"
-            hdiutil verify "$file"
-            shasum -a 256 "$file" > "$file.sha256"
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'workflow_dispatch'
+          bash tests/packaging/macos.sh "dist/Wataru-Loopback-v$(cat VERSION)-macos-arm64.dmg"
+      - uses: ./.github/actions/archive
         with:
-          name: candidate-macos-arm64
-          path: |
-            dist/Wataru-local-v*-macos-arm64.dmg*
-            dist/Wataru-Loopback-v*-macos-arm64.dmg*
-          if-no-files-found: error
-          retention-days: 1
+          kind: macos-arm64-Loopback
+          directory: dist
