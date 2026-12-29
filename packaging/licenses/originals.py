@@ -53,15 +53,6 @@ ZSTD_CHOICE = ("this source code is licensed under both the bsd-style license "
                "(found in the license file in the root directory of this source tree) "
                "and the gplv2 (found in the copying file in the root directory of this source tree).")
 SKIPPED = {"test", "tests", "benches", "examples", "fuzz", "target"}
-# 各种源文件的行注释。块注释都是 /* */。
-COMMENTS = {
-    **dict.fromkeys((".c", ".cc", ".cpp", ".go", ".h", ".inc", ".inl", ".rs"), "//"),
-    **dict.fromkeys((".S", ".s"), "//|#"), ".asm": ";",
-}
-BLOCKS = {
-    mark: re.compile(rf"/\*(?s:.*?)\*/|(?m:^[ \t]*(?:{mark}).*\n?)(?:[ \t]*(?:{mark}).*\n?)*")
-    for mark in set(COMMENTS.values())
-}
 MARKERS = re.compile(r"(?m)^[ \t]*(?://[/!]?|/\*+!?|\*+/?|[#;>])+[ \t]?|[ \t]*\*+/[ \t]*$")
 # 要求随副本保留全文的授权语句。
 GRANTS = re.compile("permission is hereby granted|permission to use copy modify|notice is preserved"
@@ -69,6 +60,25 @@ GRANTS = re.compile("permission is hereby granted|permission to use copy modify|
 COPYRIGHT = re.compile(
     r"\bcopyright\b[ \t]*(?:\(c\)|©|\d{4}|by\b)|©[ \t]*\d{4}"
     r"|^\W*copyright[ \t]+(?!(?:notice|and|holder|file|owner|law|is|in|of)\b)\w", re.I)
+
+
+def comment_tokens(mark, *raw, nested=False):
+    # 一次匹配完整的字面量或注释，避免把字符串中的注释符、注释中的引号当作起点。
+    # 首行可以在代码之后，续行必须只含注释。
+    line = rf"(?:{mark})[^\n]*"
+    block = r"/\*" if nested else r"/\*.*?\*/"
+    comment = rf"(?P<comment>{block}|{line}(?:\n[ \t]*{line})*)"
+    return re.compile("|".join((*raw, r'"(?:\\.|[^"\\])*"', r"'(?:\\.|[^'\\\n])'", comment)), re.S)
+
+
+COMMENTS = {
+    ".rs": comment_tokens("//", r'r(?P<hashes>#*)".*?"(?P=hashes)', nested=True),
+    ".go": comment_tokens("//", r"`[^`]*`"),
+    **dict.fromkeys((".c", ".cc", ".cpp", ".h", ".inc", ".inl"),
+                    comment_tokens("//", r'R"(?P<tag>[^\s()\\]{0,16})\(.*?\)(?P=tag)"')),
+    **dict.fromkeys((".S", ".s"), comment_tokens("//|#")),
+    ".asm": comment_tokens(";", r"'[^'\n]*'", r"`(?:\\.|[^`\\])*`"),
+}
 
 
 def decode(data):
@@ -149,6 +159,31 @@ def restricted_terms(words):
     return RESTRICTIONS.findall(words)
 
 
+DELIMITERS = re.compile(r"/\*|\*/")
+
+
+def comment_blocks(path):
+    source = decode(path.read_bytes())
+    position = 0
+    while match := COMMENTS[path.suffix].search(source, position):
+        position = match.end()
+        block = match["comment"]
+        if block is None:
+            continue
+        if block == "/*":
+            # Rust 块注释允许嵌套。注释内的引号不是字面量，只有成对的分隔符决定结束位置。
+            depth = 1
+            for delimiter in DELIMITERS.finditer(source, position):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if depth == 0:
+                    position = delimiter.end()
+                    break
+            else:
+                position = len(source)
+            block = source[match.start():position]
+        yield block
+
+
 def comments(paths, texts):
     """只写在源码注释里的许可和版权声明。texts 已有的不重复。另返回注释里写明适用的许可证。"""
     known = " ".join(map(plain, texts))
@@ -157,8 +192,7 @@ def comments(paths, texts):
         if path.suffix not in COMMENTS:
             continue
         # 独立的条款可能没有标题或版权行。按注释语法切分后直接使用下方的识别规则。
-        for match in BLOCKS[COMMENTS[path.suffix]].finditer(decode(path.read_bytes())):
-            block = match.group()
+        for block in comment_blocks(path):
             words, text = plain(block), MARKERS.sub("", block)
             claims.update(re.findall(r"SPDX-License-Identifier:[ \t]*(.*\S)", text))
             if "licensed under the apache license" in words:

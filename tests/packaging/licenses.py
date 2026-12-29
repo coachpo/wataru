@@ -196,6 +196,32 @@ class NoticeTests(unittest.TestCase):
                     self.crate("linked", source=f"{prefix}// {clause}\n")
                     self.rejects(notices.write, "linked 1.0.0: 原文提到")
 
+    def test_trailing_comments_are_checked_including_continuations(self):
+        for source in ("pub fn borrowed() {} // Subject to the Commons Clause.",
+                       "pub fn example() {} /* definitions /* generated */ Subject to the Commons Clause. */",
+                       'const URL: &str = "https://example.org"; // Subject to the Commons\n    // Clause.\n'):
+            with self.subTest(source):
+                self.crate("linked", source=source)
+                self.rejects(notices.write, "linked 1.0.0: 原文提到 commons clause")
+
+    def test_only_real_comments_contribute_source_notices(self):
+        for suffix, code, mark in (
+            ("rs", "pub fn borrowed() {}", "//"),
+            ("rs", '/* /* /* omitted */ */ */ const SAMPLE: &str = "// Subject to the Commons Clause.";', "//"),
+            ("rs", r'''const QUOTE: char = '"'; const SAMPLE: &str = "\" // Subject to the Commons Clause.";''', "//"),
+            ("rs", 'const SAMPLE: &str = r#"\n" // Copyright 2010 Example\n/* Subject to the Commons Clause. */\n"#;', "//"),
+            ("cpp", 'auto sample = R"tag(" // Subject to the Commons Clause.)tag";', "//"),
+            ("go", 'var sample = `// Subject to the Commons Clause.`', "//"),
+            ("S", '.ascii "# Subject to the Commons Clause."', "#"),
+            ("asm", "db '; Subject to the Commons Clause.'", ";"),
+        ):
+            with self.subTest(suffix=suffix, code=code):
+                self.crate("linked")
+                (self.root / f"linked/example.{suffix}").write_text(f"{code} {mark} Copyright 2011 Example\n")
+                _, content = self.declaration()
+                inline = content.partition(">>> linked 1.0.0 | 源码注释\n\n")[2].partition("\n\n")[0]
+                self.assertEqual(inline, "Copyright 2011 Example")
+
     def test_abbreviated_terms_in_text_and_comments_are_checked(self):
         for term in ("GPL", "GPL-2.0-only", "GPLv2", "GPLv3", "LGPL-2.1", "AGPLv3", "MPL", "MPL-2.0"):
             statement = f"Licensed under {term}.\n"
