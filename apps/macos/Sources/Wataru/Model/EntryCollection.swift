@@ -507,12 +507,16 @@ final class EntryCollection {
             defer { stoppingAll = false }
             for (entry, expected) in owners {
                 let model = entry.model
+                var confirmed = false
                 model.serial(.stopping) {
                     try await model.stop(expected)
                     model.reconcile()
+                } success: {
+                    confirmed = true
                 }
                 await model.operation?.value
-                if model.snapshot.state != .absent {
+                // 失败后的核对也可能得到 absent，只有本次停止的成功回执才允许继续。
+                guard confirmed, model.snapshot.state == .absent else {
                     selected = entry
                     model.issue = model.issue ?? DesktopError.conflict.message
                     return

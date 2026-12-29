@@ -1089,6 +1089,36 @@ struct EntryCollectionTests {
         }
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func stopAllRequiresEachCleanupReplyEvenWhenTheListenerIsGone(quit: Bool, failFirst: Bool) async throws {
+        try await withCollection { collection in
+            let first = collection.primary
+            let second = try await addSecond(collection).model
+            _ = try await start(first)
+            _ = try await start(second)
+            let failed = failFirst ? first : second
+            if !failFirst { collection.select(collection.entries[0]) }
+            let presenter = collection.selected.model
+            try #require(presenter !== failed)
+            let control = try #require(failed.control as? SimulatedControl)
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            control.onStop = {
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            defer { control.onStop = nil }
+            var exited = false
+            collection.onQuit = { exited = true }
+            if quit { presenter.requestQuit(keepRunning: false) } else { collection.requestStopAll() }
+            try await confirm(presenter)
+            while collection.stoppingAll { await Task.yield() }
+            #expect(!exited && collection.selected.model === failed)
+            #expect(failed.snapshot.state == .absent && failed.feedbackMessage.contains(failure.message))
+            #expect(control.actions.filter { $0 == .stop }.count == 1)
+            #expect(second.snapshot.state == (failFirst ? .listening : .absent))
+        }
+    }
+
     @Test func anOldStopAllPromptCannotStopAReplacementListener() async throws {
         try await withCollection { collection in
             let first = collection.primary
