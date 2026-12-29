@@ -19,25 +19,6 @@ private actor RecommendedRecorder {
     }
 }
 
-@MainActor
-private final class RecommendedProbeControl: DesktopControlling {
-    var failing = false
-    private(set) var probed: [Instance] = []
-
-    func call<T: Decodable & Sendable>(
-        _ request: ControlRequest, using runtime: RuntimeConfig, progress: ProgressHandler?
-    ) async throws -> T {
-        try #require(request.action == .probe)
-        probed.append(try #require(request.expected))
-        if failing { throw DesktopError.offline }
-        let probe = try #require(request.probe)
-        let item = try #require(probe.cases.first)
-        let result = ProbeProgress(probeID: probe.probeID, caseID: item.caseID, protocol: item.protocol,
-                                   stage: .response, outcome: .succeeded, httpStatus: 200, elapsedMs: 42)
-        return try #require(ProbeResponse(probeID: probe.probeID, results: [result]) as? T)
-    }
-}
-
 private struct PublishedProbe: Decodable, Equatable {
     let id: String
     let seq: Int
@@ -250,7 +231,7 @@ struct RecommendedTests {
     }
 
     @Test func switchingRecommendedGroupsKeepsProbeSequenceWithinOneCapture() async throws {
-        try await fixtures(control: RecommendedProbeControl()) { store, collection, managed, _ in
+        try await fixtures(control: GroupProbeControl()) { store, collection, managed, _ in
             let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"))
             try config.save(to: store, replacing: .init())
             let health = collection.localTun.health
@@ -299,7 +280,7 @@ struct RecommendedTests {
     }
 
     @Test func switchingRecommendedGroupsPreservesRecoveryOnlyForContinuousInstances() async throws {
-        let control = RecommendedProbeControl()
+        let control = GroupProbeControl()
         try await fixtures(control: control) { store, collection, managed, _ in
             let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"),
                                               thresholds: LocalTunHealthPolicy(failures: 2, recoveries: 2))
@@ -360,9 +341,166 @@ struct RecommendedTests {
         }
     }
 
+    @Test func groupSwitchAndLiveRebindingRetireOnlyTheReplacedComponentOrSession() async throws {
+        let control = GroupProbeControl()
+        try await fixtures(control: control) { store, collection, managed, _ in
+            let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"),
+                                              thresholds: LocalTunHealthPolicy(failures: 2, recoveries: 2))
+            try config.save(to: store, replacing: .init())
+            let health = collection.localTun.health
+            defer { health.stop() }
+            let file = store.directory.appending(path: "health.json")
+            let settings = LocalTunSettings(defaultEntry: "primary", fakeIP: true, domains: ["site.test"])
+            let plan = try managed.plan(for: settings, in: collection)
+            let auto = plan.healthSettings(additionalTargets: [RecommendedGroups.target(.auto)])
+            let stable = plan.healthSettings(additionalTargets: [RecommendedGroups.target(.stable)])
+            let entries = try plan.settings.resolve(in: collection, additionalTargets: [RecommendedGroups.target(.auto)])
+            let owners = try capturedOwners(in: collection)
+            let primary = collection.primary
+            let selected = try #require(primary.config.selectedRoute)
+            let secondary = collection.entries[1]
+            let uu = secondary.model
+            func metrics(_ component: Int, other: Int) -> Metrics {
+                let alternate = RouteHealth(id: "other", endpointID: selected.endpointID, kind: "tcp",
+                                            state: "ready", generation: other)
+                let route = RouteHealth(id: selected.id, endpointID: selected.endpointID, kind: "cloudflare",
+                                        state: "ready", generation: component)
+                return Metrics(seq: 1, sampleTimeMs: 1, upBytes: 0, downBytes: 0, activeCount: 0,
+                               tunnels: [], routes: [alternate, route], activeRouteID: alternate.id)
+            }
+            primary.snapshot.metrics = metrics(1, other: 1)
+            let connected = UUStatus(session: .connected, identity: .authorized, generation: 1, route: .p2p,
+                                     componentGeneration: 7)
+            uu.snapshot.transport = connected
+            try health.activate(settings: auto, in: collection, file: file, entries: entries, owners: owners)
+            await health.round?.value
+            let initial = try PublishedProbe.read(from: file)
+            try #require(initial.count == 2 && initial.allSatisfy { $0.available && $0.seq == 1 })
+
+            primary.snapshot.metrics = nil
+            uu.snapshot.transport = nil
+            try health.checkBindings(in: collection)
+            #expect(try PublishedProbe.read(from: file) == initial)
+            try health.refresh(settings: auto, in: collection, using: config)
+            await health.round?.value
+            primary.snapshot.metrics = metrics(1, other: 2)
+            uu.snapshot.transport = connected
+            try health.checkBindings(in: collection)
+            let before = try PublishedProbe.read(from: file)
+            #expect(before.count == 2 && before.allSatisfy { $0.available && $0.seq == 2 })
+            #expect(health.samples.values.allSatisfy { $0.successes == 2 })
+
+            primary.snapshot.metrics = metrics(2, other: 2)
+            control.failing = true
+            try health.activate(settings: stable, in: collection, file: file, entries: entries, owners: owners)
+            #expect(try PublishedProbe.read(from: file) == before.filter { $0.id == secondary.localTunID })
+            await health.round?.value
+            let firstFailure = try PublishedProbe.read(from: file)
+            #expect(firstFailure.count == 2 && firstFailure.allSatisfy { !$0.ok && $0.seq == 3 })
+            #expect(firstFailure.first { $0.id == "primary" }?.available == false)
+            #expect(firstFailure.first { $0.id == secondary.localTunID }?.available == true)
+
+            uu.snapshot.transport?.generation = 2
+            try health.checkBindings(in: collection)
+            #expect(try PublishedProbe.read(from: file) == firstFailure.filter { $0.id == "primary" })
+            try health.refresh(settings: stable, in: collection, using: config)
+            await health.round?.value
+            let failed = try PublishedProbe.read(from: file)
+            #expect(failed.count == 2 && failed.allSatisfy { !$0.available && !$0.ok && $0.seq == 4 })
+            #expect(health.samples[secondary.localTunID]?.failures == 1)
+            control.failing = false
+            for seq in 5...6 {
+                try health.refresh(settings: stable, in: collection, using: config)
+                await health.round?.value
+                let restored = try PublishedProbe.read(from: file)
+                #expect(restored.count == 2 && restored.allSatisfy { $0.ok && $0.seq == seq })
+                #expect(restored.first { $0.id == "primary" }?.available == (seq == 6))
+                #expect(restored.first { $0.id == secondary.localTunID }?.available == true)
+            }
+            primary.snapshot.metrics = metrics(3, other: 2)
+            control.failing = true
+            try health.refresh(settings: stable, in: collection, using: config)
+            await health.round?.value
+            let replaced = try PublishedProbe.read(from: file)
+            #expect(replaced.count == 2 && replaced.allSatisfy { !$0.ok && $0.seq == 7 })
+            #expect(replaced.first { $0.id == "primary" }?.available == false)
+            #expect(replaced.first { $0.id == secondary.localTunID }?.available == true)
+            uu.snapshot.transport?.componentGeneration = 8
+            try health.checkBindings(in: collection)
+            #expect(try PublishedProbe.read(from: file).map(\.id) == ["primary"])
+            #expect(try capturedOwners(in: collection) == owners)
+        }
+    }
+
+    @Test func aLateProbeCannotRestoreWithdrawnHealthEvenIfTheNextSnapshotLacksMetrics() async throws {
+        let control = GroupProbeControl()
+        try await fixtures(control: control) { store, collection, _, _ in
+            let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"))
+            try config.save(to: store, replacing: .init())
+            let health = collection.localTun.health
+            defer { health.stop() }
+            let file = store.directory.appending(path: "health.json")
+            let secondary = collection.entries[1]
+            let group = LocalTunGroup(name: "自建", members: [secondary.localTunID])
+            let settings = LocalTunSettings(defaultEntry: group.target, fakeIP: true, domains: ["site.test"], groups: [group])
+            let entries = try settings.resolve(in: collection)
+            let owners = try capturedOwners(in: collection)
+            let model = secondary.model
+            model.snapshot.transport = UUStatus(session: .connected, identity: .authorized, generation: 1,
+                                                route: .p2p, componentGeneration: 4)
+            try health.activate(settings: settings, in: collection, file: file, entries: entries, owners: owners)
+            await health.round?.value
+            try #require(health.samples[secondary.localTunID]?.available == true)
+
+            let (requests, gate) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+            var waiting = requests.makeAsyncIterator()
+            control.reply = { owner, result in
+                var response = result
+                response.routeID = owner.routeID
+                response.componentGeneration = 4
+                await withCheckedContinuation { wait in gate.yield(wait) }
+                return response
+            }
+            try health.refresh(settings: settings, in: collection, using: config)
+            let held = await waiting.next()
+            let release = try #require(held)
+            do {
+                defer { release.resume() }
+                model.snapshot.transport?.generation = 2
+                try health.checkBindings(in: collection)
+                #expect(try PublishedProbe.read(from: file).isEmpty)
+                model.snapshot.transport = nil
+            }
+            await health.round?.value
+            #expect(health.samples.isEmpty && !health.checking)
+            #expect(try PublishedProbe.read(from: file).isEmpty)
+
+            model.snapshot.transport = UUStatus(session: .connected, identity: .authorized, generation: 2,
+                                                route: .p2p, componentGeneration: 5)
+            let selected = try #require(model.snapshot.routeID)
+            for (route, component) in [("other", 5), (selected, 4), (selected, 5)] {
+                control.reply = { _, result in
+                    var response = result
+                    response.routeID = route
+                    response.componentGeneration = component
+                    return response
+                }
+                try health.refresh(settings: settings, in: collection, using: config)
+                await health.round?.value
+                let published = try PublishedProbe.read(from: file)
+                if route == selected && component == 5 {
+                    #expect(published.count == 1 && published.first?.seq == 5 && published.first?.available == true)
+                    #expect(health.samples[secondary.localTunID]?.successes == 1)
+                } else {
+                    #expect(published.isEmpty && health.samples.isEmpty)
+                }
+            }
+        }
+    }
+
     @Test(arguments: [false, true])
     func groupActivationWhileUnknownOnlyResumesTheCapturedInstance(switching: Bool) async throws {
-        let control = RecommendedProbeControl()
+        let control = GroupProbeControl()
         try await fixtures(control: control) { store, collection, managed, _ in
             let config = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"))
             try config.save(to: store, replacing: .init())
