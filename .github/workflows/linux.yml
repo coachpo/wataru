@@ -56,6 +56,7 @@ jobs:
               file="wataru-v$(cat VERSION)-linux-${{ matrix.arch }}.tar.gz"
               (cd /packages && sha256sum --strict --check "$file.sha256")
               python3 -IB tests/packaging/linux.py "/packages/$file"
+              python3 -IB tests/packaging/native-pair-relay.py
             '
       - name: Verify the packaged TUN helper in a dedicated dual-stack network namespace
         run: |
