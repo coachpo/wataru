@@ -317,6 +317,23 @@ async fn partial_empty_encoded_and_interrupted_responses_are_not_files() {
 }
 
 #[tokio::test]
+async fn only_self_delimited_files_survive_a_missing_tls_close_notify() {
+    let site = Site::start(|request| {
+        let body = match path(request) {
+            "/length" => "Content-Length: 2\r\n\r\nok",
+            "/chunks" => "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            _ => "Connection: close\r\n\r\nok",
+        };
+        Step::Cut(format!("HTTP/1.1 200 OK\r\n{body}").into_bytes())
+    })
+    .await;
+    let lab = Lab::new(site.port);
+    assert_eq!(lab.get("https://feed.example/length").await, file("ok"));
+    assert_eq!(lab.get("https://feed.example/chunks").await, file("ok"));
+    assert_eq!(lab.get(SOURCE).await, Err(DIRECT_FAILED));
+}
+
+#[tokio::test]
 async fn both_the_declared_and_the_received_size_are_limited() {
     let declared = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\na", FILE_LIMIT + 1);
     let site = Site::start(move |_| raw(declared.clone())).await;
