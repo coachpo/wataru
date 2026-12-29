@@ -43,9 +43,19 @@ async fn exchange(exit: &TestExit, packet: bool, bytes: &[u8]) -> Vec<u8> {
 
 const WRONG: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
 
+/// 进入 AUTH 的通知可以同步撤销本次建链。此时 TLS 已完成，不能发出任何凭据或目标。
+#[tokio::test]
+async fn cancelling_at_auth_entry_notifies_the_exit_before_credentials() {
+    cancel_auth(true).await;
+}
+
 /// 出口已验证 AUTH，但成功应答尚未到达入口。撤销只能发送 TLS 关闭通知，不能提交 OPEN。
 #[tokio::test]
 async fn cancelling_auth_without_fin_closes_tls_without_sending_open() {
+    cancel_auth(false).await;
+}
+
+async fn cancel_auth(before_offer: bool) {
     let tls = ServerTls::new(
         include_bytes!("../../../test/fixtures/tls-server.pem"),
         include_bytes!("../../../test/fixtures/tls-server-key.pem"),
@@ -57,7 +67,12 @@ async fn cancelling_auth_without_fin_closes_tls_without_sending_open() {
         let cancel = signal();
         let target = Target::new("target.test", 53);
         let opening = async {
-            let watch = |stage| assert_ne!(stage, stage::OPEN);
+            let watch = |stage| {
+                assert_ne!(stage, stage::OPEN);
+                if before_offer && stage == stage::AUTH {
+                    cancel.abort(Fault::aborted("撤销认证"));
+                }
+            };
             if protocol == Protocol::Tcp {
                 open_tcp(&view, &target, &cancel, &watch).await.err().unwrap()
             } else {
@@ -65,8 +80,15 @@ async fn cancelling_auth_without_fin_closes_tls_without_sending_open() {
             }
         };
         let accepting = async {
-            let (stream, negotiated) = tls.accept(peer.accept().await).await.unwrap();
+            let (mut stream, negotiated) = tls.accept(peer.accept().await).await.unwrap();
             assert_eq!(negotiated, protocol);
+            if before_offer {
+                released_without_fin(&hop, async move {
+                    assert_eq!(stream.read(&mut [0]).await.unwrap(), 0, "撤销后仍发送认证字节");
+                })
+                .await;
+                return;
+            }
             hop.swallow(&[Direction::In]);
             let tunnel = admit(stream, &view.identity.token, view.heartbeat, view.connect).await.unwrap();
             wataru_lab::until("扣住 AUTH 应答", view.connect, || hop.lost() > 0).await;

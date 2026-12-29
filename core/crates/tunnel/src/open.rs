@@ -123,9 +123,11 @@ async fn authenticate(
     let packet = protocol == Protocol::Packet;
     let Identity { name, tls, token } = &exit.identity;
     let tls = TlsDial { dial, name, tls, packet }.open(deadline).await?;
+    // 从通知阶段起就可能被撤销。先接管 TLS，核对期限和撤销后才允许写入凭据。
+    let authenticating = login(tls, token, exit.heartbeat);
     steps.enter(stage::AUTH);
     before_next(signal, deadline)?;
-    let tunnel = login(tls, token, exit.heartbeat).await?;
+    let tunnel = authenticating.await?;
     steps.enter(stage::OPEN);
     // 观察者可能刚刚取消，检查必须放在通知之后。
     before_next(signal, deadline)?;
