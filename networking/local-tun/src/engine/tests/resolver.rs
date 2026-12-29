@@ -9,7 +9,7 @@ use std::{collections::HashSet, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
-    task::spawn_local,
+    task::{spawn_blocking, spawn_local, yield_now},
     time::{advance, sleep, timeout},
 };
 use wataru_base::clock::Tick;
@@ -29,6 +29,22 @@ impl Upstream {
     fn calls(&self) -> (usize, usize) {
         (self.datagrams.borrow().len(), self.streams.borrow().len())
     }
+
+    async fn receives(&self, calls: (usize, usize)) {
+        let started = std::time::Instant::now();
+        while self.calls() != calls {
+            assert!(started.elapsed() < DEADLINE, "没有收到查询：{:?}", self.calls());
+            yield_now().await;
+        }
+    }
+}
+
+/// 冻结的时钟在运行时空闲时会跳到下一个期限，真实套接字上的报文却可能还没送达。
+/// 交出的句柄释放之前，时钟只随 `advance` 前进。
+fn hold_clock() -> std::sync::mpsc::Sender<()> {
+    let (hold, released) = std::sync::mpsc::channel();
+    spawn_blocking(move || released.recv());
+    hold
 }
 
 /// `tcp` 为空时不监听 TCP。TCP 上发完全部报文就关闭连接。
@@ -64,6 +80,7 @@ async fn delayed(udp: React, tcp: Option<React>, delay: Duration) -> Upstream {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut query = vec![0; stream.read_u16().await.unwrap().into()];
                 stream.read_exact(&mut query).await.unwrap();
+                log.borrow_mut().push(query.clone());
                 if !delay.is_zero() {
                     sleep(delay).await;
                 }
@@ -71,7 +88,6 @@ async fn delayed(udp: React, tcp: Option<React>, delay: Duration) -> Upstream {
                     stream.write_u16(reply.len() as u16).await.unwrap();
                     stream.write_all(&reply).await.unwrap();
                 }
-                log.borrow_mut().push(query);
             }
         });
     }
@@ -378,7 +394,8 @@ async fn a_closed_port_is_skipped_at_once() {
 }
 
 /// 只把实际发包的地址换成回环替身，经过分域解析和完整的虚拟 DNS 应答。
-async fn after_seven_silent_servers(last: Upstream) -> Vec<u8> {
+async fn after_seven_silent_servers(last: Upstream, finish: impl AsyncFnOnce(&Upstream)) -> Vec<u8> {
+    let _hold = hold_clock();
     let mut servers = join_all((0..7).map(|_| upstream(silent, None))).await;
     servers.push(last);
     let addresses: Vec<_> = servers.iter().map(|server| server.address).collect();
@@ -394,7 +411,16 @@ async fn after_seven_silent_servers(last: Upstream) -> Vec<u8> {
             async move { lookup(&name, family, &addresses).await }.boxed_local()
         });
     });
-    let reply = timeout(DEADLINE, lab.exchange(name, A, 1)).await.expect("请求超时").unwrap();
+    let pass = async {
+        for (index, server) in servers[..7].iter().enumerate() {
+            server.receives((1, 0)).await;
+            // 第一台等满 2 秒，其余各 1.5 秒。计时器按毫秒向上取整。
+            advance(Duration::from_millis(if index == 0 { 2001 } else { 1501 })).await;
+        }
+        finish(&servers[7]).await;
+    };
+    let (reply, ()) = tokio::join!(timeout(DEADLINE, lab.exchange(name, A, 1)), pass);
+    let reply = reply.expect("请求超时").unwrap();
     assert!(servers.iter().all(|server| server.calls().0 == 1));
     reply
 }
@@ -402,21 +428,35 @@ async fn after_seven_silent_servers(last: Upstream) -> Vec<u8> {
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn the_last_server_can_answer_before_the_request_expires() {
     for (udp, tcp) in [(good as React, None), (truncated, Some(good as React))] {
-        let last = delayed(udp, tcp, Duration::from_millis(1200)).await;
-        let reply = after_seven_silent_servers(last).await;
+        let delay = Duration::from_millis(1200);
+        let last = delayed(udp, tcp, delay).await;
+        let reply = after_seven_silent_servers(last, async |last| {
+            last.receives((1, 0)).await;
+            advance(delay + Duration::from_millis(1)).await;
+            if tcp.is_some() {
+                last.receives((1, 1)).await;
+                advance(delay + Duration::from_millis(1)).await;
+            }
+        })
+        .await;
         assert_eq!((code(&reply), address(&reply).as_deref()), (0, Some("198.51.100.7")));
     }
 }
 
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn eight_silent_servers_return_servfail_before_the_request_expires() {
-    let reply = after_seven_silent_servers(upstream(silent, None).await).await;
+    let reply = after_seven_silent_servers(upstream(silent, None).await, async |last| {
+        last.receives((1, 0)).await;
+        advance(Duration::from_millis(1501)).await;
+    })
+    .await;
     assert_eq!((code(&reply), address(&reply)), (2, None));
 }
 
 /// 原查询在第一台服务器等待时被取消。后续同名查询不能从原来的下一台继续。
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn a_cancelled_lookup_is_not_resumed_by_a_later_request() {
+    let _hold = hold_clock();
     let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let last = upstream(other, None).await;
     let servers = [first.local_addr().unwrap(), last.address];
@@ -450,6 +490,7 @@ async fn a_cancelled_lookup_is_not_resumed_by_a_later_request() {
 /// 线程停顿跨过整轮期限后，不能再为下一台服务器发起连接。
 #[tokio::test(flavor = "local", start_paused = true)]
 async fn an_expired_lookup_never_contacts_another_server() {
+    let hold = hold_clock();
     let first = upstream(truncated, None).await;
     let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let last = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -461,6 +502,7 @@ async fn an_expired_lookup_never_contacts_another_server() {
     };
     advance(DEADLINE).await;
     assert_eq!(request.await, None);
+    drop(hold);
     assert!(timeout(Duration::from_secs(1), last.accept()).await.is_err());
 }
 
