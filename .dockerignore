@@ -4,5 +4,7 @@
 **/*.token
 **/password
 **/*.password
+**/.uu-state
+**/*.account.json
 **/target
 **/.build
