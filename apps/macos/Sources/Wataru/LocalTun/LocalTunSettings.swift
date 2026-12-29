@@ -17,7 +17,7 @@ extension EntryCollection {
             if !running && !entry.model.hasKnownUpstreams {
                 return TCPUpstreamReview(blocker: "无法核实「\(entry.name)」的运行线路，请先刷新入口状态。")
             }
-            review.include(entry.model.config, of: entry.model, numericOnly: true)
+            review.include(entry.model.running, of: entry.model, numericOnly: true)
         }
         return review
     }
@@ -190,17 +190,25 @@ struct LocalTunSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// 协议栈按入口判断去向，入口自己不能再分流或改道，否则规则与实际路径对不上。
+    static func isEligible(_ config: Configuration) -> Bool {
+        guard case .route = config.outbound else { return false }
+        return !config.proxy.isFixed && config.capture.mode == .manual && config.policy.mode == .proxy &&
+            !config.policy.rules.contains(where: \.enabled) &&
+            config.routePolicies.values.allSatisfy { $0 == .locked }
+    }
+
     @MainActor
     static func eligibleEntry(_ entry: ProxyEntry) throws -> LocalTunEntry {
         let model = entry.model
         let config = model.record.current
         let snapshot = model.snapshot
-        guard !config.proxy.isFixed, config.capture.mode == .manual, config.policy.mode == .proxy,
-              !config.policy.rules.contains(where: \.enabled), config.routePolicy == .locked,
-              config.routePolicies.values.allSatisfy({ $0 == .locked }), let route = config.selectedRoute else {
-            throw CaptureFailure("「\(entry.name)」需为手动全局代理，锁定所选线路且不启用覆盖规则。")
+        guard isEligible(config), let route = config.remoteRoute else {
+            throw CaptureFailure("「\(entry.name)」需为手动全局代理，锁定一条线路且不启用覆盖规则。")
         }
-        guard !model.loadFailed, !model.needsReload, model.record.pending == nil,
+        // 切换线路期间原来的配置照常使用，入口仍然可用。
+        guard !model.loadFailed, !model.needsReload,
+              model.record.pending == nil || model.record.pending?.phase == .applying,
               snapshot.state == .listening, snapshot.instance != nil, snapshot.runID != nil,
               snapshot.configRevision == model.record.configRevision, snapshot.routeID == route.id,
               snapshot.metrics?.routePolicy.map({ $0 == RoutePolicy.locked.rawValue }) ?? true,

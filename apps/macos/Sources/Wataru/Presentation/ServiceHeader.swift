@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 同一份只读状态供窗口和菜单展示；不能据此编辑、探测或提交候选。
 struct ServicePresentation {
-    enum Context { case status, transition, awaitingStop, awaitingSave }
+    enum Context { case status, transition, awaitingStop, awaitingSave, switching }
 
     let state: ServiceState
     let config: Configuration
@@ -17,12 +17,13 @@ extension AppModel {
             return ServicePresentation(state: .starting, config: record.pending?.config ?? config, context: .transition)
         case .stopping:
             return ServicePresentation(state: .stopping, config: config, context: .transition)
-        case .validating, .idle: break
+        case .validating, .idle, .switching: break
         }
         let context: ServicePresentation.Context = switch snapshot.state {
         case .starting, .stopping, .backoff: .transition
         case .listening where recovery == .cancelledStart: .awaitingStop
         case .listening where recovery == .writeBack: .awaitingSave
+        case .listening where phase == .switching: .switching
         default: .status
         }
         return ServicePresentation(state: snapshot.state, config: config, context: context)
@@ -122,7 +123,7 @@ extension AppModel {
         case .pending: "未检查"
         case .checking: "正在检查"
         case .passed: "通过" + (probe.timeText.map { " · 检查于 \($0)" } ?? "")
-        case .failed: probe.selectedResult?.finding(for: serviceConfig.selectedRoute)?.title ?? "未通过"
+        case .failed: probe.selectedResult?.finding(for: serviceConfig.remoteRoute)?.title ?? "未通过"
         case .cancelled: "检查已取消"
         case .unknown: "未知"
         }
@@ -130,11 +131,11 @@ extension AppModel {
     }
 
     var canStart: Bool {
-        canEdit && !showWizard && config.selectedRoute != nil && config.errors.isEmpty
+        canEdit && !showWizard && config.outbound != nil && config.errors.isEmpty
     }
 
     var needsSetup: Bool {
-        config.endpoints.isEmpty || record.wizard != nil && config.selectedRoute == nil
+        config.outbound == nil && (config.endpoints.isEmpty || record.wizard != nil)
     }
 }
 
@@ -210,6 +211,13 @@ struct ServiceHeader: View {
                     .foregroundStyle(Palette.secondary)
                     .lineLimit(1).truncationMode(.middle)
             }
+            if model.visibleState == .listening {
+                HStack(spacing: 8) {
+                    Text(model.routeLabel).lineLimit(1).truncationMode(.middle).help(model.routeLabel)
+                    if let status = model.outboundStatus { OutboundStatusLabel(status: status) }
+                }
+                .font(.callout)
+            }
             if let target = model.serviceConfig.proxy.fixedTarget {
                 Text("固定目标  \(target)")
                     .foregroundStyle(Palette.secondary)
@@ -269,7 +277,7 @@ private struct UUStatusLines: View {
     }
 
     private var device: String {
-        let label = model.serviceConfig.selectedRoute?.uu?.label ?? "未选择"
+        let label = model.serviceConfig.remoteRoute?.uu?.label ?? "未选择"
         return model.uuStatus?.deviceOnline.map { "\(label) · \($0 ? "在线" : "离线")" } ?? label
     }
 
@@ -373,7 +381,7 @@ struct CheckSummary: View {
             }
             .buttonStyle(.plain).help("查看诊断详情")
         case .absent:
-            Label(model.canStart ? "启动\(model.config.proxy.entryName)后即可检查链路" : "请先完成线路与入口配置", systemImage: "info.circle")
+            Label(model.canStart ? "启动\(model.config.proxy.entryName)后即可检查链路" : "请先选择出口，或使用本机直连", systemImage: "info.circle")
                 .foregroundStyle(Palette.secondary)
         case .starting, .stopping, .loading:
             VStack(alignment: .leading, spacing: 6) {
@@ -397,7 +405,7 @@ struct CheckSummary: View {
     }
 
     private var detail: String? {
-        if let route = model.serviceConfig.selectedRoute, route.transport == .tcp,
+        if let route = model.serviceConfig.remoteRoute, route.transport == .tcp,
            let failure = probe.failure, failure.stage == .transport || failure.stage == .uu,
            let finding = probe.finding(for: route) {
             return "\(finding.title)。\(finding.suggestion)"
@@ -416,7 +424,7 @@ struct CheckSummary: View {
                     model.openConsole()
                     if model.needsSetup { model.continueSetup() }
                     else { model.navigate(.routes) }
-                } label: { actionText(model.needsSetup ? "继续配置" : "管理线路") }
+                } label: { actionText(model.needsSetup ? "继续配置" : "管理出口") }
                 .disabled(model.needsSetup && !model.canContinueSetup)
             }
         case .starting where placement == .menu && model.canCancelStart:

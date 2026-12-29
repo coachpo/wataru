@@ -3,26 +3,14 @@ import Foundation
 extension ControlRequest {
     /// 仅在发给内核时补入本次安装的组件位置，绝不随线路导入或从业务配置恢复。
     mutating func attachHelpers(uuClient: URL, cloudflared: URL, store: ConfigStore) {
-        func uuSettings(_ value: inout LaunchConfig.UU?) {
-            value?.helper = uuClient.path
-            value?.stateDir = store.uuDirectory.path
-        }
-        func accessSettings(_ value: inout LaunchConfig.Cloudflare?) {
-            value?.helper = cloudflared.path
-            value?.stateDir = store.cloudflareDirectory.path
-        }
-        if var config {
-            uuSettings(&config.uu)
-            accessSettings(&config.cloudflare)
-            for index in config.routes.indices {
-                uuSettings(&config.routes[index].uu)
-                accessSettings(&config.routes[index].cloudflare)
-            }
-            self.config = config
-        }
+        config?.components = .init(
+            uu: .init(helper: uuClient.path, stateDir: store.uuDirectory.path),
+            cloudflare: .init(helper: cloudflared.path, stateDir: store.cloudflareDirectory.path)
+        )
         uu?.helper = uuClient.path
         uu?.stateDir = store.uuDirectory.path
-        accessSettings(&cloudflare)
+        cloudflare?.helper = cloudflared.path
+        cloudflare?.stateDir = store.cloudflareDirectory.path
     }
 }
 
@@ -49,7 +37,8 @@ final class CoreControl: DesktopControlling {
         request.attachHelpers(uuClient: helper, cloudflared: cloudflared, store: store)
         let previous = channel
         if let previous, previous.connected, previous.runtime == runtime,
-           [.snapshot, .probe, .stop, .clearLearning, .networkChanged, .policyPreview].contains(request.action) {
+           [.snapshot, .probe, .stop, .apply, .checkRoute, .clearLearning, .networkChanged,
+            .policyPreview].contains(request.action) {
             return try await previous.send(request, progress: progress)
         }
         try await awaitAccess(to: runtime.corePath)
@@ -97,6 +86,7 @@ private extension ControlRequest {
     var watchdogSeconds: Int {
         switch action {
         case .probe: 245
+        case .apply where compare != true, .checkRoute: 45
         case .start: 30
         case .cloudflareLogin: 330
         case .updateRules: 180

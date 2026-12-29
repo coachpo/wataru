@@ -21,7 +21,7 @@ extension AppModel {
         do {
             if store.isAdditional, let primary = entries?.primary,
                try primary.capture.activeLease() != nil || primary.capture.busy ||
-                   primary.reservedConfiguration.map({ $0.capture.mode != .manual }) == true {
+                   primary.reservation.map({ $0.configuration.capture.mode != .manual }) == true {
                 issue = "浏览器登录可能经过主入口。请先在主入口恢复手动代理，再登录 Access。"
                 return
             }
@@ -33,7 +33,7 @@ extension AppModel {
                   lease.belongs(to: active), lease.profile == config.capture else { throw CaptureFailure.conflict }
             try capture.preflight(lease.profile)
             if lease.profile.mode.usesNetworkExtension,
-               pauseForCaptureReview(config, then: { self.requestAccessLogin(route) }) { return }
+               pauseForCaptureReview(config, routes: runningRoutes, then: { self.requestAccessLogin(route) }) { return }
             let other = lease.profile.mode == .tun || lease.profile.dnsProxy
                 ? "\n重新启用时系统可能停用其他 VPN 或 DNS 代理，期间请勿切换这些设置。" : ""
             confirm(Confirmation(
@@ -61,13 +61,13 @@ extension AppModel {
         periodicProbe.reset()
         pendingAutoStartVersion = nil
         // 暂停到恢复之间租约已移除，但仍须为主入口保留恢复意向，不能让另一入口在此时开始登录。
-        if lease != nil { reservedConfiguration = config }
+        if lease != nil { reservation = running }
         generation += 1
         accessPhase = lease == nil ? .browser : .pausing
         issue = nil
         operation = Task {
             defer {
-                if lease != nil { reservedConfiguration = nil }
+                if lease != nil { reservation = nil }
                 operation = nil
                 accessPhase = nil
                 showingQuitWait = false
@@ -80,7 +80,9 @@ extension AppModel {
                     guard let owner = current.instance, owner == snapshot.instance, lease.belongs(to: owner) else {
                         throw CaptureFailure.conflict
                     }
-                    if lease.profile.mode.usesNetworkExtension { try captureReview(for: config).validate() }
+                    if lease.profile.mode.usesNetworkExtension {
+                        try captureReview(for: config, routes: runningRoutes).validate()
+                    }
                     try await capture.stop(expected: owner, owner: lease.owner)
                 } catch {
                     issue = "未能安全暂停接管，未发起登录：\(error.localizedDescription)"
@@ -109,7 +111,7 @@ extension AppModel {
                         try await capture.resume(lease, snapshot: current)
                     }.value
                 } catch {
-                    issue = "Access 验证结束，尚未恢复接管：\(error.localizedDescription) 请在「设置 → 入口」核对并重试。"
+                    issue = "Access 验证结束，尚未恢复接管：\(error.localizedDescription) 请在「设置 → 系统接管」核对并重试。"
                     return
                 }
             }

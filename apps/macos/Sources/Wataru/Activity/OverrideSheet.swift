@@ -77,7 +77,7 @@ struct CenterOverrideSheet: View {
                     } else if seed.isLocalTun {
                         FieldNote("将规则加在本地规则首行，仅影响新连接。不会修改订阅或接管范围。")
                     } else {
-                        FieldNote("只加入此入口的分流草稿。请到「分流规则」确认保存，重启入口会中断现有连接。")
+                        FieldNote("只加入此入口的分流草稿。请到「分流规则」确认保存，已有连接不受影响。")
                     }
                     if let review {
                         GroupCard {

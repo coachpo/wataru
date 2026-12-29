@@ -15,6 +15,7 @@ enum BridgeFailure: LocalizedError, Equatable {
         case .closed: "Wataru 后台已断开。"
         case .packet: "IP 包与隧道设置不符。"
         case .settings: "出口返回了无法应用的地址、路由、DNS 或 MTU。"
+        case .rejected("ERR_POLICY_REJECT"): "分流规则拒绝了这个目标。"
         case .rejected("ERR_TUNNEL_CAPABILITY"): "出口不支持所需的隧道能力。请升级出口并启用相应功能。"
         case .rejected("ERR_TUN_DEVICE"): "Linux 出口虚拟接口未就绪，请检查占用、权限和双栈转发。"
         case .rejected("ERR_OUTSIDE"): "无法确认传输线路的路由排除项，未启用 TUN。"

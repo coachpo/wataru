@@ -27,7 +27,7 @@ extension AppModel {
               !initialRefresh, entries?.isMonitoring != false, entries?.stoppingAll != true,
               canProbe, !needsReload, !loadFailed, record.pending == nil, !probe.awaitingCompletion,
               let owner = snapshot.instance, owner.configRevision == record.configRevision,
-              owner.routeID == record.current.selectedRouteID,
+              owner.routeID == record.current.activeRouteID,
               pendingNetworkID == nil, networkUpdate == nil else { return nil }
         if let component = selectedComponent, component.state == "backoff" || component.state == "failed" { return nil }
         if let status = uuStatus, status.session != .connected { return nil }
@@ -95,7 +95,7 @@ extension AppModel {
         )
         try Task.checkCancellation()
         guard snapshot.instance == owner else { throw CancellationError() }
-        guard usesUU || config.selectedRoute?.transport == .cloudflare else {
+        guard usesUU || config.remoteRoute?.transport == .cloudflare else {
             if !periodic { refresh() }
             return reply
         }

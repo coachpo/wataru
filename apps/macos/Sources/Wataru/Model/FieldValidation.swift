@@ -2,11 +2,10 @@ import Foundation
 
 /// 一条控制错误只拒绝本次请求里的相应输入。定位用的线路不一定是该输入的所有者。
 final class RejectedField {
-    enum Owner { case route, endpoint, routes, policy, settings(SettingsTab) }
+    enum Owner: Equatable { case route, endpoint, routes, policy, settings(SettingsTab) }
 
     private enum Input: Equatable {
         case runtime(RuntimeConfig)
-        case fixedSupport(RuntimeConfig, String?)
         case uuSupport(RuntimeConfig)
         case destination(routeID: String, value: String)
         case identity(endpointID: String, value: String)
@@ -18,34 +17,36 @@ final class RejectedField {
         case capture(CaptureProfile, Bool)
         case bypass(CaptureMode, [String])
         case dns([String])
-        case policy(PolicyProfile, CaptureMode, RoutePolicy, String?)
+        case policy(PolicyProfile, CaptureMode, Outbound?)
+        case selection(Outbound?, fixed: Bool)
     }
 
     let field: String
     let routeID: String?
     private let input: Input?
-    private enum Capability { case fixed, uu }
-    private let capability: Capability?
-    var requiresSupport: Bool { capability != nil }
+    /// 内置 UU 组件与内核不配套，重新安装之前改什么输入都没有用。
+    let requiresSupport: Bool
 
     init(_ field: String, error: DesktopError, candidate: Configuration?, routeID: String?) {
         self.field = field
-        self.routeID = error.routeID ?? candidate?.selectedRouteID ?? routeID
-        let support: Capability? = error.code == "ERR_FIXED_UNSUPPORTED" ? .fixed : error.capability == "uu" ? .uu : nil
-        capability = support
+        self.routeID = error.routeID ?? candidate?.remoteRoute?.id ?? routeID
+        let support = error.capability == "uu"
+        requiresSupport = support
         var target = candidate
         if let route = error.routeID { target?.selectedRouteID = route }
-        input = target.flatMap { Self.input(field, in: $0, capability: support) }
+        input = target.flatMap { Self.input(field, in: $0, support: support) }
     }
 
     var owner: Owner? {
         switch field {
         case "tokenFile", "caFile", "serverName": .endpoint
         case "dialPort", "dialHost", "hostname", "endpointID", "device", "exitHost", "exitPort": .route
-        case "listenPort", "listenHost", "fixedTarget", "capture", "mtu", "bypass": .settings(.proxy)
-        case "routes", "routePolicy", "selectedRouteID": .routes
-        case "policy", "dnsServers": .policy
-        case "corePath", "connectSeconds", "heartbeatSeconds", "stallSeconds", "maxConnections":
+        case "listenPort", "listenHost": .settings(.proxy)
+        case "capture", "mtu", "bypass": .settings(.capture)
+        case "dnsServers": .settings(.dns)
+        case "routes", "endpoints", "selection", "selectedRouteID": .routes
+        case "policy": .policy
+        case "corePath", "fixedTarget", "connectSeconds", "heartbeatSeconds", "stallSeconds", "maxConnections":
             .settings(.advanced)
         default: nil
         }
@@ -62,15 +63,12 @@ final class RejectedField {
         return .identity(endpointID: endpoint.id, value: value)
     }
 
-    private static func input(_ field: String, in config: Configuration, capability: Capability?) -> Input? {
+    private static func input(_ field: String, in config: Configuration, support: Bool) -> Input? {
         let proxy = config.proxy
         switch field {
         case "corePath":
-            switch capability {
-            case .fixed: return .fixedSupport(config.runtime, proxy.fixedTarget)
-            case .uu: return config.selectedRoute?.transport == .uu ? .uuSupport(config.runtime) : nil
-            case nil: return .runtime(config.runtime)
-            }
+            guard support else { return .runtime(config.runtime) }
+            return config.selectedRoute?.transport == .uu ? .uuSupport(config.runtime) : nil
         case "device", "exitHost", "exitPort":
             guard let route = config.selectedRoute, route.transport == .uu else { return nil }
             let uu = route.uu ?? UUDestination()
@@ -91,7 +89,8 @@ final class RejectedField {
         case "capture", "mtu": return .capture(config.capture, proxy.isFixed)
         case "bypass": return .bypass(config.capture.mode, config.bypass)
         case "dnsServers": return .dns(config.dnsServers)
-        case "policy": return .policy(config.policy, config.capture.mode, config.routePolicy, config.selectedRouteID)
+        case "policy": return .policy(config.policy, config.capture.mode, config.outbound)
+        case "selection", "selectedRouteID": return .selection(config.outbound, fixed: proxy.isFixed)
         case "connectSeconds": return .limit(config.limits.connectSeconds)
         case "heartbeatSeconds": return .limit(config.limits.heartbeatSeconds)
         case "stallSeconds": return .limit(config.limits.stallSeconds)
@@ -102,7 +101,7 @@ final class RejectedField {
 
     func matches(_ candidate: Configuration) -> Bool {
         guard let input else { return false }
-        return input == Self.input(field, in: candidate, capability: capability)
+        return input == Self.input(field, in: candidate, support: requiresSupport)
     }
 
     // 预检不绑定端口，也不能排除实际分配地址与转发地址冲突。

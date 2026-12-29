@@ -51,9 +51,23 @@ enum PolicyAction: String, Codable, CaseIterable, Sendable {
 }
 
 enum RuleAction: String, Codable, CaseIterable, Sendable {
-    case direct, proxy
+    case direct, proxy, reject
 
-    var title: String { self == .direct ? "直连" : "代理" }
+    var title: String {
+        switch self {
+        case .direct: "直连"
+        case .proxy: "代理"
+        case .reject: "拒绝"
+        }
+    }
+
+    var explanation: String {
+        switch self {
+        case .direct: "明确指定直连后，即使连接失败也不会转用代理。"
+        case .proxy: "指定线路不可用时不会改为直连。留空时跟随默认出口，切换默认出口后随之变化。"
+        case .reject: "拒绝连接匹配的目标，不直连，也不经过出口。"
+        }
+    }
 }
 
 enum RuleKind: String, Codable, CaseIterable, Sendable {
@@ -107,11 +121,11 @@ struct PolicyRule: Codable, Equatable, Identifiable, Sendable {
         if let endpointID {
             return config.endpoints.first(where: { $0.id == endpointID })?.name ?? "未知出口"
         }
-        return "按线路策略代理"
+        return "默认出口"
     }
 
     func referenceError(in config: Configuration) -> String? {
-        if action == .direct && (endpointID != nil || routeID != nil) { return "直连规则不能指定出口或线路。" }
+        if action != .proxy && (endpointID != nil || routeID != nil) { return "\(action.title)规则不能指定出口或线路。" }
         if let endpointID, !config.endpoints.contains(where: { $0.id == endpointID }) {
             return "找不到指定的出口，请重新选择。"
         }
@@ -163,30 +177,20 @@ struct PolicyProfile: Codable, Equatable, Sendable {
     }
 }
 
-struct PolicyDraft: Equatable {
-    var policy: PolicyProfile
-    var resolvers: String
+/// 出口一侧使用的 DNS 服务器，以逗号或空白分隔。
+struct ResolverDraft: Equatable {
+    var text: String
 
-    init(_ config: Configuration) {
-        policy = config.policy
-        resolvers = config.dnsServers.joined(separator: ", ")
-    }
+    init(_ servers: [String]) { text = servers.joined(separator: ", ") }
 
     var servers: [String] {
-        resolvers.split { $0.isWhitespace || $0 == "," || $0 == "，" }.map(String.init)
+        text.split { $0.isWhitespace || $0 == "," || $0 == "，" }.map(String.init)
     }
 
-    var resolverError: String? {
+    var error: String? {
         for ip in servers where ip.contains("%") || (IPv4Address(ip) == nil && IPv6Address(ip) == nil) {
             return "请填写 IPv4 或 IPv6 地址，以逗号分隔。"
         }
         return nil
-    }
-
-    func applying(to current: Configuration) -> Configuration {
-        var next = current
-        next.policy = policy
-        next.dnsServers = servers
-        return next
     }
 }

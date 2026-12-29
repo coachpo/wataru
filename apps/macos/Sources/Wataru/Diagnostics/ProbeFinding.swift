@@ -52,6 +52,14 @@ extension ProbeProgress {
                 return .invalidOptions(fixed: self.protocol == .tcp)
             }
             return ProbeFinding("本地入口不可达", "请刷新本地状态并核对监听地址。", .proxy)
+        case .direct:
+            switch code {
+            case "ENOTFOUND", "EAI_AGAIN":
+                return ProbeFinding("本机无法解析目标域名", "请核对目标地址和这台 Mac 的 DNS 设置。", .target)
+            case "ECONNREFUSED": return ProbeFinding("目标拒绝连接", "请检查目标地址和服务端口。", .target)
+            case "ERR_SELF": return ProbeFinding("目标指向本地入口", "请将检查目标改为其他地址。", .target)
+            default: return ProbeFinding("本机未能连接目标", "请检查这台 Mac 的网络，或改用远端出口。", .target)
+            }
         case .uu:
             if let route, route.transport != .uu {
                 return ProbeFinding("线路连接失败", "请核对所选线路并重新检查。", .route)
@@ -65,11 +73,11 @@ extension ProbeProgress {
             let check = if let route, route.transport == .tcp { "请核对 \(route.address)" } else { "请核对线路地址" }
             switch code {
             case "ERR_ROUTE_RULE":
-                return ProbeFinding("线路选择与规则冲突", "请在「分流规则」中核对指定出口、线路与当前锁定的线路。")
+                return ProbeFinding("线路选择与规则冲突", "请在「分流规则」中核对规则指定的出口和线路。")
             case "ERR_ROUTE_UNAVAILABLE":
                 return ProbeFinding("所选线路不可用", "请核对线路类型、连接状态和出口配置。", .route)
             case "ERR_TUNNEL_CAPABILITY":
-                return ProbeFinding("出口未启用所需能力", "请在 Linux 出口核对 UDP 或 IP 隧道设置。", .route)
+                return ProbeFinding("出口未启用所需能力", "请在出口核对 UDP 或 IP 隧道设置。IP 隧道只由 Linux 出口提供。", .route)
             case "ERR_TUN_DEVICE":
                 return ProbeFinding("出口虚拟接口未就绪", "请在 Linux 端检查 TUN 设备权限和转发设置。")
             case "ERR_SELF":

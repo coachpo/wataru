@@ -23,9 +23,16 @@ enum Editor: Equatable {
     case endpoint(Endpoint)
 }
 
-enum SettingsTab: CaseIterable, Hashable { case general, proxy, advanced }
+enum SettingsTab: String, CaseIterable, Hashable {
+    case general = "通用", proxy = "本地代理", capture = "系统接管", dns = "DNS", routing = "线路偏好"
+    case advanced = "高级", backup = "备份与恢复", about = "关于"
+}
 
-enum OperationPhase { case idle, validating, starting, cancelling, stopping }
+enum OperationPhase {
+    case idle, validating, starting, cancelling, stopping
+    /// 运行中的入口正在改用另一份配置，监听和已有连接保持不变。
+    case switching
+}
 
 enum SaveSource { case record, editor, wizard, probes }
 
@@ -101,8 +108,17 @@ final class AppModel {
     var searchRequest = 0
     @ObservationIgnored private var showingSaveError = false
     var issue: String? {
-        didSet { showingSaveError = false }
+        didSet {
+            showingSaveError = false
+            if issue == nil { failedOutbound = nil }
+        }
     }
+    /// 没有换成的去向。原来的仍在使用，原因见 `issue`。
+    var failedOutbound: Outbound?
+    /// 正在换到的去向，入口确认之前原来的仍在使用。
+    var switchTarget: Outbound?
+    /// 切换途中又选的去向，只保留最后一次。
+    @ObservationIgnored var queuedOutbound: Outbound?
     var rejectedField: RejectedField?
     var failedRouteID: String? { rejectedField?.routeID }
     @ObservationIgnored private(set) var observedListenerID: String?
@@ -144,6 +160,7 @@ final class AppModel {
     var recoveringNetworkOnly = false
     var accessPhase: AccessPhase?
     @ObservationIgnored var selectedComponent: RouteHealth?
+    var routeChecks: [String: RouteCheck] = [:]
     private var failedSave: SaveSource?
     var saveFailed: Bool { failedSave != nil }
     var cancellationNeedsSave = false
@@ -159,7 +176,7 @@ final class AppModel {
     var recovery: Recovery?
 
     @ObservationIgnored var operation: Task<Void, Never>?
-    @ObservationIgnored var reservedConfiguration: Configuration?
+    @ObservationIgnored var reservation: Participant?
     @ObservationIgnored var draftSave: Task<Void, Never>?
     @ObservationIgnored var toastTimer: Task<Void, Never>?
     @ObservationIgnored var initialRefresh = true
@@ -189,7 +206,7 @@ final class AppModel {
                   actual.instance == owner, actual.bridge == bridge, self.snapshot.bridge == bridge,
                   actual.boundAddress == self.snapshot.boundAddress, actual.boundPort == self.snapshot.boundPort,
                   lease.profile == self.config.capture else { throw CaptureFailure.conflict }
-            try self.captureReview(for: self.config).validate()
+            try self.captureReview(for: self.config, routes: self.runningRoutes).validate()
         }
         load()
     }
@@ -214,13 +231,10 @@ final class AppModel {
     }
     var canProbe: Bool { !busy && snapshot.state == .listening && recovery == nil }
     var canCancelStart: Bool { phase == .starting && !capture.busy }
-    var usesUU: Bool { serviceConfig.selectedRoute?.transport == .uu }
+    var usesUU: Bool { serviceConfig.remoteRoute?.transport == .uu }
     /// 本次运行的 UU 会话。组件启动中或已退出时，监管者不报告它。只有客户端在重启时，会话仍然保持。
     var uuStatus: UUStatus? { usesUU ? snapshot.transport : nil }
-    var routeLabel: String {
-        guard let route = serviceConfig.selectedRoute, let endpoint = serviceConfig.selectedEndpoint else { return "未选择线路" }
-        return "\(endpoint.name) · \(route.name)"
-    }
+    var routeLabel: String { serviceConfig.outbound.map(serviceConfig.title) ?? "尚未选择出口" }
 
     func load() {
         recoveryLease = nil
@@ -231,8 +245,9 @@ final class AppModel {
             failedSave = nil
             needsReload = false
             issue = nil
-            showWizard = record.current.routes.isEmpty && record.wizard == nil && record.version == nil
-            if record.wizard != nil && record.current.routes.isEmpty { showWizard = true }
+            // 首次使用从引导开始。选过本机直连后，未完成的出口配置由用户自己继续。
+            showWizard = record.current.routes.isEmpty && !record.current.usesLocal &&
+                (record.wizard != nil || record.version == nil)
         } catch {
             loadFailed = true
             snapshot = ServiceSnapshot(state: .unknown)
@@ -309,7 +324,7 @@ final class AppModel {
         guard !busy else { return }
         // 启动回执丢失不等于提交失败。候选仍可能在重连时生效，离开表单不能撤销它。
         // 已确认启动失败的编辑、菜单启动时无关的输入仍属于用户草稿。
-        let submitted = pendingReplacesDraft && record.pending?.phase == .starting &&
+        let submitted = pendingReplacesDraft && [.starting, .applying].contains(record.pending?.phase) &&
             (recovery == nil || recovery == .writeBack)
         let unsavedEdit = dirty && !submitted
         let resume = {
@@ -389,7 +404,7 @@ final class AppModel {
 
     // 切换预检失败时仍在运行原线路。错误归属于候选，不能把用户引向原线路的有效凭据。
     private var failedEditor: Editor? {
-        guard let route = config.routes.first(where: { $0.id == (failedRouteID ?? config.selectedRouteID) }) else {
+        guard let route = config.routes.first(where: { $0.id == (failedRouteID ?? config.remoteRoute?.id) }) else {
             return nil
         }
         switch rejectedField?.owner {
@@ -454,6 +469,6 @@ final class AppModel {
 
     func repairProxy() {
         page = .settings
-        settingsTab = .proxy
+        settingsTab = config.proxy.isFixed ? .advanced : .proxy
     }
 }

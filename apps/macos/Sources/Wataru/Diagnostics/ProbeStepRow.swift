@@ -71,7 +71,7 @@ struct ProbeStepRow: View {
         case .checking: return "检查中"
         case .cancelled: return "已取消"
         case .unknown: return "状态未知"
-        case .failed: return result?.finding(for: model.serviceConfig.selectedRoute)?.title ?? "失败"
+        case .failed: return result?.finding(for: model.serviceConfig.remoteRoute)?.title ?? "失败"
         case .passed:
             switch stage {
             case .local: return model.entryAddress ?? "已监听"
@@ -111,13 +111,15 @@ struct ProbeStepRow: View {
             switch stage {
             case .local:
                 Text("通过本机实际监听地址发起检查，不使用直连例外。")
+            case .direct:
+                Text("默认出口为本机直连，由这台 Mac 解析并连接目标，不经过远端出口。")
             case .uu:
-                if let uu = model.serviceConfig.selectedRoute?.uu {
+                if let uu = model.serviceConfig.remoteRoute?.uu {
                     Text("UU 设备：\(uu.label)")
                     Text("出口端点：\(uu.address)（在该设备上访问）")
                 }
             case .transport:
-                if let route = model.serviceConfig.selectedRoute {
+                if let route = model.serviceConfig.remoteRoute {
                     switch route.transport {
                     case .tcp: Text("拨号地址：\(route.address)")
                     case .cloudflare: Text("Tunnel 主机名：\(route.address)")
@@ -142,7 +144,7 @@ struct ProbeStepRow: View {
             if let result, result.stage == stage {
                 if let code = result.code { Text("错误码：\(code)") }
                 if let byte = result.resultByte { Text("结果码：\(String(format: "0x%02X", byte))") }
-                if let action = result.finding(for: model.serviceConfig.selectedRoute)?.repair {
+                if let action = result.finding(for: model.serviceConfig.remoteRoute)?.repair {
                     Button(action.title) { repair(action) }.disabled(model.busy || model.probe.isRunning)
                 }
             }

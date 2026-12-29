@@ -1,5 +1,20 @@
 import Foundation
 
+/// 参与运行的一份配置和它会用到的线路。线路由内核的计划给出，控制台不推算。
+struct Participant {
+    let configuration: Configuration
+    /// 还没有取得计划时是全部线路，接管范围按它们从严核对。
+    let routes: [Route]
+    /// 已经由内核确定会用到哪些线路。
+    let planned: Bool
+
+    init(_ configuration: Configuration, using ids: [String]?) {
+        self.configuration = configuration
+        planned = ids != nil
+        routes = ids.map { ids in configuration.routes.filter { ids.contains($0.id) } } ?? configuration.routes
+    }
+}
+
 /// 只在接管可能覆盖其他进程的上游时核对。确认的是直达出口这一事实，不是转发工具的类型。
 @MainActor
 struct TCPUpstreamReview {
@@ -25,10 +40,10 @@ struct TCPUpstreamReview {
             "\n\n只有这些地址都直接连接出口服务时才能继续。端口映射或其他转发程序的上游可能被再次接管，造成回环。"
     }
 
-    mutating func include(_ config: Configuration, of model: AppModel, numericOnly: Bool) {
-        for route in config.activeRoutes where numericOnly || route.transport == .tcp {
+    mutating func include(_ participant: Participant, of model: AppModel, numericOnly: Bool) {
+        for route in participant.routes where numericOnly || route.transport == .tcp {
             let label = "\(model.entryDisplayName) · \(route.name) · \(route.address)"
-            guard let point = TCPDialPoint(route, in: config), !numericOnly || point.isNumeric else {
+            guard let point = TCPDialPoint(route, in: participant.configuration), !numericOnly || point.isNumeric else {
                 blocker = numericOnly
                     ? "「\(label)」的上游无法固定。请只使用分域 Fake-IP，不填目标 IP。"
                     : "无法排除「\(label)」的上游流量。请使用手动或系统代理。"
@@ -68,15 +83,27 @@ extension AppModel {
         !loadFailed && !needsReload && snapshot.state != .loading && snapshot.state != .unknown
     }
 
+    /// 运行中的配置用到的线路。1.x 的后台只在采样里列出，没有采样时按全部线路核对。
+    var running: Participant {
+        Participant(config, using: snapshot.routeIDs ?? snapshot.metrics?.routes?.map(\.id))
+    }
+
+    var runningRoutes: [Route] { running.routes }
+
     /// 预检、未完成事务和已启动的配置可能不同，任一仍会占用系统接管范围。
-    var participatingConfigurations: [Configuration] {
-        var result = [reservedConfiguration, record.pending?.config].compactMap { $0 }
-        if snapshot.state != .absent { result.append(config) }
+    var participants: [Participant] {
+        var result = [Participant]()
+        if let reservation { result.append(reservation) }
+        if let pending = record.pending, pending.config != reservation?.configuration {
+            result.append(Participant(pending.config, using: pending.routeIDs))
+        }
+        if snapshot.state != .absent { result.append(running) }
         return result
     }
 
-    func captureReview(for candidate: Configuration) -> TCPUpstreamReview {
-        if entries?.localTun.ownsCapture == true {
+    /// `routes` 是候选配置会用到的线路。`changing` 表示运行中的入口更换配置：本地 TUN 期间能否切换另行核对。
+    func captureReview(for candidate: Configuration, routes: [Route], changing: Bool = false) -> TCPUpstreamReview {
+        if !changing && entries?.localTun.ownsCapture == true {
             return TCPUpstreamReview(blocker: "请先停止本地 TUN，再启动或改动入口。")
         }
         let mode = candidate.capture.mode
@@ -110,21 +137,25 @@ extension AppModel {
                     return TCPUpstreamReview(blocker: "无法核对主入口的接管记录，请先检查网络设置。")
                 }
             }
-            for peer in other.participatingConfigurations {
-                if mode == .tun || peer.capture.mode == .tun {
+            for peer in other.participants {
+                let peerMode = peer.configuration.capture.mode
+                if mode == .tun || peerMode == .tun {
                     return TCPUpstreamReview(blocker: "远端 IP 隧道可能接管其他入口的外层流量。请先停止“\(entry.name)”或在主入口关闭远端 IP 隧道。")
                 }
                 if mode.usesNetworkExtension { review.include(peer, of: other, numericOnly: false) }
-                if peer.capture.mode.usesNetworkExtension { checkOwn = true }
+                if peerMode.usesNetworkExtension { checkOwn = true }
             }
         }
-        if checkOwn { review.include(candidate, of: self, numericOnly: false) }
+        if checkOwn {
+            review.include(Participant(candidate, using: routes.map(\.id)), of: self, numericOnly: false)
+        }
         return review
     }
 
     /// 确认窗口期间不占用资源。继续操作时仍须重新核对并预留，不能授权发生变化的拨号点。
-    func pauseForCaptureReview(_ candidate: Configuration, then proceed: @escaping () -> Void) -> Bool {
-        let review = captureReview(for: candidate)
+    func pauseForCaptureReview(_ candidate: Configuration, routes: [Route], changing: Bool = false,
+                               then proceed: @escaping () -> Void) -> Bool {
+        let review = captureReview(for: candidate, routes: routes, changing: changing)
         if let message = review.blocker {
             issue = message
             return true
@@ -139,7 +170,8 @@ extension AppModel {
             guard self.entries?.workspace == workspace, !self.busy, !self.loadFailed, !self.needsReload,
                   self.record.version == version,
                   self.snapshot.state == state, self.snapshot.instance == owner,
-                  self.captureReview(for: candidate).confirmDirect(matching: review) else {
+                  self.captureReview(for: candidate, routes: routes, changing: changing)
+                      .confirmDirect(matching: review) else {
                 self.issue = DesktopError.conflict.message
                 return
             }

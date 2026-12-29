@@ -153,7 +153,7 @@ struct BackupPreview: View {
                 } else {
                     Text("\(config.policy.mode.title) · \(config.policy.rules.count) 条规则")
                 }
-                Text("\(config.routePolicy.title) · 建链超时 \(config.limits.connectSeconds) 秒")
+                Text("默认出口：\(config.outbound.map(config.title) ?? "未选择") · 建链超时 \(config.limits.connectSeconds) 秒")
                     .foregroundStyle(Palette.secondary)
                 if config.capture.mode != .manual || config.preferences.startOnOpen {
                     let capture = config.capture.mode.title
@@ -165,7 +165,7 @@ struct BackupPreview: View {
                     Divider()
                     Text("出口：\(endpoint.name) · \(endpoint.serverName)").fontWeight(.medium)
                     ForEach(config.routes.filter { $0.endpointID == endpoint.id }) { route in
-                        let label = route.id == config.selectedRouteID ? "已选线路" : "线路"
+                        let label = route.id == config.remoteRoute?.id ? "所选线路" : "线路"
                         let address = route.transport == .uu
                             ? "请重新选择设备 · 远端 \(route.uu?.address ?? "待设置")" : route.address
                         Text("\(label)：\(route.name) · \(route.transport.title) · \(address)")
@@ -216,7 +216,8 @@ struct RestoreChecklist: View {
             }
             if review.capture.mode != .manual && config.capture.mode == .manual {
                 Button("重新设置\(review.capture.mode.title)\(review.capture.dnsProxy ? "和 DNS 代理" : "")…") {
-                    model.repairProxy()
+                    model.page = .settings
+                    model.settingsTab = .capture
                     model.captureDraftMode = review.capture.mode
                 }
                 FieldNote("恢复时不接管系统网络，请核对网络服务和权限后再应用。")

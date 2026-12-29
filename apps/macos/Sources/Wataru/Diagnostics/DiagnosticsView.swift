@@ -82,14 +82,14 @@ struct DiagnosticsView: View {
                             statusPanel(compact: compact)
                             routeBar(compact: compact)
                             periodicControls
-                            if let route = model.serviceConfig.selectedRoute, model.visibleState == .listening {
+                            if let route = model.serviceConfig.remoteRoute, model.visibleState == .listening {
                                 transportStatus(route)
                             }
                             if model.usesUU && model.visibleState == .listening {
                                 UUStatusLine()
                                 if let status = model.uuStatus { mappingDetails(status) }
                             }
-                            if let route = model.serviceConfig.selectedRoute, route.transport == .cloudflare,
+                            if let route = model.serviceConfig.remoteRoute, route.transport == .cloudflare,
                                model.visibleState == .listening {
                                 CloudflareStatus(route: route)
                             }
@@ -154,7 +154,7 @@ struct DiagnosticsView: View {
     }
 
     private func statusPanel(compact: Bool) -> some View {
-        let finding = probe.rejectedOptions ?? probe.selectedResult?.finding(for: model.serviceConfig.selectedRoute)
+        let finding = probe.rejectedOptions ?? probe.selectedResult?.finding(for: model.serviceConfig.remoteRoute)
         let caution = !probe.isRunning && (finding != nil || probe.passed == false)
         let symbol = caution ? "exclamationmark.triangle" : probe.passed == true ? "checkmark.circle" : "info.circle"
         let tint = caution ? Palette.warning : probe.passed == true ? Palette.positive : Palette.accent
@@ -215,7 +215,7 @@ struct DiagnosticsView: View {
     }
 
     private func routeBar(compact: Bool) -> some View {
-        let route = model.serviceConfig.selectedRoute
+        let route = model.serviceConfig.remoteRoute
         let target = model.serviceConfig.proxy.fixedTarget ?? probe.selectedItem?.url ?? model.serviceConfig.probes.connect.url
         return HStack(spacing: 12) {
             Image(systemName: route?.transport.symbol ?? "network").font(.title2).foregroundStyle(Palette.accent)
@@ -317,7 +317,8 @@ struct DiagnosticsView: View {
             }
             .padding(.bottom, 10)
             Divider()
-            ForEach(ProbeStage.steps(fixed: model.serviceConfig.proxy.isFixed, usesUU: model.usesUU), id: \.self) { stage in
+            ForEach(ProbeStage.steps(fixed: model.serviceConfig.proxy.isFixed, usesUU: model.usesUU,
+                                     direct: model.serviceConfig.usesLocal), id: \.self) { stage in
                 ProbeStepRow(stage: stage, compact: compact, status: probe.status(at: stage), result: probe.selectedResult,
                              item: probe.selectedItem, expanded: $expandedStage, repair: repair)
             }

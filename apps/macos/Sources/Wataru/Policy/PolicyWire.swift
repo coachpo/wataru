@@ -74,11 +74,21 @@ struct LearnedPath: Codable, Equatable, Hashable, Sendable {
 
 struct PolicyPreview: Decodable, Equatable, Sendable {
     struct Decision: Decodable, Equatable, Sendable {
-        let action: PolicyAction
+        /// 自动模式下是先尝试直连，与规则动作共用这一字段。
+        enum Action: String, Decodable, Sendable {
+            case direct, proxy, auto, reject
+
+            var title: String {
+                PolicyAction(rawValue: rawValue)?.title ?? RuleAction(rawValue: rawValue)?.title ?? rawValue
+            }
+        }
+
+        let action: Action
         let reason: String
         var ruleID: String?
         var endpointID: String?
-        var routeID: String?
+        /// 可以使用的线路，由内核按同一份计划得出。实际选用哪一条还取决于它们当时的状态。
+        var routeIDs: [String]?
     }
 
     let version: String
@@ -91,10 +101,20 @@ struct DatabaseUpdate: Decodable, Sendable {
 }
 
 extension AppModel {
-    func preview(_ policy: PolicyProfile, host: String? = nil, app: String? = nil,
-                 port: Int? = nil) async throws -> PolicyPreview {
-        let request = ControlRequest(action: .policyPreview, policy: policy, host: host, app: app, port: port)
-        return try await control.send(request, using: config.runtime)
+    /// 只检查规则本身。
+    func preview(_ policy: PolicyProfile) async throws -> PolicyPreview {
+        try await control.send(ControlRequest(action: .policyPreview, policy: policy), using: config.runtime)
+    }
+
+    /// 预览一个目标的去向。连同整份配置交给内核，使用与实际运行相同的计划。
+    func preview(_ candidate: Configuration, host: String, app: String?) async throws -> PolicyPreview {
+        guard var args = candidate.launchConfig else {
+            let message = candidate.errors.sorted { $0.key < $1.key }.first?.value ?? "请先完成当前配置。"
+            throw DesktopError(code: "ERR_CONFIG", message: message)
+        }
+        args.networkID = networkID
+        return try await control.send(ControlRequest(action: .policyPreview, config: args, host: host, app: app),
+                                      using: config.runtime)
     }
 
     func clearLearning() async throws {

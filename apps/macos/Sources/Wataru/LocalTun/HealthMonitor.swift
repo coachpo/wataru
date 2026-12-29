@@ -136,8 +136,8 @@ final class LocalTunHealth {
               let owner = entry.model.snapshot.instance, entry.model.canProbe,
               let probe = try? config.request() else { return nil }
         if let expected {
-            guard let registered = expected[member.id], registered.supervisorID == owner.supervisorID,
-                  registered.routeID == owner.routeID, registered.configRevision == owner.configRevision else { return nil }
+            // 更换线路后仍是同一个监听，按新线路重新取样；换了监管者就不再是核对过的入口。
+            guard expected[member.id]?.supervisorID == owner.supervisorID else { return nil }
         }
         let model = entry.model
         let request = ControlRequest(action: .probe, expected: owner, probe: probe)

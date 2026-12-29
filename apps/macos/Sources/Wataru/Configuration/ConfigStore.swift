@@ -3,6 +3,8 @@ import Foundation
 
 enum PendingPhase: String, Codable, Sendable {
     case prepared, stopping, starting, cancelling
+    /// 请运行中的入口改用候选配置，监听和已有连接不受影响。
+    case applying
 }
 
 /// 旧版本及其入口保留在同一记录的 current 中，不能在新实例确认监听前覆盖。
@@ -12,10 +14,16 @@ struct PendingChange: Codable, Equatable, Sendable {
     var phase = PendingPhase.prepared
     var configRevision = UUID().uuidString
     var config: Configuration
+    /// 内核的计划会用到的线路。
+    var routeIDs: [String]?
     var wizardCheck = false
 }
 
 struct ConfigRecord: Codable, Equatable, Sendable {
+    /// 本版本写出的格式。没有标明的是 1，即 1.x 应用写出的文件。
+    static let currentSchema = 2
+
+    var schema: Int? = currentSchema
     /// 标识磁盘写入版本；与实际运行参数的 configRevision 无关。
     var version: String?
     var current = Configuration()
@@ -30,12 +38,13 @@ struct ConfigRecord: Codable, Equatable, Sendable {
 }
 
 enum ConfigStoreError: LocalizedError {
-    case conflict, invalid, write
+    case conflict, invalid, newer, write
 
     var errorDescription: String? {
         switch self {
         case .conflict: "配置已变化，请重新载入。"
         case .invalid: "配置文件无效，请检查配置内容及线路关联。"
+        case .newer: "配置由更新版本的 Wataru 写入，请先更新应用。原文件没有改动。"
         case .write: "未能写入配置。"
         }
     }
@@ -60,11 +69,21 @@ struct ConfigStore: Sendable {
     var uuDirectory: URL { directory.appending(path: "uu", directoryHint: .isDirectory) }
     var cloudflareDirectory: URL { directory.appending(path: "cloudflare", directoryHint: .isDirectory) }
     private var file: URL { directory.appending(path: "config.json") }
+    /// 1.x 应用最后写出的配置。首次以新格式写入之前留下，退回旧版本时用它替换 `config.json`。
+    var legacyFile: URL { directory.appending(path: "config.v1.json") }
 
+    private struct Header: Decodable { var schema: Int? }
+
+    /// 旧格式只缺少后来增加的可选字段，读入即是当前格式。更新的格式可能含有这里不认识的限制，不能忽略后继续
+    /// 使用，也不能改写。
     func load() throws -> ConfigRecord {
         do {
-            var record = try JSONDecoder().decode(ConfigRecord.self, from: Data(contentsOf: file))
+            let data = try Data(contentsOf: file)
+            let schema = try JSONDecoder().decode(Header.self, from: data).schema ?? 1
+            guard schema <= ConfigRecord.currentSchema else { throw ConfigStoreError.newer }
+            var record = try JSONDecoder().decode(ConfigRecord.self, from: data)
             guard record.version != nil else { throw ConfigStoreError.invalid }
+            record.schema = ConfigRecord.currentSchema
             try checkReferences(in: record)
             record.current.runtime = runtime
             record.previous?.runtime = runtime
@@ -133,12 +152,21 @@ struct ConfigStore: Sendable {
     private func update(_ transform: (ConfigRecord) throws -> ConfigRecord) throws -> ConfigRecord {
         try withLock {
             var saved = try transform(load())
+            try keepLegacyFile()
             saved.version = UUID().uuidString
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             try encoder.encode(saved).write(to: file, options: .atomic)
             return saved
         }
+    }
+
+    /// 改写旧格式之前留下原件。留不下就不改写，原配置仍可由旧版本使用。
+    private func keepLegacyFile() throws {
+        let data: Data
+        do { data = try Data(contentsOf: file) } catch CocoaError.fileReadNoSuchFile { return }
+        guard try JSONDecoder().decode(Header.self, from: data).schema == nil else { return }
+        try data.write(to: legacyFile, options: .atomic)
     }
 
     private func checkReferences(in record: ConfigRecord) throws {

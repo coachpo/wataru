@@ -5,6 +5,7 @@ struct CaptureLease: Codable, Sendable {
     let owner: String
     let profile: CaptureProfile
     let supervisorID: String
+    /// 建立接管时的配置版本。1.x 的应用据此核对归属，本版本不使用。
     let configRevision: String
     var runID: String
     var proxies: ProxyChanges?
@@ -19,9 +20,8 @@ struct CaptureLease: Codable, Sendable {
         self.runID = run
     }
 
-    func belongs(to instance: Instance) -> Bool {
-        supervisorID == instance.supervisorID && configRevision == instance.configRevision
-    }
+    /// 监管者一生只有一个监听。更换出口时配置版本随之变化，监听和已经建立的接管仍然有效。
+    func belongs(to instance: Instance) -> Bool { supervisorID == instance.supervisorID }
 }
 
 /// 独立于用户配置和后台 PID；即使后台已不存在，仍能按记录恢复未被其他程序改写的设置。

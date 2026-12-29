@@ -103,10 +103,22 @@ struct Preferences: Codable, Equatable, Sendable {
     var appearance = Appearance.system
 }
 
+/// 默认业务走哪里。没有命中用户规则的流量都按它处理。
+enum Outbound: Hashable, Sendable {
+    /// 由这台 Mac 直接连接。
+    case local
+    /// 在一个出口的各条线路之间自动选路。
+    case automatic(endpointID: String)
+    /// 只用这一条线路。
+    case route(id: String)
+}
+
+/// 控制台保存的配置，也是编辑时的工作副本。`capture.serviceIDs`、`preferences` 和身份文件路径属于这台 Mac，
+/// 其余是可移植的业务配置，交给内核的格式见 ``KernelConfiguration``。
 struct Configuration: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
-        case proxy, limits, endpoints, routes, selectedRouteID, probes, preferences
-        case capture, policy, routePolicy, routePolicies, dnsServers, bypass
+        case proxy, limits, endpoints, routes, direct, selectedRouteID, probes, preferences
+        case capture, policy, routePolicy, automaticPolicy, routePolicies, dnsServers, bypass
     }
 
     var runtime = RuntimeConfig()
@@ -114,15 +126,79 @@ struct Configuration: Codable, Equatable, Sendable {
     var limits = Limits()
     var endpoints: [Endpoint] = []
     var routes: [Route] = []
+    /// 默认业务由本机直连。`selectedRouteID` 仍保留上一次的远端选择，供切回和强制代理的规则使用。
+    var direct: Bool?
     var selectedRouteID: String?
     var probes = ProbeOptions()
     var preferences = Preferences()
     var capture = CaptureProfile()
     var policy = PolicyProfile()
     var routePolicy = RoutePolicy.automatic
+    /// 自动选路的偏好。锁定线路期间保留，改回自动时沿用。
+    var automaticPolicy: RoutePolicy?
     var routePolicies: [String: RoutePolicy] = [:]
     var dnsServers: [String] = []
     var bypass: [String] = []
+
+    var usesLocal: Bool { direct == true }
+
+    /// 影响运行的内容。名称、检查目标和应用偏好的变化不需要通知运行中的入口。
+    var operational: Configuration {
+        var next = self
+        next.probes = ProbeOptions()
+        next.preferences = Preferences()
+        next.automaticPolicy = nil
+        for index in next.endpoints.indices {
+            next.endpoints[index].name = ""
+            next.endpoints[index].requiresPrivateCA = nil
+        }
+        for index in next.routes.indices {
+            next.routes[index].name = ""
+            next.routes[index].uu?.deviceName = ""
+        }
+        return next
+    }
+
+    /// 还没有选择去向时为空。它不等于允许直连。
+    var outbound: Outbound? {
+        if usesLocal { return .local }
+        guard let route = selectedRoute else { return nil }
+        return routePolicy == .locked ? .route(id: route.id) : .automatic(endpointID: route.endpointID)
+    }
+
+    /// 正在使用的远端线路。选择本机直连时没有，保留的选择见 ``selectedRoute``。
+    var remoteRoute: Route? { usesLocal ? nil : selectedRoute }
+
+    /// 内核用来标识这一选择的线路，本机直连时为空串。
+    var activeRouteID: String? { usesLocal ? "" : selectedRouteID }
+
+    /// 更换默认业务的去向。其他设置不变，远端选择在使用本机直连期间保留。
+    mutating func choose(_ outbound: Outbound) {
+        switch outbound {
+        case .local:
+            direct = true
+        case .automatic(let endpointID):
+            direct = nil
+            if selectedRoute?.endpointID != endpointID {
+                selectedRouteID = routes.first { $0.endpointID == endpointID }?.id
+            }
+            if routePolicy == .locked { routePolicy = automaticPolicy ?? .automatic }
+        case .route(let id):
+            direct = nil
+            selectedRouteID = id
+            if routePolicy != .locked { automaticPolicy = routePolicy }
+            routePolicy = .locked
+        }
+    }
+
+    /// 自动选路时怎样取舍。锁定期间只记下偏好，不解除锁定。
+    var preference: RoutePolicy {
+        get { routePolicy == .locked ? automaticPolicy ?? .automatic : routePolicy }
+        set {
+            automaticPolicy = newValue
+            if routePolicy != .locked { routePolicy = newValue }
+        }
+    }
 
     var selectedRoute: Route? { routes.first { $0.id == selectedRouteID } }
 
@@ -149,16 +225,17 @@ struct Configuration: Codable, Equatable, Sendable {
     }
 
     mutating func removeRoute(id: String) {
+        let endpointID = routes.first { $0.id == id }?.endpointID
         routes.removeAll { $0.id == id }
-        if selectedRouteID == id { selectedRouteID = nil }
+        guard selectedRouteID == id else { return }
+        // 自动选路时它只是难分先后时的首选，出口还有其他线路就继续使用这个出口。
+        selectedRouteID = routePolicy == .locked ? nil : routes.first { $0.endpointID == endpointID }?.id
     }
 
-    @discardableResult
-    mutating func removeEndpoint(id: String) -> Bool {
-        guard !routes.contains(where: { $0.endpointID == id }),
-              let index = endpoints.firstIndex(where: { $0.id == id }) else { return false }
-        endpoints.remove(at: index)
-        return true
+    /// 连同它的线路一起删除。
+    mutating func removeEndpoint(id: String) {
+        for route in routes where route.endpointID == id { removeRoute(id: route.id) }
+        endpoints.removeAll { $0.id == id }
     }
 }
 
@@ -201,61 +278,4 @@ struct WizardDraft: Codable, Equatable, Sendable {
         if route.hostname?.contains("@") == true { copy.route.hostname = nil }
         return copy
     }
-}
-
-/// 只包含影响运行的参数。修改显示名称或检查偏好不需要重启。
-struct LaunchConfig: Codable, Equatable, Sendable {
-    struct UU: Codable, Equatable, Sendable {
-        var deviceID: String
-        var exitHost: String
-        var exitPort: Int
-        /// 组件和账号目录随应用位置变化，发送时才补入，不参与配置比较。
-        var helper: String?
-        var stateDir: String?
-    }
-
-    struct Cloudflare: Codable, Equatable, Sendable {
-        var hostname: String
-        var helper: String?
-        var stateDir: String?
-    }
-
-    struct Path: Codable, Equatable, Sendable {
-        enum Kind: String, Codable, Sendable { case tcp, uu, cloudflare }
-        var id: String
-        var endpointID: String
-        var kind: Kind
-        var dialHost: String?
-        var dialPort: Int?
-        var uu: UU?
-        var cloudflare: Cloudflare?
-        var serverName: String
-        var tokenFile: String
-        var caFile: String?
-    }
-
-    var listenHost: String
-    var listenPort: Int
-    var dialHost: String?
-    var dialPort: Int?
-    var uu: UU?
-    var serverName: String
-    var tokenFile: String
-    var caFile: String?
-    var connectTimeoutMs: Int
-    var heartbeatTimeoutMs: Int
-    var stallTimeoutMs: Int
-    var maxConnections: Int
-    var fixedTarget: String?
-    var cloudflare: Cloudflare?
-    var selectedRouteID: String?
-    var endpointID: String?
-    var routePolicy = RoutePolicy.automatic
-    var routePolicies: [String: RoutePolicy] = [:]
-    var routes: [Path] = []
-    var policy = PolicyProfile()
-    var capture = CaptureProfile()
-    var dnsServers: [String]?
-    var bypass: [String]?
-    var networkID: String?
 }

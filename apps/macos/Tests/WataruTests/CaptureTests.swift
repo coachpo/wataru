@@ -174,7 +174,7 @@ struct CaptureTests {
             await capture.finishReconciliation()
             let first = try #require(model.snapshot.instance)
             #expect(capture.issue == nil)
-            #expect(control.calls.first { $0.action == .start }?.config?.capture == system)
+            #expect(control.calls.first { $0.action == .start }?.config?.configuration.capture.mode == .system)
             #expect(proxy.all["wifi"]?["HTTPPort"] as? Int == 49178)
 
             var quit = false

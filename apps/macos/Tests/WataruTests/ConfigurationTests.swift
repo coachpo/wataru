@@ -15,26 +15,30 @@ struct ConfigurationTests {
         var config = configured()
         config.routePolicy = .locked
         let initial = try #require(config.launchConfig)
-        #expect(initial.dialHost == "127.0.0.1")
-        #expect(initial.serverName == "exit.test")
-        #expect(initial.caFile == nil)
-        #expect(initial.connectTimeoutMs == 15_000)
-        #expect(initial.heartbeatTimeoutMs == 90_000)
-        #expect(initial.stallTimeoutMs == 300_000)
-        #expect(initial.maxConnections == 1024)
+        #expect(initial.configuration.version == 2)
+        #expect(initial.route?.dialHost == "127.0.0.1" && initial.selection.policy == .locked)
+        #expect(initial.endpoint?.serverName == "exit.test" && initial.endpoint?.caFile == nil)
+        #expect(initial.inbound.connectTimeoutMs == 15_000)
+        #expect(initial.inbound.heartbeatTimeoutMs == 90_000)
+        #expect(initial.inbound.stallTimeoutMs == 300_000)
+        #expect(initial.inbound.maxConnections == 1024)
+        let operational = config.operational
         config.routes[0].name = "新名称"
         config.endpoints[0].name = "新出口名"
         config.preferences.showMenuBar.toggle()
         config.probes.connect.url = "https://example.test/"
-        config.upsert(Route(name: "另一条线路", endpointID: config.endpoints[0].id, transport: .uu,
-                            uu: UUDestination(deviceID: "linux-1")))
-        #expect(config.launchConfig == initial)
+        #expect(config.launchConfig == initial && config.operational == operational)
+        // 闲置线路也完整交给内核，由它判断会不会用到。
+        config.upsert(Route(name: "另一条线路", endpointID: config.endpoints[0].id, transport: .uu))
+        let unfinished = try #require(config.launchConfig)
+        #expect(unfinished.configuration.routes.count == 2 && unfinished.route == initial.route)
+        #expect(config.operational != operational)
         config.endpoints[0].caFile = "/fixture/ca.pem"
-        #expect(config.launchConfig?.caFile == "/fixture/ca.pem")
+        #expect(config.launchConfig?.endpoint?.caFile == "/fixture/ca.pem")
         config.limits.maxConnections = "0"
         config.proxy.listenPort = "0"
-        #expect(config.launchConfig?.maxConnections == 0)
-        #expect(config.launchConfig?.listenPort == 0)
+        #expect(config.launchConfig?.inbound.maxConnections == 0)
+        #expect(config.launchConfig?.inbound.listenPort == 0)
     }
 
     @Test func timeoutBoundariesAndPreciseDecimalConversion() {
@@ -48,7 +52,7 @@ struct ConfigurationTests {
         #expect(Limits.milliseconds("2147483.647") == 2_147_483_647)
         var config = configured()
         config.limits.maxConnections = "9007199254740991"
-        #expect(config.launchConfig?.maxConnections == 9_007_199_254_740_991)
+        #expect(config.launchConfig?.inbound.maxConnections == 9_007_199_254_740_991)
         config.limits.maxConnections = "9007199254740992"
         #expect(config.launchConfig == nil)
     }
@@ -61,14 +65,13 @@ struct ConfigurationTests {
             config.routes[0].transport = transport
             config.routes[0].hostname = "edge.example.test"
             let proxy = try #require(config.launchConfig)
-            #expect(proxy.fixedTarget == nil)
+            #expect(proxy.inbound.fixedTarget == nil)
             // 同一个回环地址在出口和入口并不指向同一台机器。
             config.proxy.fixedTarget = "127.0.0.1:18080"
             let fixed = try #require(config.launchConfig)
             #expect(fixed != proxy)
-            #expect(fixed.fixedTarget == "127.0.0.1:18080")
-            #expect(fixed.dialPort == proxy.dialPort)
-            #expect(fixed.serverName == proxy.serverName)
+            #expect(fixed.inbound.fixedTarget == "127.0.0.1:18080")
+            #expect(fixed.route == proxy.route && fixed.endpoint == proxy.endpoint)
             #expect(try JSONDecoder().decode(Configuration.self, from: JSONEncoder().encode(config)) == config)
             config.proxy.fixedTarget = nil
             #expect(config.launchConfig == proxy)
@@ -82,8 +85,8 @@ struct ConfigurationTests {
         #expect(config.launchConfig == nil)
         config.routes[0].uu = UUDestination(deviceID: "linux-1", deviceName: "书房 Linux")
         let managed = try #require(config.launchConfig)
-        #expect(managed.uu == .init(deviceID: "linux-1", exitHost: "127.0.0.1", exitPort: 57723))
-        #expect(managed.dialHost == nil && managed.dialPort == nil)
+        #expect(managed.route?.uu == .init(deviceID: "linux-1", exitHost: "127.0.0.1", exitPort: 57723))
+        #expect(managed.route?.dialHost == nil && managed.route?.dialPort == nil)
         #expect(config.routes[0].address == "书房 Linux · 127.0.0.1:57723")
 
         // 名称和未使用的转发地址不改变运行参数。
@@ -98,11 +101,11 @@ struct ConfigurationTests {
         for (host, port) in [("::1", "4443"), ("tls.internal", "57723")] {
             config.routes[0].uu?.host = host
             config.routes[0].uu?.port = port
-            #expect(config.launchConfig?.uu == .init(deviceID: "linux-1", exitHost: host, exitPort: Int(port)!))
+            #expect(config.launchConfig?.route?.uu == .init(deviceID: "linux-1", exitHost: host, exitPort: Int(port)!))
         }
         let hostLimit = String(repeating: "端", count: 85)
         config.routes[0].uu?.host = hostLimit
-        #expect(config.launchConfig?.uu?.exitHost == hostLimit)
+        #expect(config.launchConfig?.route?.uu?.exitHost == hostLimit)
         for host in [hostLimit + "x", "fe80::a%lo0", "::ffff:127.0.0.1", "tls\u{FEFF}.internal"] {
             config.routes[0].uu?.host = host
             #expect(config.errors["exitHost"] != nil && config.launchConfig == nil)
@@ -118,7 +121,7 @@ struct ConfigurationTests {
         let unicodeHost = String(repeating: "端", count: 85)
         for target in ["127.0.0.1:8080", "db.test:1", "[::1]:65535", "[2001:db8::f]:443", "\(unicodeHost):8080"] {
             config.proxy.fixedTarget = target
-            #expect(config.launchConfig?.fixedTarget == target)
+            #expect(config.launchConfig?.inbound.fixedTarget == target)
         }
         for target in ["", ":80", "test", "test:0", "test:001234", "test:65536", "test:+1", "test:１２",
                        "https://head.test:443", "user:p@db:80", "foo:80:90", "a b:80", "a\0b:80", "foo:80/",
@@ -129,25 +132,69 @@ struct ConfigurationTests {
         }
     }
 
-    @Test func endpointSelectionIsNotBasedOnName() throws {
+    @Test func deletingALineNeverPicksAnotherExit() throws {
         var config = configured()
         let first = try #require(config.selectedRoute)
         var other = first
         other.id = UUID().uuidString
         other.dialPort = "40512"
         config.upsert(other)
-        let removedInUse = config.removeEndpoint(id: first.endpointID)
-        #expect(!removedInUse)
+        // 自动选路时出口还有别的线路，继续使用这个出口。
+        var automatic = config
+        automatic.removeRoute(id: first.id)
+        #expect(automatic.routes == [other] && automatic.outbound == .automatic(endpointID: first.endpointID))
+        #expect(automatic.launchConfig?.route?.dialPort == 40512)
+        // 明确选定的线路删除后没有去向，不能改用别的线路，也不能当作允许直连。
+        config.choose(.route(id: first.id))
         config.removeRoute(id: first.id)
-        #expect(config.routes == [other])
-        #expect(config.selectedRouteID == nil)
-        #expect(config.launchConfig == nil)
-        config.selectedRouteID = other.id
-        #expect(config.launchConfig?.dialPort == 40512)
-        config.removeRoute(id: other.id)
-        #expect(config.endpoints.count == 1)
-        let removedUnused = config.removeEndpoint(id: other.endpointID)
-        #expect(removedUnused)
+        #expect(config.selectedRouteID == nil && config.outbound == nil && !config.usesLocal)
+        #expect(config.launchConfig == nil && config.errors["selectedRouteID"] != nil)
+        config.choose(.route(id: other.id))
+        #expect(config.launchConfig?.route?.dialPort == 40512)
+        config.removeEndpoint(id: other.endpointID)
+        #expect(config.endpoints.isEmpty && config.routes.isEmpty && config.outbound == nil)
+    }
+
+    @Test func localKeepsTheRemoteChoiceAndNeedsNoExit() throws {
+        var empty = Configuration()
+        #expect(empty.launchConfig == nil, "没有选择不等于允许直连")
+        empty.choose(.local)
+        let bare = try #require(empty.launchConfig)
+        #expect(bare.selection.direct && bare.selection.routeID == nil && empty.activeRouteID == "")
+        #expect(bare.configuration.endpoints.isEmpty && bare.configuration.routes.isEmpty)
+
+        var config = configured()
+        config.routePolicy = .preferUU
+        let route = config.routes[0]
+        config.choose(.route(id: route.id))
+        #expect(config.outbound == .route(id: route.id) && config.preference == .preferUU)
+        config.choose(.local)
+        // 保留的出口有问题也不妨碍本机直连。
+        config.endpoints[0].tokenFile = ""
+        config.routes[0].dialPort = ""
+        let local = try #require(config.launchConfig)
+        #expect(local.selection.direct && local.selection.routeID == route.id && local.route?.dialPort == 0)
+        #expect(config.remoteRoute == nil && config.selectedRoute?.id == route.id)
+        #expect(try JSONDecoder().decode(Configuration.self, from: JSONEncoder().encode(config)) == config)
+        config.choose(.automatic(endpointID: route.endpointID))
+        #expect(!config.usesLocal && config.routePolicy == .preferUU && config.selectedRouteID == route.id)
+        #expect(config.launchConfig == nil && config.errors["tokenFile"] != nil)
+        config.preference = .automatic
+        #expect(config.routePolicy == .automatic)
+    }
+
+    @Test func choosingAnotherExitNeverMixesIdentities() throws {
+        var config = configured()
+        let other = Endpoint(name: "书房 Mac", serverName: "mac.test", tokenFile: "/fixture/mac")
+        config.upsert(other)
+        config.choose(.automatic(endpointID: other.id))
+        #expect(config.outbound == nil, "没有线路的出口不能使用，也不会留在原来的出口")
+        let lan = Route(name: "局域网", endpointID: other.id, dialHost: "192.0.2.20", dialPort: "57723")
+        config.upsert(lan)
+        config.choose(.automatic(endpointID: other.id))
+        #expect(config.outbound == .automatic(endpointID: other.id) && config.selectedRouteID == lan.id)
+        #expect(config.launchConfig?.endpoint?.serverName == "mac.test")
+        #expect(config.title(of: .route(id: lan.id)) == "书房 Mac · 局域网")
     }
 
     @Test func knownListenerAliasesAgreeWithPreflight() {
@@ -291,13 +338,15 @@ struct ConfigurationTests {
                 #expect(rule.id == "rule" && rule.routeID == config.selectedRouteID && rule.endpointID == "exit")
                 let launch = try #require(config.launchConfig)
                 let route = try #require(config.selectedRoute)
-                #expect(launch.routes.map(\.kind) == [.tcp] && launch.uu == nil && launch.cloudflare == nil)
-                #expect(launch.dialHost == route.dialHost && launch.dialPort == Int(route.dialPort))
-                #expect(launch.serverName == "exit.test" && launch.tokenFile == "/fixture/client.token")
-                #expect(launch.caFile == "/fixture/ca.pem" && launch.endpointID == "exit")
+                #expect(launch.route?.kind == .tcp && launch.selection.policy == .locked && !launch.selection.direct)
+                #expect(launch.route?.dialHost == route.dialHost && launch.route?.dialPort == Int(route.dialPort))
+                #expect(launch.endpoint == .init(id: "exit", serverName: "exit.test", caFile: "/fixture/ca.pem",
+                                                 tokenFile: "/fixture/client.token"))
             }
+            #expect(!FileManager.default.fileExists(atPath: store.legacyFile.path), "只读取不留副本")
             let saved = try store.save(loaded)
-            #expect(saved.version != loaded.version && saved.pending == pending)
+            #expect(try Data(contentsOf: store.legacyFile) == raw, "旧版本可以用原件继续")
+            #expect(saved.version != loaded.version && saved.pending == pending && saved.schema == 2)
             let reopened = try store.load()
             #expect(reopened == saved)
             #expect(reopened.current.restoring(reopened.previous) == previous)
@@ -306,6 +355,32 @@ struct ConfigurationTests {
             #expect(cancelled.pending?.phase == .cancelling && cancelled.pending?.config == pending.config)
             #expect(cancelled.current == loaded.current && cancelled.previous == previous)
             #expect(try store.load() == cancelled)
+            #expect(try Data(contentsOf: store.legacyFile) == raw, "之后的保存不再改动副本")
+        }
+    }
+
+    @Test func aNewerFormatIsNeitherReadNorReplaced() throws {
+        try withStore { store in
+            _ = try store.save(ConfigRecord(current: configured()))
+            let file = store.directory.appending(path: "config.json")
+            // 更新的格式可能含有这里不认识的限制，连同未知取值一起拒绝，而不是报告文件损坏。
+            let raw = Data(#"{"schema":3,"version":"later","current":{"direct":"scheduled"}}"#.utf8)
+            try raw.write(to: file)
+            #expect(throws: ConfigStoreError.newer) { try store.load() }
+            #expect(throws: ConfigStoreError.newer) { try store.save(ConfigRecord()) }
+            #expect(try Data(contentsOf: file) == raw)
+            #expect(!FileManager.default.fileExists(atPath: store.legacyFile.path))
+        }
+    }
+
+    @Test func failingToKeepTheOldFileLeavesItInPlace() throws {
+        try withStore { store in
+            try FileManager.default.createDirectory(at: store.legacyFile, withIntermediateDirectories: true)
+            let file = store.directory.appending(path: "config.json")
+            let raw = Data(#"{"version":"disk","current":\#(RouteJSON.config(selected: "u", port: "54001"))}"#.utf8)
+            try raw.write(to: file)
+            #expect(throws: (any Error).self) { try store.save(store.load()) }
+            #expect(try Data(contentsOf: file) == raw)
         }
     }
 
@@ -331,16 +406,16 @@ struct ConfigurationTests {
         let route = try #require(previous.selectedRoute)
         model.retryCandidate(restore: true)
         let confirmation = try #require(model.confirmation)
-        #expect(confirmation.detail.contains("通用 TCP") && confirmation.detail.contains(route.address))
+        #expect(confirmation.detail.contains("原出口 · \(route.name)"))
         #expect(control.actions == [.snapshot])
         model.confirmation = nil
         confirmation.perform()
         await model.operation?.value
         #expect(control.actions == [.snapshot, .preflight, .start])
         let launch = try #require(control.calls.last?.config)
-        #expect(launch.selectedRouteID == id && launch.dialHost == route.dialHost && launch.dialPort == Int(route.dialPort))
-        #expect(launch.listenPort == 54002 && launch.connectTimeoutMs == 45_000)
-        #expect(launch.uu == nil && launch.cloudflare == nil && launch.routes.map(\.kind) == [.tcp])
+        #expect(launch.selection.routeID == id && launch.route?.kind == .tcp)
+        #expect(launch.route?.dialHost == route.dialHost && launch.route?.dialPort == Int(route.dialPort))
+        #expect(launch.inbound.listenPort == 54002 && launch.inbound.connectTimeoutMs == 45_000)
         let saved = try store.load()
         #expect(saved.current == previous && saved.previous == previous && saved.pending == nil)
         #expect(saved.configRevision == control.current.configRevision && saved.configRevision != "new")
@@ -402,12 +477,12 @@ struct ConfigurationTests {
             var request = ControlRequest(action: .start, config: saved.current.launchConfig)
             request.attachHelpers(uuClient: URL(filePath: "/bundle/uu-client"),
                                   cloudflared: URL(filePath: "/bundle/cloudflared"), store: store)
-            #expect(request.config == original)
+            #expect(request.config?.configuration == original.configuration)
 
             var edited = restored
             edited.transport = transport
             config.upsert(edited)
-            let managed = try #require(config.launchConfig)
+            let managed = try #require(config.launchConfig?.route)
             #expect(managed.dialHost == nil && managed.dialPort == nil)
             #expect((managed.uu != nil) == (transport == .uu))
             #expect((managed.cloudflare != nil) == (transport == .cloudflare))
@@ -468,7 +543,7 @@ struct ConfigurationTests {
 }
 
 extension ConfigurationTests {
-    @Test func launchRoutesUseTheirOwnIdentityAndNeverInferATunnelHostname() throws {
+    @Test func routesKeepTheirOwnIdentityAndNeverInferATunnelHostname() throws {
         var config = configured()
         let main = config.endpoints[0]
         let other = Endpoint(name: "另一出口", serverName: "second.test", caFile: "/fixture/second.pem",
@@ -483,26 +558,23 @@ extension ConfigurationTests {
         config.selectedRouteID = cf.id
         config.routePolicies = ["wifi": .preferUU, "wired": .preferCloudflare]
         config.dnsServers = ["2001:db8::1", "192.0.2.1"]
-        let selected = try #require(config.launchConfig)
-        #expect(selected.selectedRouteID == cf.id && selected.endpointID == main.id)
-        #expect(selected.dialHost == nil && selected.dialPort == nil && selected.uu == nil)
-        #expect(selected.cloudflare?.hostname == "edge.example.test")
-        #expect(selected.routes.map(\.id) == [cf.id, config.routes[0].id])
-        #expect(selected.routes.first?.cloudflare == selected.cloudflare)
-        #expect(selected.routePolicies == config.routePolicies && selected.dnsServers == config.dnsServers)
-        #expect(selected.policy.mode == .smart && selected.capture.mode == .manual)
-        let rule = PolicyRule(value: "example.test", action: .proxy, endpointID: other.id, routeID: uu.id)
-        config.policy.rules = [rule]
+        config.policy.rules = [PolicyRule(value: "example.test", action: .proxy, endpointID: other.id, routeID: uu.id),
+                               PolicyRule(value: "blocked.test", action: .reject)]
         let launch = try #require(config.launchConfig)
-        let remote = try #require(launch.routes.first { $0.id == uu.id })
-        #expect(remote.uu?.deviceID == "host" && remote.uu?.exitHost == "::1")
-        #expect(remote.serverName == other.serverName && remote.caFile == other.caFile)
-        #expect(remote.tokenFile != selected.tokenFile && remote.tokenFile == other.tokenFile)
+        #expect(launch.selection == .init(direct: false, routeID: cf.id, policy: .automatic))
+        #expect(launch.route?.cloudflare?.hostname == "edge.example.test" && launch.endpoint?.id == main.id)
+        #expect(launch.route?.dialHost == nil && launch.route?.dialPort == nil && launch.route?.uu == nil)
+        let remote = try #require(launch.route(uu.id))
+        #expect(remote.endpointID == other.id && remote.uu == .init(deviceID: "host", exitHost: "::1", exitPort: 57723))
         #expect(remote.cloudflare == nil && remote.dialHost == nil && remote.dialPort == nil)
-        config.policy.rules[0].enabled = false
-        #expect(config.launchConfig?.routes == selected.routes)
-        config.routePolicy = .locked
-        #expect(config.launchConfig?.routes.map(\.id) == [cf.id])
+        let identity = try #require(launch.configuration.endpoints.last)
+        #expect(identity == .init(id: other.id, serverName: "second.test", caFile: "/fixture/second.pem",
+                                  tokenFile: "/fixture/second.token"))
+        #expect(launch.configuration.routePolicies == config.routePolicies)
+        #expect(launch.configuration.dnsServers == config.dnsServers && launch.configuration.policy == config.policy)
+        // 规则另外用到的线路由内核核对，这里只检查所选线路。
+        config.routes[2].uu = nil
+        #expect(config.errors.isEmpty)
         config.routes[1].hostname = nil
         #expect(config.errors["hostname"] != nil && config.launchConfig == nil)
     }
@@ -537,37 +609,37 @@ extension ConfigurationTests {
             let client = URL(filePath: "/bundle/uu-client")
             let cloud = URL(filePath: "/bundle/cloudflared")
             request.attachHelpers(uuClient: client, cloudflared: cloud, store: store)
-            #expect(request.config?.cloudflare?.helper == cloud.path)
-            #expect(request.config?.routes.first?.cloudflare == request.config?.cloudflare)
-            #expect(request.config?.routes.last?.uu?.helper == client.path)
-            #expect(request.config?.routes.last?.uu?.stateDir == store.uuDirectory.path)
-            #expect(request.config?.cloudflare?.stateDir == store.cloudflareDirectory.path)
+            let components = try #require(request.config?.components)
+            #expect(components.uu == .init(helper: client.path, stateDir: store.uuDirectory.path))
+            #expect(components.cloudflare == .init(helper: cloud.path, stateDir: store.cloudflareDirectory.path))
             #expect(store.uuDirectory != store.cloudflareDirectory)
-            #expect(launch.cloudflare?.helper == nil && launch.routes.last?.uu?.helper == nil)
+            #expect(launch.components == nil && request.config?.configuration == launch.configuration)
             var login = ControlRequest(action: .cloudflareLogin, cloudflare: .init(hostname: managed.cloudflareHost))
             login.attachHelpers(uuClient: client, cloudflared: cloud, store: store)
-            #expect(login.cloudflare == request.config?.cloudflare)
+            #expect(login.cloudflare == .init(hostname: managed.cloudflareHost, helper: cloud.path,
+                                              stateDir: store.cloudflareDirectory.path))
             #expect(login.config == nil && login.uu == nil)
         }
     }
 
-    @Test func fixedTransportRejectsCaptureAndRemainsIndependentOfPolicy() throws {
+    @Test func fixedMappingsRejectCapture() throws {
         var config = configured()
         config.proxy.fixedTarget = "127.0.0.1:8080"
-        let fixed = try #require(config.launchConfig)
-        config.policy.mode = .direct
-        config.policy.rules = [PolicyRule(value: "example.com", action: .direct)]
-        config.dnsServers = ["192.0.2.1"]
-        #expect(config.launchConfig == fixed)
+        // 固定映射不分流，保存着的规则有问题也不妨碍它。
+        config.policy.rules = [PolicyRule(value: "example.com", action: .proxy, routeID: "removed")]
+        #expect(config.launchConfig != nil)
         for mode in [CaptureMode.system, .transparent, .tun] {
             config.capture.mode = mode
             #expect(config.launchConfig == nil && config.errors["capture"] != nil)
         }
         config.proxy.fixedTarget = nil
+        #expect(config.errors["policy"] != nil)
+        config.policy.rules = []
         config.bypass = ["192.0.2.0/24", "2001:db8::1"]
-        let tun = try #require(config.launchConfig)
-        #expect(tun.bypass == config.bypass && tun.capture.mode == .tun)
-        #expect(tun.policy.mode == .direct && tun.dnsServers == ["192.0.2.1"])
+        let tun = try #require(config.launchConfig?.configuration)
+        #expect(tun.bypass == config.bypass && tun.capture == .init(mode: .tun, mtu: 1280, dnsProxy: false))
+        config.capture.mode = .manual
+        #expect(config.launchConfig?.configuration.capture == .init(mode: .manual, mtu: nil, dnsProxy: false))
     }
 
     @Test func runtimeIsAlwaysTakenFromTheInstalledBundleNotTheSavedRecord() throws {
@@ -600,38 +672,28 @@ extension ConfigurationTests {
 
 extension ConfigurationTests {
     @Test(arguments: [Transport.uu, .cloudflare, .tcp])
-    func tunnelBootstrapDNSDependsOnAllParticipatingRoutes(_ kind: Transport) throws {
+    func tunnelsHintAtBootstrapDNSForTheSelectedLine(_ kind: Transport) throws {
         var config = configured()
         config.capture.mode = .tun
-        config.routes[0].dialHost = "2001:db8::1"
         // 证书名是域名并不意味着外层需解析；直接拨 IPv6 和 IPv4 都能使用隧道 DNS。
-        #expect(config.launchConfig?.capture.dnsProxy == false)
-        config.routes[0].dialHost = "192.0.2.10"
-        #expect(config.launchConfig?.capture.dnsProxy == false)
+        for host in ["2001:db8::1", "192.0.2.10"] {
+            config.routes[0].dialHost = host
+            #expect(config.launchConfig?.configuration.capture.dnsProxy == false)
+        }
         let endpoint = config.endpoints[0]
         let alternative = Route(name: "备用", endpointID: endpoint.id, transport: kind,
                                 dialHost: "host.example.test", dialPort: "57002", uu: .init(deviceID: "device"),
                                 hostname: "edge.example.test")
         config.upsert(alternative)
+        // 备用线路会不会用到由内核判断，表单只就所选线路给出即时提示。
+        #expect(config.tunnelDNSRequirement == nil && config.launchConfig != nil)
+        config.choose(.route(id: alternative.id))
         #expect(config.launchConfig == nil && config.errors["capture"]?.contains("备用") == true)
         config.capture.dnsProxy = true
-        let enabled = try #require(config.launchConfig)
-        #expect(enabled.capture.dnsProxy && enabled.capture.mode == .tun && enabled.routes.count == 2)
+        #expect(config.launchConfig?.configuration.capture.dnsProxy == true)
         config.capture.dnsProxy = false
-        config.routePolicy = .locked
-        #expect(config.launchConfig?.routes.count == 1 && config.tunnelDNSRequirement == nil)
-        config.selectedRouteID = alternative.id
-        #expect(config.launchConfig == nil && config.tunnelDNSRequirement != nil)
-        config.selectedRouteID = config.routes[0].id
-        config.routePolicy = .automatic
-        let other = Endpoint(name: "另一出口", serverName: "second.test", tokenFile: "/fixture/second")
-        config.upsert(other)
-        config.routes[1].endpointID = other.id
-        #expect(config.launchConfig?.routes.count == 1)
-        config.policy.rules = [.init(value: "example.test", action: .proxy, endpointID: other.id)]
-        #expect(config.launchConfig == nil && config.tunnelDNSRequirement != nil)
-        config.policy.rules[0].enabled = false
-        #expect(config.launchConfig?.capture.dnsProxy == false)
+        config.choose(.local)
+        #expect(config.tunnelDNSRequirement == nil)
         var draft = WizardDraft(step: 3, endpoint: endpoint, route: alternative, capture: config.capture)
         #expect(draft.routeErrors["capture"] != nil && !draft.canSubmit(check: false))
         draft.capture.dnsProxy = true

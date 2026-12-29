@@ -1,21 +1,5 @@
 import SwiftUI
 
-struct RoutePolicyPicker: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        Picker("默认线路策略", selection: Binding(
-            get: { model.serviceConfig.routePolicy },
-            set: { value in model.changeNetworkSettings { $0.routePolicy = value } }
-        )) {
-            ForEach(RoutePolicy.allCases, id: \.self) { Text($0.title).tag($0) }
-        }
-        .fixedSize()
-        .disabled(!model.canEdit || model.showWizard)
-        .help("自动和优先模式只在同一出口内切换。锁定后不会自动换线。")
-    }
-}
-
 struct RouteHealthView: View {
     @Environment(AppModel.self) private var model
     let route: Route
@@ -49,12 +33,7 @@ extension AppModel {
 
     var selectedHealth: RouteHealth? {
         guard visibleState == .listening else { return nil }
-        return snapshot.metrics?.routes?.first { $0.id == serviceConfig.selectedRouteID }
-    }
-
-    var lastProxyRoute: Route? {
-        guard visibleState == .listening, let active = snapshot.metrics?.activeRouteID else { return nil }
-        return serviceConfig.routes.first { $0.id == active }
+        return snapshot.metrics?.routes?.first { $0.id == serviceConfig.remoteRoute?.id }
     }
 
     func chooseCapture(_ mode: CaptureMode) {
@@ -65,7 +44,7 @@ extension AppModel {
             openConsole()
             guardChanges {
                 self.navigate(.settings) {
-                    self.settingsTab = .proxy
+                    self.settingsTab = .capture
                     self.captureDraftMode = mode
                 }
             }
@@ -78,7 +57,7 @@ extension AppModel {
     }
 }
 
-/// 接管设置与分流模式独立展示。未授权或已中断的扩展不能靠已保存的选择显示为启用。
+/// 接管方式、分流模式和默认出口互相独立。未授权或已中断的扩展不能靠已保存的选择显示为启用。
 struct NetworkSummary: View {
     @Environment(AppModel.self) private var model
 
@@ -92,36 +71,26 @@ struct NetworkSummary: View {
                     VStack(alignment: .leading, spacing: 8) { controls }
                 }
                 .disabled(!model.canEdit || model.showWizard)
-            } else {
-                RoutePolicyPicker()
+                Text(config.policy.mode.explanation)
+                    .font(.callout)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if model.showCaptureDetail {
                 CaptureStatus()
-            }
-            if let summary = model.snapshot.metrics?.routingTitle {
-                Label("当前网络：\(summary)", systemImage: "point.3.connected.trianglepath.dotted")
-                    .font(.callout)
-                    .foregroundStyle(Palette.secondary)
-            }
-            if let route = model.lastProxyRoute {
-                Label("最近代理连接：\(config.routeSummary(route))", systemImage: "arrow.triangle.branch")
-                    .font(.callout)
-                    .foregroundStyle(Palette.secondary)
-                    .lineLimit(1).truncationMode(.middle).help(config.routeSummary(route))
             }
         }
     }
 
     @ViewBuilder private var controls: some View {
-        Picker("接管", selection: Binding(get: { config.capture.mode }, set: { model.chooseCapture($0) })) {
+        Picker("接管方式", selection: Binding(get: { config.capture.mode }, set: { model.chooseCapture($0) })) {
             ForEach(model.captureModes) { mode in Text(mode.title).tag(mode) }
         }
-        Picker("分流", selection: Binding(
+        Picker("分流模式", selection: Binding(
             get: { config.policy.mode },
             set: { value in model.changeNetworkSettings { $0.policy.mode = value } }
         )) {
             ForEach(PolicyMode.allCases, id: \.self) { Text($0.title).tag($0) }
         }
-        RoutePolicyPicker()
     }
 }

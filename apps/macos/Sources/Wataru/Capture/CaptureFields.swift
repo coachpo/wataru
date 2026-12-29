@@ -22,7 +22,7 @@ struct CaptureFields: View {
             }
             switch profile.mode {
             case .manual:
-                FieldNote("将代理地址填入应用。要用虚拟网卡转给已有代理，请先启动手动入口，再打开控制台顶部的「本地 TUN」。")
+                FieldNote("将代理地址填入应用。要用虚拟网卡转给已有代理，请先启动手动入口，再打开下方的「本地 TUN」。")
             case .system:
                 systemFields
             case .transparent:

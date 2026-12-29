@@ -5,12 +5,31 @@ enum LaunchFeedback { case form, saved, restore }
 enum ServiceCommand {
     case stopping
     case launch(Configuration, LaunchConfig, LaunchFeedback)
+    /// 运行中的入口改用另一份配置。
+    case change(Configuration, LaunchConfig)
+
+    fileprivate struct Launch {
+        let candidate: Configuration
+        let args: LaunchConfig
+        let feedback: LaunchFeedback
+        let changing: Bool
+    }
+
+    fileprivate var launch: Launch? {
+        switch self {
+        case .stopping: nil
+        case .launch(let candidate, let args, let feedback):
+            Launch(candidate: candidate, args: args, feedback: feedback, changing: false)
+        case .change(let candidate, let args):
+            Launch(candidate: candidate, args: args, feedback: .form, changing: true)
+        }
+    }
 }
 
 extension AppModel {
     /// 退出登录影响使用这份授权的所有线路，不影响官方客户端和账号里的设备登记。
     func signOutUU(using runtime: RuntimeConfig) {
-        let usesAccount = snapshot.state == .listening && (config.launchConfig?.routes.contains { $0.kind == .uu } == true)
+        let usesAccount = snapshot.state == .listening && runningRoutes.contains { $0.transport == .uu }
         let live = usesAccount ? "正在使用的 UU 连接会断开。\n" : ""
         let count = config.routes.count { $0.transport == .uu }
         confirm(Confirmation(
@@ -30,12 +49,12 @@ extension AppModel {
     }
 
     func checkEndpoint(_ endpoint: Endpoint, runtime: RuntimeConfig) async throws {
-        let _: Validated = try await control.send(ControlRequest(action: .identity, identity: endpoint), using: runtime)
+        let _: EmptyResponse = try await control.send(ControlRequest(action: .identity, identity: endpoint), using: runtime)
     }
 
     func start() {
         guard canEdit, snapshot.state == .absent else { return }
-        guard config.selectedRoute != nil else {
+        guard config.outbound != nil else {
             if record.wizard != nil || config.endpoints.isEmpty {
                 continueSetup()
             } else {
@@ -88,7 +107,7 @@ extension AppModel {
     func requestStop(andQuit: Bool = false) {
         guard !busy, let owner = snapshot.instance else { return }
         let stop = {
-            self.serial(.stopping) {
+            self.serial(.stopping) { _ in
                 try await self.stop(owner)
                 self.reconcile()
                 if andQuit { self.finishQuit() }
@@ -124,107 +143,140 @@ extension AppModel {
         ingest(stopped)
     }
 
-    private func preflight(_ args: LaunchConfig, using runtime: RuntimeConfig) async throws {
-        try capture.preflight(args.capture)
-        let accepted: Validated = try await control.send(ControlRequest(action: .preflight, config: args),
-                                                          using: runtime)
-        guard accepted.uu == args.uu else {
-            throw DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套，请重新安装 Wataru。",
-                               field: "corePath", capability: "uu")
-        }
-        guard accepted.cloudflare == args.cloudflare, accepted.selectedRouteID == args.selectedRouteID else {
+    /// 由内核核对整份配置和会用到的身份文件，返回它的运行计划。
+    private func preflight(_ launch: ServiceCommand.Launch) async throws -> RunPlan {
+        let candidate = launch.candidate
+        try capture.preflight(candidate.capture)
+        let plan: RunPlan = try await control.send(ControlRequest(action: .preflight, config: launch.args),
+                                                   using: candidate.runtime)
+        // 省略固定目标意味着普通代理，预检必须确认入口模式、目标和默认出口。
+        guard plan.routeID == candidate.activeRouteID, plan.fixedTarget == candidate.proxy.fixedTarget else {
             throw DesktopError(code: "ERR_PROJECT", message: "内置控制组件未确认线路，请重新安装 Wataru。",
                                field: "corePath")
         }
-        // 省略固定目标意味着普通代理，预检必须确认入口模式和目标。
-        guard accepted.fixedTarget == args.fixedTarget else {
-            throw DesktopError(code: "ERR_FIXED_UNSUPPORTED", message: "控制组件未确认固定 TCP 目标，请重新安装 Wataru。",
-                               field: "corePath")
+        // 恢复的配置只记下了需要私有 CA，内核无从知道。
+        if let endpoint = candidate.endpoints.first(where: {
+            plan.endpoints.contains($0.id) && $0.requiresPrivateCA == true && $0.caFile.isEmpty
+        }) {
+            throw DesktopError(code: "ERR_CONFIG", message: "请重新选择出口「\(endpoint.name)」的私有 CA。",
+                               field: "caFile", routeID: candidate.routes(of: endpoint.id).first?.id)
         }
+        return plan
     }
 
-    /// 控制操作跨异步边界持有唯一写入权；废弃同时到达的旧轮询。
+    /// 控制操作跨异步边界持有唯一写入权；废弃同时到达的旧轮询。启动和切换先取得内核的计划，再执行 `body`。
     func serial(_ command: ServiceCommand,
-                _ body: @escaping @MainActor () async throws -> Void,
+                _ body: @escaping @MainActor (RunPlan) async throws -> Void,
                 success: @escaping () -> Void = {}, failure: @escaping () -> Void = {}) {
         guard !busy else { return }
         pendingAutoStartVersion = nil
-        if case .launch(let candidate, _, _) = command,
-           pauseForCaptureReview(candidate, then: {
-               self.serial(command, body, success: success, failure: failure)
-           }) { return }
-        // 与上面的确认检查同在一次主线程执行中完成预留。下一入口必须先看到本次意向再决定是否询问。
-        let reservation = Result {
-            if case .launch(let candidate, _, _) = command, let entries {
-                try entries.reserve(candidate, for: self)
-            }
+        let launch = command.launch
+        // 与线路无关的限制不必等内核答复。
+        if let launch, let message = captureReview(for: launch.candidate, routes: [],
+                                                   changing: launch.changing).blocker {
+            issue = message
+            return
         }
         generation += 1
-        switch command {
-        case .stopping: phase = .stopping
-        case .launch: phase = .validating
-        }
+        phase = launch == nil ? .stopping : .validating
         issue = nil
+        if let launch, launch.changing, launch.candidate.outbound != config.outbound {
+            switchTarget = launch.candidate.outbound
+        }
+        // 端口和接管方式先占先得，线路要等内核给出计划才能确定。
+        let conflict = launch.flatMap {
+            entries?.conflict($0.candidate.proxy, excluding: self, routes: $0.candidate.routes)
+        }
+        if conflict == nil { reservation = launch.map { Participant($0.candidate, using: nil) } }
         operation = Task {
             var completed = false
+            var paused = false
             let previousRun = observedListenerID
             var verifiedRuntime: RuntimeConfig?
             do {
-                if case .launch(let candidate, let args, _) = command {
-                    try reservation.get()
-                    try await preflight(args, using: candidate.runtime)
-                    acceptPreflight(candidate)
-                    verifiedRuntime = candidate.runtime
+                var plan = RunPlan(routeID: "", routes: [])
+                if let launch {
+                    if let conflict {
+                        throw DesktopError(code: "ERR_CONFIG", message: conflict, field: "listenPort")
+                    }
+                    plan = try await preflight(launch)
+                    acceptPreflight(launch.candidate)
+                    verifiedRuntime = launch.candidate.runtime
+                    // 核对与占用在同一次主线程执行中完成，下一入口必须先看到本次意向。
+                    let participant = Participant(launch.candidate, using: plan.routes)
+                    paused = pauseForCaptureReview(launch.candidate, routes: participant.routes,
+                                                   changing: launch.changing) {
+                        self.serial(command, body, success: success, failure: failure)
+                    }
+                    if !paused {
+                        reservation = participant
+                        try entries?.reserve(participant, for: self, changing: launch.changing)
+                    }
                 }
-                try await body()
-                completed = true
+                if !paused {
+                    try await body(plan)
+                    completed = true
+                }
             } catch {
-                if !(error is CancellationError), error as? ConfigStoreError != .write {
-                    // 停旧回执和候选启动之间仍须核对接管范围。收到 absent 才能区分
-                    // 候选被拒与停旧失败；两者都不应把旧环境的错误标在新表单上。
-                    if phase == .stopping, snapshot.state == .absent, case .launch = command {
-                        issue = "原服务已停止，新配置尚未启动：\(UUProblem.describe(error))"
-                    } else if phase == .stopping {
-                        issue = "停止本地服务失败：\(UUProblem.describe(error))"
-                    } else if phase == .starting, record.pending == nil, snapshot.state == .listening {
-                        issue = "本地入口已启动，但系统接管失败：\(error.localizedDescription)"
-                    } else if case .launch(let candidate, _, let feedback) = command {
-                        switch feedback {
-                        case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
-                        case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
-                        case .form: showError(error, candidate: candidate)
-                        }
-                    }
-                }
-                if phase != .validating || error as? DesktopError == .conflict {
-                    // 即使发起任务已取消，仍须用新请求确认清理结果。
-                    let result = await Task { [self] in try await readSnapshot() }.result
-                    switch result {
-                    case .success(let value): ingest(value)
-                    case .failure(let failure):
-                        ingest(ServiceSnapshot(state: .unknown))
-                        notice = failure.localizedDescription
-                    }
-                    if snapshot.state == .absent, let pending = record.pending, pending.phase != .cancelling,
-                       error is CancellationError || pending.config == record.current ||
-                        (showWizard && record.current.routes.isEmpty && matchesDraft(pending.config)) {
-                        // 首次引导已有草稿，不用第二份冻结的候选拦住端口修正。
-                        var next = record
-                        next.pending = nil
-                        persist(next)
-                    }
-                    reconcile()
-                }
+                await failed(error, launch: launch)
             }
             // 通过预检后仍可能在确认或绑定处停下。已挂载表单按自己的输入复核，不用先前的缓存。
             if let verifiedRuntime, previousRun == observedListenerID { recheckFiles(using: verifiedRuntime) }
-            reservedConfiguration = nil
+            reservation = nil
+            switchTarget = nil
             phase = .idle
             syncNetworkState()
             if !quitBlocked { showingQuitWait = false }
             operation = nil
-            if completed { success() } else { failure() }
+            if completed { success() } else if !paused { failure() }
+            if let next = queuedOutbound {
+                queuedOutbound = nil
+                choose(next)
+            }
         }
+    }
+
+    /// 说明失败的原因，再按重新取得的快照确认实际状态。
+    private func failed(_ error: Error, launch: ServiceCommand.Launch?) async {
+        if !(error is CancellationError), error as? ConfigStoreError != .write {
+            // 停旧回执和候选启动之间仍须核对接管范围。收到 absent 才能区分
+            // 候选被拒与停旧失败；两者都不应把旧环境的错误标在新表单上。
+            if phase == .stopping, snapshot.state == .absent, launch != nil {
+                issue = "原服务已停止，新配置尚未启动：\(UUProblem.describe(error))"
+            } else if phase == .stopping {
+                issue = "停止本地服务失败：\(UUProblem.describe(error))"
+            } else if phase == .starting || phase == .switching, record.pending == nil, snapshot.state == .listening {
+                issue = "本地入口已\(phase == .starting ? "启动" : "应用更改")，但系统接管失败：\(error.localizedDescription)"
+            } else if let launch {
+                switch launch.feedback {
+                case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
+                case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
+                case .form:
+                    showError(error, candidate: launch.candidate)
+                    if launch.changing, launch.candidate.outbound != config.outbound {
+                        failedOutbound = launch.candidate.outbound
+                    }
+                }
+            }
+        }
+        guard phase != .validating || error as? DesktopError == .conflict else { return }
+        // 即使发起任务已取消，仍须用新请求确认清理结果。
+        let result = await Task { [self] in try await readSnapshot() }.result
+        switch result {
+        case .success(let value): ingest(value)
+        case .failure(let failure):
+            ingest(ServiceSnapshot(state: .unknown))
+            notice = failure.localizedDescription
+        }
+        if snapshot.state == .absent, let pending = record.pending, pending.phase != .cancelling,
+           error is CancellationError || pending.config == record.current ||
+            (showWizard && record.current.routes.isEmpty && matchesDraft(pending.config)) {
+            // 首次引导已有草稿，不用第二份冻结的候选拦住端口修正。
+            var next = record
+            next.pending = nil
+            persist(next)
+        }
+        reconcile()
     }
 
     func showError(_ error: Error, candidate: Configuration? = nil, routeID: String? = nil) {

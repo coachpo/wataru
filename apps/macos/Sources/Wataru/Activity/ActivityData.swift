@@ -144,7 +144,8 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
         case "ERR_TUN_DEVICE": return "出口虚拟接口未就绪，请检查占用、权限和转发设置"
         case "ERR_PACKET_CANCELLED": return "对端已取消数据报会话"
         case "ERR_TARGET_DNS": return "出口解析 UDP 目标失败"
-        case "ERR_ROUTE_RULE": return "指定出口或线路与当前线路策略冲突"
+        case "ERR_POLICY_REJECT": return "已按分流规则拒绝"
+        case "ERR_ROUTE_RULE": return "规则指定的出口或线路不可用"
         case "ERR_ROUTE_UNAVAILABLE": return "没有符合策略的可用线路"
         default: break
         }
@@ -223,7 +224,7 @@ struct LogEvent: Codable, Equatable, Identifiable, Sendable {
     private static let exportableKinds: Set<String> = [
         "service.starting", "service.listening", "service.exited", "service.restarting", "service.stopping",
         "service.stopped", "service.failed", "tunnel.opened", "tunnel.closed", "tunnel.interrupted",
-        "tunnel.failed", "http.failed", "client.rejected", "client.dropped", "probe.stage", "probe.succeeded",
+        "tunnel.failed", "tunnel.rejected", "http.failed", "client.rejected", "client.dropped", "probe.stage", "probe.succeeded",
         "probe.failed", "probe.cancelled", "probe.summary", "event.gap", "log.gap",
         "uu.connected", "uu.route", "uu.lost", "uu.unavailable", "uu.exited", "route.state",
     ]
@@ -240,7 +241,7 @@ enum ActivityFormat {
         "DEPTH_ZERO_SELF_SIGNED_CERT", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
         "UNABLE_TO_GET_ISSUER_CERT", "ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL",
         "ERR_TUNNEL_CAPABILITY", "ERR_TUN_DEVICE", "ERR_PACKET_PROTOCOL", "ERR_PACKET_CANCELLED", "ERR_TARGET_DNS",
-        "ERR_ROUTE_RULE", "ERR_ROUTE_UNAVAILABLE",
+        "ERR_ROUTE_RULE", "ERR_ROUTE_UNAVAILABLE", "ERR_POLICY_REJECT",
         "ERR_CLOUDFLARE_LOGIN_REQUIRED", "ERR_CLOUDFLARE_DENIED", "ERR_CLOUDFLARE_BROWSER",
         "ERR_CLOUDFLARE_CONNECT", "ERR_CLOUDFLARE_HELPER", "ERR_CLOUDFLARE_LISTENER",
         "ERR_CLOUDFLARE_LOGIN_FAILED", "ERR_CLOUDFLARE_LOGIN_TIMEOUT",

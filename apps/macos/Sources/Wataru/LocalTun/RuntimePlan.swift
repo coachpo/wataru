@@ -169,24 +169,37 @@ struct LocalTunConfig: Encodable, Sendable {
         for entry in collection.entries {
             let model = entry.model
             if !preview {
-                guard (running || !model.capture.busy), try model.capture.activeLease() == nil,
-                      model.reservedConfiguration == nil, model.record.pending == nil,
-                      running || (model.snapshot.state != .unknown && model.snapshot.state != .loading) else {
+                // 接管期间入口只能更换线路，换用之前已经核对过候选的地址，见 `checkChange`。
+                guard try model.capture.activeLease() == nil,
+                      running || (!model.capture.busy && model.reservation == nil && model.record.pending == nil &&
+                                  model.snapshot.state != .unknown && model.snapshot.state != .loading) else {
                     throw CaptureFailure("请先确认各入口状态并恢复原网络接管。")
                 }
             }
             if model.snapshot.state == .absent { continue }
-            let config = model.config
-            if !preview && config.capture.mode != .manual {
+            if !preview && model.config.capture.mode != .manual {
                 throw CaptureFailure("本地 TUN 不能与其他网络接管方式同时使用。")
             }
-            for route in config.activeRoutes {
-                if route.transport == .tcp { outside.insert(route.dialHost) }
-                if route.transport == .cloudflare { outside.insert(route.cloudflareHost) }
-            }
+            outside.formUnion(Self.outside(of: model.runningRoutes))
             outside.formUnion(model.snapshot.outside ?? [])
         }
-        return try Set(outside.map { raw in
+        return try excluded(outside, domains: domains)
+    }
+
+    /// 线路自己要连接的主机。UU 和 Cloudflare 的其余端点由组件在运行中报告。
+    static func outside(of routes: [Route]) -> Set<String> {
+        Set(routes.compactMap { route in
+            switch route.transport {
+            case .tcp: route.dialHost
+            case .cloudflare: route.cloudflareHost
+            case .uu: nil
+            }
+        })
+    }
+
+    /// 外层流量不能落入接管范围，否则代理自己的连接会再次进入隧道。
+    static func excluded(_ outside: Set<String>, domains: [String]) throws -> [String] {
+        try Set(outside.map { raw in
             let host = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             if domains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
                 throw CaptureFailure("接管域名与外层线路的拨号或引导地址冲突。")

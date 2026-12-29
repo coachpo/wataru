@@ -30,7 +30,7 @@ final class CaptureController {
     func prepareToLaunch() async throws {
         await finishReconciliation()
         guard try ledger.load() == nil else {
-            throw CaptureFailure("请先在「设置 → 入口」恢复上一次接管的网络设置。")
+            throw CaptureFailure("请先在「设置 → 系统接管」恢复上一次接管的网络设置。")
         }
     }
 

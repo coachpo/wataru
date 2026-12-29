@@ -173,9 +173,14 @@ final class EntryCollection {
         }
     }
 
-    func select(_ entry: ProxyEntry) {
+    /// 每个入口各自记得停留的页面。`tab` 指定切换后留在哪一组设置。
+    func select(_ entry: ProxyEntry, showing tab: SettingsTab? = nil) {
         guard entry.id != selected.id, entries.contains(where: { $0.model === entry.model }) else { return }
         leaving {
+            if let tab, !entry.model.busy, entry.model.editor == nil {
+                entry.model.page = .settings
+                entry.model.settingsTab = tab
+            }
             self.selected = entry
             // 菜单栏切换到有待确认操作的入口后，确认框只能在主窗口中处理。
             if entry.model.confirmation != nil { self.openConsole() }
@@ -205,7 +210,8 @@ final class EntryCollection {
     func conflict(_ proxy: ProxyConfig, excluding model: AppModel?, routes: [Route] = []) -> String? {
         for entry in entries where entry.model !== model {
             let other = entry.model
-            let configs = [other.config, other.record.pending?.config, other.reservedConfiguration].compactMap { $0 }
+            let configs = [other.config, other.record.pending?.config, other.reservation?.configuration]
+                .compactMap { $0 }
             var listeners = configs.map(\.proxy)
             if let address = other.snapshot.boundAddress, let port = other.snapshot.boundPort {
                 listeners.append(ProxyConfig(listenHost: address, listenPort: String(port)))
@@ -222,22 +228,23 @@ final class EntryCollection {
         return nil
     }
 
-    /// 在第一笔异步预检前保留意向，避免两个自动启动的入口同时判断资源空闲。
-    func reserve(_ config: Configuration, for owner: AppModel) throws {
+    /// 取得计划后立即核对并占用，中间不让出主线程，避免两个自动启动的入口同时判断资源空闲。
+    func reserve(_ candidate: Participant, for owner: AppModel, changing: Bool) throws {
+        let config = candidate.configuration
         if let message = conflict(config.proxy, excluding: owner, routes: config.routes) {
             throw DesktopError(code: "ERR_CONFIG", message: message, field: "listenPort")
         }
-        try owner.captureReview(for: config).validate()
-        let routes = config.activeRoutes
-        let devices = Set(routes.compactMap { $0.transport == .uu ? $0.uu?.deviceID : nil })
+        try owner.captureReview(for: config, routes: candidate.routes, changing: changing).validate()
+        let devices = Set(candidate.routes.compactMap { $0.transport == .uu ? $0.uu?.deviceID : nil })
         for entry in entries where entry.model !== owner {
-            for peer in entry.model.participatingConfigurations {
-                if peer.activeRoutes.contains(where: { $0.transport == .uu && devices.contains($0.uu?.deviceID ?? "") }) {
+            // 双方都要等到计划确定才会占用设备，先完成的一方先得，另一方随后会在这里看到它。
+            for peer in entry.model.participants where peer.planned {
+                if peer.routes.contains(where: { $0.transport == .uu && devices.contains($0.uu?.deviceID ?? "") }) {
                     throw DesktopError(code: "ERR_CONFIG", message: "“\(entry.name)”已选择同一台 UU 主机。请先停止该入口或更换设备。", field: "routes")
                 }
             }
         }
-        owner.reservedConfiguration = config
+        owner.reservation = candidate
     }
 
     func add(name: String, port: String, copyCurrent: Bool) {
@@ -246,7 +253,7 @@ final class EntryCollection {
             return
         }
         let source = selected.model
-        guard !copyCurrent || (source.canEdit && source.config.selectedRoute != nil) else { return }
+        guard !copyCurrent || (source.canEdit && source.config.outbound != nil) else { return }
         leaving {
             let id = UUID()
             let store = self.primary.store.child(id: id)
@@ -342,10 +349,10 @@ final class EntryCollection {
             return version == candidate.record.version && candidate.canStartOnOpen
         }
         let main = batch[0]
-        // 需要询问时主入口尚不占用资源。先让同批手动入口取得各自的监听回执，
-        // 再一次性列出实际拨号点，避免弹窗刚出现就被同批启动的换代作废。
+        // 需要询问时主入口尚不占用资源。先让同批手动入口取得各自的监听回执，再一次性列出实际拨号点，
+        // 避免弹窗刚出现就被同批启动的换代作废。此时还没有计划，按全部线路判断会不会询问。
         let deferReview = requested(main) && primary.config.capture.mode == .transparent &&
-            primary.captureReview(for: primary.config).needsConfirmation
+            primary.captureReview(for: primary.config, routes: primary.config.routes).needsConfirmation
         var starting: [Task<Void, Never>] = []
         for entry in batch where requested(entry) {
             if deferReview && entry.isPrimary { continue }
@@ -443,13 +450,13 @@ final class EntryCollection {
             }
             let stop = { self.stopAll(owners) }
             if keepRunning == false {
-                model.confirm(Confirmation(symbol: "stop.circle", title: "停止全部入口并退出？",
-                    detail: "将断开以下入口的连接：\(names)。", action: "停止全部并退出",
+                model.confirm(Confirmation(symbol: "stop.circle", title: "停止全部服务并退出？",
+                    detail: "将断开以下服务的连接：\(names)。", action: "停止全部并退出",
                     destructive: true, perform: stop))
             } else {
                 model.confirm(Confirmation(symbol: "rectangle.portrait.and.arrow.right", title: "退出控制台？",
-                    detail: "以下入口仍在运行：\(names)。保留后台后可以从菜单栏管理入口。",
-                    action: "仅退出控制台，保留后台", alternative: "停止全部入口并退出",
+                    detail: "以下服务仍在运行：\(names)。保留后台后可以从菜单栏管理。",
+                    action: "仅退出控制台，保留后台", alternative: "停止全部服务并退出",
                     alternativeFirst: !self.primary.config.preferences.keepRunningOnQuit,
                     alternativeDestructive: true, alternativeAction: stop, perform: self.finishQuit))
             }
@@ -507,7 +514,7 @@ final class EntryCollection {
             defer { stoppingAll = false }
             for (entry, expected) in owners {
                 let model = entry.model
-                model.serial(.stopping) {
+                model.serial(.stopping) { _ in
                     try await model.stop(expected)
                     model.reconcile()
                 }
@@ -522,7 +529,8 @@ final class EntryCollection {
                 selected.model.issue = DesktopError.conflict.message
                 return
             }
-            if quit { finishQuit() }
+            guard quit else { return }
+            finishQuit()
         }
     }
 }

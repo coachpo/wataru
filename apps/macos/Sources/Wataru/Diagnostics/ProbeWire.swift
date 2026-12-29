@@ -44,6 +44,8 @@ struct ProbeRequest: Encodable, Sendable {
 
 enum ProbeStage: String, CaseIterable, Codable, Sendable {
     case local = "LOCAL"
+    /// 默认出口是本机时，由这台 Mac 直接连接目标。
+    case direct = "DIRECT"
     /// 仅内置 UU 线路有这一步：外层会话和它在出口设备上的连接。
     case uu = "UU"
     case transport = "TCP/TLS"
@@ -51,13 +53,15 @@ enum ProbeStage: String, CaseIterable, Codable, Sendable {
     case target = "OPEN/RESULT"
     case response = "RESPONSE"
 
-    static func steps(fixed: Bool, usesUU: Bool = false) -> [ProbeStage] {
-        allCases.filter { ($0 != .uu || usesUU) && ($0 != .response || !fixed) }
+    static func steps(fixed: Bool, usesUU: Bool = false, direct: Bool = false) -> [ProbeStage] {
+        if direct { return [.local, .direct, .response] }
+        return allCases.filter { $0 != .direct && ($0 != .uu || usesUU) && ($0 != .response || !fixed) }
     }
 
     var title: String {
         switch self {
         case .local: "本地入口"
+        case .direct: "本机直连"
         case .uu: "UU 会话"
         case .transport: "TCP / TLS"
         case .authentication: "客户端认证"

@@ -214,6 +214,56 @@ struct LocalTunRuntimeTests {
     }
 
     @Test(.enabled(if: !helpers.isEmpty))
+    func switchingBetweenLockedLinesKeepsTheTunnel() async throws {
+        let lease = try FixtureLease()
+        try await withRuntime(lease) { collection, original, _ in
+            let tun = collection.localTun
+            let primary = collection.primary
+            let control = try #require(primary.control as? SimulatedControl)
+            var config = primary.config
+            let other = Endpoint(name: "另一出口", serverName: "other.test", tokenFile: "/unused/other")
+            let spare = Route(name: "备用", endpointID: other.id, dialHost: "192.0.2.9", dialPort: "31009")
+            let captured = Route(name: "会被接管", endpointID: other.id, dialHost: "exit.app.test", dialPort: "31010")
+            config.upsert(other)
+            config.upsert(spare)
+            config.upsert(captured)
+            primary.record.current = config
+            control.current = primary.snapshot
+            let listener = try #require(primary.snapshot.instance)
+            tun.start(original, in: collection)
+            try await wait("启动状态回执") { !tun.busy }
+            try #require(tun.isRunning && lease.active, "\(tun.status)")
+
+            primary.choose(.route(id: spare.id))
+            await primary.operation?.value
+            try #require(primary.issue == nil && primary.config.outbound == .route(id: spare.id))
+            #expect(primary.snapshot.instance?.sharesListener(with: listener) == true)
+            tun.checkBindings()
+            #expect(tun.isRunning && lease.active && !tun.status.contains("无可用代理入口"))
+
+            // 自动选路、本机直连和落入接管范围的线路都会破坏规则与实际路径的对应关系，拒绝切换而不是停掉接管。
+            for outbound in [Outbound.local, .automatic(endpointID: other.id), .route(id: captured.id)] {
+                primary.choose(outbound)
+                await primary.operation?.value
+                #expect(primary.issue != nil && primary.config.outbound == .route(id: spare.id))
+                #expect(control.calls.last?.compare == true, "没有向入口提交")
+                tun.checkBindings()
+                #expect(tun.isRunning && lease.active, "\(tun.status)")
+                primary.issue = nil
+            }
+            // 需要重启入口的更改必须先停止接管。
+            var moved = primary.config
+            moved.proxy.listenPort = "40900"
+            primary.apply(moved)
+            await primary.operation?.value
+            #expect(primary.confirmation == nil && primary.issue?.contains("本地 TUN") == true)
+            #expect(!control.actions.contains(.stop) && tun.isRunning)
+            tun.stop()
+            try await wait("停止接管") { !tun.ownsCapture }
+        }
+    }
+
+    @Test(.enabled(if: !helpers.isEmpty))
     func stackHandlesRealPacketsAfterSwiftSelectionAndHotOverride() async throws {
         let lease = try FixtureLease()
         try await withRuntime(lease) { collection, original, driver in

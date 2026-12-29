@@ -93,12 +93,21 @@ struct NativeIntegrationTests {
         #!/bin/sh
         read -r request
         id=${request#*\\"requestID\\":\\"}
+        printf '{"requestID":"%s","progress":{"stage":"TRANSPORT"}}\\n' "${id%%\\"*}"
         printf '{"requestID":"%s","outcome":"succeeded","data":{"version":"1.0.0"}}\\n' "${id%%\\"*}"
         """
         try #require(fs.createFile(atPath: path("adapter"), contents: Data(adapter.utf8), attributes: [.posixPermissions: 0o700]))
         let store = ConfigStore(directory: directory.appending(path: "data", directoryHint: .isDirectory))
         let model = AppModel(store: store, control: CoreControl(store: store))
         try await check(model, RuntimeConfig(corePath: path("wataru-core")), path("adapter"))
+    }
+
+    /// 准备线路较久时，内核在应答之前先发来只含阶段的进度。
+    @Test func heartbeatsAreNotMistakenForTheReply() async throws {
+        try await withStubCore { model, runtime, adapter in
+            try FileManager.default.moveItem(atPath: adapter, toPath: runtime.corePath)
+            #expect(try await model.checkRuntime(runtime) == "v1.0.0")
+        }
     }
 
     /// 命名管道让首次读取停住，与系统询问能否访问“文稿”时相同。
@@ -245,7 +254,8 @@ struct NativeIntegrationTests {
                 let ui = MountedConsole(model, content: SettingsView())
                 defer { ui.unmount() }
                 let apply = "应用更改"
-                try await ui.replace("15", with: "16")
+                // 更改连接上限要重新监听，保存前会先询问。
+                try await ui.replace("1024", with: "1025")
                 try await ui.waitUntil { model.dirty && ui.enabled(apply) }
                 try #require(ui.button(apply)?.accessibilityPerformPress?() == true)
                 try await ui.waitUntil { model.confirmation != nil && !model.busy }
@@ -261,9 +271,9 @@ struct NativeIntegrationTests {
                 model.requestStop()
                 try await confirm(model)
                 if editedAgain {
-                    // 修改超时表明草稿改变，不代表已通过刚失败的内核检查。
-                    try await ui.replace("16", with: "17")
-                    try await ui.waitUntil { ui.input("17") != nil }
+                    // 继续修改表明草稿改变，不代表已通过刚失败的内核检查。
+                    try await ui.replace("1025", with: "1026")
+                    try await ui.waitUntil { ui.input("1026") != nil }
                     #expect(!ui.enabled(apply))
                 }
                 try fs.moveItem(atPath: file + ".moved", toPath: file)
@@ -272,7 +282,7 @@ struct NativeIntegrationTests {
                 let next = try #require(model.snapshot.runID)
                 #expect(next != first && model.snapshot.state == .listening)
                 #expect(model.formErrors["corePath"] == nil)
-                let draft = editedAgain ? "17" : "16"
+                let draft = editedAgain ? "1026" : "1025"
                 #expect(model.dirty && ui.input(draft) != nil)
                 #expect(model.config == saved)
                 #expect(try store.load().current == saved)
@@ -282,7 +292,7 @@ struct NativeIntegrationTests {
                 try #require(ui.button(apply)?.accessibilityPerformPress?() == true)
                 try await ui.waitUntil { !model.dirty }
                 let updated = try store.load()
-                #expect(updated.current.limits.connectSeconds == draft)
+                #expect(updated.current.limits.maxConnections == draft)
                 #expect(updated.current.runtime == runtime && updated.pending == nil)
             } catch {
                 if fs.fileExists(atPath: file + ".moved") {
@@ -311,7 +321,7 @@ struct NativeIntegrationTests {
             await model.operation?.value
             let instance = try #require(model.snapshot.instance)
             var candidate = config
-            candidate.limits.connectSeconds = "20"
+            candidate.limits.maxConnections = "20"
             model.apply(candidate)
             await model.operation?.value
             let dialog = try #require(model.confirmation)
@@ -343,7 +353,7 @@ struct NativeIntegrationTests {
             await model.operation?.value
             let instance = try #require(model.snapshot.instance)
             var candidate = config
-            candidate.limits.connectSeconds = "20"
+            candidate.limits.maxConnections = "20"
             model.apply(candidate)
             await model.operation?.value
             let dialog = try #require(model.confirmation)
@@ -556,7 +566,7 @@ struct NativeIntegrationTests {
             _ = try store.save(ConfigRecord(current: config))
             let model = AppModel(store: store)
             await model.bootstrap()
-            let preview = try await model.preview(config.policy, host: "example.test")
+            let preview = try await model.preview(config, host: "example.test", app: nil)
             #expect(preview.decision?.action == .direct && preview.decision?.ruleID == "direct")
             model.start()
             await model.operation?.value
@@ -591,15 +601,16 @@ struct NativeIntegrationTests {
                                        capture: .init(mode: .tun, dnsProxy: true), policy: .init(mode: .proxy))
             let control = CoreControl(store: store)
             var launch = try #require(config.launchConfig)
-            let approved: Validated = try await control.send(
+            let approved: RunPlan = try await control.send(
                 ControlRequest(action: .preflight, config: launch), using: runtime
             )
-            #expect(approved.selectedRouteID == primary.id)
+            #expect(approved.routeID == primary.id && approved.routes == [primary.id, secondary.id])
+            #expect(approved.endpoints == [endpoint.id] && approved.needsRoutes && !approved.direct)
             for field in ["capture", "policy"] {
-                launch.capture.dnsProxy = field == "policy"
-                launch.policy.mode = field == "capture" ? .proxy : .direct
+                launch.configuration.capture.dnsProxy = field == "policy"
+                launch.configuration.policy.mode = field == "capture" ? .proxy : .direct
                 do {
-                    let _: Validated = try await control.send(
+                    let _: RunPlan = try await control.send(
                         ControlRequest(action: .preflight, config: launch), using: runtime
                     )
                     Issue.record("无效 TUN 参数通过预检：\(field)")
@@ -623,7 +634,7 @@ struct NativeIntegrationTests {
             let control = CoreControl(store: store)
             let invalid = try #require(config.launchConfig)
             do {
-                let _: Validated = try await control.send(
+                let _: RunPlan = try await control.send(
                     ControlRequest(action: .preflight, config: invalid), using: runtime
                 )
                 Issue.record("地址式 TUN 不应通过域名锁线预检")
@@ -633,10 +644,10 @@ struct NativeIntegrationTests {
             }
             config.policy = .init(mode: .proxy)
             let valid = try #require(config.launchConfig)
-            let approved: Validated = try await control.send(
+            let approved: RunPlan = try await control.send(
                 ControlRequest(action: .preflight, config: valid), using: runtime
             )
-            #expect(approved.selectedRouteID == "u")
+            #expect(approved.routeID == "u" && approved.routes == ["u"], "闲置的线路和组件不参与运行")
             #expect(!FileManager.default.fileExists(atPath: store.stateDirectory.appending(path: "client.pid").path))
         }
     }
@@ -752,7 +763,19 @@ struct NativeIntegrationTests {
                 invalid.endpoints[0].tokenFile = b.directory.appending(path: "wrong.token").path
                 reopened.apply(invalid)
                 await reopened.operation?.value
+                // 候选凭据没有通过出口认证，原来的线路和配置照常使用。
+                try #require(reopened.issue != nil && reopened.confirmation == nil)
+                #expect(reopened.config != invalid && reopened.snapshot.instance == uuOwner)
+                #expect(try b.load().pending == nil)
+                try await post(through: reopened, to: first.plain, expecting: 200)
+                reopened.issue = nil
+                reopened.requestStop()
                 try await confirm(reopened)
+                // 启动不等出口认证。之后的请求明确失败，既不借用另一入口，也不直连。
+                reopened.apply(invalid)
+                reopened.start()
+                await reopened.operation?.value
+                try #require(reopened.snapshot.state == .listening && reopened.config == invalid)
                 try await post(through: reopened, to: first.plain, expecting: 502)
                 reopened.runCheck()
                 try await wait(for: "第二入口认证失败") { !reopened.probe.isRunning && !reopened.isRefreshing }
@@ -824,7 +847,7 @@ struct NativeIntegrationTests {
                 try #require(uu.config.selectedRoute?.transport == .uu)
                 for model in [cloud, uu] {
                     try #require(model.config.routePolicy == .locked && model.config.policy.mode == .proxy)
-                    #expect(model.config.launchConfig?.connectTimeoutMs == 45_000)
+                    #expect(model.config.launchConfig?.inbound.connectTimeoutMs == 45_000)
                 }
                 try await withRunningEntries([cloud, uu]) {
                     let cloudPort = try #require(cloud.snapshot.boundPort)
@@ -1203,25 +1226,45 @@ struct NativeIntegrationTests {
         #expect(active.tunnels.first?.port == ports.plain)
         #expect(active.upBytes > 0 && active.downBytes > 0)
 
+        // 出口身份不匹配的线路可以保存，但不能切换过去。原来的出口和已有连接照常使用。
         let other = Endpoint(name: "凭据不匹配", serverName: "localhost", caFile: ca, tokenFile: path("wrong.token"))
         let next = Route(name: "第二条线路", endpointID: other.id, transport: .tcp, dialPort: String(ports.exit))
         var changed = model.config
         changed.upsert(other)
         changed.upsert(next)
         model.apply(changed)
-        #expect(model.snapshot.instance == original)
-        model.selectRoute(next)
         await model.operation?.value
-        #expect(model.snapshot.instance == original)
-        try await confirm(model)
-        try await wait(for: "切换释放旧连接") { fs.fileExists(atPath: path("released")) }
-        #expect(model.snapshot.runID != original.runID)
-        #expect(model.snapshot.routeID == next.id)
-        #expect(model.probe.passed == nil)
+        let owner = try #require(model.snapshot.instance)
+        #expect(model.config == changed && owner.sharesListener(with: original))
+        model.choose(.route(id: next.id))
+        await model.operation?.value
+        #expect(model.snapshot.instance == owner && model.config == changed)
+        #expect(model.issue != nil && model.failedOutbound == .route(id: next.id))
+        #expect(try store.load().pending == nil && !fs.fileExists(atPath: path("released")))
+        model.issue = nil
+
+        // 本机直连使用同一个监听，已有连接留在原来的出口上。
+        model.choose(.local)
+        await model.operation?.value
+        try #require(model.issue == nil && model.config.usesLocal)
+        #expect(model.snapshot.instance?.sharesListener(with: original) == true && model.snapshot.routeID == "")
+        #expect(model.snapshot.boundPort == port && model.snapshot.routeIDs == [])
+        #expect(model.config.selectedRouteID == route.id && model.probe.passed == nil)
         model.runCheck()
-        try await wait(for: "凭据拒绝") { !model.probe.isRunning && !model.isRefreshing }
-        #expect(model.probe.failure?.stage == .authentication)
-        #expect(model.probe.failure?.code == "ERR_TUNNEL_AUTH")
+        try await wait(for: "本机直连检查") { !model.probe.isRunning && !model.isRefreshing }
+        #expect(model.probe.passed == true && model.probe.status(at: .direct) == .passed)
+        await model.syncStatus()
+        #expect(model.snapshot.metrics?.activeCount == 1)
+        #expect(model.snapshot.metrics?.tunnels.first?.routeID == route.id)
+
+        model.choose(.automatic(endpointID: fixtureID.id))
+        await model.operation?.value
+        try #require(model.issue == nil && model.config.outbound == .automatic(endpointID: fixtureID.id))
+        model.runCheck()
+        try await wait(for: "切回出口后检查") { !model.probe.isRunning && !model.isRefreshing }
+        #expect(model.probe.passed == true && model.probe.status(at: .authentication) == .passed)
+        #expect(model.snapshot.instance?.sharesListener(with: original) == true)
+        #expect(!fs.fileExists(atPath: path("released")))
 
         let kept = try #require(model.snapshot.instance)
         model.requestQuit()
@@ -1229,10 +1272,11 @@ struct NativeIntegrationTests {
         let reopened = AppModel(store: store)
         await reopened.bootstrap()
         #expect(reopened.snapshot.instance == kept)
-        #expect(reopened.snapshot.metrics?.downBytes == 0)
+        #expect(reopened.snapshot.metrics?.activeCount == 1)
         #expect(reopened.probe.passed == nil)
         reopened.requestStop()
         try await confirm(reopened)
         #expect(reopened.snapshot.state == .absent)
+        try await wait(for: "停止释放旧连接") { fs.fileExists(atPath: path("released")) }
     }
 }

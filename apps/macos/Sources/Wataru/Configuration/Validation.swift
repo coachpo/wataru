@@ -119,6 +119,14 @@ private enum ListenerHost: Equatable {
     }
 }
 
+/// 不带接口标识的数字地址。
+func isAddress(_ text: String) -> Bool {
+    !text.contains("%") && (IPv4Address(text) != nil || IPv6Address(text) != nil)
+}
+
+/// 两种写法是否指同一个地址，不解析域名。
+func isSameHost(_ first: String, _ second: String) -> Bool { ListenerHost(first) == ListenerHost(second) }
+
 /// 拨号点只能标识一次直连确认的范围。即使是非回环 IP，也可能是别处的转发端口。
 struct TCPDialPoint: Hashable, Sendable {
     let routeID: String
@@ -144,9 +152,7 @@ struct TCPDialPoint: Hashable, Sendable {
         self.port = port
     }
 
-    var isNumeric: Bool {
-        !host.contains("%") && (IPv4Address(host) != nil || IPv6Address(host) != nil)
-    }
+    var isNumeric: Bool { isAddress(host) }
 }
 
 extension ProxyConfig {
@@ -248,93 +254,28 @@ extension Configuration {
         } else {
             result["capture"] = capture.validationError ?? tunnelDNSRequirement
             result["policy"] = policy.referenceError(in: self)
-            result["dnsServers"] = PolicyDraft(self).resolverError
+            result["dnsServers"] = ResolverDraft(dnsServers).error
         }
+        // 闲置的出口和线路没有填完不妨碍使用其他出口。规则另外用到的线路由内核核对。
+        guard !usesLocal else { return result }
         guard let route = selectedRoute else {
-            result["selectedRouteID"] = "请先选择线路。"
+            result["selectedRouteID"] = "请先选择出口，或使用本机直连。"
             return result
         }
         result.merge(errors(for: route), uniquingKeysWith: { first, _ in first })
         if let endpoint = selectedEndpoint {
             result.merge(endpoint.errors, uniquingKeysWith: { first, _ in first })
         }
-        for other in activeRoutes.dropFirst() {
-            if let message = errors(for: other).sorted(by: { $0.key < $1.key }).first?.value ??
-                endpoints.first(where: { $0.id == other.endpointID })?.errors.values.first {
-                result["routes"] = "请检查「\(other.name)」：\(message)"
-                break
-            }
-        }
         return result
     }
 
-    /// 首条为用户所选线路。除明确的代理规则外，其他出口不启动辅助进程，也不读取凭据。
-    var activeRoutes: [Route] {
-        guard let selectedRoute else { return [] }
-        if routePolicy == .locked { return [selectedRoute] }
-        let rules = proxy.isFixed ? [] : policy.rules.filter { $0.enabled && $0.action == .proxy }
-        return [selectedRoute] + routes.filter { route in
-            guard route.id != selectedRoute.id else { return false }
-            if route.endpointID == selectedRoute.endpointID { return true }
-            return rules.contains { rule in
-                if let id = rule.routeID { return route.id == id }
-                return route.endpointID == rule.endpointID
-            }
-        }
-    }
-
-    /// 线路重连依赖的域名不能由已断开的隧道解析。仅看外层拨号点，不检查 TLS 身份或业务目标。
+    /// 选用 TUN 时的即时提示：重连依赖的域名不能由已断开的隧道解析。这里只看所选线路，其余会用到的线路由内核
+    /// 在启动或切换之前核对。
     var tunnelDNSRequirement: String? {
-        guard capture.mode == .tun, !capture.dnsProxy, !proxy.isFixed else { return nil }
-        guard let route = activeRoutes.first(where: { route in
-            route.transport != .tcp || (IPv4Address(route.dialHost) == nil && IPv6Address(route.dialHost) == nil)
-        }) else { return nil }
+        guard capture.mode == .tun, !capture.dnsProxy, !proxy.isFixed, let route = remoteRoute,
+              route.transport != .tcp || (IPv4Address(route.dialHost) == nil && IPv6Address(route.dialHost) == nil)
+        else { return nil }
         let name = route.name.isEmpty ? route.transport.title : route.name
         return "线路「\(name)」需要引导解析。使用 TUN 时请勾选「同时启用独立的 DNS 代理」，否则隧道断线后可能无法重连。"
-    }
-
-    private func path(_ route: Route) -> LaunchConfig.Path? {
-        guard let endpoint = endpoints.first(where: { $0.id == route.endpointID }) else { return nil }
-        var path = LaunchConfig.Path(id: route.id, endpointID: endpoint.id, kind: .tcp,
-                                     serverName: endpoint.serverName, tokenFile: endpoint.tokenFile,
-                                     caFile: endpoint.caFile.isEmpty ? nil : endpoint.caFile)
-        switch route.transport {
-        case .tcp:
-            path.dialHost = route.dialHost
-            path.dialPort = Int(route.dialPort)
-        case .uu:
-            guard let uu = route.uu, let port = Int(uu.port) else { return nil }
-            path.kind = .uu
-            path.uu = .init(deviceID: uu.deviceID, exitHost: uu.host, exitPort: port)
-        case .cloudflare:
-            path.kind = .cloudflare
-            path.cloudflare = .init(hostname: route.cloudflareHost)
-        }
-        return path
-    }
-
-    var launchConfig: LaunchConfig? {
-        guard errors.isEmpty,
-              let local = Int(proxy.listenPort),
-              let connect = Limits.milliseconds(limits.connectSeconds),
-              let heartbeat = Limits.milliseconds(limits.heartbeatSeconds),
-              let stall = Limits.milliseconds(limits.stallSeconds),
-              let count = Int(limits.maxConnections) else { return nil }
-        let routes = activeRoutes
-        let paths = routes.compactMap(path)
-        guard let selected = paths.first, paths.count == routes.count else { return nil }
-        return LaunchConfig(
-            listenHost: proxy.listenHost, listenPort: local, dialHost: selected.dialHost,
-            dialPort: selected.dialPort, uu: selected.uu,
-            serverName: selected.serverName, tokenFile: selected.tokenFile,
-            caFile: selected.caFile, connectTimeoutMs: connect,
-            heartbeatTimeoutMs: heartbeat, stallTimeoutMs: stall, maxConnections: count,
-            fixedTarget: proxy.fixedTarget, cloudflare: selected.cloudflare,
-            selectedRouteID: selected.id, endpointID: selected.endpointID,
-            routePolicy: routePolicy, routePolicies: routePolicies, routes: paths,
-            policy: proxy.isFixed ? PolicyProfile(mode: .proxy) : policy, capture: capture,
-            dnsServers: proxy.isFixed || dnsServers.isEmpty ? nil : dnsServers,
-            bypass: capture.mode == .tun && !bypass.isEmpty ? bypass : nil
-        )
     }
 }

@@ -12,10 +12,6 @@ struct ConsoleRoot: View {
         GeometryReader { window in
             ZStack {
                 VStack(spacing: 0) {
-                    if let entries = model.entries {
-                        EntryBar(collection: entries)
-                        Divider()
-                    }
                     if model.showWizard {
                         SetupView()
                             .disabled(model.recovery != nil && !model.busy)
@@ -30,6 +26,7 @@ struct ConsoleRoot: View {
                                 .disabled(model.recovery != nil && (model.editor != nil || model.page == .settings || model.page == .policy))
                         }
                     }
+                    if let entries = model.entries { EntryAttention(collection: entries) }
                     ConsoleFeedback()
                 }
                 .disabled(model.confirmation != nil)
@@ -117,6 +114,9 @@ struct ConsoleRoot: View {
             .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
             .padding(.horizontal, 8)
             .padding(.bottom, 8)
+            if let entries = model.entries, entries.entries.count > 1 {
+                EntrySwitcher(collection: entries).padding(.horizontal, 10).padding(.bottom, 6)
+            }
             ForEach(Page.allCases, id: \.self) { item in
                 if item == .settings { Spacer(minLength: 4) }
                 navigationRow(item)
@@ -186,7 +186,11 @@ extension AppModel {
             let status = "原服务仍在运行，新配置尚未应用。"
             return issue.map { "\(status)\n\($0)" } ?? status
         case .candidate: return issue ?? "上次启动未完成，已保留候选配置。"
-        case nil: return notice ?? issue ?? "请重新载入本机配置。"
+        case nil:
+            if let failedOutbound, let issue {
+                return "未能切换到 \(config.title(of: failedOutbound))，仍使用 \(routeLabel)。\n\(issue)"
+            }
+            return notice ?? issue ?? "请重新载入本机配置。"
         }
     }
 }
@@ -211,6 +215,7 @@ private struct ConsoleFeedback: View {
                 Text(model.operationTitle)
                 Spacer()
                 if model.canCancelStart { Button("取消启动", action: model.cancelStart) }
+                if model.switchTarget != nil { Button("取消切换", action: model.cancelSwitch) }
             }
             .padding(.horizontal, 20)
             .frame(minHeight: 44)
@@ -246,7 +251,7 @@ private struct ConsoleFeedback: View {
             if model.loadFailed && model.recoveryLease != nil {
                 Button("仅恢复网络设置…", action: model.requestNetworkRecovery)
             } else if model.loadFailed, model.entries != nil {
-                Button("前往备份恢复") { model.navigate(.settings) { model.settingsTab = .general } }
+                Button("前往备份恢复") { model.navigate(.settings) { model.settingsTab = .backup } }
             }
             Button("重新载入") { model.reload() }
         } else if let recovery = model.recovery {

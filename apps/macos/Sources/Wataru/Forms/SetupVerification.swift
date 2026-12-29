@@ -32,6 +32,7 @@ struct SetupVerification: View {
         case .awaitingStop: return "等待停止本地服务"
         case .awaitingSave: return "等待保存配置"
         case .transition: return model.operationTitle
+        case .switching: return "正在切换线路"
         case .status: break
         }
         if model.busy { return model.operationTitle }

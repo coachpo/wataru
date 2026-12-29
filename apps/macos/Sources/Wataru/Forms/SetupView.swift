@@ -129,7 +129,7 @@ struct SetupView: View {
     @ViewBuilder private func welcome(compact: Bool) -> some View {
         SetupPathArt(compact: compact)
             .padding(.bottom, compact ? 4 : 20)
-        SetupHeading(title: "欢迎使用 Wataru · 渡", subtitle: "连接自己的出口，选择线路和流量接管方式。")
+        SetupHeading(title: "欢迎使用 Wataru · 渡", subtitle: "一个固定的代理地址，随时更换背后的网络出口。")
             .padding(.bottom, compact ? 4 : 12)
         VStack(alignment: .leading, spacing: 12) {
             Label("准备出口的证书名称、信任证书和客户端凭据文件。", systemImage: "checkmark.seal")
@@ -151,7 +151,22 @@ struct SetupView: View {
         if errors["corePath"] != nil {
             ComponentCheck(check: check, errors: errors, retry: reselect)
         }
-        if !model.store.isAdditional { BackupControls() }
+        if !model.store.isAdditional {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("还没有出口也可以开始").fontWeight(.medium)
+                    Text("先由这台 Mac 直接连接，代理地址以后不变，随时可以添加出口。")
+                        .foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                Button("先使用本机直连", action: model.startLocally)
+                    .controlSize(.large)
+                    .disabled(!model.canEdit || !check.ready(runtime: model.wizard.runtime, revision: revision))
+            }
+            .padding(16)
+            .background(Palette.hint, in: .rect(cornerRadius: 12))
+            BackupControls()
+        }
     }
 
     @ViewBuilder private func identity(compact: Bool) -> some View {
@@ -169,7 +184,7 @@ struct SetupView: View {
             Button("返回检查组件") { move(.welcome) }
         }
         if model.snapshot.state == .listening {
-            Toggle("重新加载身份文件（同路径替换文件后需重启）", isOn: $model.reloadWizardIdentity)
+            Toggle("重新加载身份文件（同路径替换文件后需要）", isOn: $model.reloadWizardIdentity)
         }
     }
 

@@ -10,7 +10,7 @@ struct PolicyView: View {
 }
 
 private enum PolicySection: String, CaseIterable {
-    case rules = "分流与规则", preview = "规则预览", data = "DNS 与数据库", learning = "临时路径"
+    case rules = "分流与规则", preview = "规则预览", data = "规则库", learning = "临时路径"
 }
 
 private struct PolicyDocument: FileDocument {
@@ -31,7 +31,7 @@ private struct PolicyDocument: FileDocument {
 
 private struct PolicyEditor: View {
     @Environment(AppModel.self) private var model
-    @State private var draft: PolicyDraft
+    @State private var draft: PolicyProfile
     @State private var section = PolicySection.rules
     @State private var importing = false
     @State private var exporting = false
@@ -43,7 +43,7 @@ private struct PolicyEditor: View {
     @State private var reloadID = 0
 
     init(_ config: Configuration) {
-        _draft = State(initialValue: PolicyDraft(config))
+        _draft = State(initialValue: config.policy)
     }
 
     private struct Check: Equatable {
@@ -51,16 +51,17 @@ private struct PolicyEditor: View {
         let reloadID: Int
     }
 
-    private var candidate: Configuration { draft.applying(to: model.config) }
-    private var changed: Bool { draft.policy != model.config.policy || draft.servers != model.config.dnsServers }
+    private var candidate: Configuration {
+        var config = model.config
+        config.policy = draft
+        return config
+    }
+    private var changed: Bool { draft != model.config.policy }
     private var editable: Bool { model.canEditDraft }
     private var validationError: String? {
-        validationIssue ?? draft.policy.referenceError(in: model.config) ?? draft.resolverError ?? candidate.tunnelDNSRequirement
+        validationIssue ?? draft.referenceError(in: model.config)
     }
-    private var valid: Bool { draft.policy == checked && validation != nil && validationError == nil }
-    private var restart: Bool {
-        model.visibleState == .listening && candidate.launchConfig != model.config.launchConfig
-    }
+    private var valid: Bool { draft == checked && validation != nil && validationError == nil }
 
     var body: some View {
         ConsolePage("分流规则") {
@@ -97,14 +98,14 @@ private struct PolicyEditor: View {
                 footer
             }
         }
-        .task(id: Check(policy: draft.policy, reloadID: reloadID)) {
-            await validate(draft.policy)
+        .task(id: Check(policy: draft, reloadID: reloadID)) {
+            await validate(draft)
         }
         .onChange(of: draft) {
             model.draftChanged(to: candidate)
             model.dirty = changed
         }
-        .onChange(of: PolicyDraft(model.config)) { _, saved in
+        .onChange(of: model.config.policy) { _, saved in
             if !model.dirty { draft = saved }
         }
         .onChange(of: model.policySeed, initial: true) { _, seed in
@@ -128,14 +129,14 @@ private struct PolicyEditor: View {
             get: { imported != nil }, set: { if !$0 { imported = nil } }
         ), titleVisibility: .visible, presenting: imported) { profile in
             Button("替换草稿", role: .destructive) {
-                draft.policy = profile
+                draft = profile
                 section = .rules
             }
             Button("取消", role: .cancel) {}
         } message: { profile in
             Text("将载入「\(profile.mode.title)」和 \(profile.rules.count) 条规则。请核对指定出口、线路和优先级，保存后才会生效。")
         }
-        .fileExporter(isPresented: $exporting, document: PolicyDocument(draft.policy),
+        .fileExporter(isPresented: $exporting, document: PolicyDocument(draft),
                       contentType: .json, defaultFilename: "Wataru-Policy") { result in
             if case let .failure(error) = result { fileIssue = "无法导出：\(error.localizedDescription)" }
         }
@@ -144,12 +145,12 @@ private struct PolicyEditor: View {
     @ViewBuilder private var sectionContent: some View {
         switch section {
         case .rules:
-            RuleList(profile: $draft.policy, conflicts: validation?.conflicts ?? [])
+            RuleList(profile: $draft, conflicts: validation?.conflicts ?? [])
                 .disabled(!editable)
         case .preview:
-            RulePreview(profile: draft.policy, version: validation?.version)
+            RulePreview(profile: draft, version: validation?.version)
         case .data:
-            PolicyDataView(draft: $draft, version: validation?.version, updated: { reloadID += 1 })
+            PolicyDataView(version: validation?.version, updated: { reloadID += 1 })
                 .disabled(!editable)
         case .learning:
             LearnedPathsView(addRule: addRule)
@@ -157,7 +158,7 @@ private struct PolicyEditor: View {
     }
 
     private var footer: some View {
-        FormFooter(saveTitle: restart ? "保存并重启…" : "保存更改",
+        FormFooter(saveTitle: "保存更改",
                    canSave: changed && valid && model.canEdit && editable, action: save) {
             if checked == nil && validationIssue == nil {
                 ProgressView().controlSize(.small).accessibilityLabel("正在校验规则")
@@ -170,7 +171,7 @@ private struct PolicyEditor: View {
             }
             Spacer(minLength: 4)
             Button("还原") {
-                draft = PolicyDraft(model.config)
+                draft = model.config.policy
                 fileIssue = nil
             }
             .disabled(!changed || !editable)
@@ -195,23 +196,23 @@ private struct PolicyEditor: View {
         validationIssue = nil
         do {
             let result = try await model.preview(policy)
-            guard !Task.isCancelled, policy == draft.policy else { return }
+            guard !Task.isCancelled, policy == draft else { return }
             checked = policy
             validation = result
         } catch {
-            guard !Task.isCancelled, policy == draft.policy else { return }
+            guard !Task.isCancelled, policy == draft else { return }
             validationIssue = "规则校验失败：\(error.localizedDescription)"
         }
     }
 
     private func addRule(_ rule: PolicyRule) {
-        draft.policy.insertOrReplace(rule)
+        draft.insertOrReplace(rule)
         section = .rules
         model.notify("已添加到规则草稿首行，保存后生效")
     }
 
     private func save() {
         guard changed, valid, editable else { return }
-        model.apply(candidate) { draft = PolicyDraft(model.config) }
+        model.apply(candidate) { draft = model.config.policy }
     }
 }

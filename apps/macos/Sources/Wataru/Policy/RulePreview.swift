@@ -4,12 +4,8 @@ struct RulePreview: View {
     private struct Input: Equatable {
         var host = ""
         var app = ""
-        var port = "443"
 
-        var valid: Bool {
-            !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-                (1...65535).contains(Int(port) ?? 0)
-        }
+        var valid: Bool { !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     @Environment(AppModel.self) private var model
@@ -30,10 +26,6 @@ struct RulePreview: View {
                 GroupCard {
                     TextSetting("域名或 IP", field: "previewHost", value: $draft.host,
                                 placeholder: "example.com 或 2001:db8::1", errors: [:])
-                    Divider()
-                    TextSetting("目标端口", field: "previewPort", value: $draft.port, placeholder: "443",
-                                errors: (1...65535).contains(Int(draft.port) ?? 0) ? [:] : ["previewPort": "端口应为 1–65535。"],
-                                inputWidth: 120)
                     Divider()
                     TextSetting("来源应用（可选）", field: "previewApp", value: $draft.app,
                                 placeholder: "应用签名标识", errors: [:])
@@ -60,9 +52,11 @@ struct RulePreview: View {
             guard let request else { return }
             do {
                 let app = request.app.trimmingCharacters(in: .whitespacesAndNewlines)
+                var candidate = model.config
+                candidate.policy = profile
                 let preview = try await model.preview(
-                    profile, host: request.host.trimmingCharacters(in: .whitespacesAndNewlines),
-                    app: app.isEmpty ? nil : app, port: Int(request.port)
+                    candidate, host: request.host.trimmingCharacters(in: .whitespacesAndNewlines),
+                    app: app.isEmpty ? nil : app
                 )
                 guard !Task.isCancelled, self.request == request else { return }
                 if preview.decision != nil { result = preview }
@@ -82,13 +76,12 @@ struct RulePreview: View {
                 let rule = profile.rules[index]
                 Text("命中第 \(index + 1) 条 · \(rule.type.title) · \(rule.value)")
             }
-            if decision.action != .direct {
-                let route = model.config.routes.first { $0.id == decision.routeID }
-                let endpointID = decision.endpointID ?? route?.endpointID ?? model.config.selectedRoute?.endpointID
-                let endpoint = model.config.endpoints.first { $0.id == endpointID }
-                Text("代理出口：\(endpoint?.name ?? "未知")")
-                let selection = model.snapshot.metrics?.routingTitle ?? model.config.routePolicy.title
-                Text("线路：\(route?.name ?? (decision.routeID == nil ? selection : "未知"))")
+            if let endpointID = decision.endpointID {
+                Text("出口：\(model.config.endpoints.first { $0.id == endpointID }?.name ?? "未知")")
+                let names = (decision.routeIDs ?? []).map { id in
+                    model.config.routes.first { $0.id == id }?.name ?? "未知线路"
+                }
+                if !names.isEmpty { Text("可用线路：\(names.joined(separator: "、"))") }
             }
             Text("数据库 \(version)").font(.callout).foregroundStyle(Palette.secondary)
         }
