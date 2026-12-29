@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::mpsc::unbounded_channel,
+    sync::{mpsc::unbounded_channel, oneshot},
     time::{Instant, resume, sleep, timeout},
 };
 
@@ -91,10 +91,12 @@ async fn a_busy_engine_refuses_by_deadline_and_queue_capacity() {
     });
     thread.ready.await.unwrap();
     let started = Instant::now();
-    assert!(engine.tcp(from(52000), target()).await.is_none());
+    let mut first = pin!(engine.tcp(from(52000), target()));
+    assert!(poll!(&mut first).is_pending());
+    busy.recv().await.unwrap();
+    assert!(first.await.is_none());
     assert_eq!(started.elapsed(), DEADLINE);
     assert_eq!(DEADLINE, Duration::from_secs(15));
-    busy.recv().await.unwrap();
 
     let mut waiting = pin!(join_all((0..QUEUE).map(|_| engine.tcp(from(52000), target()))));
     assert!(poll!(&mut waiting).is_pending());
@@ -105,6 +107,44 @@ async fn a_busy_engine_refuses_by_deadline_and_queue_capacity() {
     resume();
     drop(release);
     assert!(waiting.await.iter().all(|answer| port(&answer.as_ref().unwrap().1) == Some(12001)));
+}
+
+/// 热更新期间一条连接被应用取消，排队中的另一条等到超时，其余 DNS 查询也已撤回。
+#[tokio::test(start_paused = true)]
+async fn abandoned_requests_neither_rotate_the_group_nor_allocate_addresses() {
+    let folder = Folder::new();
+    let config = plan(json!({
+        "profilePath": folder.file("profile"),
+        "defaultEntry": "group:pair", "groups": [{"id": "pair", "mode": "balance", "members": ["a", "b"]}],
+        "dns": {"poolSize": 256},
+    }));
+    let (events, mut log) = unbounded_channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let (engine, thread) = start(config, move |event| {
+        let updating = event["event"] == "profile";
+        events.send(event).unwrap();
+        if updating {
+            let _ = gate.recv();
+        }
+    });
+    thread.ready.await.unwrap();
+    folder.publish("profile", r#"{"mode":"proxy","rules":[]}"#);
+    let mut first = Box::pin(engine.tcp(from(52000), target()));
+    assert!(poll!(&mut first).is_pending());
+    assert_eq!(log.recv().await.unwrap()["event"], "profile");
+    drop(first);
+    for id in 0..256 {
+        let packet = query(&format!("{id}.app.test"), A, id);
+        assert!(engine.dns(&packet).now_or_never().is_none());
+    }
+    assert!(engine.tcp(from(52001), target()).await.is_none());
+    resume();
+    drop(release);
+    let (id, action) = engine.tcp(from(52002), target()).await.unwrap();
+    assert_eq!(log.recv().await.unwrap()["id"], id);
+    assert_eq!(port(&action), Some(12001));
+    let live = engine.dns(&query("live.app.test", A, 300)).await.unwrap();
+    assert!(address(&live).is_some());
 }
 
 /// 等待归属的请求占满名额之后，其余的留在队列里。
@@ -148,10 +188,8 @@ async fn dropping_every_handle_ends_the_thread_and_the_helper() {
     assert_helper_stopped(&folder).await;
 }
 
-/// 归属助手读满所有并发名额后挂起，不再读管道，也不响应 EOF。
-#[tokio::test]
-async fn a_full_engine_stops_before_the_stack_exits() {
-    let folder = Folder::new();
+/// 归属助手读满所有并发名额后挂起，不再读管道，也不响应 EOF。此时应用撤回全部请求。
+async fn abandon_full_engine(folder: &Folder) -> (Engine, oneshot::Receiver<()>) {
     let helper = folder.helper(&format!(
         r#"n=$((n + 1))
         if [ "$n" = {CONCURRENCY} ]; then
@@ -171,8 +209,27 @@ async fn a_full_engine_stops_before_the_stack_exits() {
         _ = join_all((0..=CONCURRENCY).map(|_| engine.tcp(from(52000), target()))) => panic!("助手未收到全部查询"),
         () = full => {}
     }
+    (engine, thread.stopped)
+}
+
+#[tokio::test]
+async fn cancelling_in_flight_requests_frees_capacity_before_the_helper_times_out() {
+    let folder = Folder::new();
+    let (engine, stopped) = abandon_full_engine(&folder).await;
+    let packet = query("app.test", A, 1);
+    let answer = timeout(Duration::from_secs(1), engine.dns(&packet)).await;
     drop(engine);
-    let ended = timeout(Duration::from_secs(1), thread.stopped).await.is_ok();
+    let _ = stopped.await;
+    assert_helper_stopped(&folder).await;
+    assert!(answer.expect("已撤回的请求仍占用全部名额").is_some());
+}
+
+#[tokio::test]
+async fn a_full_engine_stops_before_the_stack_exits() {
+    let folder = Folder::new();
+    let (engine, stopped) = abandon_full_engine(&folder).await;
+    drop(engine);
+    let ended = timeout(Duration::from_secs(1), stopped).await.is_ok();
     assert_helper_stopped(&folder).await;
     assert!(ended, "引擎线程在协议栈退出时仍在等待助手");
 }

@@ -89,7 +89,7 @@ async fn expired_unallocated_and_unselected_addresses_are_never_ordinary_targets
     assert_eq!(lab.resolve("app.test", A).await.unwrap(), known);
     let trailing = [query("app.test", A, 8), vec![0]].concat();
     for packet in [&[1][..], &[], &trailing] {
-        assert_eq!(lab.decider.dns(8, packet).await, None);
+        assert_eq!(lab.decider.dns(8, packet, &|| true).await, None);
     }
 
     let plain = Lab::new(plan(json!({ "fakeIP": false })));
@@ -682,7 +682,7 @@ async fn the_time_of_a_connection_is_taken_before_new_rules_are_compiled() {
     let decider = Decider::new(&config, host, Rc::new(compiled)).unwrap();
     folder.publish("profile", rules(json!([rule("process", "Demo", "b")])).to_string());
     let (source, target) = ("192.0.2.1:52000".parse().unwrap(), "192.0.2.2:443".parse().unwrap());
-    assert_eq!(port(&decider.tcp(Connection { id: 1, source, target }).await), Some(12002));
+    assert_eq!(port(&decider.tcp(Connection { id: 1, source, target }, &|| true).await), Some(12002));
     assert_eq!(asked.get(), 1000);
 }
 

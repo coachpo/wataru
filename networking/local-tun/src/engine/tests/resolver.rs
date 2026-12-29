@@ -10,7 +10,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
     task::spawn_local,
-    time::{sleep, timeout},
+    time::{advance, sleep, timeout},
 };
 use wataru_base::clock::Tick;
 
@@ -412,6 +412,56 @@ async fn the_last_server_can_answer_before_the_request_expires() {
 async fn eight_silent_servers_return_servfail_before_the_request_expires() {
     let reply = after_seven_silent_servers(upstream(silent, None).await).await;
     assert_eq!((code(&reply), address(&reply)), (2, None));
+}
+
+/// 原查询在第一台服务器等待时被取消。后续同名查询不能从原来的下一台继续。
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn a_cancelled_lookup_is_not_resumed_by_a_later_request() {
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let last = upstream(other, None).await;
+    let servers = [first.local_addr().unwrap(), last.address];
+    let name = "www.app.test";
+    let config = plan(json!({
+        "dns": { "exclude": [name] }, "profile": { "rules": [rule("domain", name, "direct")] }
+    }));
+    let lab = Lab::with(config, |host| {
+        host.resolve =
+            Rc::new(move |name, family, _| async move { lookup(&name, family, &servers).await }.boxed_local());
+    });
+    let mut buffer = [0; 512];
+    tokio::select! {
+        answer = lab.exchange(name, A, 1) => panic!("查询提前结束：{answer:?}"),
+        result = first.recv_from(&mut buffer) => result.unwrap(),
+    };
+    advance(Duration::from_secs(3)).await;
+    let mut next = std::pin::pin!(lab.exchange(name, A, 2));
+    let reply = tokio::select! {
+        answer = &mut next => answer.unwrap(),
+        result = first.recv_from(&mut buffer) => {
+            let (size, peer) = result.unwrap();
+            first.send_to(&good(&buffer[..size])[0], peer).await.unwrap();
+            next.await.unwrap()
+        }
+    };
+    assert_eq!(last.calls(), (0, 0));
+    assert_eq!(address(&reply).as_deref(), Some("198.51.100.7"));
+}
+
+/// 线程停顿跨过整轮期限后，不能再为下一台服务器发起连接。
+#[tokio::test(flavor = "local", start_paused = true)]
+async fn an_expired_lookup_never_contacts_another_server() {
+    let first = upstream(truncated, None).await;
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let last = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let servers = [first.address, stalled.local_addr().unwrap(), last.local_addr().unwrap()];
+    let mut request = std::pin::pin!(lookup("app.test", Family::V4, &servers));
+    let _peer = tokio::select! {
+        result = &mut request => panic!("查询提前结束：{result:?}"),
+        peer = stalled.accept() => peer.unwrap(),
+    };
+    advance(DEADLINE).await;
+    assert_eq!(request.await, None);
+    assert!(timeout(Duration::from_secs(1), last.accept()).await.is_err());
 }
 
 /// 冒充服务器的报文即使事务号和问题都对，来源不符也收不到。

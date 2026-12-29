@@ -6,6 +6,8 @@ use super::{
 };
 use serde_json::Value;
 use std::{
+    cell::RefCell,
+    future::poll_fn,
     io,
     net::SocketAddr,
     rc::Rc,
@@ -14,13 +16,14 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
+    time::Duration,
 };
 use tokio::{
     runtime::Builder,
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
-    time::{Duration, timeout},
 };
+use wataru_base::clock::{Tick, sleep, until};
 
 /// 还没有开始处理的请求数上限，满了就拒绝。
 pub const QUEUE: usize = 1024;
@@ -30,7 +33,7 @@ pub const CONCURRENCY: usize = 256;
 pub const DEADLINE: Duration = Duration::from_secs(15);
 
 enum Request {
-    Ask(Question),
+    Ask(Question, Tick),
     Report(Report),
 }
 
@@ -104,8 +107,9 @@ impl Engine {
 
     async fn ask<T>(&self, question: impl FnOnce(oneshot::Sender<T>) -> Question) -> Option<T> {
         let (answer, wait) = oneshot::channel();
-        self.queue.try_send(Request::Ask(question(answer))).ok()?;
-        timeout(DEADLINE, wait).await.ok()?.ok()
+        let deadline = Tick::now() + DEADLINE;
+        self.queue.try_send(Request::Ask(question(answer), deadline)).ok()?;
+        until(deadline, wait).await?.ok()
     }
 }
 
@@ -129,7 +133,7 @@ async fn run(
             _ = detached.changed(), if full => return,
             request = requests.recv(), if !full => match request {
                 Some(Request::Report(report)) => decider.report(&report),
-                Some(Request::Ask(question)) => _ = running.spawn_local(question.answer(decider.clone())),
+                Some(Request::Ask(question, deadline)) => question.start(&mut running, decider.clone(), deadline),
                 None => return,
             },
             Some(_) = running.join_next() => {}
@@ -138,12 +142,43 @@ async fn run(
 }
 
 impl Question {
-    /// 处理并答复。提问的一方可能已经离开。
-    async fn answer(self, decider: Rc<Decider>) {
+    fn start(self, running: &mut JoinSet<()>, decider: Rc<Decider>, deadline: Tick) {
         match self {
-            Self::Tcp(connection, answer) => _ = answer.send(decider.tcp(connection).await),
-            Self::Dns(id, query, answer) => _ = answer.send(decider.dns(id, &query).await),
-            Self::Verify(port, peer, answer) => _ = answer.send(decider.verify(port, peer).await),
+            Self::Tcp(connection, answer) => {
+                serve(running, deadline, answer, async move |live| decider.tcp(connection, live).await)
+            }
+            Self::Dns(id, query, answer) => {
+                serve(running, deadline, answer, async move |live| decider.dns(id, &query, live).await)
+            }
+            Self::Verify(port, peer, answer) => {
+                serve(running, deadline, answer, async move |_| decider.verify(port, peer).await)
+            }
         }
     }
+}
+
+/// 只为仍在等待的请求占用名额。排队、执行共用同一期限，取消优先于同时到达的结果。
+fn serve<T: 'static>(
+    running: &mut JoinSet<()>,
+    deadline: Tick,
+    answer: oneshot::Sender<T>,
+    work: impl AsyncFnOnce(&dyn Fn() -> bool) -> T + 'static,
+) {
+    if answer.is_closed() || Tick::now() >= deadline {
+        return;
+    }
+    running.spawn_local(async move {
+        // 在同一次轮询内，规则编译等同步工作也可能跨过取消边界。
+        let answer = RefCell::new(answer);
+        let live = || !answer.borrow().is_closed() && Tick::now() < deadline;
+        let result = tokio::select! {
+            biased;
+            () = poll_fn(|cx| answer.borrow_mut().poll_closed(cx)) => return,
+            () = sleep(deadline.saturating_since(Tick::now())) => return,
+            result = work(&live) => result,
+        };
+        if live() {
+            let _ = answer.into_inner().send(result);
+        }
+    });
 }

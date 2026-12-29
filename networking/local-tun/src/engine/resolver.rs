@@ -36,7 +36,7 @@ pub async fn lookup(host: &str, family: Family, servers: &[SocketAddr]) -> Optio
         let remaining = servers.len() - index;
         if !use_tcp {
             // UDP 截断时会在同一台服务器上多问一次，之后只用 TCP。
-            match within(budget(deadline, remaining + 1), ask_udp(*server, &packet)).await.flatten() {
+            match within(budget(deadline, remaining + 1)?, ask_udp(*server, &packet)).await.flatten() {
                 None => continue,
                 Some(reply) if is_truncated(&reply) => use_tcp = true,
                 Some(reply) => match validated(reply, &query) {
@@ -45,7 +45,7 @@ pub async fn lookup(host: &str, family: Family, servers: &[SocketAddr]) -> Optio
                 },
             }
         }
-        let reply = within(budget(deadline, remaining), ask_tcp(*server, &packet)).await.flatten();
+        let reply = within(budget(deadline, remaining)?, ask_tcp(*server, &packet)).await.flatten();
         if let Some(reply) = reply.and_then(|reply| validated(reply, &query)) {
             return wire::addresses(&reply, &query);
         }
@@ -54,11 +54,13 @@ pub async fn lookup(host: &str, family: Family, servers: &[SocketAddr]) -> Optio
 }
 
 /// 尽量给后续每次询问保留 1.5 秒，余量充足时仍能等满 2 秒。时间不足就均分剩余期限。
-fn budget(deadline: Tick, attempts: usize) -> Duration {
+fn budget(deadline: Tick, attempts: usize) -> Option<Duration> {
     let left = deadline.saturating_since(Tick::now());
     let attempts = u32::try_from(attempts).expect("解析器数量有限");
     let reserved = Duration::from_millis(1500) * (attempts - 1);
-    left.saturating_sub(reserved).max(left / attempts).min(TIMEOUT)
+    let limit = left.saturating_sub(reserved).max(left / attempts).min(TIMEOUT);
+    // within 即使在零期限也会先轮询工作，TCP 可能已经开始连接。
+    (!limit.is_zero()).then_some(limit)
 }
 
 /// 要求递归的查询，不带 EDNS。事务号随机，其他主机难以伪造应答。

@@ -156,6 +156,7 @@ struct Trace {
 struct Live<'a> {
     names: &'a Names,
     owner: Attribution,
+    needed: &'a dyn Fn() -> bool,
 }
 
 impl Evidence for Live<'_> {
@@ -164,6 +165,9 @@ impl Evidence for Live<'_> {
     }
 
     fn resolve<'a>(&'a self, host: &'a str, family: Family) -> LocalBoxFuture<'a, Decide<IpAddr>> {
+        if !(self.needed)() {
+            return std::future::ready(Err(Refusal("dns_failed"))).boxed_local();
+        }
         self.names.physical(host, family).boxed_local()
     }
 }
@@ -194,10 +198,13 @@ impl Decider {
         })
     }
 
-    pub async fn tcp(&self, connection: Connection) -> Action {
+    pub async fn tcp(&self, connection: Connection, needed: &dyn Fn() -> bool) -> Action {
         // 先记下连接的时间。换用新规则可能要编译一阵，之后再记会把期间才启动的进程也当作可能的来源。
         let owner = self.attribute(connection);
         let rules = self.rules(connection.id);
+        if !needed() {
+            return Action::Reject;
+        }
         if self.activity {
             // 连接可能很快结束，不等规则用到就开始查询。迟到的结果仍按请求号对应这条连接。
             let _ = poll!(owner.clone());
@@ -208,11 +215,14 @@ impl Decider {
             group: None,
             grounds: Grounds::default(),
         };
-        let action = self.route(connection, &rules, &owner, &mut trace).await.unwrap_or_else(|Refusal(reason)| {
+        let evidence = Live { names: &self.router.names, owner, needed };
+        let action = self.route(connection, &rules, &evidence, &mut trace).await.unwrap_or_else(|Refusal(reason)| {
             trace.grounds.reason = Some(reason);
             Action::Reject
         });
-        self.announce(connection, &action, trace, owner);
+        if needed() {
+            self.announce(connection, &action, trace, evidence.owner);
+        }
         action
     }
 
@@ -241,7 +251,7 @@ impl Decider {
         &self,
         connection: Connection,
         rules: &Table,
-        owner: &Attribution,
+        evidence: &Live<'_>,
         trace: &mut Trace,
     ) -> Decide<Action> {
         let port = connection.target.port();
@@ -252,12 +262,14 @@ impl Decider {
         trace.host.clone_from(&target.host);
         trace.is_address = target.address.is_some();
         if self.proofs.is_some() {
-            confirm(&*owner.clone().await)?;
+            confirm(&*evidence.owner.clone().await)?;
         }
-        let evidence = Live { names: &self.router.names, owner: owner.clone() };
-        let mut subject = Subject::new(&target.host, target.address, target.family, port, &evidence);
+        let mut subject = Subject::new(&target.host, target.address, target.family, port, evidence);
         subject.source_port = Some(connection.source.port());
         let destination = self.router.choose(rules, &subject, &mut trace.grounds).await?;
+        if !(evidence.needed)() {
+            return Ok(Action::Reject);
+        }
         trace.group = destination.starts_with("group:").then(|| destination.clone());
         let (action, ports) = match &*destination {
             "reject" => return Ok(Action::Reject),
@@ -311,8 +323,8 @@ impl Decider {
     }
 
     /// 应答一条发给虚拟解析器的查询。无效或不属于接管范围时没有结果。
-    pub async fn dns(&self, id: u64, packet: &[u8]) -> Option<Vec<u8>> {
-        let is_direct = |host: &str| self.rules(id).allows_direct_dns(host);
+    pub async fn dns(&self, id: u64, packet: &[u8], needed: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+        let is_direct = |host: &str| self.rules(id).allows_direct_dns(host) && needed();
         self.router.names.query(packet, is_direct).await.ok()
     }
 

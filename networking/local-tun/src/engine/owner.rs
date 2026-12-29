@@ -193,6 +193,10 @@ impl Generation {
                 }
                 query = queries.recv() => {
                     let Some(query) = query else { return };
+                    // 写入管道之后必须按序消费应答，尚未提交的则可以直接撤回。
+                    if query.answer.is_closed() {
+                        continue;
+                    }
                     unsent.extend_from_slice(query.line.as_bytes());
                     pending.push_back(query);
                 }
