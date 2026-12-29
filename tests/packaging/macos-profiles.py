@@ -79,6 +79,24 @@ class DistributionTests(unittest.TestCase):
                 with self.subTest(application=application, change=change), self.assertRaises(SystemExit):
                     verify["check_uu"]({**uu, **change}, application)
 
+    def test_preflight_requires_a_matching_reply_and_clean_adapter_exit(self):
+        def preflight(request_id, finish):
+            with tempfile.TemporaryDirectory() as work:
+                adapter = Path(work) / "adapter"
+                adapter.write_text(
+                    "#!/bin/sh\n"
+                    "read -r request || exit 2\n"
+                    f"""echo '{{"requestID":"{request_id}","outcome":"succeeded"}}'\n"""
+                    "if read -r extra; then exit 3; fi\n" + finish + "\n"
+                )
+                adapter.chmod(0o700)
+                verify["preflight"](adapter, Path(work), work)
+
+        preflight("verify", "exit 0")
+        for request_id, finish in (("other", "exit 0"), ("verify", "exit 1"), ("verify", "kill -KILL $$")):
+            with self.subTest(request_id=request_id, finish=finish), self.assertRaises(SystemExit):
+                preflight(request_id, finish)
+
     def test_allowed_leaf_need_not_be_first_and_profile_may_allow_more(self):
         for app in (True, False):
             case = pair(app)

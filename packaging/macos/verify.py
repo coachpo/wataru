@@ -141,13 +141,20 @@ def preflight(core, helpers, work):
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as adapter:
         limit = threading.Timer(20, adapter.kill)
         limit.start()
-        # 标准输入关闭表示控制台离开，会撤销未完成的请求，收到应答后才能关闭。
-        print(json.dumps(request), file=adapter.stdin, flush=True)
-        reply = adapter.stdout.readline()
-        adapter.stdin.close()
-        adapter.wait()
-        limit.cancel()
-    require(reply and json.loads(reply)["outcome"] == "succeeded", f"内核未通过随包组件预检: {reply.strip()}")
+        try:
+            # 标准输入关闭表示控制台离开，会撤销未完成的请求，收到应答后才能关闭。
+            print(json.dumps(request), file=adapter.stdin, flush=True)
+            reply = adapter.stdout.readline()
+            adapter.stdin.close()
+            status = adapter.wait()
+        finally:
+            limit.cancel()
+            if adapter.poll() is None:
+                adapter.kill()
+    require(status == 0, f"随包组件预检期间适配器异常退出: {status}")
+    result = json.loads(reply) if reply else {}
+    require(result.get("requestID") == request["requestID"] and result.get("outcome") == "succeeded",
+            f"内核未通过随包组件预检: {reply.strip()}")
 
 
 def check_uu(uu, application):
