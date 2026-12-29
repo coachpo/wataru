@@ -25,11 +25,13 @@ struct WorkerVerificationTests {
             let core = try fixture.install("Fixture.app/Contents/Helpers/wataru-core", identifier: id)
             var pipe = OwnerPipe()
             pipe.lookup.processes = { Issue.record("核验必须限定指定的进程"); return [] }
-            let allowed = WorkerIdentity(core: core, identifier: id)
+            let allowed = WorkerIdentity(core: core, identifier: id, callerIsCurrent: { true })
             try withWorker(core) { first, release in
-                pipe.worker = WorkerIdentity(core: core, identifier: "local.wataru.app.wataru-core")
+                pipe.worker = WorkerIdentity(core: core, identifier: "local.wataru.app.wataru-core",
+                                             callerIsCurrent: { true })
                 #expect(pipe.accept(first.line()) == no)
-                pipe.worker = WorkerIdentity(core: core.deletingLastPathComponent().appending(path: "other"), identifier: id)
+                pipe.worker = WorkerIdentity(core: core.deletingLastPathComponent().appending(path: "other"),
+                                             identifier: id, callerIsCurrent: { true })
                 #expect(pipe.accept(first.line()) == no)
                 pipe.worker = allowed
                 #expect(pipe.accept(first.line()) == yes)
@@ -56,7 +58,7 @@ struct WorkerVerificationTests {
             let id = "local.wataru.loopback.wataru-core"
             let core = try fixture.install("Fixture.app/Contents/Helpers/wataru-core", identifier: id)
             var pipe = OwnerPipe()
-            pipe.worker = WorkerIdentity(core: core, identifier: id)
+            pipe.worker = WorkerIdentity(core: core, identifier: id, callerIsCurrent: { true })
             for role in ["server", "supervise", "local-tun", "Client", ""] {
                 try withWorker(core, role: role) { worker, _ in
                     #expect(pipe.accept(worker.line()) == no, "\(role)")
@@ -134,6 +136,28 @@ struct WorkerVerificationTests {
                     console.waitUntilExit()
                     try input.write(contentsOf: worker.line())
                     #expect(try SignedFixture.line(from: output) == no)
+                }
+            }
+        }
+    }
+
+    @Test func anOpenPipeLosesItsAuthorityWhenTheConsoleExits() throws {
+        try SignedFixture.run { fixture in
+            let app = try Helpers(core: "local.wataru.loopback.wataru-core",
+                                  tool: "local.wataru.loopback.LocalTunOwner", in: fixture)
+            let arguments = ["console", "spawn", app.core.path, app.core.path,
+                             "local-tun", "spawn", app.tool.path, app.tool.path]
+            try withWorker(app.core) { worker, _ in
+                try SignedFixture.launch(fixture.program, arguments) { console, input, output in
+                    let request = worker.line()
+                    try input.write(contentsOf: request)
+                    try #require(SignedFixture.line(from: output) == yes)
+                    // 替身会向子进程转发 SIGTERM。只结束控制台，保留原内核、助手和管道。
+                    try #require(kill(console.processIdentifier, SIGKILL) == 0)
+                    console.waitUntilExit()
+                    try input.write(contentsOf: request)
+                    try input.close()
+                    #expect(try output.readToEnd() == no)
                 }
             }
         }
