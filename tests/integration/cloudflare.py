@@ -185,8 +185,8 @@ def streams(lab):
         tcp(lab, running)
         for version in (4, 6):
             udp(lab, running, version)
-        tunnels = lab.console.call("snapshot")["metrics"]["tunnels"]
-        assert not tunnels, tunnels
+        # 本机桥结束时，出口的 TLS 收尾仍可能在 WebSocket 回程中。
+        wait_until("两端业务会话回收", lambda: not lab.console.call("snapshot")["metrics"]["tunnels"])
 
 
 def avoided(lab):
