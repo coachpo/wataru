@@ -392,17 +392,33 @@ impl Channel {
         }
     }
 
-    /// 正常收尾：结束写侧，丢弃剩余数据，等到两端都关闭；超过 `limit` 就直接关闭。
-    pub async fn settle(self, limit: Duration) {
+    /// 结束写侧，丢弃剩余数据，等到连接释放。最多等 `limit` 就主动停止等对端的 FIN 或 END。
+    /// 收到 END 后隧道仍未排空则是超时；连接本身的错误始终返回。
+    pub async fn settle(self, limit: Duration) -> Result<()> {
         match self {
-            Self::Tunnel(tunnel) => tunnel.settle(limit).await,
+            Self::Tunnel(tunnel) => {
+                if let Some(result) = within(limit, tunnel.drain()).await {
+                    return result;
+                }
+                if tunnel.received_end() {
+                    tunnel.destroy(stalled("隧道排空超时", limit));
+                    return tunnel.closed().await;
+                }
+                // 只忽略自己发起的取消。驱动可能已经发现了其他错误，关闭时仍以首个原因为准。
+                let stopped = Fault::aborted("不再等待对端结束");
+                tunnel.destroy(stopped.clone());
+                match tunnel.closed().await {
+                    Err(fault) if fault == stopped => Ok(()),
+                    result => result,
+                }
+            }
             Self::Tcp(tcp) => {
                 let ending = async {
                     tcp.finish()?;
                     while tcp.read().await?.is_some() {}
-                    Ok::<_, Fault>(())
+                    Ok(())
                 };
-                let _ = within(limit, ending).await;
+                within(limit, ending).await.unwrap_or(Ok(()))
             }
         }
     }

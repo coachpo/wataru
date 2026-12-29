@@ -8,7 +8,7 @@ use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wataru_base::{Fault, clock::Tick};
 use wataru_tunnel::{
-    Protocol, Tunnel,
+    Channel, Protocol, Tunnel,
     frame::{CANCEL_FRAME, END_FRAME, HEARTBEAT_FRAME, data_header},
     handshake::{admit, login},
     link::{Framing, Lifetime},
@@ -507,6 +507,28 @@ async fn settling_discards_input_but_not_forever() {
     peer.flush().await.unwrap();
     soon(tunnel.settle(Duration::from_millis(50))).await;
     assert_eq!(soon(read_all(&mut peer)).await, (END_FRAME.to_vec(), true));
+}
+
+/// 不再等源站发 END 与双向 END 之后排空失败是不同的结局。两种情况下都要等驱动释放连接。
+#[tokio::test]
+async fn settling_a_channel_waits_for_the_driver_to_release_it() {
+    for ended in [true, false] {
+        let (tunnel, mut peer) = against_raw(Protocol::Tcp, PATIENCE).await;
+        if ended {
+            peer.write_all(&END_FRAME).await.unwrap();
+            peer.flush().await.unwrap();
+            soon(tunnel.ended()).await;
+        }
+        let observer = tunnel.observer();
+        let result = soon(Channel::Tunnel(tunnel).settle(Duration::from_millis(50))).await;
+        assert!(observer.is_closed());
+        if ended {
+            assert_eq!(result.unwrap_err().code(), "ETIMEDOUT");
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+        assert_eq!(soon(read_all(&mut peer)).await, (END_FRAME.to_vec(), true));
+    }
 }
 
 #[tokio::test]

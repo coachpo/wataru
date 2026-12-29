@@ -118,6 +118,47 @@ async fn leaving_an_idle_connection_is_not_a_rejection() {
     no_more_events(&mut lab).await;
 }
 
+/// 响应定界独立于隧道收尾。出口没有发 END 就中断时，应用仍得到完整响应，下一条请求照常处理。
+#[tokio::test]
+async fn a_failed_close_after_a_complete_response_is_a_tunnel_interruption() {
+    let mut gateway = Gateway::start(LONG).await;
+    let mut lab = patient(gateway.address);
+    let mut app = App::open(&lab).await;
+    app.send(request("GET", "")).await;
+    let (session, _) = granted(&mut gateway, "/").await;
+    session.send(answer("ok"));
+    assert_eq!(soon(session.tunnel.read()).await, Ok(None));
+    drop(session);
+    app.expect(&answered("ok")).await;
+    let events = [lab.event().await, lab.event().await];
+    assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.interrupted"]);
+    assert_eq!(events[0]["tunnelID"], events[1]["tunnelID"]);
+    assert_eq!((&events[1]["level"], &events[1]["message"]), (&"ERROR".into(), &"隧道中断".into()));
+    assert_eq!(sample(&lab)["activeCount"], 0);
+    app.send(request("GET", "")).await;
+    granted(&mut gateway, "/").await.0.reply(answer("next")).await;
+    app.expect(&answered("next")).await;
+    app.leave().await;
+    assert_eq!(gateway.connections(), 2);
+}
+
+#[tokio::test]
+async fn a_reset_after_a_complete_direct_response_keeps_its_cause() {
+    let mut lab = direct();
+    let origin = Origin::start().await;
+    let mut app = App::open(&lab).await;
+    app.send(origin.get("/")).await;
+    let (mut site, _) = origin.request().await;
+    site.send(answer("ok")).await;
+    site.ends(Ended::Fin).await;
+    site.reset();
+    app.expect(&answered("ok")).await;
+    let events = [lab.event().await, lab.event().await];
+    assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.interrupted"]);
+    assert_eq!(events[1]["code"], "ECONNRESET");
+    app.leave().await;
+}
+
 /// 每种结束方式只留下一个结果，最初的原因不会被随后的关闭覆盖。
 #[tokio::test]
 async fn each_ending_keeps_its_first_reason() {

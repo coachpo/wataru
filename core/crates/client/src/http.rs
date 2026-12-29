@@ -345,7 +345,7 @@ const fn gateway_status(code: u8) -> u16 {
 /// 立即关闭会让还在上传的应用收到 RST，读不到这段应答。
 async fn close(tcp: Tcp, last: &'static [u8]) {
     if tcp.write(Bytes::from_static(last), Some(LINGER)).await.is_ok() {
-        Channel::Tcp(tcp).settle(LINGER).await;
+        let _ = Channel::Tcp(tcp).settle(LINGER).await;
     }
 }
 
