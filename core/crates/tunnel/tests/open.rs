@@ -40,13 +40,14 @@ async fn listener() -> (Exit, TcpListener) {
 
 #[tokio::test]
 async fn zero_port_is_rejected_before_dialing() {
-    let (exit, _listener) = listener().await;
+    let (exit, listener) = listener().await;
     let target = Target::new("a.test", 0);
     let signal = Abort::new();
     let watch = |stage| panic!("端口为 0 不应开始建链：{stage}");
     let tcp = open_tcp(&exit, &target, &signal, &watch).await.err().unwrap();
     let udp = open_packet(&exit, &Request::Udp(target), &signal, &watch).await.err().unwrap();
-    assert_eq!(tcp, Fault::plain("目标端口为 0"));
+    assert_eq!(listener.into_std().unwrap().accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(tcp, Fault::plain("目标端口为 0").at(stage::OPEN));
     assert_eq!(udp, tcp);
 }
 

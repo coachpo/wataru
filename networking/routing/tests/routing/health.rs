@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use wataru_base::{Abort, clock::Tick};
-use wataru_routing::{Notify, Purpose};
-use wataru_tunnel::packet::Capabilities;
+use wataru_base::{Abort, addr::parse_authority, clock::Tick};
+use wataru_routing::{Destination, Notify, Purpose};
+use wataru_tunnel::packet::{Capabilities, Request};
 
 /// 收到的线路接通通知。
 type Notices = Arc<Mutex<Vec<(String, u16)>>>;
@@ -127,6 +127,35 @@ async fn only_an_authenticated_connection_is_reported() {
     bind(&network);
     settled(&network, "refusing", |route| route["code"] == "ERR_TUNNEL_AUTH").await;
     assert!(connected.lock().unwrap().is_empty());
+}
+
+/// 本地无法编码 OPEN，不能把刚接通过的线路记成故障，也不能尝试备用线路。
+#[tokio::test]
+async fn invalid_opens_preserve_line_health_without_dialing() {
+    let (main, backup) = (Exit::start("main").await, Exit::start("backup").await);
+    let lines = [line("main", "uu", main.port), line("backup", "tcp", backup.port)];
+    let network = network(&lines, &Names::default(), json!({"routePolicy": "preferUU"}));
+    assert_eq!(post(&network, &target("a.test", 80), "before").await.0.as_deref(), Ok("main"));
+    main.forget();
+    let before = network.sample();
+    assert!(healthy(&sample(&network, "main")));
+
+    let destination: Destination = parse_authority("[::ffff:192.0.2.1]:443", Some(443)).unwrap().into();
+    let udp = Request::Udp(destination.target.clone());
+    for (request, code) in [(None, ""), (Some(udp), ""), (Some(Request::Ip { mtu: 1279 }), "ERR_PACKET_PROTOCOL")] {
+        let watch = Recorder::default();
+        let fault = match &request {
+            None => open(&network, &destination, Purpose::Business, &watch).await.err(),
+            Some(request) => soon(network.datagrams(request, &destination, &Abort::new(), &watch)).await.err(),
+        }
+        .expect("不应交接无法编码的请求");
+        assert!(watch.stages().is_empty());
+        let tried: Vec<_> = watch.paths().into_iter().filter_map(|path| path.route_id).collect();
+        assert_eq!(tried, ["main"]);
+        assert_eq!(network.sample(), before, "{request:?}: {fault:?}");
+        assert_eq!((fault.code(), fault.status, fault.stage.as_deref()), (code, None, Some("OPEN/RESULT")));
+    }
+    assert!(main.business().is_empty() && backup.business().is_empty());
 }
 
 /// 同一出口可能只接受一条连接，它的线路依次探测；其他出口不受影响。

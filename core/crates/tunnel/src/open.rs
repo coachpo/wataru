@@ -91,6 +91,11 @@ impl<'a> Steps<'a> {
     }
 }
 
+/// 本地编码失败归属 OPEN，但尚未拨号，不能向观察者报告已通过认证。
+fn encoding_fault(fault: Fault) -> Fault {
+    fault.at(stage::OPEN)
+}
+
 /// 已就绪的结果优先于超时，但不能因此在恢复轮询后发起下一步。
 fn before_next(signal: &Abort, deadline: Tick) -> Result<()> {
     signal.check()?;
@@ -140,7 +145,7 @@ pub async fn open_tcp_until(
     deadline: Tick,
     observer: Observer<'_>,
 ) -> Result<Tunnel> {
-    let hello = encode_target(target)?;
+    let hello = encode_target(target).map_err(encoding_fault)?;
     let steps = Steps::new(observer);
     let work = async {
         let tunnel = authenticate(exit, Protocol::Tcp, signal, deadline, &steps).await?;
@@ -181,7 +186,7 @@ pub async fn open_packet_with_pending(
     deadline: Tick,
     observer: Observer<'_>,
 ) -> Result<(Tunnel, Grant)> {
-    let hello = request.encode()?;
+    let hello = request.encode().map_err(encoding_fault)?;
     let steps = Steps::new(observer);
     let work = async {
         let tunnel = authenticate(exit, Protocol::Packet, pending, deadline, &steps).await?;
