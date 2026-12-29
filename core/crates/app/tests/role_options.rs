@@ -123,6 +123,18 @@ async fn each_public_role_shows_its_own_usage() {
 }
 
 #[tokio::test]
+async fn rules_requires_an_output_before_accessing_any_release() {
+    let scratch = Scratch::new();
+    for args in [vec!["", "absent"], vec![""]] {
+        let output = soon(command("rules").current_dir(scratch.state()).args(args).output()).await.unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains("用法: wataru-core rules 输出文件"), "{message}");
+    }
+}
+
+#[tokio::test]
 async fn rules_help_neither_needs_a_release_nor_touches_output_files() {
     let scratch = Scratch::new();
     for flag in ["--help", "-h"] {

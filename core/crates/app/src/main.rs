@@ -131,8 +131,8 @@ fn build_rules(args: Vec<String>) -> Result<()> {
         return Ok(());
     }
     let (output, directory) = match &args[..] {
-        [output] => (output, None),
-        [output, directory] => (output, Some(directory)),
+        [output] if !output.is_empty() => (output, None),
+        [output, directory] if !output.is_empty() => (output, Some(directory)),
         _ => return Err(Fault::plain(USAGE)),
     };
     let release = match directory {
