@@ -198,7 +198,9 @@ class TLS:
     """A real certificate-checked TLS session over raw IP, not a local TCP shortcut."""
     def __init__(self, stream):
         self.stream = stream
-        context = ssl.create_default_context(cafile=str(FIXTURES / "tls-ca.pem"))
+        # 默认上下文从 Python 3.13 起还要求 AKI 等扩展，公开夹具没有。证书链和主机名照常校验。
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(FIXTURES / "tls-ca.pem")
         self.input, self.output = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.tls = context.wrap_bio(self.input, self.output, server_hostname="localhost")
         self.transfer(self.tls.do_handshake)
