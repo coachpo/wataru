@@ -859,9 +859,17 @@ struct NativeIntegrationTests {
         }
     }
 
-    /// 经入口向只有出口认识的名称提交一次普通请求。本机解析不出这个名称，请求成功即证明解析和连接都在出口完成；
-    /// 内核记录的去向另外证明没有尝试过直连，包括没有成功的请求。
+    /// 经入口向只有出口认识的名称提交一次普通请求。事件记录最终去向，不是拨号历史；
+    /// 是否尝试本机解析由入口和选路测试分别观察解析器调用。
     private func post(through model: AppModel, to target: Int, expecting status: Int) async throws {
+        try await wait(for: "先前的采样") { !model.isRefreshing }
+        await model.syncStatus()
+        let owner = try #require(model.snapshot.instance)
+        let runID = try #require(owner.runID)
+        let cursor = try #require(model.snapshot.cursor)
+        try #require(cursor.supervisorID == owner.supervisorID)
+        let address = "only-at-exit.test:\(target)"
+        let priorReceipts = Set(model.snapshot.metrics?.recentClosed?.map(\.tunnelID) ?? [])
         let client = Process()
         client.executableURL = URL(fileURLWithPath: try TestCore.lab())
         client.environment = ["PATH": "/usr/bin:/bin"]
@@ -870,22 +878,37 @@ struct NativeIntegrationTests {
         defer { if client.isRunning { client.terminate(); client.waitUntilExit() } }
         try await wait(for: "普通 HTTP 请求完成") { !client.isRunning }
         try #require(client.terminationStatus == 0)
-        try await wait(for: "先前的采样") { !model.isRefreshing }
-        await model.syncStatus()
-        let attempts = model.activity.recent.filter { $0.target == "only-at-exit.test:\(target)" }
-        #expect(attempts.first { $0.kind != "tunnel.closed" }?.kind == (status == 200 ? "tunnel.opened" : "tunnel.failed"))
-        #expect(attempts.allSatisfy { $0.action == "proxy" && $0.routeID == model.config.selectedRouteID })
-        guard status == 200 else { return }
-        // 短连接结束后仍要留下回执，其中有查找来源应用所需的两端地址。
+        // 同一目标可能连续请求多次；只接受当前实例在本次请求之后新增的事件，以及同一连接的回执。
+        let expected = status == 200 ? ["tunnel.opened", "tunnel.closed"] : ["tunnel.failed"]
         let deadline = ContinuousClock.now + .seconds(4)
-        func receipt() -> TunnelRow? {
-            model.snapshot.metrics?.recentClosed?.last { $0.target == "only-at-exit.test:\(target)" }
-        }
-        while receipt() == nil, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
+        var events: [LogEvent] = []
+        var receipt: TunnelRow?
+        repeat {
             await model.syncStatus()
+            events = model.activity.recent.reversed().filter {
+                $0.supervisorID == cursor.supervisorID && $0.runID == runID && $0.seq > cursor.seq &&
+                    $0.source == "client" && $0.target == address
+            }
+            receipt = model.snapshot.metrics?.recentClosed?.first {
+                $0.target == address && $0.tunnelID == events.first?.tunnelID
+            }
+            if events.count >= expected.count && (status != 200 || receipt != nil) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        } while ContinuousClock.now < deadline
+        try #require(model.snapshot.instance == owner)
+        try #require(events.map(\.kind) == expected)
+        let tunnelID = try #require(events.first?.tunnelID)
+        try #require(!priorReceipts.contains(tunnelID))
+        #expect(events.allSatisfy {
+            $0.tunnelID == tunnelID && $0.action == "proxy" && $0.routeID == model.config.selectedRouteID
+        })
+        guard status == 200 else {
+            #expect(receipt == nil)
+            return
         }
-        let closed = try #require(receipt())
+        // 短连接结束后仍要留下回执，其中有查找来源应用所需的两端地址。
+        let closed = try #require(receipt)
+        #expect(closed.action == "proxy" && closed.routeID == model.config.selectedRouteID)
         #expect(closed.phase == "closed" && closed.upBytes > 0 && closed.downBytes > 0)
         #expect(closed.peerHost == "127.0.0.1" && closed.localHost == "127.0.0.1")
         #expect(closed.localPort == model.snapshot.boundPort && closed.peerPort != nil && closed.realIP == nil)
