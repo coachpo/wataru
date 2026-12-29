@@ -278,6 +278,42 @@ struct EntryCollectionTests {
         }
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func dynamicPortConflictRejectsTheLaunchEvenIfCleanupIsUnconfirmed(cancel: Bool, fail: Bool) async throws {
+        try await withCollection { collection in
+            let second = try await addSecond(collection).model
+            let saved = second.config
+            var candidate = saved
+            candidate.proxy.listenPort = "0"
+            let control = try #require(second.control as? SimulatedControl)
+            let failure = DesktopError(code: "ERR_CONTROL", message: "未收到完整监管应答")
+            control.onStart = {
+                control.current.boundPort = Int(collection.primary.config.proxy.listenPort)
+                if cancel { second.cancelStart() }
+            }
+            control.onStop = {
+                try Task.checkCancellation()
+                #expect(control.calls.last?.expected == control.current.instance)
+                if fail { throw failure }
+            }
+            defer { control.onStart = nil; control.onStop = nil }
+            second.submit(candidate, launch: true) { Issue.record("冲突的监听不应提交") }
+            await second.operation?.value
+            await second.syncStatus()
+            let stored = try second.store.load()
+            #expect(stored.current == saved && stored.configRevision == nil)
+            #expect(control.actions.filter { $0 == .stop }.count == 1)
+            if fail {
+                #expect(stored.pending?.phase == .cancelling && stored.pending?.requestID == control.current.requestID)
+                #expect(second.recovery == .cancelledStart && !second.canProbe)
+                #expect(second.feedbackMessage.contains(failure.message))
+            } else {
+                #expect(second.snapshot.state == .absent && stored.pending == nil)
+                #expect(second.formErrors["listenPort"]?.contains("冲突") == true)
+            }
+        }
+    }
+
     @Test func captureAndDeviceReservationsCannotCrossEntryBoundaries() async throws {
         try await withCollection { collection in
             let first = collection.primary

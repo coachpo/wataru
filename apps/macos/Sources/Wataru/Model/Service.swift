@@ -48,8 +48,12 @@ extension AppModel {
 
     func cancelStart() {
         guard canCancelStart else { return }
-        phase = .cancelling
         operation?.cancel()
+        markStartCancelling()
+    }
+
+    func markStartCancelling() {
+        phase = .cancelling
         // 回执可能已发出。即使中途退出，重新接回的实例也不能作为已申请保存的候选写回。
         guard record.pending != nil else { return }
         record.pending?.phase = .cancelling
@@ -76,7 +80,6 @@ extension AppModel {
             cancellationNeedsSave = false
             clearSaveFailure()
             needsReload = false
-            issue = nil
         } catch {
             reportSaveFailure(error)
             // 版本冲突时需要重载；原请求已被替换或取消标记已落盘，不能覆盖其他编辑。

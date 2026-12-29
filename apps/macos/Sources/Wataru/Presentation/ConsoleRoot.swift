@@ -169,9 +169,12 @@ struct ConsoleRoot: View {
 
 extension AppModel {
     var feedbackMessage: String {
+        func cancellationFeedback(_ status: String) -> String {
+            nonSaveIssue.map { "\(status)\n\($0)" } ?? status
+        }
         if loadFailed { return issue ?? "请重新载入本机配置。" }
         if cancellationNeedsSave {
-            return "取消启动的请求尚未保存。请检查配置目录并重试保存，再退出控制台。"
+            return cancellationFeedback("取消启动的请求尚未保存。请检查配置目录并重试保存，再退出控制台。")
         }
         if needsReload {
             return recovery == .writeBack ? "本地服务已运行，磁盘配置已变化。请重新载入，无需再次启动。"
@@ -179,8 +182,9 @@ extension AppModel {
         }
         switch recovery {
         case .cancelledStart:
-            return snapshot.state == .absent ? "已取消启动，未能写回配置。请重试保存。"
+            let status = snapshot.state == .absent ? "监听已停止，取消请求未能写回配置。请重试保存。"
                 : "已请求取消启动，后台服务尚未停止。候选参数未写回当前配置。"
+            return cancellationFeedback(status)
         case .writeBack: return "本地服务已运行，未能写回配置。请重试保存，无需再次启动。"
         case .previousRunning:
             let status = "原服务仍在运行，新配置尚未应用。"

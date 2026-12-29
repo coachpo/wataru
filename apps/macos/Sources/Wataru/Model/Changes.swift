@@ -258,17 +258,19 @@ extension AppModel {
               result.routeID == routeID, result.configRevision == change.configRevision else {
             throw DesktopError.conflict
         }
-        if let address = result.boundAddress, let port = result.boundPort,
-           let message = entries?.conflict(ProxyConfig(listenHost: address, listenPort: String(port)),
-                                           excluding: self, routes: candidate.routes) {
-            try await stopCancelledLaunch(started, change: change)
-            throw DesktopError(code: "ERR_CONFIG", message: message, field: "listenPort")
+        var conflict: String?
+        if let address = result.boundAddress, let port = result.boundPort {
+            conflict = entries?.conflict(ProxyConfig(listenHost: address, listenPort: String(port)),
+                                         excluding: self, routes: candidate.routes)
         }
-        if Task.isCancelled {
+        if Task.isCancelled || conflict != nil {
+            // 动态端口冲突也拒绝交接。先标记再补偿，停机结果未知时不能由后续快照提交候选。
+            if phase != .cancelling { markStartCancelling() }
             // 只能回收本次尚未交给界面的启动。首代在回执途中退出时，退避也属于同一启动请求。
             try await Task {
                 try await self.stopCancelledLaunch(started, change: change)
             }.value
+            if let conflict { throw DesktopError(code: "ERR_CONFIG", message: conflict, field: "listenPort") }
             throw CancellationError()
         }
         ingest(result)

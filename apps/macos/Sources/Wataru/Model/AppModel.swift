@@ -103,6 +103,7 @@ final class AppModel {
     var issue: String? {
         didSet { showingSaveError = false }
     }
+    var nonSaveIssue: String? { showingSaveError ? nil : issue }
     var rejectedField: RejectedField?
     var failedRouteID: String? { rejectedField?.routeID }
     @ObservationIgnored private(set) var observedListenerID: String?
@@ -288,6 +289,8 @@ final class AppModel {
             needsReload = true
             periodicProbe.reset()
         }
+        // 取消记录未写回与组件清理未确认是两个结果。保留后者，反馈区另行提示保存失败。
+        if source == .record, record.pending?.phase == .cancelling, nonSaveIssue != nil { return }
         issue = needsReload ? ConfigStoreError.conflict.localizedDescription : error.localizedDescription
         showingSaveError = true
     }
