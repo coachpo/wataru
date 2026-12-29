@@ -143,6 +143,7 @@ impl TestExit {
             avoid: None,
             connect: Duration::from_secs(5),
             heartbeat: Duration::from_secs(5),
+            stall: wataru_base::config::STALL,
         }
     }
 

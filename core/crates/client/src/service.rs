@@ -180,14 +180,15 @@ async fn start(
         (None, Some(server)) => {
             let avoid = (server.port == own.port).then_some(own);
             let resolver = Resolver::new(Duration::ZERO);
-            Egress::Exit(Exit {
+            Egress::Exit(Box::new(Exit {
                 server,
                 identity,
                 resolver,
                 avoid,
                 connect: common.connect,
                 heartbeat: common.heartbeat,
-            })
+                stall: common.stall,
+            }))
         }
         (Some(network), _) => Egress::Network(network.clone()),
         (None, None) => unreachable!("未受管时必有拨号地址"),

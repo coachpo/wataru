@@ -83,15 +83,11 @@ pub async fn run(port: &str, ca_file: &str, token_file: &str, request: &str) {
         }
         Some("abort") => {
             signal.abort(Fault::aborted("测试取消"));
-            let cancelled = signal.run(tunnel.failed()).await;
-            assert!(cancelled.is_err(), "取消信号没有生效");
-            let observer = tunnel.observer();
-            drop(tunnel);
-            soon(observer.closed()).await;
+            assert_eq!(soon(tunnel.closed()).await.unwrap_err().code(), "ABORT_ERR");
         }
         Some("destroy") => {
             tunnel.destroy(Fault::aborted("测试取消"));
-            assert!(soon(tunnel.closed()).await.is_err());
+            assert_eq!(soon(tunnel.closed()).await.unwrap_err().code(), "ABORT_ERR");
         }
         Some(other) => panic!("未知的取消方式 {other}"),
     }

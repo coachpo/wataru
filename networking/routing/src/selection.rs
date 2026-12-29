@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
     mem,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use wataru_base::{
@@ -26,6 +26,7 @@ use wataru_base::{
     resolve::Resolver,
 };
 use wataru_tunnel::{
+    link::Observer,
     open::{Exit, Identity},
     packet::Capabilities,
 };
@@ -43,10 +44,11 @@ pub(crate) struct Selection {
     policies: HashMap<String, RoutePolicy>,
     pub connect: Duration,
     pub heartbeat: Duration,
+    stall: Duration,
     /// 取消建链不能撤销已提交的系统查询，跨线路、跨网络代次共用名额，但不缓存地址。
     resolver: Resolver,
     notify: Option<Notify>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     changed: tokio::sync::Notify,
 }
 
@@ -70,6 +72,8 @@ pub(crate) struct State {
     epoch: Abort,
     /// 最近一次成功交接业务的线路。
     active: Option<usize>,
+    /// 会话还会承载新的报文。以等待会话关闭的任务标识登记，关闭后由该任务移除。
+    sessions: HashMap<tokio::task::Id, (usize, Observer)>,
     /// 与 `Selection::lines` 一一对应。
     pub lines: Vec<LineState>,
     /// 各出口正在建链的业务数。不为零时不开始探测。
@@ -111,6 +115,7 @@ impl Selection {
             network: profile.network_id.clone().unwrap_or_else(|| DEFAULT_NETWORK.into()),
             epoch: Abort::new(),
             active: None,
+            sessions: HashMap::new(),
             lines: lines.iter().map(|_| LineState::default()).collect(),
             opening: vec![0; endpoints.len()],
         };
@@ -123,9 +128,10 @@ impl Selection {
             policies: profile.route_policies.clone(),
             connect: common.connect,
             heartbeat: common.heartbeat,
+            stall: common.stall,
             resolver: Resolver::new(Duration::ZERO),
             notify,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
             changed: tokio::sync::Notify::new(),
         })
     }
@@ -185,7 +191,7 @@ impl Selection {
         self.wake();
     }
 
-    /// 取消全部未交接的建链，丢弃旧网络的测量。
+    /// 取消全部未交接的建链和新锁定策略不再允许的数据报会话，丢弃旧网络的测量。
     pub fn change_network(&self, id: Option<String>) {
         {
             let mut state = self.lock();
@@ -193,6 +199,12 @@ impl Selection {
             state.network = id.unwrap_or_else(|| DEFAULT_NETWORK.into());
             state.active = None;
             state.lines.iter_mut().for_each(LineState::reset);
+            // 切换通知可能合并，必须在这里逐次执行，不能等使用者看到最新网络再判断。
+            for (line, session) in state.sessions.values() {
+                if !self.allows(&state, *line) {
+                    session.destroy(network_changed());
+                }
+            }
         }
         self.wake();
     }
@@ -297,7 +309,15 @@ impl Selection {
         }
         let identity = self.endpoints[self.lines[line].endpoint].identity.clone();
         let resolver = self.resolver.clone();
-        Ok(Exit { server, identity, resolver, avoid, connect: self.connect, heartbeat: self.heartbeat })
+        Ok(Exit {
+            server,
+            identity,
+            resolver,
+            avoid,
+            connect: self.connect,
+            heartbeat: self.heartbeat,
+            stall: self.stall,
+        })
     }
 
     /// `wanted` 改经这条线路时的去向。
@@ -330,7 +350,7 @@ impl Selection {
         attempt: Attempt,
         signal: &Abort,
         adopt: bool,
-        capabilities: Option<Capabilities>,
+        session: Option<(Capabilities, Observer)>,
     ) -> Result<()> {
         let mut state = self.lock();
         signal.check()?;
@@ -338,7 +358,18 @@ impl Selection {
         if line.generation != attempt.generation {
             return Err(outdated());
         }
-        line.opened(attempt.started.elapsed(), capabilities);
+        line.opened(attempt.started.elapsed(), session.as_ref().map(|(capabilities, _)| *capabilities));
+        if let Some((_, tunnel)) = session {
+            let owner = Arc::downgrade(&self.state);
+            let observer = tunnel.clone();
+            let cleanup = tokio::spawn(async move {
+                observer.closed().await;
+                if let Some(state) = owner.upgrade() {
+                    state.lock().expect("线路状态锁").sessions.remove(&tokio::task::id());
+                }
+            });
+            state.sessions.insert(cleanup.id(), (attempt.line, tunnel));
+        }
         if adopt {
             state.active = Some(attempt.line);
         }

@@ -404,6 +404,14 @@ impl Observer {
         self.0.settled(|state| state.closed.then_some(())).await;
     }
 
+    /// 数据报没有独立半关闭。任一方结束后只给在途报文一次排空机会。
+    pub(crate) async fn packet_closed(&self, stall: Duration) {
+        self.0.settled(|s| (s.local_end || s.received_end || s.closed).then_some(())).await;
+        if within(stall, self.closed()).await.is_none() {
+            self.destroy(Fault::timed_out("等待数据报会话结束超时"));
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self.0.state().closed
     }

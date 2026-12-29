@@ -30,6 +30,7 @@ async fn traffic(profile: &Value) {
         avoid: None,
         connect: std::time::Duration::from_secs(5),
         heartbeat: HEARTBEAT,
+        stall: wataru_base::config::STALL,
     };
     let target = Target::new("127.0.0.1", site.local_addr().unwrap().port());
     let echo = async {

@@ -87,6 +87,7 @@ async fn probe(settings: &Settings, listening: &Value) -> Result<Authenticated> 
         avoid: None,
         connect: PROBE_LIMIT,
         heartbeat: HEARTBEAT,
+        stall: wataru_base::config::STALL,
     };
     let (tunnel, grant) = open_packet(&exit, &Request::Probe, &Abort::new(), &|_| {}).await?;
     Ok(Authenticated { capabilities: grant.capabilities, mtu: grant.mtu, peer_address: address_text(&tunnel.peer()) })

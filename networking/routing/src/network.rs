@@ -6,7 +6,7 @@
 use crate::{
     Destination, Learned, Path, Watch,
     connect::{Session, Stream, Wanted},
-    faults::{NETWORK_CHANGED, network_changed},
+    faults::NETWORK_CHANGED,
     learning::{Learning, Subject},
     selection::Selection,
 };
@@ -40,7 +40,6 @@ use wataru_policy::{
 };
 use wataru_tunnel::{
     Channel, Tcp, Tunnel,
-    link::Observer,
     open::{Identity, stage},
     packet::{Grant, Request, udp},
     proto::{Exact, TARGET},
@@ -339,24 +338,10 @@ impl Network {
         }
         watch.path(path.clone());
         let wanted = Wanted { path, signal, deadline: Tick::now() + self.selection.connect, adopt: true, watch };
-        let ((tunnel, grant), line) = self.selection.connect(wanted, &Session(request)).await?;
-        self.guard(line, tunnel.observer());
+        let session = Session { request, lifetime: signal };
+        let ((tunnel, grant), _) = self.selection.connect(wanted, &session).await?;
+        tunnel.failure().map_or(Ok(()), Err)?;
         Ok(Datagrams::Session { tunnel, grant })
-    }
-
-    /// 会话还要承载之后的新报文，切网后的锁定策略不再允许这条线路时必须结束。
-    fn guard(&self, line: usize, tunnel: Observer) {
-        let selection = self.selection.clone();
-        let mut changes = self.changes.subscribe();
-        tokio::spawn(async move {
-            while selection.allows(&selection.lock(), line) {
-                tokio::select! {
-                    () = tunnel.closed() => return,
-                    changed = changes.changed() => if changed.is_err() { return },
-                }
-            }
-            tunnel.destroy(network_changed());
-        });
     }
 
     /// 应答一条 DNS 查询。规则判为直连时返回 `ERR_DNS_LOCAL`，由系统扩展交还原解析器。

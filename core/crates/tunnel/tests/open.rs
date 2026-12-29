@@ -12,7 +12,7 @@ use tokio::{
 use wataru_base::{Abort, Fault, Target, resolve::Resolver};
 use wataru_tls::{ClientTls, ServerTls, Trust};
 use wataru_tunnel::{
-    frame::{END_FRAME, HEARTBEAT_FRAME, data_header},
+    frame::{CANCEL_FRAME, END_FRAME, HEARTBEAT_FRAME, data_header},
     open::{Exit, Identity, open_packet, open_tcp},
     packet::Request,
 };
@@ -26,6 +26,8 @@ enum Then {
     Close,
     /// 不断发送心跳，始终不结束。
     Beat,
+    /// 不发任何数据，等待客户端的 CANCEL。
+    WaitForCancel { expect_heartbeat: bool },
 }
 
 /// 只接待一条连接的出口：认证通过后等到 OPEN，写出 `reply`。
@@ -39,9 +41,20 @@ async fn scripted_exit(reply: Vec<u8>, then: Then) -> (Exit, JoinHandle<()>) {
         peer.read_exact(&mut [0; 37]).await.unwrap();
         peer.write_all(&[0, 0, 0, 0x75, 0x30]).await.unwrap();
         peer.flush().await.unwrap();
-        assert_ne!(peer.read(&mut [0; 512]).await.unwrap(), 0);
+        let mut header = [0; 3];
+        peer.read_exact(&mut header).await.unwrap();
+        let size = u16::from_be_bytes([header[1], header[2]]);
+        peer.read_exact(&mut vec![0; usize::from(size)]).await.unwrap();
         peer.write_all(&reply).await.unwrap();
         peer.flush().await.unwrap();
+        if let Then::WaitForCancel { expect_heartbeat } = then {
+            let (frames, clean) = read_all(&mut peer).await;
+            assert!(!clean);
+            let beats = frames.strip_suffix(&CANCEL_FRAME).expect("应在 TLS 内撤销会话");
+            assert!(!expect_heartbeat || !beats.is_empty(), "没有收到客户端心跳");
+            assert!(beats.chunks(3).all(|frame| frame == HEARTBEAT_FRAME));
+            return;
+        }
         while then == Then::Beat && peer.write_all(&HEARTBEAT_FRAME).await.is_ok() && peer.flush().await.is_ok() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -55,7 +68,36 @@ async fn scripted_exit(reply: Vec<u8>, then: Then) -> (Exit, JoinHandle<()>) {
     };
     let server = Target::new(address.ip().to_string(), address.port());
     let resolver = Resolver::new(Duration::ZERO);
-    (Exit { server, identity, resolver, avoid: None, connect: PATIENCE, heartbeat: Duration::from_secs(5) }, serving)
+    let heartbeat = Duration::from_secs(5);
+    (Exit { server, identity, resolver, avoid: None, connect: PATIENCE, heartbeat, stall: PATIENCE }, serving)
+}
+
+/// 只完成协商，不启动转发。空闲的客户端也要发送心跳，并自行发现出口失联。
+#[tokio::test]
+async fn packet_sessions_monitor_silence_from_handover() {
+    for request in [Request::Udp(Target::new("a.test", 53)), Request::Ip { mtu: 1280 }] {
+        let reply = message(&[0, 3, 5, 0], &[]);
+        let (mut exit, serving) = scripted_exit(reply, Then::WaitForCancel { expect_heartbeat: true }).await;
+        exit.heartbeat = Duration::from_millis(300);
+        let (tunnel, _) = soon(open_packet(&exit, &request, &Abort::new(), &|_| {})).await.unwrap();
+        assert_eq!(soon(tunnel.closed()).await.unwrap_err().code(), "ETIMEDOUT");
+        soon(serving).await.unwrap();
+    }
+}
+
+/// 交接后不丢弃隧道，也不另行调用 destroy，单靠原信号就能撤销。
+#[tokio::test]
+async fn packet_sessions_honor_the_callers_abort_after_handover() {
+    for request in [Request::Udp(Target::new("a.test", 53)), Request::Ip { mtu: 1280 }] {
+        let reply = message(&[0, 3, 5, 0], &[]);
+        let (exit, serving) = scripted_exit(reply, Then::WaitForCancel { expect_heartbeat: false }).await;
+        let signal = Abort::new();
+        let (tunnel, _) = soon(open_packet(&exit, &request, &signal, &|_| {})).await.unwrap();
+        let reason = Fault::aborted("调用方已离开");
+        signal.abort(reason.clone());
+        assert_eq!(soon(tunnel.closed()).await, Err(reason));
+        soon(serving).await.unwrap();
+    }
 }
 
 fn message(payload: &[u8], tail: &[u8]) -> Vec<u8> {
@@ -100,6 +142,18 @@ async fn a_probe_must_end_without_any_data() {
         assert_eq!((fault.code(), fault.stage.as_deref()), (code, Some("OPEN/RESULT")), "{fault}");
         soon(serving).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_delivered_packet_session_must_end_even_if_the_peer_only_sends_heartbeats() {
+    let (mut exit, serving) = scripted_exit(message(&[0, 1, 0, 0], &[]), Then::Beat).await;
+    exit.stall = Duration::from_millis(150);
+    let request = Request::Udp(Target::new("a.test", 53));
+    let (tunnel, _) = open_packet(&exit, &request, &Abort::new(), &|_| {}).await.unwrap();
+    tunnel.finish();
+    let result = tokio::time::timeout(SECOND * 3, tunnel.closed()).await.unwrap();
+    assert_eq!(result.unwrap_err().code(), "ETIMEDOUT");
+    soon(serving).await.unwrap();
 }
 
 /// 成功状态与非法字节同批到达时，隧道已经不可信，不能当成已接通。

@@ -10,11 +10,9 @@ use wataru_tunnel::{
     proto::Exact,
 };
 
-/// 建立一个数据报会话，并像产品的调用方一样启动双向存活检测。
+/// 建立一个数据报会话。
 pub async fn open(exit: &Exit, request: &Request, signal: &Abort) -> Result<(Tunnel, Grant)> {
-    let (tunnel, grant) = open_packet(exit, request, signal, &|_| {}).await?;
-    tunnel.monitor();
-    Ok((tunnel, grant))
+    open_packet(exit, request, signal, &|_| {}).await
 }
 
 /// 使用夹具身份连接 `host:port` 的出口。
@@ -26,6 +24,7 @@ pub fn exit(host: &str, port: u16) -> Exit {
         avoid: None,
         connect: Duration::from_secs(20),
         heartbeat: Duration::from_secs(90),
+        stall: wataru_base::config::STALL,
     }
 }
 

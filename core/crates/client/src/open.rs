@@ -33,7 +33,7 @@ pub struct Entry {
 /// 业务从哪里出去。
 pub enum Egress {
     /// 全部交给一个出口。
-    Exit(Exit),
+    Exit(Box<Exit>),
     /// 按规则和线路状态选择。
     Network(Arc<Network>),
 }

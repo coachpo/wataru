@@ -204,12 +204,12 @@ def client_speaks_packets(lab):
     async def cancel(session):
         assert await session.next() == (CANCEL, b"")
 
-    for cancelled in (False, True):
+    for cancelled in (None, "destroy", "abort"):
         with Exit(CERTIFICATE, KEY, script) as exit:
-            result = run(exit.port, {**request, **({"cancel": "destroy"} if cancelled else {})}, wire)
+            result = run(exit.port, {**request, "cancel": cancelled}, wire)
             assert result.returncode == 0, result.stderr.decode()
             assert cancelled or result.stdout == wire
-    assert probes == 2
+    assert probes == 3
 
     async def closes(session):
         assert session.alpn is None and await session.reader.read() == b"", "没有协商出数据报协议时不得发送凭据"

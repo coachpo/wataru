@@ -45,39 +45,31 @@ pub async fn relay(
     meter: &Meter,
 ) -> Result<()> {
     let framer = || if matches!(request, Request::Ip { .. }) { Framer::ip(mtu) } else { Framer::udp() };
-    far.monitor();
-    let outcome = {
+    let outcome = async {
         let mut down = pin!(copy(&far, &near, framer(), stall, |size| meter.add_down(size)));
-        tokio::select! {
+        let exit_finished = tokio::select! {
             biased;
-            result = &mut down => result,
-            result = copy(&near, &far, framer(), stall, |size| meter.add_up(size)) => match result {
-                Ok(()) => {
-                    far.finish();
-                    meter.end_write();
-                    let ending = within(stall, down).await;
-                    ending.unwrap_or_else(|| Err(Fault::timed_out("等待数据报会话结束超时")))
-                }
-                failed => failed,
-            },
-        }
-    };
-    let outcome = match outcome {
-        Ok(()) => {
-            // 出口结束后不再有回包，本机一侧还没结束也不必再等。
-            far.finish();
-            meter.end_write();
+            result = &mut down => { result?; true }
+            result = copy(&near, &far, framer(), stall, |size| meter.add_up(size)) => { result?; false }
+        };
+        // 任一端结束后共用一次期限，直到排在上行报文后面的 END 和 TLS 都已送出。
+        far.finish();
+        meter.end_write();
+        let drain = async {
+            if !exit_finished {
+                down.await?;
+            }
             meter.end_read();
-            let (closed, ()) = tokio::join!(far.closed(), near.settle(stall));
-            closed
-        }
-        Err(fault) => {
-            far.destroy(fault.clone());
-            near.destroy(fault.clone());
-            let _ = far.closed().await;
-            Err(fault)
-        }
-    };
+            tokio::try_join!(far.closed(), near.drain()).map(drop)
+        };
+        within(stall, drain).await.ok_or_else(|| Fault::timed_out("等待数据报会话结束超时"))?
+    }
+    .await;
+    if let Err(fault) = &outcome {
+        far.destroy(fault.clone());
+        near.destroy(fault.clone());
+        let _ = far.closed().await;
+    }
     meter.close();
     outcome
 }

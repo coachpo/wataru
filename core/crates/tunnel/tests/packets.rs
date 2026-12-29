@@ -42,6 +42,8 @@ async fn forward(
     mtu: u16,
     stall: Duration,
 ) -> (TlsStream, Arc<Meter>, tokio::task::JoinHandle<Result<()>>) {
+    // 测试直接创建隧道，代替 open_packet 完成交接。
+    far.monitor();
     let (extension, local) = channel(Protocol::Bridge).await;
     let near = Tunnel::start(local, &[], Framing::Raw, Lifetime { own: SECOND, peer: SECOND }).unwrap();
     let meter = Arc::new(Meter::default());
@@ -113,6 +115,23 @@ async fn a_lost_extension_cancels_the_exit_session() {
     drop(extension);
     assert!(soon(task).await.unwrap().is_err());
     assert_eq!(soon(exit.failed()).await.code(), "ERR_PACKET_CANCELLED");
+}
+
+/// 出口已经结束，但不再接收上行。不能无限等待最后一批数据后面的 END。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_exit_ending_first_bounds_the_remaining_upload() {
+    let (tls, mut peer) = narrow(Protocol::Packet).await;
+    let lifetime = Lifetime { own: PATIENCE, peer: PATIENCE };
+    let sink = Tunnel::start(tls, &[], Framing::Frames, lifetime).unwrap();
+    sink.write(framed(&[7; 60_000]).repeat(3)).await.unwrap();
+    peer.write_all(&wataru_tunnel::frame::END_FRAME).await.unwrap();
+    peer.flush().await.unwrap();
+    soon(sink.ended()).await;
+    let (mut extension, _, task) = forward(sink, udp(), 0, Duration::from_millis(150)).await;
+    extension.shutdown().await.unwrap();
+    let result = tokio::time::timeout(5 * SECOND, task).await.unwrap().unwrap();
+    assert_eq!(result.unwrap_err().code(), "ETIMEDOUT");
 }
 
 /// 对端的心跳不能代替它的 END，也不能代替消费进度。

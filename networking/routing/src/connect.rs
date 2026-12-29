@@ -20,8 +20,8 @@ use wataru_base::{
     profile::RouteKind,
 };
 use wataru_tunnel::{
-    Tunnel,
-    open::{Exit, Observer, open_packet, open_tcp, stage},
+    Tunnel, link,
+    open::{Exit, Observer, open_packet_with_pending, open_tcp, stage},
     packet::{Capabilities, Grant, Request},
     proto::CAPABILITY,
 };
@@ -44,8 +44,8 @@ pub(crate) trait Open: Sync {
         true
     }
 
-    /// 建链时得知的出口能力。
-    fn capabilities(_: &Self::Link) -> Option<Capabilities> {
+    /// 数据报会话要在交接时一并登记，以便切网时按新锁定策略撤销。
+    fn session(_: &Self::Link) -> Option<(Capabilities, link::Observer)> {
         None
     }
 }
@@ -62,25 +62,28 @@ impl Open for Stream<'_> {
 }
 
 /// UDP 或 IP 会话。
-pub(crate) struct Session<'a>(pub &'a Request);
+pub(crate) struct Session<'a> {
+    pub request: &'a Request,
+    pub lifetime: &'a Abort,
+}
 
 impl Open for Session<'_> {
     type Link = (Tunnel, Grant);
 
     async fn open(&self, exit: &Exit, signal: &Abort, observer: Observer<'_>) -> Result<(Tunnel, Grant)> {
-        open_packet(exit, self.0, signal, observer).await
+        open_packet_with_pending(exit, self.request, signal, self.lifetime, observer).await
     }
 
     fn supported_by(&self, known: Capabilities) -> bool {
-        match self.0 {
+        match self.request {
             Request::Probe => true,
             Request::Udp(_) => known.udp,
             Request::Ip { .. } => known.ip,
         }
     }
 
-    fn capabilities((_, grant): &(Tunnel, Grant)) -> Option<Capabilities> {
-        Some(grant.capabilities)
+    fn session((tunnel, grant): &(Tunnel, Grant)) -> Option<(Capabilities, link::Observer)> {
+        Some((grant.capabilities, tunnel.observer()))
     }
 }
 
@@ -182,7 +185,7 @@ impl Selection {
             let slice = (left > 1).then(|| budget(wanted.deadline, left));
             match self.attempt(attempt, slice, wanted.watch, signal, target).await {
                 Ok((link, port)) => {
-                    self.accept(attempt, signal, wanted.adopt, O::capabilities(&link))?;
+                    self.accept(attempt, signal, wanted.adopt, O::session(&link))?;
                     self.confirm(line, port);
                     return Ok((link, line));
                 }

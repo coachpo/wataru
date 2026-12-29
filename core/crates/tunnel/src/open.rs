@@ -63,6 +63,8 @@ pub struct Exit {
     pub avoid: Option<Target>,
     pub connect: Duration,
     pub heartbeat: Duration,
+    /// UDP/IP 会话收到或发起 END 后的排空期限。
+    pub stall: Duration,
 }
 
 /// 建链进度，每进入一个阶段调用一次。进入 [`stage::OPEN`] 表示认证已通过、尚未提交目标。
@@ -128,16 +130,29 @@ pub async fn open_tcp(exit: &Exit, target: &Target, signal: &Abort, observer: Ob
 }
 
 /// 建立一个数据报会话，或完成一次能力探测。探测返回时会话已正常关闭。
+/// UDP 与 IP 返回时已启动双向存活检测，交接后仍可通过 `signal` 撤销。
 pub async fn open_packet(
     exit: &Exit,
     request: &Request,
     signal: &Abort,
     observer: Observer<'_>,
 ) -> Result<(Tunnel, Grant)> {
+    open_packet_with_pending(exit, request, signal, signal, observer).await
+}
+
+/// 同 [`open_packet`]，但建链期间使用 `pending`，成功后只听从 `lifetime`。
+/// 选路可在建链信号里合并调用方、网络代次和本次尝试的期限，而不把后两者带入会话。
+pub async fn open_packet_with_pending(
+    exit: &Exit,
+    request: &Request,
+    pending: &Abort,
+    lifetime: &Abort,
+    observer: Observer<'_>,
+) -> Result<(Tunnel, Grant)> {
     let hello = request.encode()?;
     let steps = Steps::new(observer);
     let work = async {
-        let tunnel = authenticate(exit, Protocol::Packet, signal, &steps).await?;
+        let tunnel = authenticate(exit, Protocol::Packet, pending, &steps).await?;
         tunnel.push(hello)?;
         let answer = tunnel.read_exact(4).await?;
         let grant = Grant::decode(answer[..].try_into().expect("刚读取的 4 字节"), request)?;
@@ -150,14 +165,25 @@ pub async fn open_packet(
             tunnel.closed().await?;
         } else if tunnel.received_end() {
             return Err(Fault::new(RESET, "数据报会话在交接前已关闭"));
+        } else {
+            pending.check()?;
+            tunnel.monitor();
+            let session = tunnel.observer();
+            let lifetime = lifetime.clone();
+            let stall = exit.stall;
+            tokio::spawn(async move {
+                if let Err(fault) = lifetime.run(session.packet_closed(stall)).await {
+                    session.destroy(fault);
+                }
+            });
         }
         Ok((tunnel, grant))
     };
-    let result = within(exit.connect, signal.attempt(work)).await;
+    let result = within(exit.connect, pending.attempt(work)).await;
     let result = result.unwrap_or_else(|| Err(Fault::timed_out("数据报建链超时")));
     result.map_err(|fault| match fault.code() {
         // 调用方自己的取消原因不属于任何阶段。
-        _ if signal.is_aborted() => fault,
+        _ if pending.is_aborted() => fault,
         TARGET_DNS => fault.at(stage::DNS),
         _ => steps.mark(fault),
     })
