@@ -3,7 +3,7 @@
 use crate::{recommended::is_digest, tunnel};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::{net::TcpStream, sync::Semaphore};
+use tokio::net::TcpStream;
 use url::Url;
 use wataru_base::{Abort, Fault, Result, Target};
 use wataru_fetch::{Https, Route};
@@ -16,7 +16,6 @@ use wataru_tls::Trust;
 /// 发行信息和发行件经过的全部主机。
 const HOSTS: [&str; 4] =
     ["api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
-const CONNECTIONS: usize = 8;
 
 const MIB: u64 = 1024 * 1024;
 /// 一次更新收到的全部正文，包括重试和分块。
@@ -26,11 +25,7 @@ const FILE_LIMIT: u64 = 64 * MIB;
 
 /// 经本机 `port` 上的代理下载比 `current` 新的一版，没有更新的版本时返回 `None`。
 pub async fn download(current: &str, port: u16, trust: &Trust, signal: &Abort) -> Result<Option<Release>> {
-    let transfer = Transfer {
-        https: Https::via(Proxy(port), trust),
-        slots: Semaphore::new(CONNECTIONS),
-        received: AtomicU64::new(0),
-    };
+    let transfer = Transfer { https: Https::via(Proxy(port), trust), received: AtomicU64::new(0) };
     fetch_release(&transfer, Some(current), signal).await
 }
 
@@ -39,6 +34,8 @@ pub async fn download(current: &str, port: u16, trust: &Trust, signal: &Abort) -
 struct Proxy(u16);
 
 impl Route for Proxy {
+    const CONNECTION_LIMIT: usize = 8;
+
     fn check(&self, url: &Url) -> Result<()> {
         let plain = url.port().is_none() && url.username().is_empty() && url.password().is_none();
         let listed = url.host_str().is_some_and(|host| HOSTS.contains(&host));
@@ -62,14 +59,11 @@ impl Route for Proxy {
 /// 一次更新共用的连接和下载预算。
 struct Transfer {
     https: Https<Proxy>,
-    slots: Semaphore,
     received: AtomicU64,
 }
 
 impl Fetch for Transfer {
     async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> Result<Reply> {
-        // 排队不计入等待响应头的期限：慢线路上前面的分块可能要传很久。
-        let _slot = signal.run(self.slots.acquire()).await?.expect("信号量不会关闭");
         // 只有发行件的请求写明要原始内容。
         let manifest = headers.iter().all(|(name, _)| *name != "Accept");
         let limit = if manifest { MANIFEST_LIMIT } else { FILE_LIMIT };
@@ -106,8 +100,10 @@ fn check_manifest(body: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{CA, Proxy as Entry, Site, Tunnel, path, reply};
+    use crate::testing::{CA, Proxy as Entry, Site, Step, Tunnel, path, reply};
     use serde_json::json;
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
     const LATEST: &str = "https://api.github.com/latest";
     const FILE: &str = "https://api.github.com/file";
@@ -117,15 +113,50 @@ mod tests {
     async fn transfer(received: u64, answer: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Transfer {
         let site = Site::start(move |request| reply(200, &[], answer(request))).await;
         let entry = Entry::start(move |_| Tunnel::Open(site.port)).await;
-        Transfer {
-            https: Https::via(Proxy(entry.port), &Trust::from_pem(CA)),
-            slots: Semaphore::new(CONNECTIONS),
-            received: AtomicU64::new(received),
-        }
+        via(&entry, received)
+    }
+
+    fn via(entry: &Entry, received: u64) -> Transfer {
+        let https = Https::via(Proxy(entry.port), &Trust::from_pem(CA));
+        Transfer { https, received: AtomicU64::new(received) }
     }
 
     async fn fetch(transfer: &Transfer, url: &str, headers: &[(&str, &str)]) -> Result<usize> {
         transfer.get(url, headers, &Abort::new()).await.map(|reply| reply.body.len())
+    }
+
+    #[tokio::test]
+    async fn idle_connections_share_the_eight_slots_across_hosts() {
+        let pending = Arc::new(Semaphore::new(0));
+        let arrived = pending.clone();
+        let site = Site::start(move |request| match path(request) {
+            "/held" => {
+                arrived.add_permits(1);
+                Step::Hang
+            }
+            _ => reply(200, &[], "ok"),
+        })
+        .await;
+        let entry = Entry::limited(8, move |_| Tunnel::Open(site.port)).await;
+        let transfer = Arc::new(via(&entry, 0));
+        let mut busy = JoinSet::new();
+        for _ in 0..7 {
+            let transfer = transfer.clone();
+            busy.spawn(async move { fetch(&transfer, "https://api.github.com/held", &[RAW]).await });
+        }
+        let other = "https://release-assets.githubusercontent.com/file";
+        timeout(Duration::from_secs(5), async {
+            let _waiting = pending.acquire_many(7).await.unwrap();
+            // 七条连接一直在用，余下的同站复用，换站时必须释放。
+            for url in [FILE, other, other, FILE] {
+                assert_eq!(fetch(&transfer, url, &[RAW]).await, Ok(2));
+            }
+        })
+        .await
+        .expect("空闲连接不能阻塞其他站点");
+        let mut expected = vec!["api.github.com:443"; 8];
+        expected.extend(["release-assets.githubusercontent.com:443", "api.github.com:443"]);
+        assert_eq!(entry.targets(), expected);
     }
 
     #[tokio::test]

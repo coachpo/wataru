@@ -15,7 +15,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, sync::Semaphore};
 use url::Url;
 use wataru_base::{Abort, Fault, Result, Target, clock::within, dial::Dial, resolve::Resolver};
 use wataru_http1::ResponseHead;
@@ -29,6 +29,9 @@ const MAX_REDIRECTS: usize = 5;
 
 /// 下载经过的线路，以及允许访问的地址。
 pub trait Route: Send + Sync {
+    /// 一个下载器在所有站点的连接总上限，包括空闲连接。0 表示不限制。
+    const CONNECTION_LIMIT: usize = 0;
+
     /// 在发出每个请求之前核对地址，重定向得到的也不例外。
     fn check(&self, url: &Url) -> Result<()>;
     /// 接通目标，不含 TLS。等待响应头的期限从这里算起。
@@ -59,6 +62,7 @@ impl Route for Direct {
 pub struct Https<R = Direct> {
     web: WebTls,
     route: R,
+    slots: Semaphore,
     idle: Mutex<Vec<(Target, Connection)>>,
 }
 
@@ -82,7 +86,8 @@ impl<R: Route> Fetch for Https<R> {
 
 impl<R: Route> Https<R> {
     pub fn via(route: R, trust: &Trust) -> Self {
-        Self { web: WebTls::new(trust), route, idle: Mutex::default() }
+        let limit = if R::CONNECTION_LIMIT == 0 { Semaphore::MAX_PERMITS } else { R::CONNECTION_LIMIT };
+        Self { web: WebTls::new(trust), route, slots: Semaphore::new(limit), idle: Mutex::default() }
     }
 
     /// 同 [`Fetch::get`]。每收到一段正文，先把长度交给 `admit`，它返回错误时放弃下载。
@@ -105,6 +110,8 @@ impl<R: Route> Https<R> {
     ) -> Result<Reply> {
         let refused = || Fault::plain("规则下载重定向无效");
         let mut url = Url::parse(url).map_err(|_| refused())?;
+        // 排队不计入等待响应头的期限。各跳依次使用同一名额，丢弃请求时一并归还。
+        let _slot = self.slots.acquire().await.expect("信号量不会关闭");
         for _ in 0..=MAX_REDIRECTS {
             self.route.check(&url)?;
             let (head, mut connection, target) = self.request(&url, headers, signal).await?;
@@ -159,8 +166,14 @@ impl<R: Route> Https<R> {
 
     fn reuse(&self, target: &Target) -> Option<Connection> {
         let mut idle = self.idle.lock().expect("空闲连接锁");
-        let index = idle.iter().position(|(known, _)| known == target)?;
-        Some(idle.swap_remove(index).1)
+        if let Some(index) = idle.iter().position(|(known, _)| known == target) {
+            return Some(idle.swap_remove(index).1);
+        }
+        // 空闲连接借用未分配的名额，不持有许可。当前请求拿到的名额若已被借用，先断开一条再拨号。
+        if idle.len() > self.slots.available_permits() {
+            idle.pop();
+        }
+        None
     }
 }
 
