@@ -20,7 +20,7 @@ pub async fn run(policy: bool) {
     let rules = "tests/network/performance-policy.json";
     let args = if policy { vec!["--policy-file".to_owned(), rules.to_owned()] } else { Vec::new() };
     for model in Model::ALL {
-        measure(model, &args, policy).await;
+        crate::experiment("performance", 120, measure(model, &args, policy)).await;
     }
 }
 

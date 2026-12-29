@@ -27,7 +27,8 @@ case "${1:-all}" in
   tcp)
     for model in A B; do "$WATARU_LAB" tcp "$model"; done ;;
   bridge)
-    python3 -IB tests/integration/bridge.py --core "$WATARU_CORE" ;;
+    # 先中断 Python，让它有机会撤销临时地址并停止监管者。
+    timeout --signal=INT --kill-after=30 300 python3 -IB tests/integration/bridge.py --core "$WATARU_CORE" ;;
   packet)
     bash tests/network/linux-check "${@:2}" ;;
   weak|outage)

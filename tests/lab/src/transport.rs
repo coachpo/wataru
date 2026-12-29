@@ -45,7 +45,10 @@ pub async fn run() {
     for host in [HOST, "::1"] {
         resolve_through(&core, host).await;
     }
+    crate::experiment("transport", 30, traffic(&core)).await;
+}
 
+async fn traffic(core: &Core) {
     let (echo, origin) = (Tcp::echo().await, Tcp::http_echo().await);
     let mut exit = core.exit(HOST, 0, &[]).await;
     let destination = ["--target".to_owned(), format!("{HOST}:{}", echo.port)];
