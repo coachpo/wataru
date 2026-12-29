@@ -22,7 +22,7 @@ use tokio::{
 use url::{Position, Url};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    clock::{Tick, iso, until, within},
+    clock::{Tick, iso, until},
     fault::{ABORTED, RESET, TIMED_OUT, Text},
 };
 use wataru_http1::{Body, BodyReader, HeadReader};
@@ -232,13 +232,12 @@ impl Runner {
         };
         let status = session.as_ref().and_then(|session| session.status);
         if let Some(session) = session {
-            let left = plan.budget.saturating_sub(started.elapsed()).max(Duration::from_millis(1));
             // 固定检查不等目标发言；代理检查则要等前一项释放名额，再开始下一项。
             if case.site.is_none() && !bounded.is_aborted() {
                 let signal = bounded.clone();
-                tokio::spawn(async move { session.close(left, &signal).await });
+                tokio::spawn(async move { session.close(deadline, &signal).await });
             } else {
-                session.close(left.min(PROXY_DRAIN), &bounded).await;
+                session.close(deadline.min(Tick::now() + PROXY_DRAIN), &bounded).await;
             }
         }
         steps.conclude(outcome, bounded.reason(), status, case, started)
@@ -335,9 +334,8 @@ struct Session {
 }
 
 impl Session {
-    /// 结束连接，等入口释放本地与出口的名额。建立过隧道时礼貌结束，最多等待 `limit`；
-    /// 检查被撤销时立即中止入口侧的会话。
-    async fn close(self, limit: Duration, signal: &Abort) {
+    /// 等入口释放本地与出口的名额。排空沿用检查的绝对期限，后台任务被延迟调度也不续期。
+    async fn close(self, deadline: Tick, signal: &Abort) {
         let Self { registration, stream, .. } = self;
         let ending = async {
             if let Ok(mut stream) = stream
@@ -349,7 +347,7 @@ impl Session {
             }
             registration.finished().await;
         };
-        if !matches!(within(limit, signal.run(ending)).await, Some(Ok(()))) {
+        if !matches!(until(deadline, signal.run(ending)).await, Some(Ok(()))) {
             registration.abort();
             // 撤销通知由驱动限时发送。不能用另一轮排空计时代替实际释放。
             registration.finished().await;

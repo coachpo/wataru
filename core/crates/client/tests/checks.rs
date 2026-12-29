@@ -200,6 +200,30 @@ async fn a_silent_target_holds_neither_the_verdict_nor_the_slot() {
     assert_eq!(lab.entry.metrics.as_ref().unwrap().sample()["activeCount"], 0);
 }
 
+/// 在固定检查给出结论后、排空任务首次被调度之前越过原期限，不能重新起表。
+#[tokio::test]
+async fn scheduling_delay_does_not_extend_the_fixed_check_budget() {
+    let exit = TestExit::start(&[]).await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", site.local_addr().unwrap().port());
+    let (long, limit) = (Duration::from_secs(60), Duration::from_secs(3));
+    let lab = TestEntry::with(exit.address, TOKEN, Some(target), long, long);
+    let (entry, _task) = serve_entry(&lab).await;
+    let mut request = fixed_plan();
+    request["deadlineMs"] = json!(limit.as_millis() as u64);
+    let plan = Plan::parse(&request, true).unwrap();
+    let (results, _) = run(&runner(&lab, entry), &plan, &Abort::new()).await;
+    assert_eq!(results[0].outcome, Some(Outcome::Succeeded));
+    assert_eq!(exit.slots.used(), 1);
+    tokio::time::pause();
+    tokio::time::advance(limit).await;
+    tokio::time::resume();
+    tokio::time::timeout(limit / 2, exit.drained()).await.expect("排空又获得了一份检查期限");
+    let total = lab.entry.metrics.as_ref().unwrap().sample();
+    assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
+    assert_eq!(total["recentClosed"], json!([]));
+}
+
 #[tokio::test]
 async fn failures_are_attributed_to_the_entrys_own_report() {
     let exit = TestExit::start(&[]).await;
