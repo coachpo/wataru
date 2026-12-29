@@ -69,12 +69,18 @@ impl App {
         Ok(())
     }
 
-    /// 结束发送，随后必须读到没有多余字节的正常结束。
-    pub async fn finish(mut self) {
+    /// 发出尾块和 FIN，随后核对回声和正常结束。
+    pub async fn finish_with_echo(mut self, data: &[u8]) {
+        self.stream.write_all(data).await.expect("发送尾块");
         self.stream.shutdown().await.expect("应用半关闭");
         let mut rest = Vec::new();
         soon(self.stream.read_to_end(&mut rest)).await.expect("正常结束，而不是复位");
-        assert!(rest.is_empty(), "结束前多出 {} 字节", rest.len());
+        assert!(rest == data, "半关闭后回声错误：预期 {} 字节，收到 {} 字节", data.len(), rest.len());
+    }
+
+    /// 结束发送，随后必须读到没有多余字节的正常结束。
+    pub async fn finish(self) {
+        self.finish_with_echo(&[]).await;
     }
 }
 
