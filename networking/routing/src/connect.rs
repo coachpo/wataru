@@ -177,8 +177,7 @@ impl Selection {
         let mut last = None;
         for (tried, &line) in lines.iter().enumerate() {
             signal.check()?;
-            let attempt = self.begin(line);
-            let path = self.path(&self.lock(), line, &wanted.path);
+            let (attempt, path) = self.begin(line, &wanted.path);
             wanted.watch.path(path);
             // 给后面的线路各留一份时间。最后一条可以用完剩余时间，由总期限约束。
             let left = lines.len() - tried;
@@ -212,7 +211,12 @@ impl Selection {
         signal: &Abort,
         target: &O,
     ) -> Result<(O::Link, u16)> {
-        let exit = self.exit(attempt.line)?;
+        // 报告路径后线路可能已经变化，新一代的拨号端点或配置错误都不属于这次尝试。
+        let exit = self.exit(attempt.line);
+        if !self.is_current(attempt) {
+            return Err(outdated());
+        }
+        let exit = exit?;
         let own = signal.child();
         let submitted = AtomicBool::new(false);
         let observer = |stage| {
@@ -595,6 +599,30 @@ mod tests {
         assert!(selection.connect(only, &target).await.is_err());
         let path = watch.paths().pop().unwrap();
         assert_eq!((path.endpoint_id, path.component_generation), (Some("exit".into()), Some(4)));
+    }
+
+    /// 路径公布后、读取拨号端点前组件重启。不能把新端点的拨号记到旧代上。
+    #[tokio::test(start_paused = true)]
+    async fn a_reported_attempt_never_dials_the_replacement_component() {
+        struct Restart<'a>(&'a Selection);
+        impl Watch for Restart<'_> {
+            fn stage(&self, _: &'static str) {}
+
+            fn path(&self, path: Path) {
+                if path.route_id.as_deref() == Some("uu") {
+                    assert_eq!(path.component_generation, Some(1));
+                    self.0.update(vec![status("uu", "uu", json!({"componentGeneration": 2, "dialPort": 3}))]);
+                }
+            }
+        }
+        let selection = pair();
+        let (signal, recorder, restart) = (Abort::new(), Recorder::default(), Restart(&selection));
+        let request = Wanted { watch: &restart, ..wanted(&signal, SECOND, &recorder) };
+        let target = Fake::new([vec![Step::Submit], vec![Step::Submit], vec![Step::Submit]]);
+        let (_, chosen) = selection.connect(request, &target).await.unwrap();
+        assert_eq!(chosen, 1);
+        assert_eq!(target.calls(), [2]);
+        assert!(selection.sample()["routes"][0].get("healthy").is_none());
     }
 
     #[tokio::test(start_paused = true)]

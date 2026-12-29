@@ -24,15 +24,17 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_rustls::TlsAcceptor;
-use wataru_base::{Abort, Fault, Target, clock::Tick, service::listen};
+use wataru_base::{Abort, Fault, Target, clock::Tick, ipc, service::listen, sock::reset};
 use wataru_client::{
     checks::Checks,
     connection::Local,
+    desktop::Desktop,
     fixed,
-    open::Entry,
+    open::{Egress, Entry},
     probe::{Outcome, Plan, Report, Runner},
     socks5,
 };
+use wataru_routing::{Network, Options};
 use wataru_tls::{Trust, WebTls};
 use wataru_tunnel::Tcp;
 
@@ -73,6 +75,68 @@ fn runner(lab: &TestEntry, entry: SocketAddr) -> Runner {
 
 fn fixed_plan() -> Value {
     json!({"probeID": "p", "mode": "fixed", "cases": [{"caseID": "c", "protocol": "TCP"}]})
+}
+
+/// 等待组件、实际拨号、收到复位时分别是三代组件。结论和日志必须保留拨号的那一代。
+#[tokio::test]
+async fn checks_keep_the_component_used_to_dial() {
+    let helper = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = helper.local_addr().unwrap();
+    let profile = json!({
+        "routes": [{"id": "line", "kind": "uu", "endpointID": "exit"}], "endpointID": "exit",
+        "selectedRouteID": "line", "routePolicy": "locked", "policy": {"mode": "direct"}, "capture": {"mode": "manual"},
+    });
+    let states = |generation, session| {
+        serde_json::from_value(json!([{
+            "id": "line", "kind": "uu", "endpointID": "exit", "state": "ready", "componentGeneration": generation,
+            "dialHost": address.ip(), "dialPort": address.port(), "identity": "authorized", "session": session,
+            "generation": 1, "route": "p2p", "connections": 0,
+        }]))
+        .unwrap()
+    };
+    let ((supervisor, mut replies), channel) = ipc::pair().unwrap();
+    let (sender, inbox) = ipc::adopt(channel).unwrap();
+    let desktop = Desktop::new(sender);
+    let mut lab = TestEntry::new(address);
+    lab.checks = desktop.checks.clone();
+    let entry = Arc::get_mut(&mut lab.entry).unwrap();
+    let common = entry.common.clone();
+    let options = Options { common, identity: Some(identity(TOKEN)), rules_file: None, notify: None };
+    let network = Network::new(serde_json::from_value(profile).unwrap(), states(6, "connecting"), options).unwrap();
+    entry.egress = Egress::Network(network.clone());
+    entry.target = Some(Target::new("target.test", 443));
+    let (local, _task) = serve_entry(&lab).await;
+    let listening = tokio::spawn(desktop.listen(inbox, Some(network.clone()), local, true));
+
+    supervisor.send(&json!({"type": "probe", "id": "r", "probe": fixed_plan()}));
+    let mut next = async || soon(replies.recv::<Value>()).await.unwrap();
+    let local = next().await;
+    assert_eq!(local["data"]["stage"], "LOCAL");
+    assert!(local["data"].get("routeID").is_none() && local["data"].get("componentGeneration").is_none());
+    let waiting = next().await;
+    network.update(states(7, "connected"));
+    let dialing = next().await;
+    let mut stream = soon(helper.accept()).await.unwrap().0;
+    soon(stream.read_u8()).await.unwrap();
+    network.update(states(8, "reconnecting"));
+    reset(stream, false);
+    let failed = next().await;
+    for (reply, stage, generation) in [(&waiting, "UU", 6), (&dialing, "TCP/TLS", 7), (&failed, "TCP/TLS", 7)] {
+        assert_eq!(reply["type"], "probeProgress");
+        for item in [&reply["data"], &reply["event"]] {
+            assert_eq!(
+                json!([item["stage"], item["routeID"], item["componentGeneration"]]),
+                json!([stage, "line", generation])
+            );
+        }
+    }
+    assert_eq!(failed["data"]["code"], "ECONNRESET");
+    assert_eq!(next().await["event"]["kind"], "probe.summary");
+    let result = next().await;
+    assert_eq!(result["type"], "probeResult");
+    assert_eq!(result["data"]["results"], json!([failed["data"]]));
+    drop(supervisor);
+    soon(listening).await.unwrap();
 }
 
 async fn run(runner: &Runner, plan: &Plan, signal: &Abort) -> (Vec<Report>, Vec<String>) {

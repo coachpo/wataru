@@ -44,7 +44,10 @@ impl Attribution {
                 FromWorker::Event { event: self.explain(route.as_deref(), event).await }
             }
             FromWorker::ProbeProgress { id, data, event } => {
-                let data = self.explain(Some(&self.route_id), data).await;
+                // 所选线路不能证明这一步已经经过当前组件。缺少拨号代次时保留入口自己的报告。
+                let traced = data.get("routeID").is_some_and(|id| id == &self.route_id)
+                    && data.get("componentGeneration").is_some_and(Value::is_u64);
+                let data = if traced { self.explain(Some(&self.route_id), data).await } else { data };
                 if data.contains_key("outcome") {
                     self.finished.entry(id.clone()).or_default().push(Value::Object(data.clone()));
                 }

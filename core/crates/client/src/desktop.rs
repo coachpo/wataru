@@ -222,6 +222,7 @@ fn probe_event(report: &Report) -> Map<String, Value> {
     };
     event(json!({
         "source": "probe", "probeID": report.probe_id, "caseID": report.case_id, "protocol": report.protocol,
+        "routeID": report.route_id, "componentGeneration": report.component_generation,
         "stage": report.stage, "code": report.code, "resultByte": report.result_byte,
         "elapsedMs": report.elapsed_ms, "httpStatus": report.http_status,
         "level": level, "kind": kind, "message": message,

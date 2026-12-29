@@ -332,9 +332,11 @@ impl Selection {
         }
     }
 
-    /// 记下线路此刻的代次，作为这次建链能否写回结果和交接的依据。
-    pub fn begin(&self, line: usize) -> Attempt {
-        Attempt { line, generation: self.lock().lines[line].generation, started: Tick::now() }
+    /// 用同一份线路状态确定报告的组件代次和建链交接时核对的代次。
+    pub fn begin(&self, line: usize, wanted: &Path) -> (Attempt, Path) {
+        let state = self.lock();
+        let attempt = Attempt { line, generation: state.lines[line].generation, started: Tick::now() };
+        (attempt, self.path(&state, line, wanted))
     }
 
     /// 开始之后线路没有变化。
@@ -606,7 +608,8 @@ mod tests {
             "componentGeneration": 3, "code": "ERR_CLOUDFLARE_CONNECT", "access": "unknown", "outside": ["192.0.2.1"],
         });
         selection.update(vec![status("uu", "uu", json!({"path": "p2p"})), status("cloudflare", "cloudflare", trouble)]);
-        let attempt = selection.begin(1);
+        let path = wanted(&Abort::new(), Duration::ZERO, &Recorder::default()).path;
+        let (attempt, _) = selection.begin(1, &path);
         selection.accept(attempt, &Abort::new(), true, None).unwrap();
         selection.reject(attempt, &Fault::new("ECONNRESET", "x").at("AUTH"));
         let mut sample = Value::Object(selection.sample());

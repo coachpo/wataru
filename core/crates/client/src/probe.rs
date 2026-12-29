@@ -78,6 +78,10 @@ pub struct Report {
     pub case_id: String,
     pub protocol: Kind,
     pub stage: Text,
+    #[serde(rename = "routeID", skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component_generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,8 +363,6 @@ struct Steps {
 
 struct State {
     report: Report,
-    /// 入口报告的失败，它比检查侧观察到的断开更接近原因。
-    refusal: Option<Progress>,
     /// 应答已经读完，收尾期间的动静不再影响结论。
     closed: bool,
 }
@@ -373,6 +375,8 @@ impl Steps {
             case_id: case.id.clone(),
             protocol: case.kind,
             stage: "LOCAL".into(),
+            route_id: None,
+            component_generation: None,
             code: None,
             http_status: None,
             result_byte: None,
@@ -383,7 +387,7 @@ impl Steps {
         };
         observer(&report);
         Arc::new(Self {
-            state: Mutex::new(State { report, refusal: None, closed: false }),
+            state: Mutex::new(State { report, closed: false }),
             settled: watch::channel(false).0,
             signal: signal.clone(),
             observer: observer.clone(),
@@ -396,14 +400,26 @@ impl Steps {
 
     fn advance(&self, progress: Progress) {
         let mut state = self.state();
-        if state.closed || state.refusal.is_some() || self.signal.is_aborted() {
+        if state.closed || state.report.code.is_some() || self.signal.is_aborted() {
             return;
         }
-        state.report.stage = progress.stage.clone();
-        if progress.code.is_some() || progress.result.is_some() {
-            state.refusal = Some(progress);
-        } else if !progress.connected {
-            return (self.observer)(&state.report);
+        let report = &mut state.report;
+        match progress {
+            Progress::Route { route_id, component_generation } => {
+                report.route_id = route_id;
+                report.component_generation = component_generation;
+                return;
+            }
+            Progress::Stage(stage) => {
+                report.stage = stage.into();
+                return (self.observer)(report);
+            }
+            Progress::Failed { stage, code, result } => {
+                report.stage = stage;
+                report.code = Some(code);
+                report.result_byte = result;
+            }
+            Progress::Connected => report.stage = stage::OPEN.into(),
         }
         self.settled.send_replace(true);
     }
@@ -429,8 +445,7 @@ impl Steps {
         case: &Case,
         started: Tick,
     ) -> Report {
-        let State { report, refusal, .. } = &*self.state();
-        let mut report = report.clone();
+        let mut report = self.state().report.clone();
         let failed = |fault: Fault| if fault.code().is_empty() { "ERR_PROBE".into() } else { fault.code().to_owned() };
         report.http_status = status;
         let mut code = match (outcome, &case.site) {
@@ -441,10 +456,10 @@ impl Steps {
             (Ok(Some(false)), _) => Some("ERR_BODY_MISMATCH".into()),
             _ => None,
         };
-        if let Some(Progress { code: reason, result, .. }) = refusal {
+        // 入口报告的失败比检查侧观察到的断开更接近原因。
+        if let Some(reason) = report.code.take() {
             report.http_status = None;
-            report.result_byte = *result;
-            code = if result.is_some() { Some("ERR_TARGET".to_owned()) } else { reason.clone() };
+            code = Some(if report.result_byte.is_some() { "ERR_TARGET".to_owned() } else { reason });
         }
         if let Some(reason) = &interrupted {
             code = Some(if reason.is(TIMED_OUT) { TIMED_OUT } else { ABORTED }.to_owned());
@@ -590,11 +605,11 @@ mod tests {
         });
         let (_stream, peer) = listener.accept().await.unwrap();
         let check = checks.claim(peer, entry).unwrap();
-        check.report(Progress::at(stage::CONNECT));
+        check.report(Progress::Stage(stage::CONNECT));
         assert_eq!(*seen.lock().unwrap(), ["LOCAL", stage::CONNECT]);
         signal.abort(Fault::aborted("取消"));
         // 取消之后的动静不再算进度。
-        check.report(Progress::at(stage::AUTH));
+        check.report(Progress::Stage(stage::AUTH));
         check.supervise(async {}).await;
         let results = running.await.unwrap();
         assert_eq!((results[0].stage.as_ref(), results[0].outcome), (stage::CONNECT, Some(Outcome::Cancelled)));

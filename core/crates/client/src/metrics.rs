@@ -326,7 +326,7 @@ impl Trace {
                     "TRANSPORT" => stage::CONNECT.to_owned(),
                     _ => stage.clone(),
                 };
-                check.report(Progress { code: Some(code.to_owned()), result: fault.status, ..Progress::at(shown) });
+                check.report(Progress::Failed { stage: shown.into(), code: code.to_owned(), result: fault.status });
             }
             Observed::Business(business) => {
                 let message = fault.status.map_or("隧道建立失败", target_error);
@@ -347,9 +347,11 @@ impl Trace {
             Observed::Nothing => return Flow(Kind::Nothing),
             Observed::Check(check) => {
                 check.hand_over();
-                let fixed = self.protocol == Protocol::Tcp;
-                let stage = if fixed { stage::OPEN } else { "RESPONSE" };
-                check.report(Progress { connected: fixed, ..Progress::at(stage) });
+                check.report(if self.protocol == Protocol::Tcp {
+                    Progress::Connected
+                } else {
+                    Progress::Stage("RESPONSE")
+                });
                 return Flow(Kind::Check(check));
             }
             Observed::Business(business) => *business,
@@ -388,14 +390,19 @@ impl Watch for Trace {
     fn stage(&self, stage: &'static str) {
         *self.stage.lock().expect("阶段锁") = stage;
         if let Observed::Check(check) = &self.kind {
-            check.report(Progress::at(stage));
+            check.report(Progress::Stage(stage));
         }
     }
 
     fn path(&self, path: Path) {
-        if let Observed::Business(business) = &self.kind {
-            business.meta.lock().expect("事件字段锁").extend(event(json!(path)));
-            *business.path.lock().expect("路径锁") = Some(path);
+        match &self.kind {
+            Observed::Nothing => {}
+            Observed::Check(check) => check
+                .report(Progress::Route { route_id: path.route_id, component_generation: path.component_generation }),
+            Observed::Business(business) => {
+                business.meta.lock().expect("事件字段锁").extend(event(json!(path)));
+                *business.path.lock().expect("路径锁") = Some(path);
+            }
         }
     }
 }
@@ -446,7 +453,7 @@ impl Flow {
         match &self.0 {
             Kind::Nothing => {}
             Kind::Check(check) => {
-                check.report(Progress { code: Some(code.to_owned()), ..Progress::at("RESPONSE") });
+                check.report(Progress::Failed { stage: "RESPONSE".into(), code: code.to_owned(), result: None });
             }
             Kind::Business(flow) => {
                 let message = match code {
@@ -484,7 +491,7 @@ impl Drop for Flow {
 /// 本地请求在建链之前就被拒绝。
 pub fn reject(metrics: Option<&Arc<Metrics>>, check: Option<&Arc<Check>>, protocol: Option<Protocol>, code: &str) {
     if let Some(check) = check {
-        check.report(Progress { code: Some(code.to_owned()), ..Progress::at("LOCAL") });
+        check.report(Progress::Failed { stage: "LOCAL".into(), code: code.to_owned(), result: None });
     } else if let Some(metrics) = metrics {
         metrics.publish(event(json!({
             "source": "client", "level": "WARN", "kind": "client.rejected", "stage": "LOCAL",

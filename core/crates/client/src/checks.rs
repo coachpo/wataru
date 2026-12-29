@@ -14,21 +14,23 @@ use std::{
 use tokio::sync::watch;
 use wataru_base::{Abort, Fault, fault::Text};
 
-/// 接入侧报告的一步进度。带 `code` 或 `result` 的是失败。
+/// 接入侧报告的一步进度。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Progress {
-    pub stage: Text,
-    pub code: Option<String>,
-    /// 出口返回的 RESULT 状态。
-    pub result: Option<u8>,
+pub enum Progress {
+    /// 等待组件和实际拨号时可能使用不同代次。更新路径本身不产生新的阶段。
+    Route {
+        route_id: Option<String>,
+        component_generation: Option<u64>,
+    },
+    Stage(&'static str),
+    /// `result` 是出口返回的 RESULT 状态。
+    Failed {
+        stage: Text,
+        code: String,
+        result: Option<u8>,
+    },
     /// 固定 TCP 检查只等目标接通，不收发应用数据。
-    pub connected: bool,
-}
-
-impl Progress {
-    pub(crate) fn at(stage: impl Into<Text>) -> Self {
-        Self { stage: stage.into(), code: None, result: None, connected: false }
-    }
+    Connected,
 }
 
 /// 检查侧接收进度的方式。
@@ -165,8 +167,8 @@ mod tests {
         let check = checks.claim(address("[::ffff:127.0.0.1]:50000"), address("[::ffff:127.0.0.1]:57724")).unwrap();
         registration.claimed().await;
         assert!(checks.claim(local, entry).is_none());
-        check.report(Progress::at("AUTH"));
-        assert_eq!(*seen.lock().unwrap(), [Progress::at("AUTH")]);
+        check.report(Progress::Stage("AUTH"));
+        assert_eq!(*seen.lock().unwrap(), [Progress::Stage("AUTH")]);
         assert!(!registration.handed_over());
         drop(registration);
         assert!(check.signal.is_aborted());
