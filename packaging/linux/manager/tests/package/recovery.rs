@@ -252,6 +252,18 @@ async fn a_manager_that_cannot_start_is_reported() {
 }
 
 #[tokio::test]
+async fn startup_and_cleanup_failures_are_both_reported() {
+    let user = User::configured(&["--uu"]).await;
+    // 检查时 PID 已发布。让组件检查和随后的实例清理依次失败。
+    script(&user.root.join("bin/uu-host"), "echo invalid > manager.pid\necho 'bad configuration' >&2\nexit 1");
+    let report = user.manage(&["uu", "start"], 1).await;
+    assert_eq!(report["manager"], Value::Null);
+    let error = report["components"]["uu"]["error"].as_str().unwrap();
+    assert!(error.contains("bad configuration"));
+    assert_eq!(report["errors"], json!([error, format!("pid 文件内容无效: {}", user.pid_file().display())]));
+}
+
+#[tokio::test]
 async fn a_vanished_working_directory_is_not_a_stopped_manager() {
     let user = User::configured(&[]).await;
     let manager = user.manage(&["start"], 0).await["manager"].clone();

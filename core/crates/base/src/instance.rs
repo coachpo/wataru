@@ -113,7 +113,16 @@ impl Channel {
         let publish = || {
             fs::set_permissions(&channel.socket, Permissions::from_mode(0o600))?;
             let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(pid_file)?;
-            file.write_all(format!("{pid}\n").as_bytes())
+            if let Err(error) = file.write_all(format!("{pid}\n").as_bytes()) {
+                // 空文件或半个号码会阻止之后的启动。保持描述符打开，只撤下本次独占创建的记录。
+                if let (Ok(ours), Ok(current)) = (file.metadata(), fs::symlink_metadata(pid_file))
+                    && (ours.dev(), ours.ino()) == (current.dev(), current.ino())
+                {
+                    fs::remove_file(pid_file)?;
+                }
+                return Err(error);
+            }
+            Ok::<_, io::Error>(())
         };
         if let Err(error) = publish() {
             let _ = fs::remove_file(&channel.socket);
@@ -130,13 +139,17 @@ impl Channel {
     /// 释放实例。先撤下仍属于本进程的 PID 文件，再关闭套接字：PID 可见期间通道必须可连接，
     /// 否则并发的启动者会把它当作失效记录接管。
     pub fn close(self) -> Result<()> {
+        let unlink = |path: &Path| match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(Fault::syscall("unlink", &error, path.display())),
+        };
         let owned = match read_pid(&self.pid_file) {
-            Ok(Some(pid)) if pid == std::process::id() => fs::remove_file(&self.pid_file).map_err(Fault::from),
+            Ok(Some(pid)) if pid == std::process::id() => unlink(&self.pid_file),
             Ok(_) => Ok(()),
             Err(fault) => Err(fault),
         };
-        let _ = fs::remove_file(&self.socket);
-        owned
+        owned.and(unlink(&self.socket))
     }
 }
 
@@ -261,6 +274,31 @@ mod tests {
         channel.close().unwrap();
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
         assert!(is_absent(&connect(&pid_file, pid).unwrap_err()));
+    }
+
+    /// 在独立进程中限制文件大小，允许创建 PID 文件而不允许写入任何字节。
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failed_pid_write_allows_an_immediate_restart() {
+        const CHILD: &str = "WATARU_TEST_PID_WRITE_LIMIT";
+        if let Some(path) = env::var_os(CHILD) {
+            let error = Channel::open(Path::new(&path)).err().expect("写入应当失败");
+            assert!(error.to_string().contains("无法写入 pid 文件"), "{error}");
+            return;
+        }
+        let directory = Directory::new("instance-write");
+        let pid_file = directory.pid_file();
+        let output = std::process::Command::new("/bin/sh")
+            .current_dir(&directory.0)
+            .args(["-ec", r#"trap '' XFSZ; ulimit -f 0; exec "$@""#, "sh"])
+            .arg(env::current_exe().unwrap())
+            .args(["--exact", "instance::tests::a_failed_pid_write_allows_an_immediate_restart"])
+            .env(CHILD, &pid_file)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"), "{output:?}");
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0, "发布失败遗留监管记录");
+        Channel::open(&pid_file).unwrap().close().unwrap();
     }
 
     #[tokio::test]

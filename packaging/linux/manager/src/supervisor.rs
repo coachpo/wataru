@@ -102,12 +102,15 @@ pub async fn serve(package: Package, role: Option<Role>, report: impl AsyncFnOnc
                 }
             }
         };
-        let (reply, last) = select! {
+        let (reply, mut last) = select! {
             last = operate(&services, &mut queue) => last,
             never = listen => never,
         };
         // 应答之前就撤下实例：命令返回后立即再次启动，不能遇到即将退出的监管者。
         let closed = channel.close();
+        if let Err(fault) = &closed {
+            last.errors.push(fault.to_string());
+        }
         let _ = reply.send(Ok(last));
         // 已接入的调用方都会得到答复，之后才能退出。
         drop(queue);

@@ -134,15 +134,27 @@ def restore_exit(cli, destination, profile, config, identity):
         assert restored[field] == profile[field]
     assert run("status", expected=3)["manager"] is None
     try:
-        run("start")
+        manager = run("start")["manager"]
         server = run("doctor")["checks"]["server"]
         assert server["authenticated"]["capabilities"] == {"ip": False, "udp": False}
         assert server["serverName"] == profile["serverName"]
         assert server["tokenFile"] == str(relocated / "client.token")
         assert server["caFile"] == str(relocated / "ca.pem")
         traffic(server, udp=False)
+        # 仍能连接监管者，但不再有权撤下 PID 文件。不能把组件停止误报成整个操作成功。
+        pid_file = destination / ".local/state/wataru/manager.pid"
+        pid_file.parent.chmod(0o500)
+        try:
+            failed = run("stop", expected=1)
+            assert failed["manager"] is None and failed["components"]["server"]["state"] == "stopped"
+            assert failed["errors"] == [f"unlink EACCES {pid_file}"], failed
+            assert int(pid_file.read_text()) == manager
+        finally:
+            pid_file.parent.chmod(0o700)
+        assert run("start")["manager"] != manager
     finally:
         run("stop")
+    assert not pid_file.exists()
     print("新用户目录恢复原身份、重新定位文件、Mac 参数核对及 TCP 收发通过", flush=True)
 
 
