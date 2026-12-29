@@ -97,6 +97,22 @@ impl Wrapper {
     }
 }
 
+#[tokio::test]
+async fn unusable_arguments_from_the_wrapper_do_not_echo_the_value() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let wrapper = Wrapper::new();
+    for action in ["fg", "start"] {
+        let mut command = wrapper.command(&[action, "client"]);
+        let invalid = OsStr::from_bytes(b"not-for-logs\xff");
+        let output = soon(command.env("TUNNEL_TARGET", invalid).output()).await.unwrap();
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{action}: {text}");
+        assert!(text.contains("UTF-8") && !text.contains("not-for-logs"), "{action}: {text}");
+        assert!(!wrapper.scratch.state().join("client.pid").exists());
+    }
+}
+
 /// 解析 `运行中 监听 127.0.0.1:1234 pid=1 child=2`。
 fn status(text: &str) -> Status {
     let number = |marker: &str| {

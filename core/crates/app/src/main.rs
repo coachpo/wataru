@@ -29,8 +29,10 @@ subscription 与 recommended 由应用内部使用。
 
 fn main() {
     process::enter();
-    let mut args = env::args();
+    let mut args = env::args_os();
     let program = args.next().unwrap_or_default();
+    // 快捷脚本也会把环境值转成参数。不能让 args() 的转换错误把原值写进 panic 日志。
+    let mut args = args.map(|value| value.into_string().unwrap_or_else(|_| fail("命令行参数必须是 UTF-8 文本")));
     // GNU Linux 软件包只有一个可执行文件，管理命令与出口由程序名区分。
     #[cfg(target_os = "linux")]
     match Path::new(&program).file_name().and_then(|name| name.to_str()) {
