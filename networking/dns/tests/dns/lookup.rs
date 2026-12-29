@@ -75,6 +75,17 @@ async fn waiting_ends_at_the_limit_on_invalidation_or_when_the_caller_leaves() {
 }
 
 #[tokio::test]
+async fn a_later_caller_cancellation_does_not_replace_invalidation() {
+    let (dns, _release) = held(LIMIT);
+    let signal = Abort::new();
+    let (result, ()) = tokio::join!(biased; dns.resolve("lan.test", &signal), async {
+        dns.invalidate();
+        signal.abort(Fault::aborted("应用已断开"));
+    });
+    assert_eq!(result.unwrap_err().code(), "ERR_DNS_CHANGED");
+}
+
+#[tokio::test]
 async fn localhost_is_reachable_in_both_families() {
     for host in ["127.0.0.1", "::1"] {
         let listener = TcpListener::bind((host, 0)).await.unwrap();

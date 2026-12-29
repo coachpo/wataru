@@ -9,8 +9,11 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll, ready},
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
@@ -23,7 +26,7 @@ pub struct Abort {
 
 struct Source {
     token: CancellationToken,
-    reason: Mutex<Option<Fault>>,
+    reason: Mutex<Option<(u64, Fault)>>,
 }
 
 impl Default for Abort {
@@ -54,23 +57,30 @@ impl Abort {
 
     /// 只有第一次取消的原因有效。来源已经取消时，不再改写观察到的原因。
     pub fn abort(&self, reason: Fault) {
-        if self.reason().is_some() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if self.is_aborted() {
             return;
         }
         let own = self.sources.last().expect("信号总有自己的来源");
-        own.reason.lock().expect("取消原因锁").get_or_insert(reason);
+        // 序号只区分先后；在来源锁内取号并发布原因，唤醒顺序不影响结果。
+        own.reason.lock().expect("取消原因锁").get_or_insert_with(|| (NEXT.fetch_add(1, Ordering::Relaxed), reason));
         own.token.cancel();
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.sources.iter().any(|source| source.token.is_cancelled())
+        self.sources.iter().any(|source| source.reason.lock().expect("取消原因锁").is_some())
     }
 
     pub fn reason(&self) -> Option<Fault> {
+        // 首次发现取消时，已经扫过的来源也可能刚好先取消了，须从头比较。
+        if !self.is_aborted() {
+            return None;
+        }
         self.sources
             .iter()
-            .filter(|source| source.token.is_cancelled())
-            .find_map(|source| source.reason.lock().expect("取消原因锁").clone())
+            .filter_map(|source| source.reason.lock().expect("取消原因锁").clone())
+            .min_by_key(|(order, _)| *order)
+            .map(|(_, reason)| reason)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -127,10 +137,13 @@ impl<F: Future> Future for Run<'_, F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
+        let signal = this.aborted.signal;
         if let Poll::Ready(reason) = Pin::new(this.aborted).poll(cx) {
             return Poll::Ready(Err(reason));
         }
-        this.work.poll(cx).map(Ok)
+        let result = ready!(this.work.poll(cx));
+        // 工作本身也可能在这次 poll 中触发取消，交接前以已发布的原因为准。
+        Poll::Ready(signal.check().map(|()| result))
     }
 }
 
@@ -195,6 +208,9 @@ mod tests {
         both.abort(Fault::timed_out("到期"));
         assert_eq!(both.aborted().await.code(), "ABORT_ERR");
         assert!(!epoch.is_aborted());
+        epoch.abort(Fault::new("ERR_DNS_CHANGED", "网络变更"));
+        assert_eq!(both.reason(), lifetime.reason());
+        assert_eq!(Abort::any(&[epoch, lifetime.clone()]).aborted().await, lifetime.aborted().await);
     }
 
     #[tokio::test]
@@ -206,6 +222,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_during_the_final_poll_discards_the_result() {
+        let parent = Abort::new();
+        let child = parent.child();
+        let released = Abort::new();
+        let cancelled = Fault::aborted("调用方已离开");
+        let work = async {
+            parent.abort(cancelled.clone());
+            AbortOnDrop::new(released.clone(), Fault::aborted("结果已释放"))
+        };
+        assert_eq!(child.run(work).await.err(), Some(cancelled));
+        assert!(released.is_aborted());
+    }
+
+    #[tokio::test]
     async fn a_child_does_not_cancel_its_parent() {
         let signal = Abort::new();
         let guard = AbortOnDrop::new(signal.child(), Fault::aborted("离开"));
@@ -213,5 +243,7 @@ mod tests {
         drop(guard);
         assert!(child.is_aborted());
         assert!(!signal.is_aborted());
+        signal.abort(Fault::timed_out("到期"));
+        assert_eq!(child.check(), Err(Fault::aborted("离开")));
     }
 }

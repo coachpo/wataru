@@ -128,6 +128,36 @@ async fn server_failures_are_kept_for_one_second_only() {
 }
 
 #[tokio::test]
+async fn cancellation_during_a_decision_prevents_a_cache_hit() {
+    let lab = Lab::new();
+    let packet = target(1);
+    lab.ask(&packet, |query| reply(query, 1)).await;
+    let signal = Abort::new();
+    let decide = |_: &Question| {
+        signal.abort(Fault::aborted("应用已断开"));
+        Ok(())
+    };
+    let result = lab.dns.answer(&packet, &RESOLVER, &signal, decide, unsent).await;
+    assert_eq!(result, Err(Fault::aborted("应用已断开")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outdated_decision_cannot_reuse_a_new_networks_answer() {
+    let lab = Lab::new();
+    let packet = target(1);
+    let decide = |_: &Question| {
+        lab.dns.invalidate();
+        // 旧判定尚未返回，新一代已用同一个键填充缓存。
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(lab.ask(&packet, |query| reply(query, 2)));
+        });
+        Ok(())
+    };
+    changed(lab.dns.answer(&packet, &RESOLVER, &Abort::new(), decide, unsent).await);
+    assert_eq!(lab.ask(&packet, |_| unreachable!()).await, reply(&packet, 2));
+}
+
+#[tokio::test]
 async fn answers_without_a_reliable_lifetime_are_never_reused() {
     let plain = target(1);
     let edns = with_opt(&plain, 1232, &[]);

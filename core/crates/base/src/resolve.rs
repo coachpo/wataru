@@ -141,7 +141,13 @@ struct State {
 struct Job {
     key: Key,
     started: bool,
-    waiters: Vec<(u64, oneshot::Sender<Result<Addresses>>)>,
+    waiters: Vec<Waiter>,
+}
+
+struct Waiter {
+    id: u64,
+    signal: Abort,
+    done: oneshot::Sender<Result<Addresses>>,
 }
 
 impl Resolver {
@@ -159,15 +165,15 @@ impl Resolver {
 
     /// 取消只移除本次等待。最后一人离开即放弃该批次：尚未提交的不再提交，已提交的结果不写缓存。
     pub async fn lookup(&self, host: &str, configured: bool, signal: &Abort) -> Result<Addresses> {
-        signal.check()?;
         let key = (host.to_owned(), configured);
         let (wait, _ticket) = {
             let mut state = self.state.lock().expect("解析队列锁");
+            signal.check()?;
             if let Some(hit) = state.cached(&key) {
                 return hit;
             }
             let caching = !self.ttl.is_zero();
-            let merged = if caching { state.merged.get(&key).copied() } else { None };
+            let merged = state.merged.get(&key).copied().filter(|&id| state.retain_job(id, None));
             let job = merged.unwrap_or_else(|| {
                 state.next += 1;
                 let id = state.next;
@@ -180,17 +186,23 @@ impl Resolver {
             state.next += 1;
             let waiter = state.next;
             let (done, wait) = oneshot::channel();
-            state.jobs.get_mut(&job).expect("刚登记的查询").waiters.push((waiter, done));
+            let waiters = &mut state.jobs.get_mut(&job).expect("刚登记的查询").waiters;
+            waiters.push(Waiter { id: waiter, signal: signal.clone(), done });
             (wait, Ticket { resolver: self.clone(), job, waiter })
         };
         self.pump();
-        signal.run(wait).await?.unwrap_or_else(|_| Err(Fault::plain("解析线程意外退出")))
+        let reply = signal.run(wait).await?;
+        reply.unwrap_or_else(|_| Err(Fault::plain("解析线程意外退出")))
     }
 
     fn pump(&self) {
         let mut state = self.state.lock().expect("解析队列锁");
         while state.active < CONCURRENCY {
-            let Some((&id, job)) = state.jobs.iter_mut().find(|(_, job)| !job.started) else { return };
+            let Some((&id, _)) = state.jobs.iter().find(|(_, job)| !job.started) else { return };
+            if !state.retain_job(id, None) {
+                continue;
+            }
+            let job = state.jobs.get_mut(&id).expect("待提交的查询");
             job.started = true;
             let (host, configured) = job.key.clone();
             state.active += 1;
@@ -227,12 +239,31 @@ impl State {
         None
     }
 
-    fn finish(&mut self, id: u64, result: &Result<Addresses>, ttl: Duration) {
-        // 已放弃的批次没有登记，迟到的结果不得覆盖同名新查询或恢复后的地址。
-        let Some(job) = self.jobs.remove(&id) else { return };
+    // 取消后调用方可能尚未恢复，不能仅凭 Ticket 还在就合并、提交或缓存。
+    fn retain_job(&mut self, id: u64, departing: Option<u64>) -> bool {
+        let Some(job) = self.jobs.get_mut(&id) else { return false };
+        job.waiters.retain(|waiter| Some(waiter.id) != departing && !waiter.signal.is_aborted());
+        if !job.waiters.is_empty() {
+            return true;
+        }
+        self.remove_job(id);
+        false
+    }
+
+    // 移除登记不归还已提交的名额，必须等系统查询返回。
+    fn remove_job(&mut self, id: u64) -> Job {
+        let job = self.jobs.remove(&id).expect("已登记的查询");
         if self.merged.get(&job.key) == Some(&id) {
             self.merged.remove(&job.key);
         }
+        job
+    }
+
+    fn finish(&mut self, id: u64, result: &Result<Addresses>, ttl: Duration) {
+        if !self.retain_job(id, None) {
+            return;
+        }
+        let job = self.remove_job(id);
         let keep = match result {
             Ok(_) => ttl,
             Err(fault) if fault.is("ENOTFOUND") && !ttl.is_zero() => NEGATIVE_TTL,
@@ -249,8 +280,8 @@ impl State {
             }
             self.cache.insert(job.key, (result.clone(), SystemTime::now() + keep));
         }
-        for (_, waiter) in job.waiters {
-            let _ = waiter.send(result.clone());
+        for waiter in job.waiters {
+            let _ = waiter.done.send(result.clone());
         }
     }
 }
@@ -264,24 +295,31 @@ struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut state = self.resolver.state.lock().expect("解析队列锁");
-        let Some(job) = state.jobs.get_mut(&self.job) else { return };
-        job.waiters.retain(|(id, _)| *id != self.waiter);
-        if job.waiters.is_empty() {
-            let job = state.jobs.remove(&self.job).expect("刚找到的查询");
-            if state.merged.get(&job.key) == Some(&self.job) {
-                state.merged.remove(&job.key);
-            }
-        }
+        state.retain_job(self.job, Some(self.waiter));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Condvar, mpsc};
+    use std::{
+        sync::{Condvar, mpsc},
+        task::{Context, Poll, Waker},
+    };
 
     fn address(last: u8) -> Addresses {
         vec![SocketAddr::from(([127, 0, 0, last], 0))]
+    }
+
+    /// 只推进到登记，模拟取消后尚未被重新调度的调用方。
+    fn register<'a>(
+        resolver: &'a Resolver,
+        host: &'a str,
+        signal: &'a Abort,
+    ) -> impl Future<Output = Result<Addresses>> + 'a {
+        let mut query = Box::pin(resolver.lookup(host, true, signal));
+        assert_eq!(query.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Pending, "{host}");
+        query
     }
 
     /// 由测试逐个放行的查询，并记录实际提交的名称。
@@ -370,25 +408,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leaving_a_merged_query_keeps_it_for_the_others_and_queued_names_start_in_order() {
+    async fn a_new_caller_cannot_join_a_cancelled_batch_before_its_waiter_resumes() {
         let (resolver, seen, release) = gated(Duration::from_secs(60));
-        let start = |host: &str| {
-            let (resolver, signal, host) = (resolver.clone(), Abort::new(), host.to_owned());
-            let own = signal.clone();
-            (signal, tokio::spawn(async move { resolver.lookup(&host, true, &own).await }))
-        };
-        let mut busy = Vec::new();
-        for index in 0..CONCURRENCY {
-            busy.push(start(&format!("busy{index}")));
-            tokio::task::yield_now().await;
+        let (left, live) = (Abort::new(), Abort::new());
+        let first = register(&resolver, "origin.test", &left);
+        assert_eq!(seen.recv().unwrap(), "origin.test");
+        left.abort(Fault::aborted("离开"));
+        let second = register(&resolver, "origin.test", &live);
+        for _ in 0..2 {
+            release.send(Ok(address(1))).unwrap();
+        }
+        assert_eq!(second.await, Ok(address(1)));
+        assert_eq!(seen.try_recv().as_deref(), Ok("origin.test"));
+        assert_eq!(first.await, Err(Fault::aborted("离开")));
+    }
+
+    #[tokio::test]
+    async fn a_late_result_is_not_cached_before_cancelled_waiters_resume() {
+        let (resolver, seen, release) = gated(Duration::from_secs(60));
+        let (left, live) = (Abort::new(), Abort::new());
+        let hosts: Vec<_> = (0..CONCURRENCY).map(|index| format!("busy{index}")).collect();
+        let running: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &left)).collect();
+        for _ in 0..CONCURRENCY {
             seen.recv().unwrap();
         }
-        let (leave, leaving) = start("first");
-        let staying = start("first");
-        let second = start("second");
-        tokio::task::yield_now().await;
+        left.abort(Fault::aborted("离开"));
+        let next = register(&resolver, "next", &live);
+        assert!(seen.try_recv().is_err(), "已提交的查询仍占用名额");
+        // 下一批开始意味着恰好一个迟到结果已处理，不依赖系统查询的返回顺序。
+        release.send(Ok(address(1))).unwrap();
+        assert_eq!(seen.recv().unwrap(), "next");
+        let fresh: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &live)).collect();
+        for _ in 0..2 * CONCURRENCY {
+            release.send(Ok(address(2))).unwrap();
+        }
+        assert_eq!(next.await, Ok(address(2)));
+        for lookup in fresh {
+            assert_eq!(lookup.await, Ok(address(2)));
+        }
+        for lookup in running {
+            assert_eq!(lookup.await, Err(Fault::aborted("离开")));
+        }
+    }
+
+    #[tokio::test]
+    async fn leaving_a_merged_query_keeps_it_for_the_others_and_queued_names_start_in_order() {
+        let (resolver, seen, release) = gated(Duration::from_secs(60));
+        let live = Abort::new();
+        let hosts: Vec<_> = (0..CONCURRENCY).map(|index| format!("busy{index}")).collect();
+        let busy: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &live)).collect();
+        for _ in 0..CONCURRENCY {
+            seen.recv().unwrap();
+        }
+        let (cancelled, leave) = (Abort::new(), Abort::new());
+        let skipped = register(&resolver, "skipped", &cancelled);
+        let merged = register(&resolver, "first", &cancelled);
+        let leaving = register(&resolver, "first", &leave);
+        let staying = register(&resolver, "first", &live);
+        let second = register(&resolver, "second", &live);
         leave.abort(Fault::aborted("离开"));
-        assert_eq!(leaving.await.unwrap().unwrap_err().code(), "ABORT_ERR");
+        assert_eq!(leaving.await, Err(Fault::aborted("离开")));
+        cancelled.abort(Fault::aborted("离开"));
         assert!(seen.try_recv().is_err(), "名额占满时不提交");
         for expected in ["first", "second"] {
             release.send(Ok(address(1))).unwrap();
@@ -397,9 +477,11 @@ mod tests {
         for _ in 0..CONCURRENCY {
             release.send(Ok(address(1))).unwrap();
         }
-        for (_signal, task) in busy.into_iter().chain([staying, second]) {
-            assert_eq!(task.await.unwrap(), Ok(address(1)));
+        for lookup in busy.into_iter().chain([staying, second]) {
+            assert_eq!(lookup.await, Ok(address(1)));
         }
+        assert_eq!(skipped.await, Err(Fault::aborted("离开")));
+        assert_eq!(merged.await, Err(Fault::aborted("离开")));
     }
 
     #[tokio::test(flavor = "multi_thread")]

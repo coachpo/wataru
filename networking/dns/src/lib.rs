@@ -84,8 +84,12 @@ impl<D: Clone + Eq + Hash> Dns<D> {
         let decision = decide(&query.question)?;
         let packet = Bytes::copy_from_slice(packet);
         let key = query.cacheable.then(|| Key::new(&packet, context, decision.clone()));
-        if let Some(hit) = key.as_ref().and_then(|key| self.lock().cache.get(key, query.id)) {
-            return Ok(hit);
+        if let Some(key) = &key {
+            let mut state = self.lock();
+            if let Some(hit) = state.cache.get(key, query.id) {
+                current.check()?;
+                return Ok(hit);
+            }
         }
         current.check()?;
         let work = pin!(exchange(packet, current.clone(), decision));
@@ -135,6 +139,6 @@ impl<D: Clone + Eq + Hash + Send + Sync> Lookup for Dns<D> {
         let current = self.scope(signal);
         let work = pin!(self.resolver.resolve(host, &current));
         let result = self.bounded(&current, work).await;
-        result.map_err(|fault| signal.reason().unwrap_or_else(|| fault.with_stage(STAGE)))
+        result.map_err(|fault| current.reason().unwrap_or_else(|| fault.with_stage(STAGE)))
     }
 }
