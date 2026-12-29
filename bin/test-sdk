@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# 内核能否脱离本仓库单独使用。只把 core/ 复制到空目录，在那里构建、测试、运行示例，再由工作区之外的工程经公开
+# 接口调用，最后核对依赖边界。在已预取锁文件依赖的一次性容器内运行。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_NET_OFFLINE=true
+CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")/sdk
+export CARGO_TARGET_DIR
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/kernel"
+# 不保留修改时间：Cargo 按相对路径和时间判断新旧，否则会误用在别的目录里编译过的产物。
+tar --exclude=./target -C core -cf - . | tar -xmf - -C "$work/kernel"
+cp -R core/tests/consumer "$work/consumer"
+cd "$work/kernel"
+
+# 内核不改变宿主进程：不退出、不登记信号、不派生程序，也不改环境、工作目录和资源上限。出口的 Linux 虚拟网卡由
+# 单独的组件创建，只有明确给出它的路径时才会启动。
+if grep -rnE 'process::(exit|abort)|signal::unix|set_hook|Command::new|setrlimit|(set|remove)_var|set_current_dir' \
+  --include='*.rs' crates/*/src | grep -v '^crates/server/src/tun.rs:'; then
+  echo '内核代码不应改变宿主进程的状态' >&2
+  exit 1
+fi
+
+cargo build --locked --workspace
+cargo test --locked --workspace
+
+# 示例：没有任何出口的本地代理。
+python3 -uIBc '
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Site(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+server = HTTPServer(("127.0.0.1", 0), Site)
+print("port", server.server_port)
+server.serve_forever()
+' > "$work/site.log" 2>&1 &
+site=$!
+cargo build --locked -p wataru-sdk --example entry
+"$CARGO_TARGET_DIR/debug/examples/entry" 127.0.0.1:0 > "$work/entry.log" &
+entry=$!
+trap 'kill "$site" "$entry" 2>/dev/null || true; rm -rf "$work"' EXIT
+# 等到输出中出现实际监听的地址。
+address() {
+  for _ in $(seq 100); do
+    if grep -oE "$2" "$1" | head -n 1 | grep -oE '[0-9]+$'; then return; fi
+    sleep 0.1
+  done
+  cat "$1" >&2
+  return 1
+}
+proxy=$(address "$work/entry.log" '127\.0\.0\.1:[0-9]+')
+port=$(address "$work/site.log" 'port [0-9]+')
+for scheme in socks5h http; do
+  [[ $(curl -fsS --max-time 20 --noproxy '' --proxy "$scheme://127.0.0.1:$proxy" "http://127.0.0.1:$port/") == ok ]]
+done
+kill -INT "$entry"
+wait "$entry"
+kill "$site"
+
+# 工作区之外的工程。锁文件从内核的副本起步，只会减少用不到的条目。
+cd "$work/consumer"
+cp ../kernel/Cargo.lock .
+sed -i 's#path = "../../crates/sdk"#path = "../kernel/crates/sdk"#' Cargo.toml
+cargo run
+version=$(python3 -Ic 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' ../kernel/resources/rules/database.json)
+cargo run --quiet | grep -qF "规则库 $version，"
+
+# 入口和出口互不依赖，用到其中一个不会带上另一个。
+cd ../kernel
+tree() { cargo tree --locked -p wataru-sdk --no-default-features --features "$1" -e normal --prefix none; }
+if tree client | grep -E '^wataru-server '; then echo '入口依赖了出口' >&2; exit 1; fi
+if tree server | grep -E '^wataru-(client|config|routing|policy|dns|http1) '; then echo '出口依赖了入口' >&2; exit 1; fi
+for feature in client server; do
+  cargo check --locked -p wataru-sdk --lib --no-default-features --features "$feature"
+done
+echo '内核可以单独构建、测试和使用'

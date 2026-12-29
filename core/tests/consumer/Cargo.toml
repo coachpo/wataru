@@ -1,0 +1,13 @@
+# 只使用公开接口的外部工程，不属于内核的工作区。bin/test-sdk 把它复制到内核目录之外构建和运行。
+[workspace]
+
+[package]
+name = "sdk-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+wataru-sdk = { path = "../../crates/sdk" }

@@ -36,7 +36,7 @@ for unit in core hosts; do
   cargo fmt --manifest-path "$unit/Cargo.toml" --all -- --check
   cargo clippy --locked --manifest-path "$unit/Cargo.toml" --workspace --all-targets -- -D warnings
 done
-# 分流规则与 DNS 由 bin/test-policy 和 bin/test-dns 运行。
+# 分流规则与 DNS 由 bin/test-policy 和 bin/test-dns 运行，内核单独使用由 bin/test-sdk 检查。
 test_unit core --workspace --all-targets --exclude wataru-policy --exclude wataru-dns
 test_unit hosts --workspace --all-targets
 cargo build --locked --manifest-path hosts/Cargo.toml -p wataru-app -p wataru-lab

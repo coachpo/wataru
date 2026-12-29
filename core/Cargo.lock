@@ -1174,6 +1174,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "wataru-sdk"
+version = "1.0.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "wataru-base",
+ "wataru-client",
+ "wataru-config",
+ "wataru-policy",
+ "wataru-routing",
+ "wataru-server",
+ "wataru-tls",
+ "wataru-tunnel",
+]
+
+[[package]]
 name = "wataru-server"
 version = "1.0.0"
 dependencies = [
