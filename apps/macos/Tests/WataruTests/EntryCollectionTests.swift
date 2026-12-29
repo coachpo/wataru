@@ -278,8 +278,8 @@ struct EntryCollectionTests {
         }
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func dynamicPortConflictRejectsTheLaunchEvenIfCleanupIsUnconfirmed(cancel: Bool, fail: Bool) async throws {
+    @Test(arguments: ["returned", "cancelled", "lost"], [false, true])
+    func dynamicPortConflictRejectsTheLaunchEvenIfCleanupIsUnconfirmed(receipt: String, fail: Bool) async throws {
         try await withCollection { collection in
             let second = try await addSecond(collection).model
             let saved = second.config
@@ -289,11 +289,13 @@ struct EntryCollectionTests {
             let failure = DesktopError(code: "ERR_CONTROL", message: "未收到完整监管应答")
             control.onStart = {
                 control.current.boundPort = Int(collection.primary.config.proxy.listenPort)
-                if cancel { second.cancelStart() }
+                if receipt == "cancelled" { second.cancelStart() }
+                if receipt == "lost" { throw DesktopError.offline }
             }
             control.onStop = {
                 try Task.checkCancellation()
                 #expect(control.calls.last?.expected == control.current.instance)
+                #expect(try second.store.load().pending?.phase == .cancelling)
                 if fail { throw failure }
             }
             defer { control.onStart = nil; control.onStop = nil }
@@ -302,6 +304,7 @@ struct EntryCollectionTests {
             await second.syncStatus()
             let stored = try second.store.load()
             #expect(stored.current == saved && stored.configRevision == nil)
+            #expect(control.actions.filter { $0 == .start }.count == 1)
             #expect(control.actions.filter { $0 == .stop }.count == 1)
             if fail {
                 #expect(stored.pending?.phase == .cancelling && stored.pending?.requestID == control.current.requestID)
@@ -311,6 +314,52 @@ struct EntryCollectionTests {
                 #expect(second.snapshot.state == .absent && stored.pending == nil)
                 #expect(second.formErrors["listenPort"]?.contains("冲突") == true)
             }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func recoveredDynamicConflictRequiresAnExplicitStop(reopen: Bool) async throws {
+        try await withCollection { collection in
+            let second = try await addSecond(collection)
+            let model = second.model
+            let saved = model.config
+            var candidate = saved
+            candidate.proxy.listenPort = "0"
+            let control = try #require(model.control as? SimulatedControl)
+            control.onStart = {
+                control.current.boundPort = Int(collection.primary.config.proxy.listenPort)
+                if reopen { control.onSnapshot = { throw DesktopError.conflict } }
+                else { control.current.requestID = "another" }
+                throw DesktopError.offline
+            }
+            defer { control.onStart = nil; control.onSnapshot = nil }
+            model.submit(candidate, launch: true) { Issue.record("冲突的监听不应提交") }
+            await model.operation?.value
+            try #require(model.snapshot.state == .unknown && model.record.pending?.phase == .starting)
+            #expect(!control.actions.contains(.stop))
+            control.onSnapshot = nil
+            control.current.requestID = model.record.pending?.requestID
+
+            let workspace = reopen ? open(collection.base) : collection
+            defer { if reopen { workspace.endMonitoring() } }
+            let recovered = try #require(workspace.entries.first { $0.id == second.id }?.model)
+            let active = try #require(recovered.control as? SimulatedControl)
+            active.current = control.current
+            if reopen { await recovered.bootstrap() } else { await recovered.syncStatus() }
+            await recovered.syncStatus()
+            let disk = try recovered.store.load()
+            #expect(disk.current == saved && disk.configRevision == nil)
+            #expect(disk.pending?.phase == .cancelling && disk.pending?.requestID == active.current.requestID)
+            #expect(recovered.recovery == .cancelledStart && !recovered.busy && !recovered.canProbe)
+            #expect(recovered.feedbackMessage.contains("冲突"))
+            #expect(!active.actions.contains(.stop))
+            let owner = try #require(active.current.instance)
+            recovered.requestStop()
+            try await confirm(recovered)
+            #expect(active.calls.filter { $0.action == .stop }.compactMap(\.expected) == [owner])
+            #expect(recovered.snapshot.state == .absent && recovered.recovery == nil)
+            let stopped = try recovered.store.load()
+            #expect(stopped.current == saved && stopped.pending == nil)
         }
     }
 

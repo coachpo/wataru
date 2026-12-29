@@ -188,7 +188,6 @@ extension AppModel {
         }
         snapshot = value
         uu.follow(value.transport)
-        acceptLaunchValidation()
         if !quitBlocked { showingQuitWait = false }
         retryDate = value.retryAt.flatMap(ActivityFormat.timestamp)
         activity.ingest(runID: value.state == .listening ? value.runID : nil, metrics: value.metrics,
@@ -207,8 +206,9 @@ extension AppModel {
             }
             if value.state == .listening && old.instance == value.instance { notifiedSupervisor = nil }
             reconcile()
-            syncNetworkState()
         }
+        acceptLaunchValidation()
+        if !busy { syncNetworkState() }
     }
 
     private func reconcileProbePath(from previous: RouteHealth, to current: RouteHealth?) {
@@ -237,9 +237,9 @@ extension AppModel {
         } else if snapshot.state == .absent {
             recovery = .candidate
         } else if snapshot.state == .listening {
-            if snapshot.requestID == pending.requestID && snapshot.configRevision == pending.configRevision {
+            if pending.listener(in: snapshot) != nil {
                 recovery = .writeBack
-                if !saveFailed { commitCandidate() }
+                commitCandidate(automatically: true)
             } else {
                 recovery = .previousRunning
             }
@@ -247,10 +247,18 @@ extension AppModel {
     }
 
     @discardableResult
-    func commitCandidate() -> Bool {
-        guard let change = record.pending, change.phase != .cancelling,
-              snapshot.requestID == change.requestID, snapshot.routeID == change.config.selectedRouteID,
-              snapshot.configRevision == change.configRevision, snapshot.state == .listening else { return false }
+    func commitCandidate(automatically: Bool = false) -> Bool {
+        guard let change = record.pending, change.phase != .cancelling, change.listener(in: snapshot) != nil else {
+            return false
+        }
+        if let conflict = listenerConflict(snapshot, for: change) {
+            // 重开或重试写回时已不持有在途启动，只记录取消并让用户核对、停止实际实例。
+            markStartCancelling()
+            recovery = .cancelledStart
+            issue = conflict.message
+            return false
+        }
+        guard !automatically || !saveFailed else { return false }
         // 重试或重载后的写回不再经过原编辑器的回调。等候快照时挂载的设置仍以旧配置为基线。
         // 仅启动已保存的参数时，不影响窗口中无关的编辑。
         let submittedEdit = !showWizard && pendingReplacesDraft

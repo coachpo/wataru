@@ -81,6 +81,14 @@ extension Configuration {
     }
 }
 
+extension PendingChange {
+    func listener(in value: ServiceSnapshot) -> Instance? {
+        guard value.state == .listening, value.requestID == requestID,
+              value.routeID == config.selectedRouteID, value.configRevision == configRevision else { return nil }
+        return value.instance
+    }
+}
+
 extension AppModel {
     func selectRoute(_ route: Route) {
         guard canEdit, route.id != config.selectedRouteID, config.routes.contains(route) else { return }
@@ -254,30 +262,32 @@ extension AppModel {
                                      routeID: routeID, configRevision: change.configRevision)
         request.config?.networkID = networkID
         let result: ServiceSnapshot = try await control.send(request, using: candidate.runtime)
-        guard result.state == .listening, let started = result.instance, result.requestID == change.requestID,
-              result.routeID == routeID, result.configRevision == change.configRevision else {
-            throw DesktopError.conflict
-        }
-        var conflict: String?
-        if let address = result.boundAddress, let port = result.boundPort {
-            conflict = entries?.conflict(ProxyConfig(listenHost: address, listenPort: String(port)),
-                                         excluding: self, routes: candidate.routes)
-        }
-        if Task.isCancelled || conflict != nil {
-            // 动态端口冲突也拒绝交接。先标记再补偿，停机结果未知时不能由后续快照提交候选。
-            if phase != .cancelling { markStartCancelling() }
-            // 只能回收本次尚未交给界面的启动。首代在回执途中退出时，退避也属于同一启动请求。
-            try await Task {
-                try await self.stopCancelledLaunch(started, change: change)
-            }.value
-            if let conflict { throw DesktopError(code: "ERR_CONFIG", message: conflict, field: "listenPort") }
-            throw CancellationError()
-        }
+        guard let started = change.listener(in: result) else { throw DesktopError.conflict }
+        try await checkUnclaimedLaunch(result, owner: started, change: change)
         ingest(result)
         guard commitCandidate() else { throw ConfigStoreError.write }
         if networkID == request.config?.networkID { pendingNetworkID = nil }
         // 本地监听、系统接管是分开的状态。接管失败时保留可停止、可诊断的本地服务。
         try await capture.start(candidate.capture, snapshot: result, fixed: candidate.proxy.isFixed)
+    }
+
+    func listenerConflict(_ value: ServiceSnapshot, for change: PendingChange) -> DesktopError? {
+        guard let address = value.boundAddress, let port = value.boundPort,
+              let message = entries?.conflict(ProxyConfig(listenHost: address, listenPort: String(port)),
+                                              excluding: self, routes: change.config.routes) else { return nil }
+        return DesktopError(code: "ERR_CONFIG", message: message, field: "listenPort")
+    }
+
+    func checkUnclaimedLaunch(_ value: ServiceSnapshot, owner: Instance, change: PendingChange) async throws {
+        let conflict = listenerConflict(value, for: change)
+        guard Task.isCancelled || conflict != nil else { return }
+        // 仅本次尚未交给界面的启动可以补偿停机。先标记，结果未知时不能由后续快照重新提交。
+        if phase != .cancelling { markStartCancelling() }
+        try await Task {
+            try await self.stopCancelledLaunch(owner, change: change)
+        }.value
+        if let conflict { throw conflict }
+        throw CancellationError()
     }
 
     private func stopCancelledLaunch(_ started: Instance, change: PendingChange) async throws {

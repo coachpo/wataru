@@ -53,7 +53,7 @@ extension AppModel {
     }
 
     func markStartCancelling() {
-        phase = .cancelling
+        if phase == .starting { phase = .cancelling }
         // 回执可能已发出。即使中途退出，重新接回的实例也不能作为已申请保存的候选写回。
         guard record.pending != nil else { return }
         record.pending?.phase = .cancelling
@@ -192,16 +192,12 @@ extension AppModel {
                     } else if phase == .starting, record.pending == nil, snapshot.state == .listening {
                         issue = "本地入口已启动，但系统接管失败：\(error.localizedDescription)"
                     } else if case .launch(let candidate, _, let feedback) = command {
-                        switch feedback {
-                        case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
-                        case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
-                        case .form: showError(error, candidate: candidate)
-                        }
+                        reportLaunchFailure(error, candidate: candidate, feedback: feedback)
                     }
                 }
                 if phase != .validating || error as? DesktopError == .conflict {
                     // 即使发起任务已取消，仍须用新请求确认清理结果。
-                    let result = await Task { [self] in try await readSnapshot() }.result
+                    let result = await Task { [self] in try await snapshotAfterFailure(command) }.result
                     switch result {
                     case .success(let value): ingest(value)
                     case .failure(let failure):
@@ -227,6 +223,29 @@ extension AppModel {
             if !quitBlocked { showingQuitWait = false }
             operation = nil
             if completed { success() } else { failure() }
+        }
+    }
+
+    private func snapshotAfterFailure(_ command: ServiceCommand) async throws -> ServiceSnapshot {
+        let value = try await readSnapshot()
+        // 启动回执丢失时，首次复查仍属于在途启动。已经交接或发过补偿的请求只核对状态。
+        guard case .launch(_, _, let feedback) = command, phase == .starting, snapshot.state == .absent,
+              let change = record.pending, change.phase == .starting,
+              let owner = change.listener(in: value) else { return value }
+        do {
+            try await checkUnclaimedLaunch(value, owner: owner, change: change)
+            return value
+        } catch {
+            reportLaunchFailure(error, candidate: change.config, feedback: feedback)
+            return try await readSnapshot()
+        }
+    }
+
+    private func reportLaunchFailure(_ error: Error, candidate: Configuration, feedback: LaunchFeedback) {
+        switch feedback {
+        case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
+        case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
+        case .form: showError(error, candidate: candidate)
         }
     }
 
