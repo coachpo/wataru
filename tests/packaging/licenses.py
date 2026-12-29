@@ -188,6 +188,14 @@ class NoticeTests(unittest.TestCase):
                 self.crate("linked", **case)
                 self.rejects(notices.write, "linked 1.0.0")
 
+    def test_standalone_source_terms_cannot_be_filtered_out(self):
+        for clause in ("Subject to the Commons Clause.", "The Software shall be used for Good, not Evil.",
+                       "NONCOMMERCIAL", "All advertising materials"):
+            for prefix in ("", "// Copyright 2020 Example\nfn example() {}\n"):
+                with self.subTest(clause=clause, prefix=prefix):
+                    self.crate("linked", source=f"{prefix}// {clause}\n")
+                    self.rejects(notices.write, "linked 1.0.0: 原文提到")
+
     def test_one_usable_alternative_is_enough(self):
         for license in ("MIT OR MPL-2.0", "MPL-2.0/MIT", "(MPL-2.0 AND ISC) OR MIT"):
             with self.subTest(license):

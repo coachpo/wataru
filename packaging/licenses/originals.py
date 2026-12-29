@@ -65,9 +65,6 @@ GRANTS = re.compile("permission is hereby granted|permission to use copy modify|
 COPYRIGHT = re.compile(
     r"\bcopyright\b[ \t]*(?:\(c\)|©|\d{4}|by\b)|©[ \t]*\d{4}"
     r"|^\W*copyright[ \t]+(?!(?:notice|and|holder|file|owner|law|is|in|of)\b)\w", re.I)
-# 先按字节排除没有声明的文件和注释，绝大多数都没有。
-HINTS = ("opyright", "OPYRIGHT", "©", "ermission", "edistribution", "is preserved", "SPDX-", "icense")
-BYTE_HINTS = tuple(hint.encode() for hint in HINTS)
 
 
 def decode(data):
@@ -146,12 +143,9 @@ def comments(paths, texts):
     for path in paths:
         if path.suffix not in COMMENTS:
             continue
-        data = path.read_bytes()
-        if not any(hint in data for hint in BYTE_HINTS):
-            continue
-        for block in BLOCKS[COMMENTS[path.suffix]].findall(decode(data)):
-            if not any(hint in block for hint in HINTS):
-                continue
+        # 独立的条款可能没有标题或版权行。按注释语法切分后直接使用下方的识别规则。
+        for match in BLOCKS[COMMENTS[path.suffix]].finditer(decode(path.read_bytes())):
+            block = match.group()
             words, text = plain(block), MARKERS.sub("", block)
             claims.update(re.findall(r"SPDX-License-Identifier:[ \t]*(.*\S)", text))
             if "licensed under the apache license" in words:
