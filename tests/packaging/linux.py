@@ -22,7 +22,7 @@ from tunnel import address, authenticated, data, exact, receive
 
 RUNTIME = PACKAGING / "runtime"
 LOCK = json.loads((RUNTIME / "lock.json").read_text())
-EXECUTABLES = {"bin/wataru", "bin/uu-host", "bin/cloudflared", "bin/wataru-tun", "lib/wataru-identity"}
+EXECUTABLES = {"bin/wataru", "bin/uu-host", "bin/cloudflared", "bin/wataru-tun"}
 FILES = EXECUTABLES | {
     "bin/wataru-tun-network", "systemd/wataru.service", "examples/cloudflared.yml",
     "VERSION", "README.md", "linux-tun.md", "uu-host-LICENSE", notices.NAME,

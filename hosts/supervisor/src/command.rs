@@ -1,7 +1,7 @@
 //! 控制台向桌面监管者发出的请求。
 
 use crate::{
-    Kernel,
+    Kernel, Role,
     instance::Identity,
     journal::{Cursor, Journal},
     launch::cancelled,
@@ -13,7 +13,8 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
-use wataru_base::{Abort, Fault, Result, clock::within, instance};
+use wataru_base::{Abort, Fault, Result, clock::within};
+use wataru_process::instance;
 
 /// 等待下一条应答的期限。检查期间每条进度重新计时。
 const LIMIT: Duration = Duration::from_secs(8);
@@ -21,15 +22,24 @@ const PROBE_LIMIT: Duration = Duration::from_secs(85);
 
 /// 一条控制请求。`action` 之外的字段按动作取用，没有给出的不发送。
 pub struct Command {
+    pub role: Role,
     pub state_dir: PathBuf,
-    /// `snapshot`、`stop`、`probe`、`networkChanged`、`clearLearning` 或 `reloadRules`。
+    /// `snapshot`、`stop`，以及只用于入口的 `probe`、`apply`、`checkRoute`、`disconnect`、`networkChanged`、
+    /// `clearLearning` 和 `reloadRules`。
     pub action: String,
     /// 除 `snapshot` 外都要给出最近一次快照，实例已变化时以 `ERR_CONFLICT` 拒绝。
     pub expected: Option<Value>,
-    pub probe: Option<Value>,
     /// 上次快照的 `cursor`，只取之后的事件。
     pub cursor: Option<Value>,
-    pub network_id: Option<String>,
+    /// 动作自己的内容，例如 `probe` 或 `networkID`，原样发给监管者。
+    pub details: Map<String, Value>,
+}
+
+impl Command {
+    /// 没有其他内容的一条请求。
+    pub fn new(role: Role, state_dir: PathBuf, action: &str) -> Self {
+        Self { role, state_dir, action: action.to_owned(), expected: None, cursor: None, details: Map::new() }
+    }
 }
 
 /// 执行一条控制请求并返回应答数据，期间的检查进度交给 `on_progress`。
@@ -45,11 +55,11 @@ pub async fn command(
     if signal.is_aborted() {
         return Err(cancelled());
     }
-    let identity = Identity::desktop(kernel, &command.state_dir)?;
+    let identity = Identity::desktop(kernel, command.role, &command.state_dir)?;
     let missing = || match command.action.as_str() {
         "snapshot" => {
             let cursor = command.cursor.as_ref().and_then(Cursor::parse);
-            Ok(absent(&Journal::open(&command.state_dir), cursor.as_ref()))
+            Ok(absent(&Journal::open(&command.state_dir, command.role), cursor.as_ref()))
         }
         _ => Err(Fault::new("ERR_CONFLICT", "监听已停止，请刷新后再试")),
     };
@@ -86,13 +96,9 @@ fn request(identity: &Identity, command: Command) -> String {
     fields.insert("entry".into(), json!(identity.entry));
     fields.insert("pidFile".into(), json!(identity.pid_file.to_string_lossy()));
     fields.insert("action".into(), json!(command.action));
-    let optional = [
-        ("expected", command.expected),
-        ("probe", command.probe),
-        ("cursor", command.cursor),
-        ("networkID", command.network_id.map(Value::String)),
-    ];
+    let optional = [("expected", command.expected), ("cursor", command.cursor)];
     fields.extend(optional.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))));
+    fields.extend(command.details);
     format!("{}\n", Value::Object(fields))
 }
 
@@ -142,14 +148,7 @@ mod tests {
     }
 
     fn snapshot(directory: &Directory) -> Command {
-        Command {
-            state_dir: directory.path().into(),
-            action: "snapshot".into(),
-            expected: None,
-            probe: None,
-            cursor: None,
-            network_id: None,
-        }
+        Command::new(Role::Client, directory.path().into(), "snapshot")
     }
 
     #[tokio::test(start_paused = true)]

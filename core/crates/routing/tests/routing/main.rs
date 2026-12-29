@@ -7,3 +7,4 @@ mod health;
 mod lifecycle;
 mod messages;
 mod support;
+mod switching;

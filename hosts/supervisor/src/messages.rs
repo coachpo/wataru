@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use wataru_base::profile::{Network, RouteStatus};
+use wataru_config::{Configuration, RouteStatus};
 pub use wataru_transports::Report;
 
 /// 入口实际监听的地址。`host` 是请求监听的主机，其余来自系统。
@@ -34,6 +34,21 @@ pub enum FromWorker {
     },
     /// 配置系统路由之前，请求重新采集外层地址。
     RefreshOutside,
+    /// 没有连接再使用这条线路。
+    Released {
+        line: u64,
+    },
+    /// 候选配置已经准备好，等待 [`ToWorker::Commit`]。
+    Prepared {
+        id: String,
+    },
+    /// 候选配置已经生效。
+    Applied {
+        id: String,
+        generation: u64,
+        /// 此刻仍有连接或配置在使用的线路。
+        lines: Vec<u64>,
+    },
     Event {
         event: Report,
     },
@@ -66,10 +81,12 @@ pub enum FromWorker {
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum ToWorker<'a> {
     /// 运行配置。每个入口只收一次，且先于其他消息。
-    Network {
-        profile: &'a Network,
+    Configure {
+        configuration: &'a Configuration,
         states: &'a [RouteStatus],
         rules_file: &'a str,
+        #[serde(rename = "networkID", skip_serializing_if = "Option::is_none")]
+        network_id: Option<&'a str>,
         /// 上一代本机桥的端口。沿用它，扩展的配置才继续有效。
         #[serde(skip_serializing_if = "Option::is_none")]
         bridge_port: Option<&'a Value>,
@@ -91,8 +108,33 @@ pub enum ToWorker<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         probe: Option<&'a Value>,
     },
-    CancelProbe {
+    /// 准备一份配置，不影响正在使用的。
+    Prepare {
         id: &'a str,
+        configuration: &'a Configuration,
+        states: &'a [RouteStatus],
+        reload: bool,
+        limit_ms: u64,
+    },
+    Commit {
+        id: &'a str,
+    },
+    /// 确认一份配置的默认出口能用，不让它生效。
+    Check {
+        id: &'a str,
+        configuration: &'a Configuration,
+        states: &'a [RouteStatus],
+        limit_ms: u64,
+    },
+    /// 放弃同一标识的检查或准备。
+    Cancel {
+        id: &'a str,
+    },
+    /// 断开一条业务连接。
+    Disconnect {
+        id: &'a str,
+        #[serde(rename = "tunnelID")]
+        tunnel_id: &'a str,
     },
     NetworkChanged {
         id: &'a str,
@@ -162,6 +204,10 @@ mod tests {
         assert!(matches!(failed, FromWorker::StartupError { code } if code == "EADDRINUSE"));
         let bridge = parse(json!({"type": "bridge", "bridge": {"bridgePort": 1}}));
         assert!(matches!(bridge, FromWorker::Bridge { bridge } if bridge["bridgePort"] == 1));
+        assert!(matches!(parse(json!({"type": "released", "line": 3})), FromWorker::Released { line: 3 }));
+        assert!(matches!(parse(json!({"type": "prepared", "id": "1"})), FromWorker::Prepared { id } if id == "1"));
+        let applied = parse(json!({"type": "applied", "id": "1", "generation": 2, "lines": [1, 4]}));
+        assert!(matches!(applied, FromWorker::Applied { generation: 2, lines, .. } if lines == [1, 4]));
         let refused = parse(json!({"type": "probeResult", "id": "1", "error": {"code": "ERR_PROBE"}}));
         assert!(matches!(refused, FromWorker::ProbeResult { data: None, error: Some(_), .. }));
         for message in [
@@ -183,7 +229,12 @@ mod tests {
             (ToWorker::Outside { states: &[] }, json!({"type": "outside", "states": []})),
             (ToWorker::Sample { id: "1" }, json!({"type": "sample", "id": "1"})),
             (ToWorker::Probe { id: "1", probe: Some(&probe) }, json!({"type": "probe", "id": "1", "probe": probe})),
-            (ToWorker::CancelProbe { id: "1" }, json!({"type": "cancelProbe", "id": "1"})),
+            (ToWorker::Commit { id: "1" }, json!({"type": "commit", "id": "1"})),
+            (ToWorker::Cancel { id: "1" }, json!({"type": "cancel", "id": "1"})),
+            (
+                ToWorker::Disconnect { id: "1", tunnel_id: "t" },
+                json!({"type": "disconnect", "id": "1", "tunnelID": "t"}),
+            ),
             (
                 ToWorker::NetworkChanged { id: "1", network_id: Some("wifi/1") },
                 json!({"type": "networkChanged", "id": "1", "networkID": "wifi/1"}),

@@ -21,7 +21,7 @@ use std::{
 };
 use wataru_base::{Abort, Fault, Result, config::file_fault};
 
-/// 随程序发布的规则库文件，与仓库中的 `core/resources/rules/database.json` 逐字节相同。
+/// 随程序发布的规则库文件，与 `core/resources/rules/database.json` 逐字节相同。
 pub static BUNDLED_FILE: &str = include_str!("../../../resources/rules/database.json");
 
 /// 规则库的不可变快照。克隆只增加引用；文件被替换后，旧句柄仍是完整的旧内容。

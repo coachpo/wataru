@@ -16,7 +16,8 @@ use tokio::{
 use wataru_base::{Fault, Result, clock::within, sock::LINGER};
 use wataru_tunnel::{
     Tunnel,
-    packet::{Framer, TUN_DEVICE, relay_device},
+    meter::Meter,
+    packet::{Framer, TUN_DEVICE, payloads, relay_device},
 };
 
 pub struct Tun {
@@ -53,13 +54,14 @@ pub async fn open(helper: &str, mtu: u16) -> Result<Tun> {
 
 impl Tun {
     /// 转发到任一方结束。组件排空输入并以 0 退出之后才算正常结束。
-    pub async fn relay(self, tunnel: Tunnel, stall: Duration) -> Result<()> {
+    /// `meter` 按完整的 IP 包计，不含长度前缀。
+    pub async fn relay(self, tunnel: Tunnel, stall: Duration, meter: &Meter) -> Result<()> {
         let Self { mut child, input, output, mtu } = self;
         let ended = AtomicBool::new(false);
         let forwarding = async {
             tokio::try_join!(
-                to_device(&tunnel, input, mtu, stall, &ended),
-                from_device(output, &tunnel, mtu, stall, &ended)
+                to_device(&tunnel, input, mtu, stall, &ended, meter),
+                from_device(output, &tunnel, mtu, stall, &ended, meter)
             )?;
             let status = child.wait().await?;
             if status.success() { Ok(()) } else { Err(failed("TUN 组件未正常完成转发")) }
@@ -85,10 +87,12 @@ async fn to_device(
     mtu: u16,
     stall: Duration,
     ended: &AtomicBool,
+    meter: &Meter,
 ) -> Result<()> {
     let mut framer = Framer::ip(mtu);
     while let Some(chunk) = tunnel.take(usize::MAX).await? {
         let batch = framer.accept(chunk)?;
+        payloads(batch.clone()).for_each(|packet| meter.add_up(packet.len()));
         let written = within(stall, input.write_all(&batch)).await;
         written.ok_or_else(|| Fault::timed_out("数据报排空超时"))??;
     }
@@ -103,6 +107,7 @@ async fn from_device(
     mtu: u16,
     stall: Duration,
     ended: &AtomicBool,
+    meter: &Meter,
 ) -> Result<()> {
     let mut framer = Framer::ip(mtu);
     let mut buffer = BytesMut::new();
@@ -114,6 +119,7 @@ async fn from_device(
             return if ended.load(Relaxed) { framer.finish() } else { Err(failed("TUN 组件意外退出")) };
         }
         let batch = framer.accept(buffer.split().freeze())?;
+        payloads(batch.clone()).for_each(|packet| meter.add_down(packet.len()));
         let written = within(stall, tunnel.write(batch)).await;
         written.unwrap_or_else(|| Err(Fault::timed_out("数据报排空超时")))?;
     }

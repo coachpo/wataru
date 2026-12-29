@@ -1,43 +1,57 @@
-//! 桌面会话：实例状态、归属核对、事件记录，以及转给入口的请求。
+//! 桌面会话：实例状态、归属核对、事件记录、配置切换，以及转给入口的请求。
 //!
 //! 全部方法同步执行，由监管循环独占调用。进程和事件的归属都在这里填写，不采信入口或调用方给出的值。
+//!
+//! 切换配置分两步：入口先准备候选配置并确认新线路可用，监管者再要求它生效。只有收到入口的确认，监管者才更换
+//! 自己保存的配置和标识；入口在此之前退出时，仍以原来的配置重启。
 
 use crate::{
-    Kernel,
+    Kernel, Role,
     channel::Caller,
     instance::Identity,
     journal::{Cursor, Journal, Page},
     messages::{Claim, FromWorker, Listening, Report, ToWorker},
+    work::{Setup, Work},
     worker::Exit,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     convert::Infallible,
     future::poll_fn,
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 use wataru_base::{
-    Fault,
+    Fault, Result,
     clock::{Tick, Timer, iso, iso_now},
-    ipc,
-    profile::{Network, RouteStatus},
 };
-use wataru_transports::{Pool, Program};
+use wataru_config::{Change, Configuration, Plan, RouteState, RouteStatus, Selection};
+use wataru_process::ipc;
+use wataru_transports::{Carrier, Components, Line, Pool, Program};
 
 /// 等入口交出一份采样。到期仍返回快照，只是不带计量：没有采样不等于计数为零。
 const SAMPLE_LIMIT: Duration = Duration::from_secs(3);
 /// 等入口完成检查或其他动作。
 const ACTION_LIMIT: Duration = Duration::from_secs(240);
+/// 等新线路可用的期限，请求没有写明时使用。
+const SWITCH_LIMIT: Duration = Duration::from_secs(30);
+/// 入口自己会按期限结束准备，这里多等一会儿，只防备它没有应答。
+const MARGIN: Duration = Duration::from_secs(5);
+/// 等待期间向调用方报告仍在进行的间隔，短于控制通信的空闲期限。
+const PULSE: Duration = Duration::from_secs(3);
+/// 出口连接器在线路池里的标识。
+const CONNECTOR: &str = "connector";
 
-/// 启动请求与监管者的标识，在监管者存活期间不变。
+/// 启动请求与监管者的标识。切换配置后，除监管者标识外都换成那次请求给出的值。
 #[derive(Clone, Serialize)]
 pub struct Owner {
     #[serde(rename = "requestID")]
     pub request_id: String,
+    /// 默认出口所选的线路，本机直连时为空串。
     #[serde(rename = "routeID")]
     pub route_id: String,
     #[serde(rename = "configRevision")]
@@ -52,28 +66,62 @@ enum RouteUpdate {
     Outside { messages: ipc::Sender, states: Vec<RouteStatus> },
 }
 
-/// 由监管者管理线路的会话才有的配置。
-pub struct Managed {
-    profile: Network,
-    pub pool: Pool,
+/// 线路组件与入口并列监管：组件重启或端口变化不影响本地监听和其他连接。
+struct Lines {
+    pool: Pool,
     updates: mpsc::UnboundedSender<RouteUpdate>,
     changes: mpsc::UnboundedReceiver<RouteUpdate>,
-    /// 本机桥身份，含私钥。监管者一生不变，入口换代沿用。
-    identity: Option<Value>,
 }
 
-impl Managed {
-    /// 线路组件与入口并列监管：组件重启或端口变化不影响本地监听和其他连接。
-    pub fn new(kernel: &Kernel, profile: Network) -> Self {
+impl Lines {
+    fn new(kernel: &Kernel) -> Self {
         let guard = Program { path: kernel.program.clone(), args: vec!["cloudflared-guard".into()] };
         let (updates, changes) = mpsc::unbounded_channel();
         let sender = updates.clone();
-        let pool = Pool::new(profile.routes.clone(), guard, move |states| {
+        let pool = Pool::new(guard, move |states| {
             let _ = sender.send(RouteUpdate::Changed(states));
         });
-        // 只为需要系统扩展的会话生成，也不分发给线路组件。
-        let identity = profile.capture.uses_extension().then(kernel.identity);
-        Self { profile, pool, updates, changes, identity }
+        Self { pool, updates, changes }
+    }
+}
+
+/// 本地入口的运行配置。
+struct Client {
+    /// 最近确认生效的配置，入口换代时沿用。
+    plan: Plan,
+    components: Components,
+    network_id: Option<String>,
+    /// 本机桥身份，含私钥。监管者一生不变，入口换代沿用。
+    identity: Option<Value>,
+    /// 生效的配置用到的线路编号。
+    lines: Vec<u64>,
+    /// 已经换下、仍有连接在使用的线路。
+    draining: HashSet<u64>,
+    candidate: Option<Candidate>,
+    /// 各次线路检查占用的线路。
+    checking: Vec<(String, u64)>,
+    /// 入口换过几次配置，由它报告。
+    generation: u64,
+}
+
+/// 正在切换到的配置。
+struct Candidate {
+    /// 也是调用方和入口使用的请求标识。
+    id: String,
+    plan: Plan,
+    components: Components,
+    lines: Vec<u64>,
+    owner: Owner,
+    /// 已经要求入口生效，此后不能取消，只能等结果。
+    committing: bool,
+}
+
+impl Client {
+    /// 是否还要保留这条线路的组件。
+    fn needs(&self, line: u64) -> bool {
+        let candidate = self.candidate.as_ref().is_some_and(|candidate| candidate.lines.contains(&line));
+        let checking = self.checking.iter().any(|(_, checked)| *checked == line);
+        self.lines.contains(&line) || self.draining.contains(&line) || candidate || checking
     }
 }
 
@@ -81,6 +129,40 @@ impl Managed {
 pub struct Stop {
     pub caller: Caller,
     pub cursor: Option<Cursor>,
+}
+
+/// 切换配置的请求。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Apply {
+    /// 只判断代价，不做任何改变。
+    #[serde(default)]
+    compare: bool,
+    #[serde(rename = "requestID", default)]
+    request_id: String,
+    #[serde(rename = "routeID", default)]
+    route_id: String,
+    #[serde(default)]
+    config_revision: String,
+    configuration: Value,
+    #[serde(default)]
+    components: Components,
+    /// 即使配置相同也重新读取身份和规则。
+    #[serde(default)]
+    reload: bool,
+    limit_ms: Option<u64>,
+}
+
+/// 单独检查一条线路的请求。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckRoute {
+    #[serde(rename = "routeID")]
+    route_id: String,
+    configuration: Value,
+    #[serde(default)]
+    components: Components,
+    limit_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -110,6 +192,27 @@ struct LastExit {
     at: String,
 }
 
+/// 正在切换到的选择，供界面在重新打开后仍能显示。
+#[derive(Serialize)]
+struct Switching<'a> {
+    #[serde(rename = "requestID")]
+    request_id: &'a str,
+    #[serde(rename = "routeID")]
+    route_id: &'a str,
+}
+
+/// 出口连接器此刻的状态。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectorStatus {
+    state: RouteState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_at: Option<String>,
+    generation: u64,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot<'a> {
@@ -125,6 +228,17 @@ struct Snapshot<'a> {
     restart_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_at: Option<&'a str>,
+    /// 这一代入口换过几次配置。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
+    /// 最近确认生效的选择。界面重新打开后以它为准，不以磁盘上的为准。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection: Option<&'a Selection>,
+    /// 生效的配置会用到的线路，所选线路在最前。
+    #[serde(rename = "routeIDs", skip_serializing_if = "Option::is_none")]
+    route_ids: Option<Vec<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    switching: Option<Switching<'a>>,
     /// 各线路此刻的外层拨号与引导端点，控制台据此避免本地 TUN 接管代理自己的流量。
     #[serde(skip_serializing_if = "Option::is_none")]
     outside: Option<Vec<String>>,
@@ -137,6 +251,8 @@ struct Snapshot<'a> {
     /// 所选线路是 UU 且已有会话时的状态。
     #[serde(skip_serializing_if = "Option::is_none")]
     transport: Option<Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connector: Option<ConnectorStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bridge: Option<&'a Value>,
     #[serde(flatten)]
@@ -162,12 +278,18 @@ struct Pending {
     caller: Caller,
     kind: Kind,
     limit: Timer,
+    /// 下一次报告仍在进行的时间。
+    pulse: Option<Timer>,
 }
 
 enum Kind {
     /// 快照所需的采样，答复时从游标处附上事件。
     Sample(Option<Cursor>),
     Action,
+    /// 检查一条线路，完成后释放为它启动的组件。
+    Check,
+    /// 切换配置，答复时附上新的快照。
+    Apply(Option<Cursor>),
 }
 
 /// 当前一代入口。
@@ -177,11 +299,16 @@ struct Current {
 }
 
 pub struct Session {
+    role: Role,
     entry: String,
     pid_file: String,
     rules_file: String,
     owner: Owner,
-    managed: Option<Managed>,
+    lines: Lines,
+    /// 出口没有选路配置。
+    client: Option<Client>,
+    /// 归因使用的所选线路，随切换更新。
+    selected: watch::Sender<String>,
     journal: Journal,
     state: State,
     /// 退避期间保留刚退出的一代。两次退避的状态相同，后一次不能接受针对前一次的停止请求。
@@ -229,16 +356,57 @@ fn milestones(route: &RouteStatus) -> impl PartialEq + '_ {
     (route.state, &route.code, &route.path, session)
 }
 
+/// 必须重新启动入口才能满足的请求。
+fn restart_required(message: impl Into<String>) -> Fault {
+    Fault::new("ERR_RESTART_REQUIRED", message.into())
+}
+
 impl Session {
-    pub fn new(identity: &Identity, owner: Owner, managed: Option<Managed>) -> Self {
+    /// 核对配置并登记线路。会用到的线路立即开始启动组件。
+    pub fn new(kernel: &Kernel, identity: &Identity, owner: Owner, work: Work) -> Result<Self> {
         let state_dir = identity.pid_file.parent().expect("PID 文件位于状态目录中");
-        Self {
+        let pool = Lines::new(kernel);
+        let role = work.role();
+        let client = match work {
+            Work::Client(setup) => {
+                let Setup { configuration, components, network_id } = *setup;
+                let plan = Plan::new(configuration)?;
+                // 只为需要系统扩展的会话生成，也不分发给线路组件。
+                let identity = plan.configuration().capture.uses_extension().then(kernel.identity);
+                // 线路池还是空的，没有组件会占着登录目录。
+                let prepared = pool.pool.prepare(Line::all(&plan, &components)?, plan.needs_routes());
+                let lines = prepared.expect("首次启动没有冲突的线路");
+                Some(Client {
+                    plan,
+                    components,
+                    network_id,
+                    identity,
+                    lines,
+                    draining: HashSet::new(),
+                    candidate: None,
+                    checking: Vec::new(),
+                    generation: 1,
+                })
+            }
+            Work::Server(exit) => {
+                if let Some(connector) = exit.connector {
+                    let carrier = Carrier::Connector(connector);
+                    let line = Line { id: CONNECTOR.into(), endpoint_id: String::new(), carrier };
+                    pool.pool.prepare(vec![line], true).expect("连接器不使用 UU 登录目录");
+                }
+                None
+            }
+        };
+        Ok(Self {
+            role,
             entry: identity.entry.clone(),
             pid_file: identity.pid_file.to_string_lossy().into_owned(),
             rules_file: state_dir.join("rules.json").to_string_lossy().into_owned(),
+            selected: watch::Sender::new(owner.route_id.clone()),
             owner,
-            managed,
-            journal: Journal::open(state_dir),
+            lines: pool,
+            client,
+            journal: Journal::open(state_dir, role),
             state: State::Starting,
             run_id: None,
             worker: None,
@@ -252,16 +420,27 @@ impl Session {
             pending: Vec::new(),
             snapshots: 0,
             events: 0,
-        }
+        })
+    }
+
+    /// 全部线路组件。停机时与入口一起停止。
+    pub fn pool(&self) -> Pool {
+        self.lines.pool.clone()
+    }
+
+    /// 所选线路的标识，切换后更新。
+    pub fn selected(&self) -> watch::Receiver<String> {
+        self.selected.subscribe()
     }
 
     fn record(&mut self, event: Report) {
         let mut row = report(json!({"at": iso_now(), "level": "INFO", "source": "daemon"}));
         // 业务连接可能没有经过任何线路，此时不能记到所选线路上。
-        let unrouted = self.managed.is_some() && event.get("source").is_some_and(|source| source == "client");
+        let unrouted = event.get("source").is_some_and(|source| source == "client");
         row.extend(event);
-        if !unrouted && row.get("routeID").is_none_or(Value::is_null) {
-            row.insert("routeID".into(), self.owner.route_id.clone().into());
+        let route = &self.owner.route_id;
+        if !unrouted && !route.is_empty() && row.get("routeID").is_none_or(Value::is_null) {
+            row.insert("routeID".into(), route.clone().into());
         }
         match &self.run_id {
             Some(run_id) => row.insert("runID".into(), run_id.clone().into()),
@@ -285,7 +464,19 @@ impl Session {
         // 线路状态取自线路池，先记下它已经通知的变化，事件才不会落在状态之后。
         self.absorb_routes();
         self.snapshots += 1;
-        let pool = self.managed.as_ref().map(|managed| &managed.pool);
+        let pool = &self.lines.pool;
+        let client = self.client.as_ref();
+        let listening = self.state == State::Listening;
+        let connector = self.routes.iter().find(|_| client.is_none()).map(|route| ConnectorStatus {
+            state: route.state,
+            code: route.code.clone(),
+            retry_at: route.retry_at.clone(),
+            generation: route.component_generation,
+        });
+        let switching = client.and_then(|client| client.candidate.as_ref()).map(|candidate| Switching {
+            request_id: &candidate.owner.request_id,
+            route_id: &candidate.owner.route_id,
+        });
         json!(Snapshot {
             owner: &self.owner,
             state: self.state,
@@ -295,18 +486,19 @@ impl Session {
             child_pid: self.worker.as_ref().map(|worker| worker.pid),
             restart_count: self.restart_count,
             retry_at: self.retry_at.as_deref(),
-            outside: pool.filter(|_| self.state == State::Listening).map(|pool| outside(&pool.snapshot())),
+            generation: client.filter(|_| listening).map(|client| client.generation),
+            selection: client.map(|client| &client.plan.configuration().selection),
+            route_ids: client.map(|client| client.plan.routes().iter().map(|route| route.id.as_str()).collect()),
+            switching,
+            outside: client.filter(|_| listening).map(|_| outside(&pool.snapshot())),
             last_exit: self.last_exit.as_ref(),
             bound: self.bound.as_ref(),
             metrics,
-            transport: pool.and_then(|pool| pool.session(&self.owner.route_id)),
-            bridge: self.bridge.as_ref().filter(|_| self.state == State::Listening),
+            transport: pool.session(&self.owner.route_id),
+            connector,
+            bridge: self.bridge.as_ref().filter(|_| listening),
             page: self.journal.read(cursor),
         })
-    }
-
-    pub fn route_id(&self) -> &str {
-        &self.owner.route_id
     }
 
     /// 供启动方核对的当前一代。
@@ -327,18 +519,20 @@ impl Session {
         self.run_id = Some(Uuid::new_v4().to_string());
         self.retry_at = None;
         self.state = State::Starting;
-        self.note(json!({"kind": "service.starting", "message": "正在启动客户端"}));
+        self.note(json!({"kind": "service.starting", "message": format!("正在启动{}", self.role.title())}));
     }
 
     /// 入口已派生。先交给它运行配置，再接受其他消息。
     pub fn started(&mut self, pid: u32, messages: ipc::Sender) {
-        if let Some(Managed { profile, pool, identity, .. }) = &self.managed {
-            messages.send(&ToWorker::Network {
-                profile,
-                states: &pool.snapshot(),
+        if let Some(client) = &mut self.client {
+            client.generation = 1;
+            messages.send(&ToWorker::Configure {
+                configuration: client.plan.configuration(),
+                states: &self.lines.pool.snapshot(),
                 rules_file: &self.rules_file,
+                network_id: client.network_id.as_deref(),
                 bridge_port: self.bridge.as_ref().map(|bridge| &bridge["bridgePort"]),
-                bridge_identity: identity.as_ref(),
+                bridge_identity: client.identity.as_ref(),
             });
         }
         self.worker = Some(Current { pid, messages });
@@ -358,7 +552,8 @@ impl Session {
     pub fn exited(&mut self, exit: Exit) {
         self.last_exit = Some(LastExit { code: exit.code, signal: exit.signal, at: iso_now() });
         if self.state != State::Stopping {
-            self.note(json!({"kind": "service.exited", "level": "ERROR", "message": "客户端异常退出"}));
+            let message = format!("{}异常退出", self.role.title());
+            self.note(json!({"kind": "service.exited", "level": "ERROR", "message": message}));
         }
         self.bound = None;
         self.worker = None;
@@ -388,18 +583,24 @@ impl Session {
         self.finish_requests();
     }
 
-    /// 启动线路组件。重复调用没有作用。
-    pub fn start_routes(&mut self) {
-        if let Some(managed) = &self.managed {
-            managed.pool.start();
-            // 随后发给入口的消息以新状态为前提。
+    /// 启动还没有启动的线路组件。重复调用没有作用。
+    fn start_routes(&mut self) {
+        self.lines.pool.start();
+        // 随后发给入口的消息以新状态为前提。
+        self.absorb_routes();
+    }
+
+    /// 停止不再需要的线路组件。
+    fn release_routes(&mut self) {
+        if let Some(client) = &self.client {
+            self.lines.pool.retain(|line| client.needs(line));
             self.absorb_routes();
         }
     }
 
     /// 处理线路池已经通知的变化。
     fn absorb_routes(&mut self) {
-        while let Some(update) = self.managed.as_mut().and_then(|managed| managed.changes.try_recv().ok()) {
+        while let Ok(update) = self.lines.changes.try_recv() {
             self.route_update(update);
         }
     }
@@ -412,19 +613,31 @@ impl Session {
                 return;
             }
         };
-        self.send(&ToWorker::Routes { states: &states });
+        if self.client.is_some() {
+            self.send(&ToWorker::Routes { states: &states });
+        }
         for route in &states {
-            let old = self.routes.iter().find(|old| old.id == route.id);
-            if old.is_some_and(|old| milestones(old) == milestones(route)) {
+            let old = self.routes.iter().find(|old| old.line == route.line);
+            let unchanged = match old {
+                Some(old) => milestones(old) == milestones(route),
+                // 只登记过、从未启动的线路。
+                None => route.state == RouteState::Stopped,
+            };
+            if unchanged {
                 continue;
             }
             let kind = name(route.kind);
             let session = route.uu.as_ref().map(|uu| uu.session.clone());
             let steps = [Some(kind.clone()), Some(name(route.state)), session, route.path.clone(), route.code.clone()];
+            let level = if route.code.is_some() { "WARN" } else { "INFO" };
+            let message = steps.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            let (source, event) = match self.client {
+                Some(_) => (kind, "route.state"),
+                None => (CONNECTOR.to_owned(), "connector.state"),
+            };
             self.note(json!({
-                "source": kind, "routeID": route.id, "kind": "route.state", "code": route.code,
-                "level": if route.code.is_some() { "WARN" } else { "INFO" },
-                "message": steps.into_iter().flatten().collect::<Vec<_>>().join(" · "),
+                "source": source, "routeID": self.client.as_ref().map(|_| &route.id), "kind": event,
+                "code": route.code, "level": level, "message": message,
             }));
         }
         self.routes = states;
@@ -440,20 +653,22 @@ impl Session {
         match message {
             FromWorker::Listening(_) => {}
             FromWorker::Bridge { bridge } => self.bridge = Some(bridge),
-            FromWorker::Connected { route_id, dial_port } => {
-                if let Some(managed) = &self.managed {
-                    managed.pool.connected(&route_id, dial_port);
-                }
-            }
+            FromWorker::Connected { route_id, dial_port } => self.lines.pool.connected(&route_id, dial_port),
             FromWorker::RefreshOutside => {
-                if let (Some(managed), Some(worker)) = (&self.managed, &self.worker) {
-                    let (pool, messages) = (managed.pool.clone(), worker.messages.clone());
-                    let updates = managed.updates.clone();
+                if let Some(worker) = &self.worker {
+                    let (pool, messages) = (self.lines.pool.clone(), worker.messages.clone());
+                    let updates = self.lines.updates.clone();
                     tokio::spawn(async move {
                         pool.refresh_outside().await;
                         // 采集结束到本任务恢复之间可能又有变化。在监管线程上取最新状态并立即入队。
                         let _ = updates.send(RouteUpdate::Outside { messages, states: pool.snapshot() });
                     });
+                }
+            }
+            FromWorker::Released { line } => {
+                if let Some(client) = &mut self.client {
+                    client.draining.remove(&line);
+                    self.release_routes();
                 }
             }
             FromWorker::Event { event } => self.record(event),
@@ -479,6 +694,8 @@ impl Session {
             FromWorker::Metrics { id, metrics } => self.sampled(&id, Some(metrics)),
             FromWorker::ProbeResult { id, data, error } => self.answered(&id, data.map(Value::Object), error),
             FromWorker::Updated { id, data, error } => self.answered(&id, data, error),
+            FromWorker::Prepared { id } => self.commit(&id),
+            FromWorker::Applied { id, generation, lines } => self.applied(&id, generation, lines),
         }
     }
 
@@ -500,7 +717,14 @@ impl Session {
     }
 
     fn answered(&mut self, id: &str, data: Option<Value>, error: Option<Value>) {
+        // 被放弃的切换也会得到入口的应答，此时已经没有人等它。
+        if error.is_some() {
+            self.drop_candidate(id);
+        }
         let Some(pending) = self.take(id) else { return };
+        if let Kind::Check = pending.kind {
+            self.finish_check(id);
+        }
         match error {
             Some(error) => pending.caller.reject(error),
             None => pending.caller.succeed(data),
@@ -509,11 +733,25 @@ impl Session {
 
     /// 入口已退出，结束仍在等它的请求。
     fn finish_requests(&mut self) {
+        let exited = Fault::new("ERR_WORKER_EXIT", format!("{}已退出", self.role.title()));
+        let committing = self.client.as_mut().and_then(|client| {
+            client.draining.clear();
+            client.checking.clear();
+            client.candidate.take()
+        });
+        let committing = committing.filter(|candidate| candidate.committing);
         for Pending { caller, kind, .. } in std::mem::take(&mut self.pending) {
             match kind {
                 Kind::Sample(cursor) => self.reply_snapshot(caller, cursor.as_ref(), None),
-                Kind::Action => caller.fail(&Fault::new("ERR_WORKER_EXIT", "客户端已退出")),
+                // 入口可能已经生效，只是没有来得及确认。它会以原来的配置重启，调用方要重新核对。
+                Kind::Apply(_) if committing.as_ref().is_some_and(|candidate| candidate.id == caller.id) => {
+                    caller.fail(&exited.clone().unknown());
+                }
+                Kind::Action | Kind::Check | Kind::Apply(_) => caller.fail(&exited),
             }
+        }
+        if self.state != State::Absent {
+            self.release_routes();
         }
     }
 
@@ -529,14 +767,13 @@ impl Session {
 
     /// 新的线路状态，或者有事项到期。
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<RouteUpdate>> {
-        if let Some(managed) = &mut self.managed
-            && let Poll::Ready(Some(update)) = managed.changes.poll_recv(cx)
-        {
+        if let Poll::Ready(Some(update)) = self.lines.changes.poll_recv(cx) {
             return Poll::Ready(Some(update));
         }
         let mut expired = self.journal.poll_due(cx).is_ready();
         for pending in &mut self.pending {
             expired |= pending.limit.poll_expired(cx).is_ready();
+            expired |= pending.pulse.as_mut().is_some_and(|pulse| pulse.poll_expired(cx).is_ready());
         }
         if expired { Poll::Ready(None) } else { Poll::Pending }
     }
@@ -544,20 +781,67 @@ impl Session {
     fn expire(&mut self) {
         self.journal.flush();
         let now = Tick::now();
+        for pending in &mut self.pending {
+            if pending.pulse.as_ref().is_some_and(|pulse| pulse.deadline() <= now) {
+                pending.pulse = Some(Timer::after(PULSE));
+                pending.caller.progress(json!({"stage": "TRANSPORT"}));
+            }
+        }
         while let Some(index) = self.pending.iter().position(|pending| pending.limit.deadline() <= now) {
             let Pending { caller, kind, .. } = self.pending.remove(index);
             match kind {
                 Kind::Sample(cursor) => self.reply_snapshot(caller, cursor.as_ref(), None),
                 // 不应答而直接断开：动作是否生效已经无法确定。
-                Kind::Action => _ = self.send(&ToWorker::CancelProbe { id: &caller.id }),
+                Kind::Action => _ = self.send(&ToWorker::Cancel { id: &caller.id }),
+                Kind::Check | Kind::Apply(_) => {
+                    let late = Fault::timed_out("等待新线路可用超时");
+                    // 还没有要求生效的切换可以确定没有发生。
+                    let undecided = self.is_committing(&caller.id);
+                    self.cancel(&caller.id);
+                    caller.fail(&if undecided { late.unknown() } else { late });
+                }
             }
         }
     }
 
-    /// 调用方已离开。只撤销它自己的检查，不停止代理，也不影响其他调用。
+    fn is_committing(&self, id: &str) -> bool {
+        let candidate = self.client.as_ref().and_then(|client| client.candidate.as_ref());
+        candidate.is_some_and(|candidate| candidate.id == id && candidate.committing)
+    }
+
+    /// 放弃一次检查或还没有生效的切换。
+    fn cancel(&mut self, id: &str) {
+        self.send(&ToWorker::Cancel { id });
+        self.drop_candidate(id);
+        self.finish_check(id);
+    }
+
+    /// 丢弃还没有要求生效的候选配置，连同只为它启动的线路。
+    fn drop_candidate(&mut self, id: &str) {
+        let Some(client) = &mut self.client else { return };
+        if client.candidate.take_if(|candidate| candidate.id == id).is_some() {
+            self.release_routes();
+        }
+    }
+
+    fn finish_check(&mut self, id: &str) {
+        let Some(client) = &mut self.client else { return };
+        let before = client.checking.len();
+        client.checking.retain(|(check, _)| check != id);
+        if client.checking.len() != before {
+            self.release_routes();
+        }
+    }
+
+    /// 调用方已离开。只撤销它自己的检查或切换，不停止代理，也不影响其他调用。
     pub fn abandon(&mut self, id: &str) {
-        if let Some(Pending { kind: Kind::Action, .. }) = self.take(id) {
-            self.send(&ToWorker::CancelProbe { id });
+        let waiting = |pending: &Pending| pending.caller.id == id && !matches!(pending.kind, Kind::Sample(_));
+        if self.pending.iter().any(waiting) {
+            self.take(id);
+            // 已经要求生效的切换不能撤销，仍要等入口确认才能更换保存的配置。
+            if !self.is_committing(id) {
+                self.cancel(id);
+            }
         }
     }
 
@@ -565,7 +849,7 @@ impl Session {
     ///
     /// 核对归属与执行动作在同一次调用中完成。中途让出会让过时的“停止重试”停掉已经恢复的实例。
     pub fn request(&mut self, text: &str, caller: Caller) -> Option<Stop> {
-        let Ok(request) = serde_json::from_str::<Value>(text) else {
+        let Ok(mut request) = serde_json::from_str::<Value>(text) else {
             caller.fail(&Fault::new("ERR_CONTROL", "监管请求无法识别").unknown());
             return None;
         };
@@ -574,7 +858,7 @@ impl Session {
             return None;
         }
         let cursor = Cursor::parse(&request["cursor"]);
-        let action = request["action"].as_str().unwrap_or_default();
+        let action = request["action"].as_str().unwrap_or_default().to_owned();
         if action == "snapshot" {
             if self.state == State::Listening {
                 let id = caller.id.clone();
@@ -584,30 +868,48 @@ impl Session {
             }
             return None;
         }
-        if !self.accepts(&request["expected"], action) {
+        if !self.accepts(&request["expected"], &action) {
             caller.fail(&Fault::new("ERR_CONFLICT", "监听状态已变化，请刷新后再试"));
             return None;
         }
         let id = caller.id.clone();
-        match action {
+        match action.as_str() {
             "stop" => return Some(Stop { caller, cursor }),
+            _ if self.client.is_none() => caller.fail(&Fault::new("ERR_ACTION", "未知监管操作")),
             "probe" => {
                 // 纯直连的配置平时不启动线路，检查时才需要。
                 self.start_routes();
                 self.forward(caller, Kind::Action, &ToWorker::Probe { id: &id, probe: request.get("probe") });
             }
-            "networkChanged" | "clearLearning" | "reloadRules" if self.managed.is_some() => {
-                let network_id = request["networkID"].as_str();
-                let message = match action {
-                    "networkChanged" => {
-                        self.network_changed(network_id);
-                        ToWorker::NetworkChanged { id: &id, network_id }
-                    }
-                    "clearLearning" => ToWorker::ClearLearning { id: &id },
-                    _ => ToWorker::ReloadRules { id: &id },
-                };
-                self.forward(caller, Kind::Action, &message);
+            "apply" => {
+                let parsed = Apply::deserialize(request["apply"].take());
+                match parsed.map_err(|error| Fault::new("ERR_CONTROL", format!("无法识别切换请求：{error}"))) {
+                    Ok(apply) if apply.compare => match self.compare(apply) {
+                        Ok(answer) => caller.succeed(answer),
+                        Err(fault) => caller.fail(&fault),
+                    },
+                    Ok(apply) => self.apply(caller, cursor, apply),
+                    Err(fault) => caller.fail(&fault),
+                }
             }
+            "checkRoute" => {
+                let parsed = CheckRoute::deserialize(request["check"].take());
+                match parsed.map_err(|error| Fault::new("ERR_CONTROL", format!("无法识别检查请求：{error}"))) {
+                    Ok(check) => self.check(caller, check),
+                    Err(fault) => caller.fail(&fault),
+                }
+            }
+            "disconnect" => {
+                let tunnel_id = request["tunnelID"].as_str().unwrap_or_default();
+                self.forward(caller, Kind::Action, &ToWorker::Disconnect { id: &id, tunnel_id });
+            }
+            "networkChanged" => {
+                let network_id = request["networkID"].as_str();
+                self.network_changed(network_id);
+                self.forward(caller, Kind::Action, &ToWorker::NetworkChanged { id: &id, network_id });
+            }
+            "clearLearning" => self.forward(caller, Kind::Action, &ToWorker::ClearLearning { id: &id }),
+            "reloadRules" => self.forward(caller, Kind::Action, &ToWorker::ReloadRules { id: &id }),
             _ => caller.fail(&Fault::new("ERR_ACTION", "未知监管操作")),
         }
         None
@@ -626,11 +928,189 @@ impl Session {
             && (self.state == State::Listening || (action == "stop" && retrying))
     }
 
+    /// 换成另一份配置的代价，以及它需要的线路。
+    fn cost(&self, configuration: Value, components: &Components) -> Result<(Plan, Vec<Line>, Change)> {
+        let client = self.client.as_ref().expect("只有入口接受此动作");
+        let plan = Plan::new(Configuration::parse(configuration)?)?;
+        let lines = Line::all(&plan, components)?;
+        let change = match client.plan.change(&plan) {
+            // 应用换了位置或登录目录时，配置相同也要换组件。
+            Change::None if *components != client.components => Change::Live,
+            Change::Live if self.lines.pool.occupied(&lines).is_some() && plan.needs_routes() => {
+                Change::Restart(vec!["uu"])
+            }
+            change => change,
+        };
+        Ok((plan, lines, change))
+    }
+
+    fn compare(&self, apply: Apply) -> Result<Value> {
+        let (_, _, change) = self.cost(apply.configuration, &apply.components)?;
+        let (change, reasons) = match change {
+            Change::None if apply.reload => ("live", Vec::new()),
+            Change::None => ("none", Vec::new()),
+            Change::Live => ("live", Vec::new()),
+            Change::Restart(reasons) => ("restart", reasons),
+        };
+        Ok(json!({"change": change, "reasons": reasons}))
+    }
+
+    /// 切换到另一份配置。监听和已有连接都不受影响，失败时原来的配置照常使用。
+    fn apply(&mut self, caller: Caller, cursor: Option<Cursor>, apply: Apply) {
+        let id = caller.id.clone();
+        let result = self.begin_switch(&id, apply);
+        match result {
+            Ok(Some(limit)) => {
+                let pulse = Some(Timer::after(PULSE));
+                self.pending.push(Pending { caller, kind: Kind::Apply(cursor), limit: Timer::after(limit), pulse });
+            }
+            Ok(None) => caller.succeed(self.snapshot(cursor.as_ref(), None)),
+            Err(fault) => caller.fail(&fault),
+        }
+    }
+
+    /// 开始切换，返回等待入口的期限。配置没有实质变化时直接采用新的标识，返回 `None`。
+    fn begin_switch(&mut self, id: &str, apply: Apply) -> Result<Option<Duration>> {
+        let (plan, lines, change) = self.cost(apply.configuration, &apply.components)?;
+        if apply.request_id.is_empty() || apply.config_revision.is_empty() || apply.route_id != plan.route_id() {
+            return Err(Fault::new("ERR_CONFIG", "切换请求的标识与配置不一致"));
+        }
+        let owner = Owner {
+            request_id: apply.request_id,
+            route_id: apply.route_id,
+            config_revision: apply.config_revision,
+            supervisor_id: self.owner.supervisor_id.clone(),
+        };
+        if self.client.as_ref().and_then(|client| client.candidate.as_ref()).is_some_and(|known| known.committing) {
+            return Err(Fault::new("ERR_CONFLICT", "上一次切换正在生效，请刷新后再试"));
+        }
+        match change {
+            Change::Restart(reasons) if reasons == ["uu"] => {
+                let message = "同一个 UU 登录同时只能连接一台设备，需要先断开正在使用的 UU 线路";
+                return Err(restart_required(message));
+            }
+            Change::Restart(reasons) => {
+                let message = format!("这些设置要重新启动入口才能生效：{}", reasons.join("、"));
+                return Err(restart_required(message));
+            }
+            Change::None if !apply.reload => {
+                // 仍在准备的旧请求已经过时。
+                self.supersede();
+                let client = self.client.as_mut().expect("只有入口接受此动作");
+                client.plan = plan;
+                self.adopt(owner);
+                return Ok(None);
+            }
+            Change::None | Change::Live => {}
+        }
+        self.supersede();
+        let prepared = self.lines.pool.prepare(lines, plan.needs_routes());
+        let numbers = prepared.map_err(|occupied| restart_required(occupied.to_string()))?;
+        self.absorb_routes();
+        let limit = apply.limit_ms.map_or(SWITCH_LIMIT, Duration::from_millis);
+        let sent = self.send(&ToWorker::Prepare {
+            id,
+            configuration: plan.configuration(),
+            states: &self.lines.pool.snapshot(),
+            reload: apply.reload,
+            limit_ms: limit.as_millis() as u64,
+        });
+        let client = self.client.as_mut().expect("只有入口接受此动作");
+        client.candidate = Some(Candidate {
+            id: id.to_owned(),
+            plan,
+            components: apply.components,
+            lines: numbers,
+            owner,
+            committing: false,
+        });
+        if !sent {
+            self.drop_candidate(id);
+            return Err(Fault::new("ERR_WORKER_IPC", format!("无法联系{}", self.role.title())));
+        }
+        Ok(Some(limit + MARGIN))
+    }
+
+    /// 后来的选择取代还没有生效的切换。
+    fn supersede(&mut self) {
+        let candidate = self.client.as_ref().and_then(|client| client.candidate.as_ref());
+        let Some(id) = candidate.map(|candidate| candidate.id.clone()) else { return };
+        self.cancel(&id);
+        if let Some(pending) = self.take(&id) {
+            pending.caller.fail(&Fault::new("ERR_SUPERSEDED", "已被新的选择取代"));
+        }
+    }
+
+    /// 入口已经确认新线路可用，要求它生效。
+    fn commit(&mut self, id: &str) {
+        let candidate = self.client.as_mut().and_then(|client| client.candidate.as_mut());
+        // 调用方在此期间离开或改了主意，入口已经收到取消。
+        let Some(candidate) = candidate.filter(|candidate| candidate.id == id) else { return };
+        candidate.committing = true;
+        self.send(&ToWorker::Commit { id });
+    }
+
+    /// 新配置已经生效。从此以它为准，包括入口异常退出之后的重启。
+    fn applied(&mut self, id: &str, generation: u64, active: Vec<u64>) {
+        let Some(client) = &mut self.client else { return };
+        let Some(candidate) = client.candidate.take_if(|candidate| candidate.id == id) else { return };
+        let Candidate { plan, components, lines, owner, .. } = candidate;
+        client.draining = active.into_iter().filter(|line| !lines.contains(line)).collect();
+        (client.plan, client.components, client.lines, client.generation) = (plan, components, lines, generation);
+        self.adopt(owner);
+        self.release_routes();
+        if let Some(Pending { caller, kind: Kind::Apply(cursor), .. }) = self.take(id) {
+            caller.succeed(self.snapshot(cursor.as_ref(), None));
+        }
+    }
+
+    /// 实例改用这次请求给出的标识。
+    fn adopt(&mut self, owner: Owner) {
+        self.selected.send_replace(owner.route_id.clone());
+        self.owner = owner;
+    }
+
+    /// 单独检查一条线路，它不必属于正在使用的配置。
+    fn check(&mut self, caller: Caller, check: CheckRoute) {
+        let id = caller.id.clone();
+        let started = (|| {
+            let configuration = Configuration::parse(check.configuration)?.focused(&check.route_id);
+            let plan = Plan::new(configuration)?;
+            let occupied = |_| {
+                let message = "同一个 UU 登录同时只能连接一台设备，请先断开正在使用的 UU 线路再检查";
+                Fault::new("ERR_UU_ALREADY_RUNNING", message).with_route(&check.route_id)
+            };
+            let numbers = self.lines.pool.prepare(Line::all(&plan, &check.components)?, true).map_err(occupied)?;
+            Ok::<_, Fault>((plan, numbers))
+        })();
+        let (plan, numbers) = match started {
+            Ok(started) => started,
+            Err(fault) => return caller.fail(&fault),
+        };
+        let client = self.client.as_mut().expect("只有入口接受此动作");
+        client.checking.extend(numbers.into_iter().map(|line| (id.clone(), line)));
+        self.absorb_routes();
+        let limit = check.limit_ms.map_or(SWITCH_LIMIT, Duration::from_millis);
+        let message = ToWorker::Check {
+            id: &id,
+            configuration: plan.configuration(),
+            states: &self.lines.pool.snapshot(),
+            limit_ms: limit.as_millis() as u64,
+        };
+        if self.send(&message) {
+            let (limit, pulse) = (Timer::after(limit + MARGIN), Some(Timer::after(PULSE)));
+            self.pending.push(Pending { caller, kind: Kind::Check, limit, pulse });
+        } else {
+            self.finish_check(&id);
+            caller.fail(&Fault::new("ERR_WORKER_IPC", format!("无法联系{}", self.role.title())));
+        }
+    }
+
     fn network_changed(&mut self, network_id: Option<&str>) {
-        let managed = self.managed.as_mut().expect("只有管理线路的会话接受此动作");
         // 下一代入口沿用新的网络标识。
-        managed.profile.network_id = network_id.map(str::to_owned);
-        let pool = managed.pool.clone();
+        let client = self.client.as_mut().expect("只有入口接受此动作");
+        client.network_id = network_id.map(str::to_owned);
+        let pool = self.lines.pool.clone();
         tokio::spawn(async move { pool.network_changed().await });
     }
 
@@ -639,17 +1119,20 @@ impl Session {
         let sent = self.send(message);
         let limit = match kind {
             Kind::Sample(_) => SAMPLE_LIMIT,
-            Kind::Action if sent => ACTION_LIMIT,
-            Kind::Action => return caller.fail(&Fault::new("ERR_WORKER_IPC", "无法联系客户端").unknown()),
+            _ if sent => ACTION_LIMIT,
+            _ => {
+                let lost = Fault::new("ERR_WORKER_IPC", format!("无法联系{}", self.role.title()));
+                return caller.fail(&lost.unknown());
+            }
         };
-        self.pending.push(Pending { caller, kind, limit: Timer::after(limit) });
+        self.pending.push(Pending { caller, kind, limit: Timer::after(limit), pulse: None });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Role, testing::Directory};
+    use crate::{testing::Directory, work::Exit as ServerExit};
     use std::os::unix::net::UnixStream as StdStream;
     use tokio::{
         io::{AsyncBufReadExt, BufReader, Lines},
@@ -672,21 +1155,24 @@ mod tests {
     }
 
     impl Stage {
+        /// 直连的配置不启动线路。
         fn new() -> Self {
-            Self::with(None)
+            Self::with(client(&["192.0.2.1"], "direct"))
         }
 
-        fn with(managed: Option<Managed>) -> Self {
+        fn with(work: Work) -> Self {
             let directory = Directory::new("session");
             let pid_file = directory.path().join("client.pid");
             let identity = Identity { role: Role::Client, entry: "/core/client.js".into(), pid_file };
             let owner = Owner {
                 request_id: "start-1".into(),
-                route_id: "route-1".into(),
+                route_id: work.route_id().unwrap(),
                 config_revision: "v1".into(),
                 supervisor_id: "supervisor".into(),
             };
-            Self { session: Session::new(&identity, owner, managed), _directory: directory }
+            let kernel =
+                Kernel { program: "/core/program".into(), directory: "/core".into(), identity: || Value::Null };
+            Self { session: Session::new(&kernel, &identity, owner, work).unwrap(), _directory: directory }
         }
 
         /// 拉起新的一代入口。
@@ -731,6 +1217,18 @@ mod tests {
         }
     }
 
+    /// 每个地址一条直接拨号的线路，标识为 `route-1` 起，第一条是所选线路。
+    fn client(hosts: &[&str], mode: &str) -> Work {
+        let route = |(index, host): (usize, &&str)| json!({"id": format!("route-{}", index + 1), "endpointID": "exit", "kind": "tcp", "dialHost": host, "dialPort": 1});
+        let routes: Vec<_> = hosts.iter().enumerate().map(route).collect();
+        let configuration = json!({
+            "version": 2, "endpoints": [{"id": "exit"}], "routes": routes, "selection": {"routeID": "route-1"},
+            "policy": {"mode": mode},
+        });
+        let configuration = Configuration::parse(configuration).unwrap();
+        Work::Client(Box::new(Setup { configuration, components: Components::default(), network_id: None }))
+    }
+
     struct Replies(mpsc::UnboundedReceiver<String>);
 
     impl Replies {
@@ -764,6 +1262,7 @@ mod tests {
     async fn waiting_for_the_worker_is_bounded_per_request() {
         let mut stage = Stage::new();
         let mut inbox = stage.listen();
+        assert_eq!(inbox.next().await["type"], "configure");
         let live = stage.session.snapshot(None, None);
         let (_, mut sample) = stage.request("snapshot", &Value::Null);
         assert_eq!(inbox.next().await, json!({"type": "sample", "id": "snapshot"}));
@@ -774,11 +1273,12 @@ mod tests {
         assert_eq!((&snapshot["state"], snapshot.get("metrics")), (&json!("listening"), None));
 
         let (_, mut probe) = stage.request("probe", &live);
+        assert_eq!(inbox.next().await["type"], "routes", "直连的配置到检查时才启动线路");
         assert_eq!(inbox.next().await, json!({"type": "probe", "id": "probe"}));
         stage.pass(ACTION_LIMIT).await;
         // 不应答而直接断开，同时撤销检查。
         assert_eq!(probe.0.recv().await, None);
-        assert_eq!(inbox.next().await, json!({"type": "cancelProbe", "id": "probe"}));
+        assert_eq!(inbox.next().await, json!({"type": "cancel", "id": "probe"}));
     }
 
     #[tokio::test]
@@ -810,26 +1310,16 @@ mod tests {
         assert_eq!(snapshot["cursor"], json!({"supervisorID": "supervisor", "seq": 3}));
     }
 
-    fn tcp_route() -> Managed {
-        let profile = serde_json::from_value(json!({
-            "routes": [{"id": "route-1", "endpointID": "exit", "kind": "tcp", "dialHost": "192.0.2.1", "dialPort": 1}],
-            "endpointID": "exit", "selectedRouteID": "route-1", "routePolicy": "automatic", "capture": {"mode": "manual"},
-        }));
-        let kernel = Kernel { program: "/core/program".into(), directory: "/core".into(), identity: || Value::Null };
-        Managed::new(&kernel, profile.unwrap())
-    }
-
     #[tokio::test]
     async fn a_new_worker_is_not_sent_states_older_than_its_configuration() {
-        let managed = tcp_route();
-        let pool = managed.pool.clone();
-        let mut stage = Stage::with(Some(managed));
+        let mut stage = Stage::new();
+        let pool = stage.session.pool();
         // 线路在两代入口之间变化，通知还在排队。
         pool.start();
         let mut inbox = stage.spawn();
         pool.stop().await;
         stage.pass(Duration::from_millis(1)).await;
-        for (kind, state) in [("network", "ready"), ("routes", "stopped")] {
+        for (kind, state) in [("configure", "ready"), ("routes", "stopped")] {
             let message = inbox.next().await;
             assert_eq!((&message["type"], &message["states"][0]["state"]), (&json!(kind), &json!(state)));
         }
@@ -837,11 +1327,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn outside_reply_follows_queued_route_changes() {
-        let managed = tcp_route();
-        let pool = managed.pool.clone();
-        let mut stage = Stage::with(Some(managed));
+        let mut stage = Stage::new();
+        let pool = stage.session.pool();
         let mut inbox = stage.listen();
-        assert_eq!(inbox.next().await["type"], "network");
+        assert_eq!(inbox.next().await["type"], "configure");
         // 两份不同的排除项都还在排队。暂停监管循环，先让采集任务运行到完成。
         pool.start();
         pool.stop().await;
@@ -857,13 +1346,7 @@ mod tests {
     /// 本地 TUN 据此排除代理自己的流量。没有监听就没有需要排除的流量，过时的地址也不能再留在快照里。
     #[tokio::test]
     async fn outer_addresses_are_listed_once_and_only_while_listening() {
-        let line = |id: &str, host: &str| json!({"id": id, "endpointID": "exit", "kind": "tcp", "dialHost": host, "dialPort": 1});
-        let profile = serde_json::from_value(json!({
-            "routes": [line("route-1", "192.0.2.1"), line("b", "relay.test"), line("c", "192.0.2.1")],
-            "endpointID": "exit", "selectedRouteID": "route-1", "routePolicy": "automatic", "capture": {"mode": "manual"},
-        }));
-        let kernel = Kernel { program: "/core/program".into(), directory: "/core".into(), identity: || Value::Null };
-        let mut stage = Stage::with(Some(Managed::new(&kernel, profile.unwrap())));
+        let mut stage = Stage::with(client(&["192.0.2.1", "relay.test", "192.0.2.1"], "direct"));
         let outside = |stage: &mut Stage| stage.session.snapshot(None, None).get("outside").cloned();
         let _first = stage.listen();
         assert_eq!(outside(&mut stage), Some(json!([])), "还没有启动的线路不会拨号");
@@ -877,9 +1360,9 @@ mod tests {
         stage.session.stopping();
         assert_eq!(outside(&mut stage), None);
 
-        let mut unmanaged = Stage::new();
-        let _inbox = unmanaged.listen();
-        assert_eq!(outside(&mut unmanaged), None);
+        let mut exit = Stage::with(Work::Server(ServerExit { args: Vec::new(), connector: None }));
+        let _inbox = exit.listen();
+        assert_eq!(outside(&mut exit), None);
     }
 
     #[tokio::test]

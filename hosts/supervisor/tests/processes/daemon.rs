@@ -13,7 +13,8 @@ use tokio::{
     process::{Child, Command},
     time::Instant,
 };
-use wataru_base::{clock::within, instance};
+use wataru_base::clock::within;
+use wataru_process::instance;
 
 fn strings(parts: &[&[String]], tail: &[&str]) -> Vec<String> {
     parts.iter().flat_map(|part| part.iter().cloned()).chain(tail.iter().map(|text| text.to_string())).collect()

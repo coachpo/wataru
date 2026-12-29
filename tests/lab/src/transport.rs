@@ -8,14 +8,14 @@ use std::{
     collections::HashSet,
     io,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::JoinSet,
 };
-use wataru_base::{Abort, config::Common};
+use wataru_base::Abort;
+use wataru_config::{Configuration, Plan};
 use wataru_dns::{Context, Transport};
 use wataru_lab::{
     HOST,
@@ -25,7 +25,7 @@ use wataru_lab::{
     soon,
     target::Tcp,
 };
-use wataru_routing::{Network, Options};
+use wataru_routing::{Options, Router};
 
 /// 每条业务的内容，大于途中的全部缓冲。
 const BODY: usize = 2 * 1024 * 1024;
@@ -99,28 +99,27 @@ async fn resolve_through(exit: u16, host: &'static str) {
         }
     });
 
-    let line = json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": HOST, "dialPort": exit});
-    let mut state = line.clone();
-    (state["state"], state["componentGeneration"]) = (json!("ready"), json!(1));
-    let profile = json!({
-        "routes": [line], "endpointID": "exit", "selectedRouteID": "tcp", "routePolicy": "locked",
-        "policy": {"mode": "proxy"}, "capture": {"mode": "transparent", "dnsProxy": true}, "dnsServers": [host],
+    let limit = 20_000;
+    let configuration = json!({
+        "version": 2, "endpoints": [{"id": "exit"}],
+        "routes": [{"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": HOST, "dialPort": exit}],
+        "inbound": {"connectTimeoutMs": limit, "heartbeatTimeoutMs": limit, "stallTimeoutMs": limit},
+        "selection": {"routeID": "tcp", "policy": "locked"}, "policy": {"mode": "proxy"},
+        "capture": {"mode": "transparent", "dnsProxy": true}, "dnsServers": [host],
     });
-    let limit = Duration::from_secs(20);
-    let common =
-        Common { host: HOST.into(), port: 0, connect: limit, heartbeat: limit, stall: limit, max_connections: 0 };
-    let options = Options { common, identity: Some(fixture::identity(fixture::TOKEN)), rules_file: None, notify: None };
-    let states = serde_json::from_value(json!([state])).expect("线路状态");
-    let network = Network::new(serde_json::from_value(profile).expect("网络配置"), states, options).expect("选路");
+    let plan = Plan::new(Configuration::parse(configuration).expect("配置有效")).expect("可以运行");
+    let identities = [("exit".to_owned(), fixture::identity(fixture::TOKEN))].into();
+    let options = Options { identities, ..Options::default() };
+    let router = Router::new(plan, Vec::new(), options, Arc::new(|_| {})).expect("选路");
 
     let mut asking = JoinSet::new();
     for id in 0..QUESTIONS {
-        let network = network.clone();
+        let router = router.clone();
         asking.spawn(async move {
             let question = question(id, if id % 2 == 1 { AAAA } else { A });
             let protocol = if id % 4 < 2 { Transport::Udp } else { Transport::Tcp };
             let context = Context { host: "192.0.2.1", port: 53, protocol, app: None, component: None };
-            let reply = soon(network.answer_dns(&question, &context, &Abort::new())).await.expect("查询");
+            let reply = soon(router.answer_dns(&question, &context, &Abort::new())).await.expect("查询");
             assert_eq!(reply, answer(&question), "{id}");
         });
         // 同时最多八条。

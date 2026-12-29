@@ -9,7 +9,8 @@ use crate::{
     channel::{self, Caller},
     instance::{Identity, Instance},
     messages::{Accept, FromWorker, LaunchReply, Listening, ToWorker},
-    session::{Managed, Owner, Session, Stop},
+    session::{Owner, Session, Stop},
+    work::Work,
     worker::{Exit, Worker},
 };
 use rustix::process::Signal;
@@ -21,11 +22,9 @@ use uuid::Uuid;
 use wataru_base::{
     Fault, Result, Target,
     clock::{Tick, Timer, sleep},
-    instance::Channel,
-    ipc, log,
-    process::signal_name,
-    profile::Network,
+    log,
 };
+use wataru_process::{instance::Channel, ipc, signal_name};
 use wataru_transports::Pool;
 
 /// 存活不到此时长就退出，按启动失败延长下次重启的等待，避免端口占用等持续错误造成密集重启。
@@ -49,7 +48,7 @@ pub struct Config {
 /// 桌面会话独有的启动资料。
 pub struct Desktop {
     pub owner: Owner,
-    pub network: Option<Network>,
+    pub work: Work,
 }
 
 /// 启动方的一端。实例被认领之前，它断开就意味着撤销启动。
@@ -167,17 +166,12 @@ pub async fn supervise(
 ) -> i32 {
     let Instance { channel, mut interrupt, mut terminate } = instance;
     let (events, mut inbox) = mpsc::channel(QUEUE);
-    let mut pool = None;
-    let session = desktop.map(|Desktop { owner, network }| {
-        let needed = network.as_ref().is_some_and(Network::needs_routes);
-        let managed = network.map(|profile| Managed::new(&kernel, profile));
-        pool = managed.as_ref().map(|managed| managed.pool.clone());
-        let mut session = Session::new(&config.identity, owner, managed);
-        if needed {
-            session.start_routes();
-        }
-        session
-    });
+    let session = desktop.map(|Desktop { owner, work }| Session::new(&kernel, &config.identity, owner, work));
+    let session = match session.transpose() {
+        Ok(session) => session,
+        Err(fault) => return refuse(channel, parent, &fault).await,
+    };
+    let pool = session.as_ref().map(Session::pool);
     say(format_args!(
         "守护启动 pid={}，监控 {}（pid 文件 {}）",
         std::process::id(),
@@ -225,6 +219,17 @@ pub async fn supervise(
         }
     }
     this.exit_code
+}
+
+/// 启动资料不能使用。此时还没有派生任何进程，告诉启动方原因后退出。
+async fn refuse(channel: Channel, parent: Option<Parent>, fault: &Fault) -> i32 {
+    say(format_args!("启动资料无效: {fault}"));
+    let _ = channel.close();
+    if let Some(Parent { sender, .. }) = parent {
+        sender.send(&LaunchReply::Error { code: fault.code().to_owned(), unknown: false });
+        sender.flushed().await;
+    }
+    1
 }
 
 /// 下一条控制连接。
@@ -329,15 +334,14 @@ impl Supervisor {
             session.starting();
         }
         let (program, role) = (&self.kernel.program, self.config.identity.role);
-        match Worker::spawn(program, role, &self.config.args, self.session.is_some(), self.pool.is_some()) {
+        match Worker::spawn(program, role, &self.config.args, self.session.is_some()) {
             Ok((worker, messages)) => {
                 let pid = worker.pid().expect("刚派生的入口尚未回收");
                 // 参数可能含有误传的凭据，不写入日志。
                 say(format_args!("拉起 {} pid={pid}", role.file()));
-                let attribution = self.session.as_mut().and_then(|session| {
+                let attribution = self.session.as_mut().map(|session| {
                     session.started(pid, worker.messages.clone());
-                    let pool = self.pool.clone()?;
-                    Some(Attribution::new(pool, session.route_id().to_owned(), worker.exited()))
+                    Attribution::new(session.pool(), session.selected(), worker.exited())
                 });
                 tokio::spawn(relay(messages, attribution, self.events.clone()));
                 self.worker = Some(worker);

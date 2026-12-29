@@ -1,8 +1,8 @@
 //! 线路池：状态、退避、停止和归因。守卫是产品的守卫，组件由木偶扮演。
 
 use crate::stage::{
-    Fake, Frozen, Run, Stage, cloudflare_route, exchange, freeze, guard, is_alive, kill, own, route, settle, signal,
-    soon, state, uu_route,
+    Fake, Frozen, Run, Stage, cloudflare_route, exchange, freeze, guard, is_alive, kill, own, settle, signal, soon,
+    state, tcp_route, uu_route,
 };
 use rustix::{
     io::Errno,
@@ -10,10 +10,8 @@ use rustix::{
 };
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime};
-use wataru_base::{
-    clock::iso,
-    profile::{Route, RouteKind, RouteState, RouteStatus},
-};
+use wataru_base::clock::iso;
+use wataru_config::{RouteState, RouteStatus};
 use wataru_transports::{Pool, Report};
 
 fn report(value: Value) -> Report {
@@ -25,10 +23,6 @@ fn changed(base: &Report, changes: Value) -> Report {
     let mut report = base.clone();
     report.extend(changes.as_object().unwrap().clone());
     report
-}
-
-fn tcp_route(id: &str, port: u16) -> Route {
-    Route { dial_host: Some("127.0.0.1".to_owned()), dial_port: Some(port), ..route(id, RouteKind::Tcp) }
 }
 
 fn is_ready(status: &RouteStatus) -> bool {
@@ -109,7 +103,7 @@ async fn components_forward_independently_and_a_new_session_keeps_the_process() 
     assert!(!processes.into_iter().any(is_alive));
     assert!(cloudflared.is_idle() && uu.is_idle(), "会话更换、重复启动和停止都不能再启动组件");
     let exposed = serde_json::to_string(&run.history()).unwrap();
-    for private in ["secret-path", "device-private-id", "Cloudflare Access", "/UU"] {
+    for private in ["device-private-id", "Cloudflare Access", "/UU"] {
         assert!(!exposed.contains(private), "{private}");
     }
     std::net::TcpStream::connect(("127.0.0.1", port)).expect("停止不影响用户自己的转发");
@@ -129,7 +123,7 @@ async fn the_status_of_a_session_reaches_the_snapshot() {
     client.print(state(1, 0, changes)).await;
     let states = run.until(|states| is_ready(&states[0])).await;
     let expected = json!([{
-        "id": "uu", "endpointID": "exit", "kind": "uu", "componentGeneration": 1, "state": "ready",
+        "id": "uu", "line": 1, "endpointID": "exit", "kind": "uu", "componentGeneration": 1, "state": "ready",
         "dialHost": "::1", "dialPort": 4000, "code": "ERR_UU_LOGIN_EXPIRED", "retryAt": "1970-01-01T00:00:01.000Z",
         "session": "reconnecting", "identity": "expired", "generation": 3, "route": "p2p",
         "problem": "ERR_UU_LOGIN_EXPIRED", "connections": 6, "version": "test", "outside": ["192.0.2.1"],
@@ -252,7 +246,7 @@ async fn session_diagnostics_keep_only_what_is_known() {
         };
         assert_eq!(Value::Object(shown(&["targetState", "targetFailure", "channels", "mapping"])), expected);
         assert_eq!(session.get("problem").and_then(Value::as_str), problem, "{expected}");
-        assert_eq!((&session["id"], session.get("outside")), (&json!("uu"), None));
+        assert_eq!((&session["id"], session.get("outside"), session.get("line")), (&json!("uu"), None, None));
         assert!(!json!([session, run.history()]).to_string().contains(private), "{expected}");
     }
     assert_eq!(run.pool.session("tcp"), None);
@@ -685,7 +679,8 @@ async fn a_pool_that_never_started_can_be_stopped() {
     let (record, notified) = std::sync::mpsc::channel();
     let record = std::sync::Mutex::new(record);
     let routes = vec![uu_route("uu", &uu.path, &stage.path("UU"))];
-    let pool = Pool::new(routes, guard(), move |states| record.lock().unwrap().send(states).unwrap());
+    let pool = Pool::new(guard(), move |states| record.lock().unwrap().send(states).unwrap());
+    assert_eq!(pool.prepare(routes, false), Ok(vec![1]));
     assert_eq!(pool.snapshot()[0].state, RouteState::Stopped);
     pool.stop().await;
     pool.start();

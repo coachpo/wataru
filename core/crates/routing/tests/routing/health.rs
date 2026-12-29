@@ -16,7 +16,7 @@ type Notices = Arc<Mutex<Vec<(String, u16)>>>;
 fn notices() -> (Notices, Notify) {
     let connected = Notices::default();
     let log = connected.clone();
-    (connected, Box::new(move |route: &str, port| log.lock().unwrap().push((route.to_owned(), port))))
+    (connected, Arc::new(move |route: &str, port| log.lock().unwrap().push((route.to_owned(), port))))
 }
 
 /// 探测完成认证并取得能力，不访问任何目标。
@@ -99,7 +99,10 @@ async fn lines_of_one_exit_are_probed_in_turn() {
         line("second", "cloudflare", exit.port),
         line("far", "tcp", other.port).at("other-exit"),
     ];
-    let network = network(&lines, &names, json!({}));
+    // 规则用不到的出口不会启动，也不会被探测。
+    let named =
+        json!({"id": "far", "type": "domain", "value": "far.test", "action": "proxy", "endpointID": "other-exit"});
+    let network = network(&lines, &names, json!({"policy": {"mode": "proxy", "rules": [named]}}));
     bind(&network);
     exit.probed(1).await;
     settled(&network, "far", healthy).await;

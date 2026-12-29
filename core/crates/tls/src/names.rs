@@ -5,7 +5,7 @@ use rustls::pki_types::ServerName;
 use std::net::IpAddr;
 use wataru_base::{
     Fault, Result,
-    addr::{ascii_name, ip_text, is_ipv6},
+    addr::{ascii_name, ip_text, is_ip, is_ipv6},
 };
 
 /// 证书中没有所要求的身份。
@@ -23,6 +23,33 @@ pub fn server_name(name: &str) -> Result<ServerName<'static>> {
     let number = last.strip_prefix("0x").is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let parsed = ServerName::try_from(bracketed.unwrap_or(name)).ok().filter(|_| !number && !last.is_empty());
     parsed.map(|name| name.to_owned()).ok_or_else(invalid)
+}
+
+/// 能否签发给这个名称：IP，或可以写进证书的 ASCII 域名。
+pub fn check_certificate_name(name: &str) -> Result<()> {
+    if is_ip(name) && !name.contains('%') {
+        return Ok(());
+    }
+    let label = |part: &str| {
+        (1..=63).contains(&part.len())
+            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+    };
+    if name.len() > 253 || ends_in_number(name) || !name.split('.').all(label) {
+        let message = "需要有效的证书 DNS 名或 IP，国际化域名请使用 Punycode";
+        return Err(Fault::new("ERR_CONFIG", message).with_field("serverName"));
+    }
+    Ok(())
+}
+
+/// 末段是数字的名称是 IPv4 地址的另一种写法，不会按域名核对。
+fn ends_in_number(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    match last.strip_prefix("0x") {
+        Some(digits) => digits.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        None => last.bytes().all(|byte| byte.is_ascii_digit()),
+    }
 }
 
 /// 域名与 DNS 备用名比较，证书没有写明任何 DNS 备用名时退回主题中的 CN。IP 只与 IP 备用名比较。
@@ -85,6 +112,55 @@ fn covers(pattern: &str, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issued_names_must_fit_in_a_certificate() {
+        let long = format!("{}.test", "a".repeat(63));
+        let longest = format!("{}b", format!("{}.", "a".repeat(62)).repeat(4));
+        for name in [
+            "exit.wataru.test",
+            "EXIT.Test",
+            "localhost",
+            "1.2.3.4",
+            "::1",
+            "::ffff:1.2.3.4",
+            "a.1b",
+            "foo.0x1g",
+            "xn--mnchen-3ya.de",
+            // 纯 ASCII 的 `xn--` 标签不解码校验，与客户端核对名称时一致。
+            "xn--a.test",
+            &long,
+            &longest,
+        ] {
+            assert!(check_certificate_name(name).is_ok(), "{name}");
+        }
+        assert_eq!(longest.len(), 253);
+        for name in [
+            "",
+            ".",
+            "test.",
+            "test..tls",
+            "invalid.-test",
+            "a-.test",
+            "xn--",
+            "a_b.test",
+            "münchen.de",
+            "*.test",
+            "1.2.3",
+            "01.02.03.04",
+            "foo.123",
+            "0x7f.1",
+            "foo.0x",
+            "foo.0X1F",
+            "256",
+            "fe80::1%eth0",
+            &format!("a{long}"),
+            &format!("{longest}b"),
+        ] {
+            let fault = check_certificate_name(name).unwrap_err();
+            assert_eq!((fault.code(), fault.field.as_deref()), ("ERR_CONFIG", Some("serverName")), "{name}");
+        }
+    }
 
     #[test]
     fn wildcards_replace_only_the_leftmost_label() {

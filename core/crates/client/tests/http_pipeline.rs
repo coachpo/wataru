@@ -6,9 +6,10 @@ mod lab;
 mod support;
 
 use lab::*;
+use serde_json::json;
 use std::time::Duration;
 use support::*;
-use wataru_client::open::Egress;
+use wataru_base::resolve::Resolver;
 
 /// 向 [`host`] 发送的请求，配合逐条控制的出口使用。
 fn request(method: &str, path: &str, extra: &str) -> String {
@@ -293,10 +294,12 @@ async fn a_blocked_response_does_not_hold_up_the_queue() {
 async fn a_finished_response_waits_for_a_slow_one_in_front() {
     let (heartbeat, stall) = (Duration::from_secs(3), Duration::from_millis(2_400));
     let mut gateway = Gateway::start(heartbeat).await;
-    let mut lab = TestEntry::with(gateway.address, TOKEN, None, LONG, stall);
     // 心跳期限短于等待时间：停读的隧道不能被误判为断开。
-    let Egress::Exit(exit) = &mut std::sync::Arc::get_mut(&mut lab.entry).unwrap().egress else { unreachable!() };
-    exit.heartbeat = heartbeat;
+    let inbound = json!({
+        "connectTimeoutMs": millis(LONG), "stallTimeoutMs": millis(stall), "heartbeatTimeoutMs": millis(heartbeat),
+    });
+    let plan = plan(gateway.address, json!({"inbound": inbound}));
+    let lab = TestEntry::over(router(plan, TOKEN, Resolver::new(Duration::ZERO)), None, true);
     let mut app = App::open(&lab).await;
     let large = pattern(16 << 20);
     app.send(get("/slow") + &get("/large") + &get("/small") + "CONNECT echo.test:7 HTTP/1.1\r\n\r\nearly").await;

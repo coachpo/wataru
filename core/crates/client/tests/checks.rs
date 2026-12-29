@@ -90,7 +90,7 @@ async fn run(runner: &Runner, plan: &Plan, signal: &Abort) -> (Vec<Report>, Vec<
 
 #[tokio::test]
 async fn a_fixed_check_sends_nothing_to_the_target() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = Target::new("127.0.0.1", site.local_addr().unwrap().port());
     let long = Duration::from_secs(5);
@@ -108,14 +108,14 @@ async fn a_fixed_check_sends_nothing_to_the_target() {
     drop(upstream);
     exit.drained().await;
     // 检查不进入业务统计，也不留下回执。
-    let sample = lab.entry.metrics.as_ref().unwrap().sample();
+    let sample = lab.entry.metrics.sample();
     assert_eq!((&sample["activeCount"], &sample["recentClosed"]), (&json!(0), &json!([])));
 }
 
 /// 目标接通后既不发言也不结束，例如等待客户端先开口的服务。结论不等它，后台收尾也只用到这项检查的期限。
 #[tokio::test]
 async fn a_silent_target_holds_neither_the_verdict_nor_the_slot() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = Target::new("127.0.0.1", site.local_addr().unwrap().port());
     let (long, limit) = (Duration::from_secs(60), Duration::from_secs(3));
@@ -133,12 +133,12 @@ async fn a_silent_target_holds_neither_the_verdict_nor_the_slot() {
     exit.drained().await;
     // 期限之前一直礼貌等待，到期才放弃。
     assert!((limit..limit * 3).contains(&started.elapsed()), "{:?}", started.elapsed());
-    assert_eq!(lab.entry.metrics.as_ref().unwrap().sample()["activeCount"], 0);
+    assert_eq!(lab.entry.metrics.sample()["activeCount"], 0);
 }
 
 #[tokio::test]
 async fn failures_are_attributed_to_the_entrys_own_report() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let unused = {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap().port()
@@ -324,7 +324,7 @@ fn pem(name: &str) -> Vec<u8> {
 #[tokio::test]
 async fn https_sites_may_leave_without_closing_tls() {
     let acceptor = TlsAcceptor::from(website());
-    let exit = TestExit::start(&["--max-connections=1"]).await;
+    let exit = TestExit::start(|config| config.common.max_connections = 1).await;
     let site = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
     let url = format!("https://localhost:{}/", site.local_addr().unwrap().port());
     for (answer, outcome, status) in [
@@ -366,7 +366,7 @@ async fn a_failed_site_still_sees_an_orderly_end() {
     };
     let garbage = |_: &[u8]| b"nonsense\r\n\r\nand more than that".to_vec();
     let oversized = |_: &[u8]| format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "a".repeat(20_000)).into_bytes();
-    let exit = TestExit::start(&["--max-connections=1"]).await;
+    let exit = TestExit::start(|config| config.common.max_connections = 1).await;
     type Answer = dyn Fn(&[u8]) -> Vec<u8>;
     for (scheme, answer, code) in [
         ("https", &handshake as &Answer, "UNABLE_TO_VERIFY_LEAF_SIGNATURE"),
@@ -400,7 +400,7 @@ async fn a_failed_site_still_sees_an_orderly_end() {
 /// 目标已经应答但正文停住。结论是超时，同时保留状态码，让用户看出目标其实有回应。
 #[tokio::test]
 async fn an_answer_that_stalls_keeps_its_status() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}/", site.local_addr().unwrap().port());
     let lab = TestEntry::new(exit.address);
@@ -420,7 +420,7 @@ async fn an_answer_that_stalls_keeps_its_status() {
 /// 应答已经读完、正在等站点关闭连接时撤销，不能再等满收尾期限。
 #[tokio::test]
 async fn cancelling_while_a_site_lingers_is_immediate() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}/", site.local_addr().unwrap().port());
     let lab = TestEntry::new(exit.address);
@@ -454,7 +454,7 @@ async fn cancelling_while_a_site_lingers_is_immediate() {
 /// SOCKS5 检查完整走一遍：协商、请求、读完正文、状态与内容核对。
 #[tokio::test]
 async fn proxied_checks_read_the_whole_answer() {
-    let exit = TestExit::start(&["--max-connections=1"]).await;
+    let exit = TestExit::start(|config| config.common.max_connections = 1).await;
     let site = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
     let port = site.local_addr().unwrap().port();
     let extra = "a".repeat(16 * 1024);

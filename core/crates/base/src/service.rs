@@ -1,4 +1,4 @@
-//! 监听、连接名额与停机信号。
+//! 监听与连接名额。
 
 use crate::{
     abort::Abort,
@@ -8,12 +8,10 @@ use crate::{
     log::{DROP_WINDOW, log},
     resolve::{Resolver, literal},
 };
-use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::{convert::Infallible, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    signal::unix::{Signal, SignalKind, signal},
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
 };
@@ -27,17 +25,6 @@ const HANDBACK: Duration = Duration::from_millis(100);
 pub struct Listening {
     pub socket: TcpListener,
     pub address: SocketAddr,
-}
-
-impl Listening {
-    /// 通知父进程已就绪。监管者、Linux 管理器和测试都以它为准，不解析日志。
-    pub fn announcement(&self, host: &str) -> Value {
-        json!({
-            "type": "listening", "host": host, "port": self.address.port(),
-            "boundAddress": address_text(&self.address),
-            "boundFamily": if self.address.is_ipv6() { "IPv6" } else { "IPv4" },
-        })
-    }
 }
 
 /// 绑定一个地址。主机名只取首个非链路本地的结果，`::` 同时接收 IPv4。
@@ -167,36 +154,6 @@ fn code_of(error: &io::Error) -> String {
     error.raw_os_error().and_then(errno_name).map_or_else(|| error.to_string(), str::to_owned)
 }
 
-/// 停机信号。要在报告就绪之前登记：此后随时可能收到信号，按默认处置会被当成异常退出。
-pub struct Signals {
-    interrupt: Signal,
-    terminate: Signal,
-}
-
-impl Signals {
-    pub fn watch() -> Self {
-        Self {
-            interrupt: signal(SignalKind::interrupt()).expect("无法登记 SIGINT"),
-            terminate: signal(SignalKind::terminate()).expect("无法登记 SIGTERM"),
-        }
-    }
-
-    /// 等到需要停机，返回写入日志的原因。`parent` 在父进程通道关闭时完成。
-    pub async fn stop_requested(mut self, parent: Option<impl Future<Output = ()>>) -> &'static str {
-        let disconnected = async {
-            match parent {
-                Some(parent) => parent.await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            _ = self.interrupt.recv() => "SIGINT",
-            _ = self.terminate.recv() => "SIGTERM",
-            () = disconnected => "disconnect",
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,8 +166,6 @@ mod tests {
         let fault = listen("127.0.0.1", port).await.err().unwrap();
         assert_eq!(fault.code(), "EADDRINUSE");
         assert_eq!(fault.to_string(), format!("端口 {port} 已被占用"));
-        let message = first.announcement("127.0.0.1");
-        assert_eq!((&message["port"], &message["boundFamily"]), (&json!(port), &json!("IPv4")));
     }
 
     #[tokio::test]

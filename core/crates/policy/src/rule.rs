@@ -18,6 +18,8 @@ pub enum Action {
     Proxy,
     /// 先试直连，建链失败再走代理。只对可以重拨的流式连接有意义，用户规则不会给出这个动作。
     Auto,
+    /// 不访问目标。
+    Reject,
 }
 
 /// 对一个目标的判定。`reason` 直接显示给用户。
@@ -177,11 +179,13 @@ impl Rule {
         let action = match rule["action"].as_str() {
             Some("proxy") => Action::Proxy,
             Some("direct") => Action::Direct,
-            _ => return Err(Fault::plain("需要指定直连或代理")),
+            Some("reject") => Action::Reject,
+            _ => return Err(Fault::plain("需要指定直连、代理或拒绝")),
         };
         let selection = |field: &str| match &rule[field] {
             Value::Null => Ok(None),
-            _ if action != Action::Proxy => Err(Fault::plain("直连规则不能指定出口或线路")),
+            _ if action == Action::Direct => Err(Fault::plain("直连规则不能指定出口或线路")),
+            _ if action == Action::Reject => Err(Fault::plain("拒绝规则不能指定出口或线路")),
             _ => text(field).map(|id| Some(id.to_owned())).ok_or_else(|| Fault::plain("出口或线路标识无效")),
         };
         let (endpoint_id, route_id) = (selection("endpointID")?, selection("routeID")?);

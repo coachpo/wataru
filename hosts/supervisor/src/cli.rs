@@ -15,7 +15,9 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, select};
-use wataru_base::{Fault, Result, cli::parse_timeout, clock::Timer, config::file_fault, instance::read_pid, ipc};
+use wataru_base::{Fault, Result, clock::Timer, config::file_fault};
+use wataru_process::{instance::read_pid, ipc};
+use wataru_roles::cli::parse_timeout;
 
 /// 等待后台实例完成首次监听的期限。
 pub const STARTUP_LIMIT: Duration = Duration::from_secs(15);

@@ -5,7 +5,6 @@
 
 use crate::{
     check::check,
-    cloudflared::edge_ready,
     package::{Package, Role},
     settings::Settings,
     uu,
@@ -27,6 +26,7 @@ use wataru_base::{
     Fault, Result,
     clock::{Tick, Timer, iso, sleep},
 };
+use wataru_transports::cloudflare::connector::edge_ready;
 
 /// 从派生进程算起，超过此时长仍未就绪则强制结束。
 const STARTUP_LIMIT: Duration = Duration::from_secs(15);
@@ -157,7 +157,10 @@ impl Service {
                 Ok(account) => Details::Account(account),
                 Err(fault) => Details::StatusError(fault.to_string()),
             }),
-            Role::Cloudflare if before.pid.is_some() => Some(Details::EdgeReady(edge_ready(before.metrics_port).await)),
+            Role::Cloudflare if before.pid.is_some() => Some(Details::EdgeReady(match before.metrics_port {
+                Some(port) => edge_ready(port).await,
+                None => None,
+            })),
             _ => None,
         };
         let mut component = self.component.borrow().clone();

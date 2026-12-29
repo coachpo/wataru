@@ -16,14 +16,17 @@ mod session;
 mod supervisor;
 #[cfg(test)]
 mod testing;
+mod work;
 mod worker;
 
 pub use command::{Command, command};
 pub use launch::{Launch, launch};
+pub use work::{Exit, Setup, Work};
 
 use serde_json::Value;
 use std::path::PathBuf;
-use wataru_base::{Result, log, sock::raise_file_limit};
+use wataru_base::Result;
+use wataru_process::{log, raise_file_limit};
 
 /// 内核可执行文件与对外标识。
 #[derive(Clone)]
@@ -59,18 +62,27 @@ fn run(role: impl Future<Output = Result<i32>>) -> ! {
     }
 }
 
-/// 受监管的入口。
+/// 受监管的进程：本地入口，或出口。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Role {
+pub enum Role {
     Client,
     Server,
 }
 
 impl Role {
+    /// 角色名，也是状态目录里各文件的前缀。
     fn name(self) -> &'static str {
         match self {
             Self::Client => "client",
             Self::Server => "server",
+        }
+    }
+
+    /// 事件和错误里的称呼。
+    fn title(self) -> &'static str {
+        match self {
+            Self::Client => "客户端",
+            Self::Server => "网络出口",
         }
     }
 

@@ -25,7 +25,6 @@ PROGRAMS = {
     "linux": {
         "bin/wataru": ("hosts", "wataru-app"),
         "bin/uu-host": ("transports/uu", "uu-host"),
-        "lib/wataru-identity": ("packaging/linux/identity", "wataru-identity"),
         "bin/cloudflared": None,
     },
     "darwin": {
@@ -34,7 +33,7 @@ PROGRAMS = {
         "Helpers/cloudflared": None,
     },
 }
-LOCKS = ("hosts/Cargo.lock", "transports/uu/Cargo.lock", "packaging/linux/identity/Cargo.lock")
+LOCKS = ("hosts/Cargo.lock", "transports/uu/Cargo.lock")
 # 决定声明内容的文件。声明记录它们的摘要，任何一份变化后都要重新生成。
 INPUTS = (
     *LOCKS, "core/Cargo.toml", "core/crates/*/Cargo.toml", "hosts/Cargo.toml", "hosts/*/Cargo.toml",

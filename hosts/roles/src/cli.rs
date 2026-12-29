@@ -1,10 +1,8 @@
 //! 命令行选项与数值解析。支持 `--flag value` 和 `--flag=value`，重复时后者生效。
 
-use crate::fault::{Fault, Result};
 use std::collections::HashMap;
+use wataru_base::{Fault, Result, config::MAX_TIMEOUT_MS};
 
-/// 超过此值的毫秒数在两端都不合法，协议字段也以它为上限。
-pub const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 /// 整数参数的上限，也是 JSON 数值能精确表示的最大整数。
 const MAX_INTEGER: u64 = (1 << 53) - 1;
 

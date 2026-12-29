@@ -5,7 +5,7 @@ use bytes::Bytes;
 use serde_json::json;
 use tokio::net::UdpSocket;
 use wataru_base::{Abort, Result};
-use wataru_routing::{Datagrams, Destination, Network, Purpose};
+use wataru_routing::{Datagrams, Destination, Purpose, Router};
 use wataru_tunnel::{
     Tunnel,
     packet::{Capabilities, Framer, Request, payloads},
@@ -19,12 +19,12 @@ fn ip_session() -> Destination {
     Destination { capture: Some("tun"), ..target("10.77.0.1", 0) }
 }
 
-async fn udp(network: &Arc<Network>, destination: &Destination, watch: &Recorder) -> Result<Datagrams> {
+async fn udp(network: &Arc<Router>, destination: &Destination, watch: &Recorder) -> Result<Datagrams> {
     let request = Request::Udp(destination.target.clone());
     soon(network.datagrams(&request, destination, &Abort::new(), watch)).await
 }
 
-async fn ip(network: &Arc<Network>) -> Result<Datagrams> {
+async fn ip(network: &Arc<Router>) -> Result<Datagrams> {
     soon(network.datagrams(&IP, &ip_session(), &Abort::new(), &Recorder::default())).await
 }
 
@@ -62,7 +62,7 @@ async fn the_application_decides_where_a_datagram_goes() {
     );
     let watch = Recorder::default();
     let local = from_app("org.test.local", "github.com", port);
-    let Datagrams::Direct(socket) = udp(&network, &local, &watch).await.unwrap() else { panic!("应当直连") };
+    let Datagrams::Direct { socket, .. } = udp(&network, &local, &watch).await.unwrap() else { panic!("应当直连") };
     socket.send(b"direct").await.unwrap();
     let mut buffer = [0; 16];
     let (length, _) = soon(site.recv_from(&mut buffer)).await.unwrap();
@@ -96,7 +96,9 @@ async fn undecided_datagrams_stay_direct() {
     let network = network(&[line("plain", "tcp", exit.port)], &names, json!({"policy": {"mode": "auto"}}));
     let watch = Recorder::default();
     let destination = Destination { ip: Some(LOCAL.into()), ..from_app("a", "unreachable.test", 9) };
-    let Datagrams::Direct(socket) = udp(&network, &destination, &watch).await.unwrap() else { panic!("应当直连") };
+    let Datagrams::Direct { socket, .. } = udp(&network, &destination, &watch).await.unwrap() else {
+        panic!("应当直连")
+    };
     assert_eq!(socket.peer_addr().unwrap().to_string(), "127.0.0.1:9");
     assert_eq!((&watch.path()["action"], watch.stages()), (&json!("direct"), vec!["DIRECT"]));
     let missing = udp(&network, &from_app("a", "missing.test", 9), &watch).await.err().unwrap();

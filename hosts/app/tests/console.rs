@@ -28,43 +28,42 @@ async fn preflight_names_the_field_and_leaves_nothing_behind() {
     let mut console = Console::open(CORE, &scratch.state());
     let config = |changes: Value| scratch.config(1, &changes);
     assert_eq!(console.expect("runtime", json!({})).await, json!({"version": env!("CARGO_PKG_VERSION")}));
-    assert_eq!(console.expect("identity", json!({"identity": config(json!({"caFile": ""}))})).await, json!({}));
-    assert_eq!(
-        console.expect("preflight", json!({"config": config(json!({}))})).await,
-        json!({"selectedRouteID": "tcp"})
-    );
+    let identity = |changes: Value| json!({"identity": scratch.identity(&changes)});
+    assert_eq!(console.expect("identity", identity(json!({"caFile": ""}))).await, json!({}));
+    // 控制台据此得知内核实际会用到哪些出口和线路。
+    let plan = json!({
+        "routeID": "tcp", "direct": false, "routes": ["tcp"], "endpoints": ["exit"], "needsRoutes": true,
+        "fixedTarget": null,
+    });
+    assert_eq!(console.expect("preflight", json!({"config": config(json!({}))})).await, plan);
 
     let ca = fixture::path("tls-ca.pem");
     for (field, value) in [("serverName", "bad/name"), ("tokenFile", &ca), ("caFile", &scratch.token())] {
-        let identity = config(json!({field: value}));
-        let reply = console.send("identity", json!({"identity": identity})).await;
+        let reply = console.send("identity", identity(json!({field: value}))).await;
         assert_eq!(failure(&reply), ("ERR_CONFIG", Some(field)));
+        let broken = config(json!({"endpoints": [scratch.identity(&json!({field: value}))]}));
+        let reply = console.send("preflight", json!({"config": broken})).await;
+        assert_eq!((failure(&reply), &reply["error"]["routeID"]), (("ERR_CONFIG", Some(field)), &json!("tcp")));
     }
-    let mut routes = config(json!({}))["routes"].clone();
-    routes[0]["serverName"] = "other.test".into();
-    let duplicate = json!([config(json!({}))["routes"][0], config(json!({}))["routes"][0]]);
+    let route = config(json!({}))["configuration"]["routes"][0].clone();
     let rule = |extra: Value| json!({"mode": "smart", "rules": [merge(json!({"id": "r", "type": "domain", "value": "a.test", "action": "proxy"}), &extra)]});
     let uu = |changes: Value| {
-        let settings = json!({
-            "helper": "/nonexistent", "stateDir": "/nonexistent", "deviceID": "device", "exitHost": HOST, "exitPort": 57723,
-        });
-        let route =
-            merge(config(json!({}))["routes"][0].clone(), &json!({"kind": "uu", "uu": merge(settings, &changes)}));
+        let settings = json!({"deviceID": "device", "exitHost": HOST, "exitPort": 57723});
+        let mut route = json!({"id": "tcp", "endpointID": "exit", "kind": "uu"});
+        route["uu"] = merge(settings, &changes);
         json!({"routes": [route]})
     };
     for (changes, field) in [
-        (json!({"listenPort": 1}), "dialPort"),
-        (json!({"selectedRouteID": "missing"}), "routes"),
-        (json!({"routes": routes}), "routes"),
-        (json!({"routes": duplicate}), "routes"),
+        (json!({"inbound": {"listenPort": 1}}), "dialPort"),
+        (json!({"selection": {}}), "selection"),
+        (json!({"selection": {"routeID": "missing"}}), "selection"),
+        (json!({"routes": [route, route]}), "routes"),
         (json!({"policy": rule(json!({"routeID": "missing"}))}), "policy"),
         (json!({"policy": rule(json!({"endpointID": "missing"}))}), "policy"),
         (json!({"dnsServers": ["dns.test"]}), "dnsServers"),
-        (json!({"bypass": ["10.0.0.0/33"]}), "bypass"),
+        (json!({"bypass": ["10.0.0.0/33"], "capture": {"mode": "tun", "mtu": 1400}}), "bypass"),
         (json!({"capture": {"mode": "tun", "mtu": 1279}}), "mtu"),
-        (json!({"capture": {"mode": "unknown"}}), "capture"),
-        (json!({"capture": {"mode": "transparent"}, "fixedTarget": "a.test:1"}), "capture"),
-        (json!({"routePolicy": "unknown"}), "routePolicy"),
+        (json!({"capture": {"mode": "transparent"}, "inbound": {"fixedTarget": "a.test:1"}}), "capture"),
         (uu(json!({"deviceID": " "})), "device"),
         (uu(json!({"exitPort": 0})), "exitHost"),
         (uu(json!({"exitHost": "a b"})), "exitHost"),
@@ -77,6 +76,12 @@ async fn preflight_names_the_field_and_leaves_nothing_behind() {
             assert_eq!(reply["error"]["message"], advice);
         }
     }
+    // 没有安装组件时不能启动用到它的线路，闲置的线路不受影响。
+    let reply = console.send("preflight", json!({"config": config(uu(json!({})))})).await;
+    assert_eq!(failure(&reply), ("ERR_UU_HELPER", None));
+    let mut idle = uu(json!({}))["routes"][0].clone();
+    idle["id"] = "idle".into();
+    console.expect("preflight", json!({"config": config(json!({"routes": [route, idle]}))})).await;
     assert_eq!(console.expect("snapshot", json!({})).await["state"], "absent");
     console.close().await;
     assert_eq!(fs::read_dir(scratch.state()).unwrap().count(), 0);
@@ -115,8 +120,8 @@ async fn the_whole_trust_file_is_checked() {
     let other = fs::read_to_string(fixture::path("tls-wrong-ca.pem")).unwrap().trim().to_owned() + "\n";
     let bundle = scratch.path().join("bundle.pem");
     let mut console = Console::open(CORE, &scratch.state());
-    let mut config = scratch.config(1, &json!({"caFile": bundle}));
-    config["routes"][0]["caFile"] = json!(bundle);
+    let identity = scratch.identity(&json!({"caFile": bundle}));
+    let config = scratch.config(1, &json!({"endpoints": [identity]}));
     for (name, text, valid) in [
         ("首行 BOM、CRLF、末行无换行", format!("\u{feff}{}", pem.replace('\n', "\r\n")), true),
         ("独立注释行和证书束", format!("{other}# 信任证书\n{pem}"), true),
@@ -125,7 +130,7 @@ async fn the_whole_trust_file_is_checked() {
         ("尾证书结束行截断", format!("{other}{}", &pem[..pem.len() - 1]), false),
     ] {
         fs::write(&bundle, text).unwrap();
-        for (action, extra) in [("identity", json!({"identity": config})), ("preflight", json!({"config": config}))] {
+        for (action, extra) in [("identity", json!({"identity": identity})), ("preflight", json!({"config": config}))] {
             let reply = console.send(action, extra).await;
             if valid {
                 assert_eq!(reply["outcome"], "succeeded", "{name}: {reply}");
@@ -188,7 +193,7 @@ async fn a_listener_that_cannot_open_points_at_its_setting() {
         (json!({"listenHost": "tunnel-unassigned.invalid"}), &["ENOTFOUND", "EAI_AGAIN", "EAI_FAIL"], "listenHost"),
         (json!({"listenPort": port}), &["EADDRINUSE"], "listenPort"),
     ] {
-        let config = scratch.config(1, &changes);
+        let config = scratch.config(1, &json!({"inbound": changes}));
         let reply = console.send("start", json!({"config": config, "routeID": "tcp", "configRevision": "v1"})).await;
         let (code, at) = failure(&reply);
         assert!(codes.contains(&code), "{changes}: {code}");
@@ -205,7 +210,7 @@ async fn an_instance_outlives_the_console_and_is_found_again() {
     let target = Tcp::echo().await;
     let mut first = Console::open(CORE, &scratch.state());
     // 固定目标不受分流规则影响，回环地址也交给出口。
-    let fixed = json!({"fixedTarget": format!("{HOST}:{}", target.port)});
+    let fixed = json!({"inbound": {"fixedTarget": format!("{HOST}:{}", target.port)}});
     let live = first.start(&scratch.config(exit.port, &fixed)).await;
     assert_eq!(live["outside"], json!([HOST]), "控制台据此让本地 TUN 避开线路自己的拨号");
     let entry = u16::try_from(live["boundPort"].as_u64().unwrap()).unwrap();
@@ -238,7 +243,7 @@ async fn a_fixed_target_is_confirmed_and_refuses_proxy_checks() {
     let scratch = Scratch::new();
     let mut console = Console::open(CORE, &scratch.state());
     for target in ["", "bad", "localhost:0", "1:2:3", "[::1]:65536"] {
-        let config = scratch.config(1, &json!({"fixedTarget": target}));
+        let config = scratch.config(1, &json!({"inbound": {"fixedTarget": target}}));
         assert_eq!(
             failure(&console.send("preflight", json!({"config": config})).await).1,
             Some("fixedTarget"),
@@ -247,9 +252,10 @@ async fn a_fixed_target_is_confirmed_and_refuses_proxy_checks() {
     }
     let exit = core().exit(HOST, 0, &[]).await;
     let target = Tcp::echo().await;
-    let config = scratch.config(exit.port, &json!({"fixedTarget": format!("{HOST}:{}", target.port)}));
+    let destination = format!("{HOST}:{}", target.port);
+    let config = scratch.config(exit.port, &json!({"inbound": {"fixedTarget": destination}}));
     let confirmed = console.expect("preflight", json!({"config": config})).await;
-    assert_eq!(confirmed["fixedTarget"], config["fixedTarget"]);
+    assert_eq!(confirmed["fixedTarget"], destination);
     let live = console.start(&config).await;
     let probe =
         |mode: &str, case: Value| json!({"expected": live, "probe": {"mode": mode, "probeID": "p", "cases": [case]}});
@@ -269,7 +275,7 @@ async fn a_wildcard_listener_is_checked_through_its_own_loopback() {
     for host in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
         let scratch = Scratch::new();
         let mut console = Console::open(CORE, &scratch.state());
-        let changes = json!({"listenHost": host, "fixedTarget": format!("{HOST}:{}", target.port)});
+        let changes = json!({"inbound": {"listenHost": host, "fixedTarget": format!("{HOST}:{}", target.port)}});
         let live = console.start(&scratch.config(exit.port, &changes)).await;
         let probe = json!({"mode": "fixed", "probeID": "p", "cases": [{"caseID": "c", "protocol": "TCP"}]});
         let checked = console.expect("probe", json!({"expected": live, "probe": probe})).await;
@@ -289,7 +295,7 @@ async fn a_full_entry_fails_checks_at_once_and_keeps_its_business() {
     let scratch = Scratch::new();
     let (exit, target) = (core().exit(HOST, 0, &[]).await, Tcp::echo().await);
     let mut console = Console::open(CORE, &scratch.state());
-    let changes = json!({"maxConnections": 1, "fixedTarget": format!("{HOST}:{}", target.port)});
+    let changes = json!({"inbound": {"maxConnections": 1, "fixedTarget": format!("{HOST}:{}", target.port)}});
     let live = console.start(&scratch.config(exit.port, &changes)).await;
     let mut business = TcpStream::connect((HOST, live["boundPort"].as_u64().unwrap() as u16)).await.unwrap();
     let mut echoed = [0; 6];
@@ -346,7 +352,7 @@ async fn full_checks_run_one_after_another_through_a_single_slot() {
     // 第三项的目标不说 TLS，在已经建立的隧道内失败，同样要释放名额。
     let plain = Tcp::start(|mut stream| async move { drop(stream.write_all(b"not tls").await) }).await;
     let mut console = Console::open(CORE, &scratch.state());
-    let live = console.start(&scratch.config(exit.port, &json!({"maxConnections": 1}))).await;
+    let live = console.start(&scratch.config(exit.port, &json!({"inbound": {"maxConnections": 1}}))).await;
     for round in 0..8 {
         let case = |id: &str, protocol: &str, url: String| json!({"caseID": id, "protocol": protocol, "url": url});
         let cases = [
@@ -379,7 +385,8 @@ async fn a_console_that_stops_reading_can_still_cancel_and_stop() {
     let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let mut owner = Console::open(CORE, &scratch.state());
     // 建链期限远长于下面的等待，连接断开只能是因为取消。
-    let config = scratch.config(silent.local_addr().unwrap().port(), &json!({"connectTimeoutMs": 60_000}));
+    let port = silent.local_addr().unwrap().port();
+    let config = scratch.config(port, &json!({"inbound": {"connectTimeoutMs": 60_000}}));
     let live = owner.start(&config).await;
     // 入口就绪后先探测一次线路。让它立即失败，之后的连接才来自检查。
     drop(soon(silent.accept()).await.unwrap());

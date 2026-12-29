@@ -7,35 +7,39 @@ use crate::{
     connection::Ends,
     metrics::{Addresses, Flow, Metrics, Protocol, Trace},
 };
-use std::{pin::pin, sync::Arc};
+use std::{pin::pin, sync::Arc, time::Duration};
 use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, within},
-    config::Common,
     log::log,
 };
-use wataru_routing::{Destination, Network, Purpose, Ready, Watch};
-use wataru_tunnel::{
-    Channel,
-    open::{Exit, open_tcp},
-    proto::connect_status,
-};
+use wataru_routing::{Destination, Limits, Purpose, Ready, Router};
+use wataru_tunnel::{Channel, proto::connect_status};
 
 /// 入口的运行环境，由全部本地连接共用。
 pub struct Entry {
-    pub common: Common,
-    pub egress: Egress,
+    pub router: Arc<Router>,
     /// 固定 TCP 目标，分流规则不会改变它的去向。
     pub target: Option<Target>,
-    pub metrics: Option<Arc<Metrics>>,
+    /// 不做分流，包括回环在内的全部目标都按默认出口处理。
+    pub unfiltered: bool,
+    pub metrics: Arc<Metrics>,
 }
 
-/// 业务从哪里出去。
-pub enum Egress {
-    /// 全部交给一个出口。
-    Exit(Exit),
-    /// 按规则和线路状态选择。
-    Network(Arc<Network>),
+impl Entry {
+    /// 普通业务按什么用途建链。
+    pub(crate) fn purpose(fixed: bool, unfiltered: bool) -> Purpose {
+        match (fixed, unfiltered) {
+            (true, _) => Purpose::Fixed,
+            (false, true) => Purpose::Unfiltered,
+            (false, false) => Purpose::Business,
+        }
+    }
+
+    /// 此刻生效的期限。换配置后只影响之后的等待。
+    pub fn limits(&self) -> Limits {
+        self.router.current().limits()
+    }
 }
 
 /// 发起建链的本地连接。
@@ -70,11 +74,11 @@ pub async fn open(
 ) -> Result<Opened, Refused> {
     let Origin { peer, ends, check, protocol } = origin;
     let target = &destination.target;
-    let trace = Trace::begin(entry.metrics.as_ref(), check, target, protocol);
+    let trace = Trace::begin(&entry.metrics, check, target, protocol);
     let signal = Abort::new();
-    let limit = entry.common.connect;
+    let limit = entry.limits().connect;
     let outcome = {
-        let mut work = pin!(within(limit, connect(entry, destination, check.is_some(), &signal, &trace)));
+        let mut work = pin!(within(limit, connect(entry, destination, check.is_some(), &signal, limit, &trace)));
         tokio::select! {
             biased;
             _ = gone => {
@@ -110,21 +114,10 @@ async fn connect(
     destination: &Destination,
     checking: bool,
     signal: &Abort,
+    limit: Duration,
     trace: &Trace,
 ) -> Result<Ready> {
-    match &entry.egress {
-        Egress::Exit(exit) => {
-            let tunnel = open_tcp(exit, &destination.target, signal, &|stage| trace.stage(stage)).await?;
-            Ok(Ready::from(Channel::Tunnel(tunnel)))
-        }
-        Egress::Network(network) => {
-            let purpose = match entry.target {
-                _ if checking => Purpose::Check,
-                Some(_) => Purpose::Fixed,
-                None => Purpose::Business,
-            };
-            let deadline = Tick::now() + entry.common.connect;
-            network.tcp(destination, purpose, signal, deadline, trace).await
-        }
-    }
+    let business = Entry::purpose(entry.target.is_some(), entry.unfiltered);
+    let purpose = if checking { Purpose::Check } else { business };
+    entry.router.tcp(destination, purpose, signal, Tick::now() + limit, trace).await
 }

@@ -10,7 +10,6 @@ mod cloudflared;
 mod command;
 mod control;
 mod doctor;
-mod files;
 mod install;
 mod options;
 mod package;

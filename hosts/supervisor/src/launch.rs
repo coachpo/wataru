@@ -1,12 +1,13 @@
 //! 桌面启动交接：控制台一侧的 [`launch`]，以及它派生的监管进程 [`hosted`]。
 
 use crate::{
-    Kernel,
+    Kernel, Role,
     cli::STARTUP_LIMIT,
     instance::{Identity, Instance, resolve},
     messages::{Accept, Claim, LaunchReply},
     session::Owner,
     supervisor::{Config, Desktop, Parent, supervise},
+    work::Work,
     worker::send_signal,
 };
 use rustix::process::{Signal, setsid};
@@ -27,17 +28,17 @@ use tokio::{
     select,
 };
 use uuid::Uuid;
-use wataru_base::{Abort, Fault, Result, clock::Timer, config::file_fault, ipc, profile::Network};
+use wataru_base::{Abort, Fault, Result, clock::Timer, config::file_fault};
+use wataru_process::ipc;
 
-/// 一次桌面启动。三个标识不能为空，它们随实例一起报告，供控制台核对归属。
+/// 一次桌面启动。三个标识随实例一起报告，供控制台核对归属。
 pub struct Launch {
     pub state_dir: PathBuf,
     pub request_id: String,
+    /// 默认出口所选的线路。本机直连和出口角色没有线路，为空串。
     pub route_id: String,
     pub config_revision: String,
-    /// 原样交给 `client` 角色的参数。
-    pub args: Vec<String>,
-    pub network: Option<Network>,
+    pub work: Work,
 }
 
 /// 经父子通道交给监管进程的启动资料，不出现在命令行和环境变量中。
@@ -50,8 +51,7 @@ struct Start {
     #[serde(rename = "routeID")]
     route_id: String,
     config_revision: String,
-    args: Vec<String>,
-    network: Option<Network>,
+    work: Work,
 }
 
 pub fn cancelled() -> Fault {
@@ -62,30 +62,24 @@ pub fn cancelled() -> Fault {
 ///
 /// 只有监管进程确认交接后才算成功，此后它独立运行。取消、超时或任何一步核对不符，都只终止自己启动的
 /// 这个进程，并在它退出之后才返回，因此失败时不会留下实例。实例继承调用方的环境变量，其中的 `TUNNEL_*`
-/// 会成为入口参数的默认值，不应生效的须由调用方事先清除。
+/// 会成为出口参数的默认值，不应生效的须由调用方事先清除。
 pub async fn launch(kernel: &Kernel, launch: Launch, signal: &Abort) -> Result<Value> {
     if signal.is_aborted() {
         return Err(cancelled());
     }
-    let Launch { state_dir, request_id, route_id, config_revision, args, network } = launch;
-    if [&request_id, &route_id, &config_revision].iter().any(|id| id.is_empty()) {
-        return Err(Fault::new("ERR_CONFIG", "缺少启动请求、线路或配置标识"));
+    let Launch { state_dir, request_id, route_id, config_revision, work } = launch;
+    if request_id.is_empty() || config_revision.is_empty() {
+        return Err(Fault::new("ERR_CONFIG", "缺少启动请求或配置标识"));
     }
-    if network.as_ref().is_some_and(|network| network.selected_route_id != route_id) {
+    if work.route_id()? != route_id {
         return Err(Fault::new("ERR_CONFIG", "启动线路与所选线路不一致"));
     }
     let state_dir = resolve(state_dir)?;
-    let log = open_log(&state_dir)?;
+    let log = open_log(&state_dir, work.role())?;
     let ((sender, mut receiver), channel) = ipc::pair()?;
     let mut child = spawn(kernel, &state_dir, channel, log).map_err(|_| startup("无法启动监管进程"))?;
-    let start = Start {
-        state_dir: state_dir.to_string_lossy().into_owned(),
-        request_id,
-        route_id,
-        config_revision,
-        args,
-        network,
-    };
+    let start =
+        Start { state_dir: state_dir.to_string_lossy().into_owned(), request_id, route_id, config_revision, work };
     sender.send(&start);
 
     let mut limit = Timer::after(STARTUP_LIMIT);
@@ -132,8 +126,8 @@ pub async fn launch(kernel: &Kernel, launch: Launch, signal: &Abort) -> Result<V
 }
 
 /// 状态目录和日志只对当前用户可见。
-fn open_log(state_dir: &Path) -> Result<File> {
-    let log = state_dir.join("client.log");
+fn open_log(state_dir: &Path, role: Role) -> Result<File> {
+    let log = state_dir.join(format!("{}.log", role.name()));
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -184,12 +178,16 @@ pub async fn hosted(kernel: Kernel) -> Result<i32> {
     let mut parent = Parent::inherited()?.ok_or_else(|| Fault::plain("监管进程只能由控制台启动"))?;
     // 脱离控制台的会话，界面退出后继续运行。
     setsid().map_err(io::Error::from)?;
-    let Some(Start { state_dir, request_id, route_id, config_revision, args, network }) = parent.receiver.recv().await
-    else {
+    let Some(Start { state_dir, request_id, route_id, config_revision, work }) = parent.receiver.recv().await else {
         return Ok(1);
     };
+    // 入口的配置经私有通道交给它，命令行为空。
+    let args = match &work {
+        Work::Client(_) => Vec::new(),
+        Work::Server(exit) => exit.args.clone(),
+    };
     let config = Config {
-        identity: Identity::desktop(&kernel, Path::new(&state_dir))?,
+        identity: Identity::desktop(&kernel, work.role(), Path::new(&state_dir))?,
         args,
         restart_delay: Duration::from_secs(1),
         max_delay: Duration::from_secs(30),
@@ -198,7 +196,7 @@ pub async fn hosted(kernel: Kernel) -> Result<i32> {
         Ok(instance) => {
             let supervisor_id = Uuid::new_v4().to_string();
             let owner = Owner { request_id, route_id, config_revision, supervisor_id };
-            Ok(supervise(kernel, config, instance, Some(Desktop { owner, network }), Some(parent)).await)
+            Ok(supervise(kernel, config, instance, Some(Desktop { owner, work }), Some(parent)).await)
         }
         Err(fault) => {
             // 可能已有实例在运行，启动方要先核对，不能当作什么都没有发生。
@@ -213,6 +211,7 @@ pub async fn hosted(kernel: Kernel) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::Exit;
     use serde_json::json;
 
     #[test]
@@ -226,8 +225,7 @@ mod tests {
             request_id: "start".into(),
             route_id: "route".into(),
             config_revision: "v1".into(),
-            args: Vec::new(),
-            network: None,
+            work: Work::Server(Exit { args: Vec::new(), connector: None }),
         };
         let claim = Claim { request_id: "start".into(), supervisor_id: "supervisor".into(), run_id: "run".into() };
         assert!(start.matches(&claim, &data));

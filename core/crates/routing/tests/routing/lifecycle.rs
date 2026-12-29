@@ -156,10 +156,10 @@ async fn projections_leave_the_outer_connections_alone() {
         json!({"capture": {"mode": "tun", "mtu": 1280}, "policy": {"mode": "proxy"}, "dnsServers": ["9.9.9.9"]}),
     );
     let mut changes = network.changes();
-    assert_eq!(network.outside(), ["edge.example.test"]);
+    assert_eq!(network.current().outside(), ["edge.example.test"]);
     let outside = |line: &Line, list: &[&str]| line.status(json!({"outside": list}));
     network.update(vec![outside(&lines[0], &["192.0.2.7", "192.0.2.1"]), outside(&lines[1], &["192.0.2.7"])]);
-    assert_eq!(network.outside(), ["192.0.2.1", "192.0.2.7", "edge.example.test"]);
+    assert_eq!(network.current().outside(), ["192.0.2.1", "192.0.2.7", "edge.example.test"]);
     assert!(changes.has_changed().unwrap());
     changes.borrow_and_update();
     // 地址相同、次序不同不算变化。
@@ -173,7 +173,7 @@ async fn projections_leave_the_outer_connections_alone() {
     assert!(projection.excluded.contains(&"192.0.2.7/32".into()) && projection.unsupported.is_empty());
     let fault = network.routes(&["9.9.9.9".into()]).unwrap_err();
     assert_eq!(fault.code(), "ERR_POLICY_DNS_ROUTE");
-    assert_eq!(network.profile().selected_route_id, "plain");
+    assert_eq!(network.current().plan().remote().unwrap().route_id, "plain");
 }
 
 #[tokio::test]
@@ -196,7 +196,7 @@ async fn system_resolvers_depend_on_how_traffic_is_taken_over() {
             "capture": {"mode": mode, "mtu": 1280, "dnsProxy": dns_proxy}, "policy": policy, "dnsServers": servers,
         });
         let network = network(&[line("plain", "tcp", 1)], &names, options);
-        assert_eq!(network.resolvers(), expected, "{policy} {servers}");
+        assert_eq!(network.current().resolvers(), expected, "{policy} {servers}");
     }
 }
 

@@ -23,11 +23,8 @@ COPY core/ core/
 
 FROM core AS linux
 ENV WATARU_RUNTIME_CACHE=/runtime
-COPY packaging/linux/identity/ packaging/linux/identity/
 COPY packaging/runtime/ packaging/runtime/
-RUN cargo fetch --locked --manifest-path packaging/linux/identity/Cargo.toml \
-    --target "$(rustc -vV | sed -n 's/^host: //p')" && \
-    python3 -IB packaging/runtime/fetch.py linux "$(dpkg --print-architecture)" /tmp/preflight
+RUN python3 -IB packaging/runtime/fetch.py linux "$(dpkg --print-architecture)" /tmp/preflight
 
 FROM python:3.11-bookworm AS linux-verify
 RUN apt-get update -qq && \

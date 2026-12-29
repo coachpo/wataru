@@ -5,9 +5,8 @@
 use crate::{
     checks::{Check, Progress},
     connection::Ends,
-    events::{Event, Publisher, event},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -16,16 +15,18 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
-use tokio::runtime::Handle;
+use tokio::sync::Notify;
 use uuid::Uuid;
 use wataru_base::{
-    Fault, Target,
+    Abort, Fault, Target,
     clock::{Tick, iso, sleep},
+    events::{Event, Publisher, event},
     fault::{ABORTED, TIMED_OUT},
     listener::address_text,
+    tasks::Tasks,
 };
 use wataru_policy::Action;
-use wataru_routing::{Path, Watch};
+use wataru_routing::{Path, REJECTED, Watch};
 use wataru_tunnel::{
     meter::{Meter, Phase},
     open::stage,
@@ -39,7 +40,7 @@ const MAX_RECEIPTS: usize = 128;
 const MAX_RECEIPT_BYTES: usize = 96 * 1024;
 
 /// 入口协议，也是日志中的标签。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {
     #[serde(rename = "TCP")]
     Tcp,
@@ -107,9 +108,13 @@ impl Addresses {
 pub struct Metrics {
     publisher: Publisher,
     /// 流可能在运行时关闭途中丢弃，那时没有当前上下文可用。
-    runtime: Handle,
+    tasks: Tasks,
     started: Tick,
+    /// 入口停止时触发，全部业务流随之中断。
+    closing: Abort,
     state: Mutex<State>,
+    /// 有业务流结束。
+    ended: Notify,
 }
 
 #[derive(Default)]
@@ -127,14 +132,41 @@ struct Active {
     opened: Tick,
     direct: bool,
     meter: Arc<Meter>,
+    /// 由用户断开时触发。
+    signal: Abort,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Totals {
-    up: u64,
-    down: u64,
-    direct_up: u64,
-    direct_down: u64,
+/// 累计的应用字节。`direct_*` 是其中直连的部分。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub up: u64,
+    pub down: u64,
+    pub direct_up: u64,
+    pub direct_down: u64,
+}
+
+/// 一条已交接的业务流。没有的信息留空，不作猜测。
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connection {
+    #[serde(rename = "tunnelID")]
+    pub id: String,
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub action: Option<Action>,
+    /// 走这条路径的依据。
+    pub reason: Option<String>,
+    #[serde(rename = "ruleID")]
+    pub rule_id: Option<String>,
+    #[serde(rename = "endpointID")]
+    pub endpoint_id: Option<String>,
+    #[serde(rename = "routeID")]
+    pub route_id: Option<String>,
+    pub app: Option<String>,
+    pub elapsed_ms: u64,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
 }
 
 impl Totals {
@@ -188,9 +220,21 @@ impl Receipts {
 }
 
 impl Metrics {
-    /// 须在运行时之内调用。
-    pub fn new(publisher: Publisher) -> Arc<Self> {
-        Arc::new(Self { publisher, runtime: Handle::current(), started: Tick::now(), state: Mutex::default() })
+    pub fn new(publisher: Publisher, tasks: Tasks) -> Arc<Self> {
+        let (closing, ended) = (Abort::new(), Notify::new());
+        Arc::new(Self { publisher, tasks, started: Tick::now(), closing, state: Mutex::default(), ended })
+    }
+
+    /// 中断全部业务流，并等到它们释放两端。直接丢弃会让应用看到正常的结束，把截断的内容当作完整。
+    pub async fn interrupt(&self, reason: Fault) {
+        self.closing.abort(reason);
+        loop {
+            let ended = self.ended.notified();
+            if self.state.lock().expect("计量锁").active.is_empty() {
+                return;
+            }
+            ended.await;
+        }
     }
 
     pub fn publish(&self, event: Event) {
@@ -205,7 +249,7 @@ impl Metrics {
         state.recent.trim(now);
         let mut totals = state.closed;
         let mut tunnels = Vec::with_capacity(state.active.len());
-        for Active { row, opened, direct, meter } in state.active.values() {
+        for Active { row, opened, direct, meter, .. } in state.active.values() {
             let (up, down) = (meter.up(), meter.down());
             totals.add(up, down, *direct);
             let mut row = row.clone();
@@ -229,10 +273,34 @@ impl Metrics {
         }))
     }
 
+    /// 当前的业务流，按建立顺序排列。
+    pub fn connections(&self) -> Vec<Connection> {
+        let Some(Value::Array(rows)) = self.sample().remove("tunnels") else {
+            unreachable!("采样总有连接列表")
+        };
+        rows.into_iter().map(|row| serde_json::from_value(row).expect("字段由本模块写入")).collect()
+    }
+
+    pub fn totals(&self) -> Totals {
+        let state = self.state.lock().expect("计量锁");
+        let mut totals = state.closed;
+        for Active { direct, meter, .. } in state.active.values() {
+            totals.add(meter.up(), meter.down(), *direct);
+        }
+        totals
+    }
+
+    /// 断开一条业务流，两端都按中断处理。没有这条流时返回 `false`。
+    pub fn disconnect(&self, id: &str) -> bool {
+        let state = self.state.lock().expect("计量锁");
+        let found = state.active.values().find(|active| active.row["tunnelID"] == id);
+        found.inspect(|active| active.signal.abort(Fault::aborted("连接已由用户断开"))).is_some()
+    }
+
     /// 结束一条流：计入累计量，留下回执。返回交接至今的毫秒数。
     fn close(self: &Arc<Self>, key: u64) -> u64 {
         let mut state = self.state.lock().expect("计量锁");
-        let Active { mut row, opened, direct, meter } = state.active.remove(&key).expect("每条流只结束一次");
+        let Active { mut row, opened, direct, meter, .. } = state.active.remove(&key).expect("每条流只结束一次");
         let now = Tick::now();
         let elapsed = millis(now.saturating_since(opened));
         let (up, down) = (meter.up(), meter.down());
@@ -241,12 +309,14 @@ impl Metrics {
         state.recent.add(row, now);
         if !mem::replace(&mut state.recent.expiring, true) {
             let metrics = Arc::downgrade(self);
-            self.runtime.spawn(async move {
+            self.tasks.spawn(async move {
                 while let Some(wait) = metrics.upgrade().and_then(|metrics| metrics.expire()) {
                     sleep(wait).await;
                 }
             });
         }
+        drop(state);
+        self.ended.notify_waiters();
         elapsed
     }
 
@@ -261,7 +331,7 @@ impl Metrics {
     }
 }
 
-/// 一次建链的观察者。没有监管者时不产生事件，只记住当前阶段供日志使用。
+/// 一次建链的观察者。
 pub struct Trace {
     kind: Observed,
     protocol: Protocol,
@@ -269,7 +339,6 @@ pub struct Trace {
 }
 
 enum Observed {
-    Nothing,
     Check(Arc<Check>),
     Business(Box<Business>),
 }
@@ -285,15 +354,10 @@ struct Business {
 }
 
 impl Trace {
-    pub fn begin(
-        metrics: Option<&Arc<Metrics>>,
-        check: Option<&Arc<Check>>,
-        target: &Target,
-        protocol: Protocol,
-    ) -> Self {
-        let kind = match (check, metrics) {
-            (Some(check), _) => Observed::Check(check.clone()),
-            (None, Some(metrics)) => {
+    pub fn begin(metrics: &Arc<Metrics>, check: Option<&Arc<Check>>, target: &Target, protocol: Protocol) -> Self {
+        let kind = match check {
+            Some(check) => Observed::Check(check.clone()),
+            None => {
                 let id = Uuid::new_v4();
                 let meta = event(json!({
                     "source": "client", "protocol": protocol, "tunnelID": id.to_string(), "target": target.to_string(),
@@ -307,7 +371,6 @@ impl Trace {
                     path: Mutex::default(),
                 }))
             }
-            (None, None) => Observed::Nothing,
         };
         Self { kind, protocol, stage: Mutex::new(stage::CONNECT) }
     }
@@ -318,7 +381,6 @@ impl Trace {
         let stage = fault.stage.as_deref().unwrap_or(current).to_owned();
         let code = if fault.code().is_empty() { "ERR_TUNNEL" } else { fault.code() };
         match &self.kind {
-            Observed::Nothing => {}
             Observed::Check(check) => {
                 // 检查没有“线路”这一步，按故障所属的层次显示。
                 let shown = match stage.as_str() {
@@ -329,11 +391,17 @@ impl Trace {
                 check.report(Progress { code: Some(code.to_owned()), result: fault.status, ..Progress::at(shown) });
             }
             Observed::Business(business) => {
-                let message = fault.status.map_or("隧道建立失败", target_error);
+                // 规则拒绝是按配置办事，不是隧道故障，也没有出口的 RESULT。
+                let rejected = fault.is(REJECTED);
+                let (kind, level, message, result) = match fault.status {
+                    _ if rejected => ("tunnel.rejected", "INFO", "已按规则拒绝", None),
+                    Some(status) => ("tunnel.failed", "ERROR", target_error(status), Some(status)),
+                    None => ("tunnel.failed", "ERROR", "隧道建立失败", None),
+                };
                 let mut failure = business.meta.lock().expect("事件字段锁").clone();
                 failure.extend(event(json!({
-                    "stage": stage, "code": code, "resultByte": fault.status, "level": "ERROR",
-                    "kind": "tunnel.failed", "message": message, "elapsedMs": millis(business.started.elapsed()),
+                    "stage": stage, "code": code, "resultByte": result, "level": level, "kind": kind,
+                    "message": message, "elapsedMs": millis(business.started.elapsed()),
                 })));
                 business.metrics.publish(failure);
             }
@@ -344,18 +412,18 @@ impl Trace {
     /// 业务正式交接，从此刻开始计数。返回的 [`Flow`] 丢弃时视为两端都已关闭。
     pub fn hand_over(self, meter: &Arc<Meter>, addresses: Addresses) -> Flow {
         let business = match self.kind {
-            Observed::Nothing => return Flow(Kind::Nothing),
             Observed::Check(check) => {
                 check.hand_over();
                 let fixed = self.protocol == Protocol::Tcp;
                 let stage = if fixed { stage::OPEN } else { "RESPONSE" };
                 check.report(Progress { connected: fixed, ..Progress::at(stage) });
-                return Flow(Kind::Check(check));
+                return Flow { kind: Kind::Check(check), signal: Abort::new() };
             }
             Observed::Business(business) => *business,
         };
         meter.start();
         let Business { metrics, id, target, started, meta, path } = business;
+        let signal = metrics.closing.child();
         let meta = meta.into_inner().expect("事件字段锁");
         let path = path.into_inner().expect("路径锁");
         let direct = path.as_ref().is_some_and(|path| path.action == Action::Direct);
@@ -371,7 +439,7 @@ impl Trace {
             let mut state = metrics.state.lock().expect("计量锁");
             state.next += 1;
             let key = state.next;
-            state.active.insert(key, Active { row, opened, direct, meter: meter.clone() });
+            state.active.insert(key, Active { row, opened, direct, meter: meter.clone(), signal: signal.clone() });
             key
         };
         let mut started = meta.clone();
@@ -380,7 +448,8 @@ impl Trace {
             "elapsedMs": open_ms,
         })));
         metrics.publish(started);
-        Flow(Kind::Business(Box::new(ActiveFlow { metrics, key, meta, outcome: Mutex::default() })))
+        let kind = Kind::Business(Box::new(ActiveFlow { metrics, key, meta, outcome: Mutex::default() }));
+        Flow { kind, signal }
     }
 }
 
@@ -401,10 +470,12 @@ impl Watch for Trace {
 }
 
 /// 一条已交接的业务流。
-pub struct Flow(Kind);
+pub struct Flow {
+    kind: Kind,
+    signal: Abort,
+}
 
 enum Kind {
-    Nothing,
     Check(Arc<Check>),
     Business(Box<ActiveFlow>),
 }
@@ -425,12 +496,17 @@ struct Outcome {
 
 impl Flow {
     pub fn check(&self) -> Option<&Arc<Check>> {
-        if let Kind::Check(check) = &self.0 { Some(check) } else { None }
+        if let Kind::Check(check) = &self.kind { Some(check) } else { None }
+    }
+
+    /// 用户要求断开这条流时触发，转发必须随它结束。
+    pub fn signal(&self) -> &Abort {
+        &self.signal
     }
 
     /// 转发或隧道中断，只保留首个原因。
     pub fn interrupted(&self, fault: &Fault) {
-        if let Kind::Business(flow) = &self.0 {
+        if let Kind::Business(flow) = &self.kind {
             let code = Some(fault.code()).filter(|code| !code.is_empty());
             flow.outcome.lock().expect("结果锁").relay.get_or_insert_with(|| {
                 event(json!({
@@ -443,8 +519,7 @@ impl Flow {
 
     /// 单个 HTTP 请求没有得到完整响应。
     pub fn response_failed(&self, code: &str) {
-        match &self.0 {
-            Kind::Nothing => {}
+        match &self.kind {
             Kind::Check(check) => {
                 check.report(Progress { code: Some(code.to_owned()), ..Progress::at("RESPONSE") });
             }
@@ -467,7 +542,7 @@ impl Flow {
 
 impl Drop for Flow {
     fn drop(&mut self) {
-        let Kind::Business(flow) = &mut self.0 else { return };
+        let Kind::Business(flow) = &mut self.kind else { return };
         let ActiveFlow { metrics, key, meta, outcome } = &mut **flow;
         let elapsed = metrics.close(*key);
         let Outcome { response, relay } = mem::take(outcome.get_mut().expect("结果锁"));
@@ -482,10 +557,10 @@ impl Drop for Flow {
 }
 
 /// 本地请求在建链之前就被拒绝。
-pub fn reject(metrics: Option<&Arc<Metrics>>, check: Option<&Arc<Check>>, protocol: Option<Protocol>, code: &str) {
+pub fn reject(metrics: &Metrics, check: Option<&Arc<Check>>, protocol: Option<Protocol>, code: &str) {
     if let Some(check) = check {
         check.report(Progress { code: Some(code.to_owned()), ..Progress::at("LOCAL") });
-    } else if let Some(metrics) = metrics {
+    } else {
         metrics.publish(event(json!({
             "source": "client", "level": "WARN", "kind": "client.rejected", "stage": "LOCAL",
             "protocol": protocol, "code": code, "message": "本地代理请求被拒绝",
@@ -497,18 +572,16 @@ pub fn reject(metrics: Option<&Arc<Metrics>>, check: Option<&Arc<Check>>, protoc
 mod tests {
     use super::*;
     use tokio::time::advance;
-    use wataru_base::ipc;
 
     const PORT: u16 = 1000;
 
     fn start() -> Arc<Metrics> {
-        let ((sender, _), _) = ipc::pair().unwrap();
-        Metrics::new(Publisher::new(sender))
+        Metrics::new(Publisher::default(), Tasks::new())
     }
 
     /// 建立并立即结束一条连接。`reason` 用来撑大它的回执。
     fn finish(metrics: &Arc<Metrics>, port: u16, reason: &str) {
-        let trace = Trace::begin(Some(metrics), None, &Target::new("test.invalid", port), Protocol::Http);
+        let trace = Trace::begin(metrics, None, &Target::new("test.invalid", port), Protocol::Http);
         trace.path(Path {
             action: Action::Proxy,
             reason: reason.into(),

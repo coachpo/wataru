@@ -21,6 +21,7 @@ socket2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 wataru-base.workspace = true
+wataru-config.workspace = true
 wataru-dns.workspace = true
 wataru-policy.workspace = true
 wataru-routing.workspace = true

@@ -2,7 +2,7 @@
 
 #![allow(dead_code, reason = "各测试文件只用到其中一部分")]
 
-use crate::lab::{FIXTURES, TOKEN, TestEntry, identity, local, soon};
+use crate::lab::{FIXTURES, TOKEN, TestEntry, local, millis, plan, router, soon};
 use serde_json::json;
 use std::{
     fs,
@@ -21,9 +21,8 @@ use tokio::{
     sync::mpsc,
     task::JoinHandle,
 };
-use wataru_base::{Fault, Target, config::Token, service::listen, sock};
-use wataru_client::{connection::Local, http, open::Egress};
-use wataru_routing::{Network, Options};
+use wataru_base::{Fault, Target, config::Token, resolve::Resolver, service::listen, sock};
+use wataru_client::{connection::Local, http};
 use wataru_tls::ServerTls;
 use wataru_tunnel::{Tcp, Tunnel, handshake::admit, proto::read_target, proto::status};
 
@@ -348,17 +347,9 @@ pub fn patient(server: SocketAddr) -> TestEntry {
 
 /// 规则判为直连的入口：上游是到源站的普通 TCP 连接。
 pub fn direct() -> TestEntry {
-    let profile = json!({
-        "routes": [{"id": "tcp", "endpointID": "exit", "kind": "tcp"}], "endpointID": "exit", "selectedRouteID": "tcp",
-        "routePolicy": "locked", "policy": {"mode": "direct"}, "capture": {"mode": "manual"},
-    });
-    let mut lab = patient(([127, 0, 0, 1], 9).into());
-    let entry = Arc::get_mut(&mut lab.entry).unwrap();
-    let options =
-        Options { common: entry.common.clone(), identity: Some(identity(TOKEN)), rules_file: None, notify: None };
-    let network = Network::new(serde_json::from_value(profile).unwrap(), Vec::new(), options).unwrap();
-    entry.egress = Egress::Network(network);
-    lab
+    let inbound = json!({"connectTimeoutMs": millis(LONG), "stallTimeoutMs": millis(LONG * 6)});
+    let plan = plan(([127, 0, 0, 1], 9).into(), json!({"inbound": inbound, "policy": {"mode": "direct"}}));
+    TestEntry::over(router(plan, TOKEN, Resolver::new(Duration::ZERO)), None, false)
 }
 
 /// 路径各自对应一个目标主机。并行建立的隧道到达出口的先后不固定，接通之前只能靠主机分辨是哪条请求。

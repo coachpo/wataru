@@ -8,13 +8,13 @@ use bytes::Bytes;
 use serde_json::json;
 use wataru_base::{Abort, Result};
 use wataru_dns::{Context, Transport};
-use wataru_routing::{Network, Purpose};
+use wataru_routing::{Purpose, Router};
 use wataru_tunnel::proto::status;
 
 pub const UDP: Context<'static> =
     Context { host: "192.0.2.1", port: 53, protocol: Transport::Udp, app: None, component: None };
 
-pub async fn ask(network: &Network, packet: &[u8], context: Context<'_>) -> Result<Bytes> {
+pub async fn ask(network: &Router, packet: &[u8], context: Context<'_>) -> Result<Bytes> {
     soon(network.answer_dns(packet, &context, &Abort::new())).await
 }
 

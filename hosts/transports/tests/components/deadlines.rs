@@ -4,17 +4,20 @@ use crate::stage::{Frozen, Run, Stage, cloudflare_route, freeze, guard, is_alive
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, advance};
-use wataru_base::{
-    Abort, Fault,
-    profile::{RouteState, RouteStatus},
-};
+use wataru_base::{Abort, Fault};
+use wataru_config::{RouteState, RouteStatus};
 use wataru_transports::{
-    Report, cloudflare,
+    Carrier, Line, Report, cloudflare,
     uu::{self, Command},
 };
 
 const fn ms(count: u64) -> Duration {
     Duration::from_millis(count)
+}
+
+fn access(line: Line) -> cloudflare::Access {
+    let Carrier::Cloudflare(access) = line.carrier else { panic!("不是 Cloudflare 线路") };
+    access
 }
 
 fn code(status: &RouteStatus) -> &str {
@@ -57,7 +60,7 @@ async fn an_overdue_command_blames_the_service_unless_it_stays_on_this_machine()
 async fn a_version_query_that_hangs_is_ended() {
     let stage = Stage::new();
     let component = stage.fake("cloudflared", "");
-    let route = cloudflare_route("cf", &component.path, "/state").cloudflare.unwrap();
+    let route = access(cloudflare_route("cf", &component.path, "/state"));
     let _clock = Frozen::new();
     let script = async {
         let mut puppet = component.started().await;
@@ -99,7 +102,7 @@ async fn a_component_that_ignores_cancellation_is_killed_after_two_seconds() {
 async fn an_access_login_nobody_completes_is_ended() {
     let stage = Stage::new();
     let component = stage.cloudflared("cloudflared", "");
-    let route = cloudflare_route("cf", &component.path, &stage.path("Access")).cloudflare.unwrap();
+    let route = access(cloudflare_route("cf", &component.path, &stage.path("Access")));
     let (guard, signal) = (guard(), Abort::new());
     let _clock = Frozen::new();
     let script = async {
@@ -209,7 +212,7 @@ async fn a_frozen_guard_cannot_hold_up_the_stop() {
 async fn a_frozen_guard_cannot_hold_up_a_cancelled_login() {
     let stage = Stage::new();
     let component = stage.cloudflared("cloudflared", "");
-    let route = cloudflare_route("cf", &component.path, &stage.path("Access")).cloudflare.unwrap();
+    let route = access(cloudflare_route("cf", &component.path, &stage.path("Access")));
     let (guard, signal) = (guard(), Abort::new());
     let clock = Frozen::new();
     let script = async {

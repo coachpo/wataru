@@ -29,7 +29,7 @@ const GRANTED: [u8; 12] = [5, 0, 5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 
 #[tokio::test]
 async fn a_fixed_target_may_speak_first() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let (listener, port) = site().await;
     let target = Target::new("127.0.0.1", port);
     let mut lab = TestEntry::with(exit.address, TOKEN, Some(target.clone()), LONG, LONG);
@@ -45,7 +45,7 @@ async fn a_fixed_target_may_speak_first() {
     let mut received = Vec::new();
     soon(upstream.read_to_end(&mut received)).await.unwrap();
     assert_eq!(received, b"bye");
-    let sample = lab.entry.metrics.as_ref().unwrap().sample();
+    let sample = lab.entry.metrics.sample();
     assert_eq!((&sample["activeCount"], &sample["tunnels"][0]["phase"]), (&1.into(), &"halfClosed".into()));
     assert_eq!(sample["tunnels"][0]["peerPort"], app.local_addr().unwrap().port());
     assert_eq!(sample["recentClosed"], serde_json::json!([]));
@@ -57,7 +57,7 @@ async fn a_fixed_target_may_speak_first() {
     assert_eq!(events[0]["message"], "隧道已建立");
     assert_eq!(events[0]["target"], format!("127.0.0.1:{port}"));
     assert_eq!(events[0]["tunnelID"], events[1]["tunnelID"]);
-    let sample = lab.entry.metrics.as_ref().unwrap().sample();
+    let sample = lab.entry.metrics.sample();
     assert_eq!((&sample["upBytes"], &sample["downBytes"], &sample["activeCount"]), (&3.into(), &11.into(), &0.into()));
     assert_eq!(sample["proxyUpBytes"], 3);
     let receipt = &sample["recentClosed"][0];
@@ -67,7 +67,7 @@ async fn a_fixed_target_may_speak_first() {
 
 #[tokio::test]
 async fn an_unreachable_fixed_target_resets_the_application() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let (_, port) = site().await;
     let target = Target::new("127.0.0.1", port);
     let mut lab = TestEntry::with(exit.address, TOKEN, Some(target.clone()), LONG, LONG);
@@ -82,7 +82,7 @@ async fn an_unreachable_fixed_target_resets_the_application() {
 
 #[tokio::test]
 async fn socks5_keeps_optimistic_data_and_reports_half_close() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let (listener, port) = site().await;
     let lab = TestEntry::new(exit.address);
     let (mut app, local) = local().await;
@@ -102,7 +102,7 @@ async fn socks5_keeps_optimistic_data_and_reports_half_close() {
     assert_eq!(reply, [&GRANTED[..], b"world"].concat());
     soon(session).await.unwrap();
     // 没有赶上采样的短连接也留下来源端口和最终字节数。
-    let sample = lab.entry.metrics.as_ref().unwrap().sample();
+    let sample = lab.entry.metrics.sample();
     let receipt = &sample["recentClosed"][0];
     assert_eq!((&receipt["protocol"], &receipt["host"]), (&"SOCKS5".into(), &"127.0.0.1".into()));
     assert_eq!(receipt["peerPort"], app.local_addr().unwrap().port());
@@ -111,7 +111,7 @@ async fn socks5_keeps_optimistic_data_and_reports_half_close() {
 
 #[tokio::test]
 async fn socks5_refusals_name_their_reason() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let (_, unused) = site().await;
     for (input, expected, code) in [
         (vec![5, 1, 2], vec![5, 0xff], "ERR_SOCKS_METHOD"),
@@ -136,7 +136,7 @@ async fn socks5_refusals_name_their_reason() {
 /// 协商途中复位多半是端口探测或应用取消，不是一次协议错误，不应出现在活动记录里。
 #[tokio::test]
 async fn a_reset_during_the_negotiation_is_not_a_refusal() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let mut lab = TestEntry::new(exit.address);
     let (mut app, first) = local().await;
     app.write_all(&[5, 1, 0]).await.unwrap();
@@ -188,7 +188,7 @@ async fn one_deadline_covers_the_whole_opening() {
 
 #[tokio::test]
 async fn a_wrong_credential_is_not_a_target_failure() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let mut lab = TestEntry::with(exit.address, &"A".repeat(43), None, LONG, LONG);
     let (mut app, local) = local().await;
     app.write_all(&connect_request(80)).await.unwrap();

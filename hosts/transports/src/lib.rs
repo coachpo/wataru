@@ -1,14 +1,16 @@
 //! 内置 UU 与 cloudflared 组件的监管和线路状态。
 //!
-//! 每个组件都是独立进程。线路池负责启动、退避和停止，并给出可拨号的本地端点；组件退出只影响它自己的
+//! 每个组件都是独立进程。线路池负责启动、共享、退避和停止，并给出可拨号的本地端点；组件退出只影响它自己的
 //! 线路，不影响本地入口和其他线路。一次连接失败是否由外层造成也在这里判断，只有这里知道连接实际经过的
-//! 组件处于什么状态。
+//! 组件处于什么状态。出口一侧的 Cloudflare 连接器也由线路池监管，它没有可拨号的端点。
 
 pub mod cloudflare;
+mod line;
 mod pool;
 pub mod uu;
 
-pub use pool::Pool;
+pub use line::{Carrier, Components, Line, Location};
+pub use pool::{Occupied, Pool};
 
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Map, Value};
@@ -45,6 +47,10 @@ enum Event {
     Port(u16),
     /// cloudflared 输出的固定分类。
     Code(String),
+    /// 连接器已读取令牌，开始连接 Cloudflare。
+    Running,
+    /// 连接器是否至少有一条到 Cloudflare 的连接。
+    Edge(bool),
     /// 进程已经回收，此前的变化都已交出。
     Exited(Exit),
 }

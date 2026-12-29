@@ -2,7 +2,7 @@
 //!
 //! 只有持有状态目录的监管者写入，停机后仍可读取。文件名、行格式和轮换方式在新旧版本之间共用。
 
-use crate::messages::Report;
+use crate::{Role, messages::Report};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -80,10 +80,11 @@ fn seq(row: &Report) -> Option<u64> {
 }
 
 impl Journal {
-    pub fn open(state_dir: &Path) -> Self {
+    pub fn open(state_dir: &Path, role: Role) -> Self {
+        let name = role.name();
         let mut journal = Self {
-            file: state_dir.join("client.events.ndjson"),
-            previous: state_dir.join("client.events.ndjson.1"),
+            file: state_dir.join(format!("{name}.events.ndjson")),
+            previous: state_dir.join(format!("{name}.events.ndjson.1")),
             entries: VecDeque::new(),
             pending: 0,
             due: None,
@@ -231,7 +232,7 @@ mod tests {
     #[tokio::test]
     async fn a_slow_reader_sees_a_bounded_window_and_the_size_of_the_gap() {
         let directory = Directory::new("journal-window");
-        let mut journal = Journal::open(directory.path());
+        let mut journal = Journal::open(directory.path(), Role::Client);
         fill(&mut journal, "first", 1200);
         journal.flush();
         let page = journal.read(Some(&cursor("first", 100, None)));
@@ -239,7 +240,7 @@ mod tests {
         let position = page.cursor.clone().unwrap();
         journal.append(row("next", 1));
         journal.flush();
-        let reopened = Journal::open(directory.path());
+        let reopened = Journal::open(directory.path(), Role::Client);
         let page = reopened.read(Some(&position));
         assert!(!page.gap);
         assert_eq!(page.events, [&row("next", 1)]);
@@ -251,10 +252,10 @@ mod tests {
         let directory = Directory::new("journal-torn");
         let file = directory.path().join("client.events.ndjson");
         fs::write(&file, "{\"supervisorID\":\"old\",\"seq\":1}\n{\"supervisorID\":\"old").unwrap();
-        let mut journal = Journal::open(directory.path());
+        let mut journal = Journal::open(directory.path(), Role::Client);
         journal.append(row("new", 1));
         journal.flush();
-        let recovered = Journal::open(directory.path());
+        let recovered = Journal::open(directory.path(), Role::Client);
         let page = recovered.read(None);
         assert_eq!(page.journal_error, Some("无法读取部分事件记录"));
         assert_eq!(page.events, [&row("old", 1), &row("new", 1)]);
@@ -263,10 +264,10 @@ mod tests {
     #[tokio::test]
     async fn a_window_lost_before_its_first_flush_never_replays_older_events() {
         let directory = Directory::new("journal-lost-window");
-        let mut disk = Journal::open(directory.path());
+        let mut disk = Journal::open(directory.path(), Role::Client);
         fill(&mut disk, "A", 1024);
         disk.flush();
-        let mut live = Journal::open(directory.path());
+        let mut live = Journal::open(directory.path(), Role::Client);
         fill(&mut live, "B", 1024);
         let page = live.read(None);
         assert_eq!(page.events.len(), 1024);
@@ -275,12 +276,12 @@ mod tests {
         assert_eq!(position, cursor("B", 1024, Some("A")));
 
         // B 在落盘前被中止，磁盘上全是更早的 A。
-        let stopped = Journal::open(directory.path());
+        let stopped = Journal::open(directory.path(), Role::Client);
         let page = stopped.read(Some(&position));
         assert!(page.events.is_empty() && page.gap);
         assert_eq!(page.cursor.as_ref(), Some(&position));
 
-        let mut next = Journal::open(directory.path());
+        let mut next = Journal::open(directory.path(), Role::Client);
         next.append(row("C", 1));
         let page = next.read(page.cursor.as_ref());
         assert_eq!(page.events, [&row("C", 1)]);
@@ -291,16 +292,16 @@ mod tests {
     #[tokio::test]
     async fn losing_only_the_last_batch_keeps_the_live_position() {
         let directory = Directory::new("journal-lost-batch");
-        let mut live = Journal::open(directory.path());
+        let mut live = Journal::open(directory.path(), Role::Client);
         live.append(row("same", 1));
         live.flush();
         live.append(row("same", 2));
         let position = live.read(None).cursor.unwrap();
-        let stopped = Journal::open(directory.path());
+        let stopped = Journal::open(directory.path(), Role::Client);
         let page = stopped.read(Some(&position));
         assert!(page.events.is_empty());
         assert_eq!(page.cursor.as_ref(), Some(&position));
-        let mut next = Journal::open(directory.path());
+        let mut next = Journal::open(directory.path(), Role::Client);
         next.append(row("next", 1));
         assert_eq!(next.read(Some(&position)).events, [&row("next", 1)]);
     }
@@ -311,7 +312,7 @@ mod tests {
         let file = directory.path().join("client.events.ndjson");
         let previous = directory.path().join("client.events.ndjson.1");
         let lines = |file: &Path| fs::read_to_string(file).unwrap().lines().count();
-        let mut journal = Journal::open(directory.path());
+        let mut journal = Journal::open(directory.path(), Role::Client);
         fill(&mut journal, "A", 1023);
         journal.flush();
         fill(&mut journal, "A", 10);
@@ -322,14 +323,14 @@ mod tests {
         journal.flush();
         assert_eq!((lines(&previous), lines(&file)), (1033, 1));
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(Journal::open(directory.path()).read(None).events.len(), 1024);
+        assert_eq!(Journal::open(directory.path(), Role::Client).read(None).events.len(), 1024);
     }
 
     #[tokio::test(start_paused = true)]
     async fn events_are_written_in_one_delayed_batch_and_retried_after_a_failure() {
         let directory = Directory::new("journal-batch");
         let state = directory.path().join("missing");
-        let mut journal = Journal::open(&state);
+        let mut journal = Journal::open(&state, Role::Client);
         let due = async |journal: &mut Journal| std::future::poll_fn(|cx| journal.poll_due(cx)).await;
         journal.append(row("A", 1));
         let started = tokio::time::Instant::now();
@@ -342,6 +343,6 @@ mod tests {
         journal.append(row("A", 2));
         due(&mut journal).await;
         journal.flush();
-        assert_eq!(Journal::open(&state).read(None).events, [&row("A", 1), &row("A", 2)]);
+        assert_eq!(Journal::open(&state, Role::Client).read(None).events, [&row("A", 1), &row("A", 2)]);
     }
 }

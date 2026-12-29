@@ -2,6 +2,7 @@
 
 mod support;
 
+use std::time::Duration;
 use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -29,7 +30,7 @@ async fn collect(tunnel: &Tunnel) -> Result<Vec<u8>, Fault> {
 
 #[tokio::test]
 async fn names_are_resolved_at_the_exit_and_half_close_is_kept() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = Site::start().await;
     let tunnel = open(&exit.exit(), "only-at-exit.test", site.port).await.unwrap();
     assert_eq!(exit.names.asked(), ["only-at-exit.test"]);
@@ -48,7 +49,7 @@ async fn names_are_resolved_at_the_exit_and_half_close_is_kept() {
 
 #[tokio::test]
 async fn failures_are_reported_with_their_status() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let unused = Site::start().await.port;
     for (host, port, expected) in
         [("127.0.0.1", unused, status::CONNECTION_REFUSED), ("missing.test", 80, status::HOST_UNREACHABLE)]
@@ -60,7 +61,7 @@ async fn failures_are_reported_with_their_status() {
         );
     }
     exit.drained().await;
-    let impatient = TestExit::start(&["--connect-timeout=60"]).await;
+    let impatient = TestExit::start(|config| config.common.connect = Duration::from_millis(60)).await;
     impatient.names.hold();
     let fault = open(&impatient.exit(), "slow.test", 80).await.err().unwrap();
     assert_eq!(fault.status, Some(status::TTL_EXPIRED));
@@ -70,8 +71,7 @@ async fn failures_are_reported_with_their_status() {
 #[tokio::test]
 async fn a_restricted_exit_never_resolves_other_targets() {
     let site = Site::start().await;
-    let allowed = format!("--allow-target=Allowed.Test:{}", site.port);
-    let exit = TestExit::start(&[&allowed]).await;
+    let exit = TestExit::start(|config| config.allow_target = Some(Target::new("Allowed.Test", site.port))).await;
     for (host, port) in [("other.test", site.port), ("allowed.test", site.port ^ 1), ("127.0.0.1", site.port)] {
         let fault = open(&exit.exit(), host, port).await.err().unwrap();
         assert_eq!(fault.status, Some(status::NOT_ALLOWED));
@@ -85,7 +85,7 @@ async fn a_restricted_exit_never_resolves_other_targets() {
 
 #[tokio::test]
 async fn nothing_is_resolved_or_dialed_before_authentication() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = Site::start().await;
     let mut wrong = exit.exit();
     wrong.identity.token = Token::new([1; 32]);
@@ -106,7 +106,7 @@ async fn nothing_is_resolved_or_dialed_before_authentication() {
 
 #[tokio::test]
 async fn cancelling_during_resolution_never_reaches_the_target() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = Site::start().await;
     exit.names.hold();
     let exit_view = exit.exit();
@@ -133,7 +133,7 @@ async fn finishing_before_the_target_answers_is_not_leaving() {
         Fail,
     }
     for then in [Then::Wait, Then::Leave, Then::Fail] {
-        let exit = TestExit::start(&[]).await;
+        let exit = TestExit::start(|_| {}).await;
         let site = Site::start().await;
         exit.names.hold();
         let view = exit.exit();
@@ -169,7 +169,7 @@ async fn finishing_before_the_target_answers_is_not_leaving() {
 
 #[tokio::test]
 async fn a_silent_upstream_is_released_when_the_client_leaves() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = Site::start().await;
     for finish_first in [false, true] {
         let tunnel = open(&exit.exit(), "127.0.0.1", site.port).await.unwrap();
@@ -188,7 +188,7 @@ async fn a_silent_upstream_is_released_when_the_client_leaves() {
 
 #[tokio::test]
 async fn a_finished_upstream_keeps_its_slot_until_the_tail_is_delivered() {
-    let exit = TestExit::start(&["--max-connections=1"]).await;
+    let exit = TestExit::start(|config| config.common.max_connections = 1).await;
     let site = Site::start().await;
     let tunnel = open(&exit.exit(), "127.0.0.1", site.port).await.unwrap();
     let mut upstream = site.accept().await;
@@ -222,7 +222,11 @@ async fn the_last_bytes_for_a_slow_target_hold_the_slot_until_taken_or_stalled()
     listener.listen(8).unwrap();
     let port = listener.local_addr().unwrap().as_socket().unwrap().port();
     let listener = tokio::net::TcpListener::from_std(listener.into()).unwrap();
-    let exit = TestExit::start(&["--max-connections=1", "--stall-timeout=1500"]).await;
+    let exit = TestExit::start(|config| {
+        config.common.max_connections = 1;
+        config.common.stall = Duration::from_millis(1500);
+    })
+    .await;
     let body: Vec<u8> = (0..250_000u32).map(|index| ((index * 31) >> 3) as u8).collect();
     for resumes in [true, false] {
         let tunnel = open(&exit.exit(), "127.0.0.1", port).await.unwrap();
@@ -250,7 +254,7 @@ async fn the_last_bytes_for_a_slow_target_hold_the_slot_until_taken_or_stalled()
 
 #[tokio::test]
 async fn leaving_between_login_and_request_resolves_nothing() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let site = Site::start().await;
     let view = exit.exit();
     let cancel = signal();
@@ -269,11 +273,11 @@ async fn leaving_between_login_and_request_resolves_nothing() {
 /// 会话的状态会随并发连接成倍占用内存，嵌套的 future 也会占满线程栈。
 #[tokio::test]
 async fn sessions_stay_small() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     let (view, target, cancel) = (exit.exit(), Target::new("a.test", 1), signal());
     let opening = size_of_val(&open_tcp(&view, &target, &cancel, &quiet));
     let site = Site::start().await;
     let stream = TcpStream::connect(("127.0.0.1", site.port)).await.unwrap();
-    let serving = size_of_val(&exit.server.serve(stream, "peer"));
+    let serving = size_of_val(&exit.server.serve(stream, "peer", &signal()));
     assert!(opening < 8 * 1024 && serving < 16 * 1024, "建链 {opening} 字节，会话 {serving} 字节");
 }

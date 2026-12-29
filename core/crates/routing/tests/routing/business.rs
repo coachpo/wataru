@@ -103,7 +103,7 @@ async fn unknown_targets_fall_back_to_the_exit_and_the_result_is_remembered() {
     let sample = network.sample();
     assert_eq!((&sample["routePolicy"], &sample["learned"]), (&json!("locked"), &json!([])));
     assert_eq!(post(&network, &unknown, "third").await.0.as_deref(), Ok("exit"));
-    network.clear_learning();
+    network.current().clear_learning();
     assert_eq!(network.sample()["learned"], json!([]));
     assert_eq!(post(&network, &unknown, "fourth").await.0.as_deref(), Ok("exit"));
 
@@ -143,12 +143,12 @@ async fn an_unused_connection_teaches_nothing() {
         assert_eq!(network.sample()["learned"], json!([]));
         // 交接之前已经清空过，这次的结论不再写入。
         let stale = open(&network, &destination, Purpose::Business, &watch).await.unwrap();
-        network.clear_learning();
+        network.current().clear_learning();
         stale.learned.commit();
         assert_eq!(network.sample()["learned"], json!([]));
         open(&network, &destination, Purpose::Business, &watch).await.unwrap().learned.commit();
         assert_eq!(network.sample()["learned"][0]["action"], action);
-        network.clear_learning();
+        network.current().clear_learning();
     }
 }
 

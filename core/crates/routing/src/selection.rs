@@ -3,49 +3,46 @@
 //! 全部可变状态由一把锁保护。线路、网络或探测变化后唤醒等待者重新判断。
 
 use crate::{
-    Notify, Path,
-    faults::{RULE, TRANSPORT, UNAVAILABLE, network_changed, outdated},
+    Lease, Notify, Options, Path,
+    faults::{TRANSPORT, UNAVAILABLE, network_changed, outdated, superseded},
     line::{Health, LineState},
     order::{self, Candidate},
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
-    collections::HashMap,
     mem,
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use wataru_base::{
     Abort, Fault, Result, Target,
     clock::Tick,
-    config::{Common, Env, load_token},
+    config::Token,
     fault::Text,
     listener::{self, SELF, conflicts},
-    profile::{self, RouteKind, RoutePolicy, RouteState, RouteStatus},
     resolve::Resolver,
+};
+use wataru_config::{
+    self as config, DEFAULT_NETWORK, Plan, RouteKind, RoutePolicy, RouteState, RouteStatus, Transport, Wanted, category,
 };
 use wataru_tunnel::{
     open::{Exit, Identity},
     packet::Capabilities,
 };
 
-const DEFAULT_NETWORK: &str = "default";
-
 pub(crate) struct Selection {
+    pub plan: Plan,
+    /// 与 [`Plan::routes`] 一一对应。
     pub lines: Vec<Line>,
     pub endpoints: Vec<Endpoint>,
-    /// 没有规则指定时使用的出口。
-    endpoint_id: String,
-    selected: String,
-    policy: RoutePolicy,
-    /// 按网络类别覆盖 `policy`。
-    policies: HashMap<String, RoutePolicy>,
     pub connect: Duration,
     pub heartbeat: Duration,
     /// 取消建链不能撤销已提交的系统查询，跨线路、跨网络代次共用名额，但不缓存地址。
     resolver: Resolver,
     notify: Option<Notify>,
+    /// 快照被取代时触发，见 [`Selection::retire`]。
+    pub retired: Abort,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
 }
@@ -55,6 +52,8 @@ pub(crate) struct Line {
     pub kind: RouteKind,
     /// 所属出口在 `endpoints` 中的位置。
     pub endpoint: usize,
+    /// 见 [`RouteStatus::line`]。
+    number: u64,
 }
 
 /// 一个出口。它可能只接受一条连接，业务与探测共用这个名额。
@@ -74,6 +73,8 @@ pub(crate) struct State {
     pub lines: Vec<LineState>,
     /// 各出口正在建链的业务数。不为零时不开始探测。
     pub opening: Vec<usize>,
+    /// 与 `lines` 一一对应，快照被取代后清空。
+    leases: Vec<Arc<Lease>>,
 }
 
 /// 在一条线路上进行中的一次建链。
@@ -85,49 +86,56 @@ pub(crate) struct Attempt {
 }
 
 impl Selection {
-    /// `identity` 省略时按每个出口的文件加载。同一出口的线路使用同一份身份，由预检保证。
-    pub fn new(
-        profile: &profile::Network,
-        common: &Common,
-        identity: Option<Identity>,
-        notify: Option<Notify>,
-    ) -> Result<Self> {
-        let mut endpoints: Vec<Endpoint> = Vec::new();
-        let mut lines = Vec::new();
-        for route in &profile.routes {
-            let known = endpoints.iter().position(|endpoint| endpoint.id == route.endpoint_id);
-            let endpoint = match known {
-                Some(endpoint) => endpoint,
-                None => {
-                    let identity = identity.clone().map_or_else(|| load_identity(route), Ok)?;
-                    endpoints.push(Endpoint { id: route.endpoint_id.clone(), identity });
-                    endpoints.len() - 1
-                }
-            };
-            lines.push(Line { id: route.id.clone(), kind: route.kind, endpoint });
-        }
+    /// 只读取会用到的出口的身份。`leases` 与计划的线路一一对应。
+    pub fn new(plan: Plan, options: &Options, states: &[RouteStatus], leases: Vec<Arc<Lease>>) -> Result<Self> {
+        let common = plan.configuration().inbound.common();
+        let endpoints: Vec<_> = plan
+            .endpoints()
+            .map(|endpoint| {
+                let given = options.identities.get(&endpoint.id).cloned();
+                let identity = given.map_or_else(|| load_identity(endpoint), Ok)?;
+                Ok(Endpoint { id: endpoint.id.clone(), identity })
+            })
+            .collect::<Result<_>>()?;
+        let lines: Vec<_> = plan
+            .routes()
+            .iter()
+            .map(|route| Line {
+                id: route.id.clone(),
+                kind: route.kind(),
+                endpoint: endpoints.iter().position(|known| known.id == route.endpoint_id).expect("引用已检查"),
+                number: number_of(route, states),
+            })
+            .collect();
         let state = State {
             listener: None,
-            network: profile.network_id.clone().unwrap_or_else(|| DEFAULT_NETWORK.into()),
+            network: options.network_id.clone().unwrap_or_else(|| DEFAULT_NETWORK.into()),
             epoch: Abort::new(),
             active: None,
             lines: lines.iter().map(|_| LineState::default()).collect(),
             opening: vec![0; endpoints.len()],
+            leases,
         };
-        Ok(Self {
+        let selection = Self {
+            plan,
             lines,
             endpoints,
-            endpoint_id: profile.endpoint_id.clone(),
-            selected: profile.selected_route_id.clone(),
-            policy: profile.route_policy,
-            policies: profile.route_policies.clone(),
             connect: common.connect,
             heartbeat: common.heartbeat,
             resolver: Resolver::new(Duration::ZERO),
-            notify,
+            notify: options.notify.clone(),
+            retired: Abort::new(),
             state: Mutex::new(state),
             changed: tokio::sync::Notify::new(),
-        })
+        };
+        // 地址写明的线路由内核直接拨号，不必等宿主报告。
+        let native = selection.plan.routes().iter().filter_map(|route| match &route.transport {
+            Transport::Tcp { dial_host, dial_port } => Some(RouteStatus::ready(route, dial_host, *dial_port)),
+            _ => None,
+        });
+        let native: Vec<_> = native.filter(|status| !states.iter().any(|given| given.id == status.id)).collect();
+        selection.update(native);
+        Ok(selection)
     }
 
     pub fn lock(&self) -> MutexGuard<'_, State> {
@@ -170,13 +178,14 @@ impl Selection {
         self.lock().network.clone()
     }
 
-    /// 写入线路状态。标识、类型或出口与配置不符的忽略。
+    /// 写入线路状态。标识、类型、出口或参数与本快照不符的忽略：旧快照和新快照可能有同名的线路。
     pub fn update(&self, statuses: Vec<RouteStatus>) {
         {
             let mut state = self.lock();
             for status in statuses {
-                let owner = (status.kind, &status.id, &status.endpoint_id);
-                let line = self.lines.iter().position(|line| (line.kind, &line.id, self.endpoint_of(line)) == owner);
+                let owner = (status.kind, status.line, &status.id, &status.endpoint_id);
+                let own = |line: &Line| (line.kind, line.number, &line.id, self.endpoint_of(line)) == owner;
+                let line = self.lines.iter().position(own);
                 if let Some(line) = line {
                     state.lines[line].update(status);
                 }
@@ -202,43 +211,52 @@ impl Selection {
         Abort::any(&[self.lock().epoch.clone(), signal.clone()])
     }
 
+    /// 线路的编号，见 [`RouteStatus::line`]。
+    pub fn number(&self, line: usize) -> u64 {
+        self.lines[line].number
+    }
+
     fn endpoint_of(&self, line: &Line) -> &String {
         &self.endpoints[line.endpoint].id
     }
 
-    fn route_policy(&self, state: &State) -> RoutePolicy {
-        if self.policy == RoutePolicy::Locked {
-            return RoutePolicy::Locked;
-        }
-        let category = state.network.split('/').next().unwrap_or_default();
-        self.policies.get(category).copied().unwrap_or(self.policy)
+    /// 快照已被取代：不再探测，也不再开始新的建链。已经提交目标的建链和已交接的连接不受影响。
+    pub fn retire(&self) {
+        self.retired.abort(superseded());
+        let leases = {
+            let mut state = self.lock();
+            for line in &mut state.lines {
+                if let Some(probe) = &line.probe {
+                    probe.abort(Fault::aborted("选路已更新"));
+                }
+            }
+            mem::take(&mut state.leases)
+        };
+        // 最后一份租约释放时会通知宿主，不能仍持有状态锁。
+        drop(leases);
+        self.wake();
     }
 
-    /// 当前网络的线路策略是否允许使用这条线路。
+    /// 经这条线路的连接在关闭之前都要持有它，宿主据此决定何时停止组件。快照被取代后不再发放。
+    pub fn lease(&self, line: usize) -> Option<Arc<Lease>> {
+        self.lock().leases.get(line).cloned()
+    }
+
+    fn route_policy(&self, state: &State) -> RoutePolicy {
+        self.plan.route_policy(category(&state.network)).unwrap_or(RoutePolicy::Automatic)
+    }
+
+    /// 当前网络下是否有业务可能使用这条线路。
     pub fn allows(&self, state: &State, line: usize) -> bool {
-        self.route_policy(state) != RoutePolicy::Locked || self.lines[line].id == self.selected
+        self.plan.uses(line, category(&state.network))
     }
 
     /// 规则、配置和锁定共同允许的线路，不考虑此刻是否可用。没有交集时报错，不会改用别的出口。
     pub fn eligible(&self, wanted: &Path) -> Result<Vec<usize>> {
-        let refused = |message| Fault::new(RULE, message).at(TRANSPORT);
-        let chosen = match &wanted.route_id {
-            Some(id) => {
-                let line = self.lines.iter().position(|line| line.id == *id);
-                Some(line.ok_or_else(|| refused("规则指定的线路不存在"))?)
-            }
-            None => None,
-        };
-        let endpoint = wanted.endpoint_id.as_ref().or(chosen.map(|line| self.endpoint_of(&self.lines[line])));
-        let endpoint = endpoint.unwrap_or(&self.endpoint_id);
+        let (endpoint_id, route_id) = (wanted.endpoint_id.as_deref(), wanted.route_id.as_deref());
         let state = self.lock();
-        let lines = self.lines.iter().enumerate().filter(|(index, line)| {
-            self.endpoint_of(line) == endpoint
-                && chosen.is_none_or(|chosen| chosen == *index)
-                && self.allows(&state, *index)
-        });
-        let lines: Vec<_> = lines.map(|(index, _)| index).collect();
-        if lines.is_empty() { Err(refused("出口或线路与当前锁定规则冲突")) } else { Ok(lines) }
+        let lines = self.plan.eligible(Wanted { endpoint_id, route_id }, category(&state.network));
+        lines.map_err(|fault| fault.at(TRANSPORT))
     }
 
     /// 从允许的线路中取出此刻可用的，按先后排列。都不可用但值得等待时返回 `None`。
@@ -255,6 +273,7 @@ impl Selection {
             RoutePolicy::PreferCloudflare => Some(RouteKind::Cloudflare),
             RoutePolicy::Automatic | RoutePolicy::Locked => None,
         };
+        let selected = self.plan.remote().map(|remote| remote.route_id.as_str());
         let online = lines.iter().copied().filter(|&line| state.lines[line].is_online());
         let candidates: Vec<_> = online
             .map(|line| {
@@ -267,7 +286,7 @@ impl Selection {
                     disfavored: favored.is_some_and(|favored| favored != *kind),
                     latency: current.latency,
                     inactive: state.active != Some(line),
-                    unselected: *id != self.selected,
+                    unselected: Some(id.as_str()) != selected,
                 }
             })
             .collect();
@@ -360,71 +379,91 @@ impl Selection {
         }
     }
 
-    /// 线路状态与线路策略，字段名是与控制台之间的契约。
-    pub fn sample(&self) -> Map<String, Value> {
+    /// 各线路此刻的状态，与 [`Plan::routes`] 一一对应。
+    pub fn reports(&self) -> Vec<LineReport> {
         let state = self.lock();
-        let routes = self.lines.iter().zip(&state.lines).map(|(line, state)| {
+        let reports = self.lines.iter().zip(&state.lines).map(|(line, state)| {
             let status = state.status.as_ref();
-            json!(Sample {
-                id: &line.id,
-                endpoint_id: self.endpoint_of(line),
+            let given = status.and_then(|status| status.code.clone());
+            LineReport {
+                id: line.id.clone(),
+                endpoint_id: self.endpoint_of(line).clone(),
                 kind: line.kind,
                 generation: status.map(|status| status.component_generation),
                 state: status.map_or(RouteState::Starting, |status| status.state),
-                path: status.and_then(|status| status.path.as_deref()),
-                access: status.and_then(|status| status.access.as_deref()),
-                health: state.health.as_ref(),
-                code: status
-                    .and_then(|status| status.code.as_deref())
-                    .or(state.health.as_ref().and_then(|health| health.code.as_deref())),
-            })
+                path: status.and_then(|status| status.path.clone()),
+                access: status.and_then(|status| status.access.clone()),
+                health: state.health.clone(),
+                code: given.or(state.health.as_ref().and_then(|health| health.code.as_deref().map(str::to_owned))),
+            }
         });
+        reports.collect()
+    }
+
+    /// 线路状态与线路策略，字段名是与控制台之间的契约。
+    pub fn sample(&self) -> Map<String, Value> {
         let mut sample = Map::new();
-        sample.insert("routes".into(), routes.collect());
+        sample.insert("routes".into(), json!(self.reports()));
+        let state = self.lock();
         if let Some(active) = state.active {
             sample.insert("activeRouteID".into(), json!(self.lines[active].id));
         }
         sample.insert("networkID".into(), json!(state.network));
-        sample.insert("routePolicy".into(), json!(self.route_policy(&state)));
+        if let Some(policy) = self.plan.route_policy(category(&state.network)) {
+            sample.insert("routePolicy".into(), json!(policy));
+        }
         sample
     }
 }
 
-#[derive(Serialize)]
-struct Sample<'a> {
-    id: &'a str,
+/// 一条线路此刻的状态和最近一次结果。
+#[derive(Clone, Debug, Serialize)]
+pub struct LineReport {
+    pub id: String,
     #[serde(rename = "endpointID")]
-    endpoint_id: &'a str,
-    kind: RouteKind,
+    pub endpoint_id: String,
+    pub kind: RouteKind,
+    /// 组件启动过几次。
     #[serde(skip_serializing_if = "Option::is_none")]
-    generation: Option<u64>,
-    state: RouteState,
+    pub generation: Option<u64>,
+    pub state: RouteState,
+    /// UU 会话所走的路径。
     #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<&'a str>,
+    pub path: Option<String>,
+    /// Cloudflare Access 状态。
     #[serde(skip_serializing_if = "Option::is_none")]
-    access: Option<&'a str>,
+    pub access: Option<String>,
+    /// 还没有结果时为空。
     #[serde(flatten)]
-    health: Option<&'a Health>,
+    pub health: Option<Health>,
     /// 组件的错误码优先于最近一次建链或探测的错误码。
     #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<&'a str>,
+    pub code: Option<String>,
 }
 
 fn server(status: &RouteStatus) -> Option<Target> {
     Some(Target::new(status.dial_host.clone()?, status.dial_port?))
 }
 
-/// 只读取这个出口自己的文件，不用环境变量中的凭据补缺。CA 路径为空等于没有填写，使用公共 CA。
-fn load_identity(route: &profile::Route) -> Result<Identity> {
-    let token = load_token(route.token_file.as_deref(), &Env::default())?;
-    let ca_file = route.ca_file.as_deref().filter(|path| !path.is_empty());
-    Identity::load(route.server_name.as_deref().unwrap_or_default(), ca_file, token)
+/// 只读取这个出口自己的文件。CA 路径为空等于没有填写，使用公共 CA。
+fn load_identity(endpoint: &config::Endpoint) -> Result<Identity> {
+    let token = Token::load(&endpoint.token_file)?;
+    let ca_file = endpoint.ca_file.as_deref().filter(|path| !path.is_empty());
+    Identity::load(&endpoint.server_name, ca_file, token)
+}
+
+/// 宿主给这条线路编的号。没有给出时按 0。
+pub(crate) fn number_of(route: &config::Route, states: &[RouteStatus]) -> u64 {
+    let own = |status: &&RouteStatus| {
+        (status.kind, &status.id, &status.endpoint_id) == (route.kind(), &route.id, &route.endpoint_id)
+    };
+    states.iter().find(own).map_or(0, |status| status.line)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Recorder, common, identity, profile, selection, status, wanted};
+    use crate::testing::{Recorder, plan, selection, status, unreported, wanted};
 
     /// 出口 `exit` 有两条线路，`other` 有一条。
     fn lines() -> Value {
@@ -437,29 +476,37 @@ mod tests {
         selection.eligible(&Path { endpoint_id, route_id, ..path })
     }
 
+    /// 锁定约束没有点名的业务。规则写明的线路和其他出口照常使用，但谁也不能借此改走别的线路。
     #[test]
-    fn rules_and_locks_only_narrow_the_configured_exit() {
+    fn a_lock_narrows_the_default_exit_and_nothing_else() {
         let open = selection(lines(), json!({}));
         let locked = selection(lines(), json!({"routePolicy": "locked"}));
-        let conflict = "出口或线路与当前锁定规则冲突";
+        let (missing, foreign) = ("规则指定的线路不存在", "规则指定的线路不属于指定的出口");
+        let empty = "规则指定的出口没有可用线路";
         for (endpoint, route, free, fixed) in [
             (None, None, Ok(vec![0, 1]), Ok(vec![0])),
             (Some("exit"), None, Ok(vec![0, 1]), Ok(vec![0])),
-            (None, Some("cloudflare"), Ok(vec![1]), Err(conflict)),
             (None, Some("uu"), Ok(vec![0]), Ok(vec![0])),
+            // 锁定时没有任何业务点名的线路根本不会启动。
+            (None, Some("cloudflare"), Ok(vec![1]), Err(missing)),
             // 只指定线路时使用它所属的出口。
-            (None, Some("far"), Ok(vec![2]), Err(conflict)),
-            (Some("other"), None, Ok(vec![2]), Err(conflict)),
-            (Some("exit"), Some("far"), Err(conflict), Err(conflict)),
-            (Some("missing"), None, Err(conflict), Err(conflict)),
-            (None, Some("missing"), Err("规则指定的线路不存在"), Err("规则指定的线路不存在")),
+            (None, Some("far"), Ok(vec![2]), Ok(vec![2])),
+            (Some("other"), None, Ok(vec![2]), Ok(vec![2])),
+            (Some("exit"), Some("far"), Err(foreign), Err(foreign)),
+            (Some("missing"), None, Err(empty), Err(empty)),
+            (None, Some("missing"), Err(missing), Err(missing)),
         ] {
             for (selection, expected) in [(&open, free), (&locked, fixed)] {
+                // 锁定的计划只保留会用到的线路，按标识比较。
                 let found = eligible(selection, endpoint, route);
                 if let Err(fault) = &found {
                     assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_ROUTE_RULE", Some("TRANSPORT")));
                 }
-                assert_eq!(found.map_err(|fault| fault.to_string()), expected.map_err(str::to_owned));
+                let names =
+                    |lines: Vec<usize>| lines.iter().map(|&line| open.lines[line].id.clone()).collect::<Vec<_>>();
+                let found =
+                    found.map(|lines| lines.iter().map(|&line| selection.lines[line].id.clone()).collect::<Vec<_>>());
+                assert_eq!(found.map_err(|fault| fault.to_string()), expected.map(names).map_err(str::to_owned));
             }
         }
     }
@@ -603,7 +650,7 @@ mod tests {
 
     #[test]
     fn a_line_without_a_report_is_still_starting() {
-        let selection = Selection::new(&profile(&lines(), json!({})), &common(), Some(identity()), None).unwrap();
+        let selection = unreported(plan(&lines(), json!({})));
         assert_eq!(
             selection.sample()["routes"][0],
             json!({"id": "uu", "endpointID": "exit", "kind": "uu", "state": "starting"})
@@ -616,16 +663,17 @@ mod tests {
         let token = std::env::temp_dir().join(format!("routing-token-{}", std::process::id()));
         std::fs::write(&token, "BwcH".repeat(10) + "Bwc\n").unwrap();
         let failure = |token_file: Option<&str>, ca_file: &str| {
-            let mut profile = profile(&json!([["plain", "tcp"]]), json!({}));
-            let route = &mut profile.routes[0];
-            route.server_name = Some("localhost".into());
-            (route.token_file, route.ca_file) = (token_file.map(str::to_owned), Some(ca_file.into()));
-            Selection::new(&profile, &common(), None, None).err().map(|fault| fault.to_string()).unwrap_or_default()
+            let endpoint = json!({
+                "id": "exit", "serverName": "localhost", "tokenFile": token_file.unwrap_or_default(), "caFile": ca_file,
+            });
+            let plan = plan(&json!([["plain", "tcp"]]), json!({"endpoints": [endpoint]}));
+            let loaded = Selection::new(plan, &Options::default(), &[], Vec::new());
+            loaded.err().map(|fault| fault.to_string()).unwrap_or_default()
         };
         let [anonymous, public, private] = [(None, ""), (token.to_str(), ""), (token.to_str(), "/missing/ca.pem")]
             .map(|(token, ca)| failure(token, ca));
         std::fs::remove_file(&token).unwrap();
-        assert!(anonymous.starts_with("必须设置客户端凭据"));
+        assert!(anonymous.starts_with("ENOENT"));
         assert_eq!(public, "");
         assert!(private.starts_with("ENOENT"));
     }

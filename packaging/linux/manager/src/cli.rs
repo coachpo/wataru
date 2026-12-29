@@ -6,7 +6,6 @@ use crate::{
     command::{execute, exited, spawn_failed},
     control::{Action, manage, request},
     doctor::{doctor, ip_status},
-    files::failed,
     install::{install, uninstall},
     package::{Package, Role},
     settings::Settings,
@@ -22,6 +21,7 @@ use std::{
 };
 use tokio::process::Command;
 use wataru_base::{Fault, Result};
+use wataru_process::files::failed;
 
 const HELP: &str = "\
 用法：wataru <命令>，或 wataru <server|uu|cloudflare> <命令>

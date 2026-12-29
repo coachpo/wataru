@@ -24,6 +24,7 @@ use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, iso, sleep, within},
     fault::{ABORTED, RESET, TIMED_OUT, Text},
+    tasks,
 };
 use wataru_http1::{Body, BodyReader, HeadReader};
 use wataru_tls::{WebTls, received};
@@ -232,7 +233,7 @@ impl Runner {
             // 固定检查不等目标发言；代理检查则要等前一项释放名额，再开始下一项。
             if case.site.is_none() && !bounded.is_aborted() {
                 let signal = bounded.clone();
-                tokio::spawn(async move { session.close(left, &signal).await });
+                tasks::spawn(async move { session.close(left, &signal).await });
             } else {
                 session.close(left.min(PROXY_DRAIN), &bounded).await;
             }
@@ -291,7 +292,7 @@ impl Runner {
             reason = signal.aborted() => {
                 // 已发起的连接须保留登记到入口认领，不能当作业务。若 LOCAL 回调就取消，则不再发起连接。
                 if started {
-                    tokio::spawn(arriving);
+                    tasks::spawn(async move { drop(arriving.await) });
                 }
                 Err(reason)
             }

@@ -4,7 +4,7 @@ use crate::channel::Channel;
 use bytes::Bytes;
 use std::time::Duration;
 use wataru_base::{
-    Fault, Result,
+    Abort, Fault, Result,
     clock::{sleep, within},
 };
 
@@ -24,13 +24,15 @@ pub struct Stall {
 /// 一端失效之前送达的数据仍然有效，先交付给另一端再取消：对端发完数据随即复位连接很常见，
 /// 接收方应当看到完整的前缀，然后才是中断。接收方太慢时不超过 [`TAIL`]。
 ///
-/// TCP 端在数据交付完成后马上释放；返回时隧道的 TLS 也已收尾，调用方可以据此释放名额。
-pub async fn relay(far: Channel, near: Channel, stall: Stall) -> Result<()> {
+/// TCP 端在数据交付完成后马上释放；返回时隧道的 TLS 也已收尾，调用方可以据此释放名额。`signal` 取消时两端
+/// 都按中断关闭，不会让应用把截断的内容当作完整。
+pub async fn relay(far: Channel, near: Channel, stall: Stall, signal: &Abort) -> Result<()> {
     let outcome = {
         let both = async { tokio::try_join!(copy(&far, &near, stall), copy(&near, &far, stall)).map(drop) };
         tokio::select! {
             biased;
             result = both => result,
+            fault = signal.aborted() => Err(fault),
             fault = lagging(&far, stall) => Err(fault),
             fault = lagging(&near, stall) => Err(fault),
             fault = departed(&far, &near) => Err(fault),

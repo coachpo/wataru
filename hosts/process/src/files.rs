@@ -41,10 +41,7 @@ mod tests {
 
     #[test]
     fn failures_name_the_operation_and_the_path() {
-        let fault = create_dir(Path::new("/proc/nonexistent")).unwrap_err();
-        assert_eq!(
-            (fault.code(), &*fault.message),
-            ("ENOENT", "ENOENT: no such file or directory, mkdir '/proc/nonexistent'")
-        );
+        let fault = create_dir(Path::new("/dev/null/x")).unwrap_err();
+        assert_eq!((fault.code(), &*fault.message), ("ENOTDIR", "ENOTDIR: not a directory, mkdir '/dev/null/x'"));
     }
 }

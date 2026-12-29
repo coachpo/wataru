@@ -12,6 +12,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::Instant,
 };
+use wataru_base::Target;
 
 const BAD: &str = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 /// 首部超过上限，而且一直没有结束的空行。
@@ -155,7 +156,7 @@ async fn a_broken_upload_is_never_completed() {
 /// 源站没有给出完整的响应：没有任何内容时回 502，否则复位。FIN 会让应用把前缀当成全部。
 #[tokio::test]
 async fn truncated_responses_are_never_presented_as_complete() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     for cut in CUTS {
         for (version, response, prefix) in [
             ("1.1", "", None),
@@ -246,7 +247,7 @@ async fn a_tunnel_lost_after_the_end_does_not_truncate_the_response() {
     let lab = patient(gateway.address);
     // 第二条隧道在计量中的阶段。
     let reaches = async |phase: &str| {
-        let metrics = lab.entry.metrics.as_ref().unwrap();
+        let metrics = &lab.entry.metrics;
         while metrics.sample()["tunnels"][1]["phase"] != phase {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -537,7 +538,7 @@ async fn refused_tunnels_answer_despite_unread_data() {
 #[tokio::test]
 async fn exit_refusals_become_gateway_errors() {
     let origin = Origin::start().await;
-    let exit = TestExit::start(&[&format!("--allow-target=127.0.0.1:{}", origin.port)]).await;
+    let exit = TestExit::start(|config| config.allow_target = Some(Target::new("127.0.0.1", origin.port))).await;
     for head in [
         format!("GET http://localhost:{}/ HTTP/1.1\r\nHost: h\r\n\r\n", origin.port),
         format!("CONNECT localhost:{} HTTP/1.1\r\n\r\n", origin.port),

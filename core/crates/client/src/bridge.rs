@@ -5,10 +5,10 @@
 //! 或一次连通检查。
 
 use crate::{
-    desktop::Desktop,
+    Host,
     ip_routes::{IpRoutes, with_ok},
     metrics::{Addresses, Flow, Protocol, Trace},
-    open::{Egress, Entry, Opened, Origin, open},
+    open::{Entry, Opened, Origin, open},
 };
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -24,15 +24,16 @@ use wataru_base::{
     Abort, Fault, Result, Target,
     addr::is_ip,
     clock::{sleep, within},
-    config::{Common, HANDSHAKE},
+    config::{DEFAULT_MTU, HANDSHAKE},
     log::log,
-    profile::CaptureMode,
     service::{Slot, Slots, listen, serve},
     sock::LINGER,
+    tasks::Tasks,
 };
+use wataru_config::CaptureMode;
 use wataru_dns::{Context, Transport};
 use wataru_policy::address::{format_ip, parse_ip};
-use wataru_routing::{Datagrams, Destination, Network, Path, Watch};
+use wataru_routing::{Datagrams, Destination, Path, Watch};
 use wataru_tls::{BridgeIdentity, ServerTls, TlsStream, finish};
 use wataru_tunnel::{
     Channel, Tunnel,
@@ -65,45 +66,39 @@ struct Hello {
 }
 
 struct Bridge {
-    entry: Entry,
-    network: Arc<Network>,
-    routes: Arc<IpRoutes>,
+    entry: Arc<Entry>,
+    routes: IpRoutes,
     tls: ServerTls,
     token: Vec<u8>,
 }
 
-/// 启动本机桥，返回交给系统扩展的连接信息。`port` 为 0 时由系统分配。
+/// 在 `tasks` 里启动本机桥，返回交给系统扩展的连接信息。`port` 为 0 时由系统分配，`limit` 为 0 时不限制
+/// 连接数。
 pub async fn start(
-    common: &Common,
-    network: Arc<Network>,
-    desktop: Arc<Desktop>,
+    entry: Arc<Entry>,
+    host: Arc<dyn Host>,
+    tasks: &Tasks,
     port: u16,
+    limit: usize,
     identity: &BridgeIdentity,
 ) -> Result<Value> {
     let token = STANDARD.decode(&identity.token).ok().filter(|token| token.len() == TOKEN_LENGTH);
-    let routes = IpRoutes::new(network.clone(), desktop.clone(), common.connect, common.stall);
-    let entry = Entry {
-        common: common.clone(),
-        egress: Egress::Network(network.clone()),
-        target: None,
-        metrics: Some(desktop.metrics.clone()),
-    };
     let bridge = Arc::new(Bridge {
+        routes: IpRoutes::new(entry.router.clone(), host),
         entry,
-        network,
-        routes,
         tls: ServerTls::bridge(identity)?,
         token: token.ok_or_else(|| failure("本机桥令牌格式错误"))?,
     });
     let listening = listen("127.0.0.1", port).await?;
     let port = listening.address.port();
     // 多留一个名额给路由订阅。
-    let limit = if common.max_connections == 0 { 0 } else { common.max_connections + 1 };
-    tokio::spawn(async move {
+    let limit = if limit == 0 { 0 } else { limit + 1 };
+    let sessions = tasks.clone();
+    tasks.spawn(async move {
         let slots = Slots::new(limit);
         let accept = |stream, _, slot| {
             let bridge = bridge.clone();
-            tokio::spawn(async move { Box::pin(bridge.serve(stream, slot)).await });
+            sessions.spawn(async move { Box::pin(bridge.serve(stream, slot)).await });
         };
         match serve(&listening, &slots, |_| {}, accept).await {}
     });
@@ -152,7 +147,8 @@ impl Bridge {
     }
 
     async fn dispatch(&self, tls: TlsStream, hello: Hello, slot: Slot) {
-        let capture = &self.network.profile().capture;
+        let network = self.entry.router.current();
+        let capture = &network.plan().configuration().capture;
         match (hello.kind.as_str(), capture.mode) {
             ("probe", _) => reply(tls, &json!({"ok": true})).await,
             ("routes", CaptureMode::Tun) => self.watch_routes(tls).await,
@@ -163,7 +159,7 @@ impl Bridge {
                 Ok(target) => self.datagrams(tls, Request::Udp(target.target.clone()), target, slot).await,
             },
             ("ip", CaptureMode::Tun) => {
-                let mtu = capture.mtu.unwrap_or(packet::DEFAULT_MTU);
+                let mtu = capture.mtu.unwrap_or(DEFAULT_MTU);
                 // 只用于展示，IP 会话没有单一目标。
                 let target = Destination { capture: Some("tun"), ..Target::new("10.77.0.1", 0).into() };
                 self.datagrams(tls, Request::Ip { mtu }, target, slot).await;
@@ -197,9 +193,9 @@ impl Bridge {
             let signal = Abort::new();
             tokio::select! {
                 biased;
-                answer = self.network.answer_dns(&query, &context, &signal) => answer,
+                answer = self.entry.router.answer_dns(&query, &context, &signal) => answer,
                 () = abandoned(&mut tls) => Err(gone()),
-                () = sleep(self.entry.common.connect) => Err(expired()),
+                () = sleep(self.entry.limits().connect) => Err(expired()),
             }
         }
         .await;
@@ -227,8 +223,8 @@ impl Bridge {
         };
         // 系统的 TLS 连接不能用普通 FIN 单独关闭一侧，沿用 DATA / END 表达业务半关闭。
         let Ok(extension) = self.accept(tls, Framing::Frames, ACCEPTED, slot).await else { return };
-        let stall = Stall { limit: self.entry.common.stall, tunnels: true };
-        if let Err(fault) = relay(channel, Channel::Tunnel(extension), stall).await {
+        let stall = Stall { limit: self.entry.limits().stall, tunnels: true };
+        if let Err(fault) = relay(channel, Channel::Tunnel(extension), stall, flow.signal()).await {
             flow.interrupted(&fault);
             log(format_args!("中断 [TCP] NE → {}: {fault}", destination.target));
         }
@@ -236,11 +232,11 @@ impl Bridge {
 
     async fn datagrams(&self, mut tls: TlsStream, request: Request, destination: Destination, slot: Slot) {
         let protocol = if matches!(request, Request::Ip { .. }) { Protocol::Ip } else { Protocol::Udp };
-        let trace = Trace::begin(self.entry.metrics.as_ref(), None, &destination.target, protocol);
+        let trace = Trace::begin(&self.entry.metrics, None, &destination.target, protocol);
         let observed = Observed { trace: &trace, destination: &destination };
         let signal = Abort::new();
         let opening = async {
-            let opened = self.network.datagrams(&request, &destination, &signal, &observed).await?;
+            let opened = self.entry.router.datagrams(&request, &destination, &signal, &observed).await?;
             let plan = match &opened {
                 Datagrams::Session { tunnel, grant } if protocol == Protocol::Ip => {
                     Some(self.routes.activate(tunnel, grant.mtu).await?)
@@ -253,7 +249,7 @@ impl Bridge {
             biased;
             opened = opening => opened,
             () = abandoned(&mut tls) => Err(gone()),
-            () = sleep(self.entry.common.connect) => Err(expired()),
+            () = sleep(self.entry.limits().connect) => Err(expired()),
         };
         let (opened, plan) = match opened {
             Ok(opened) => opened,
@@ -271,10 +267,15 @@ impl Bridge {
     }
 
     async fn forward(&self, opened: Datagrams, extension: Tunnel, request: &Request, meter: &Meter, flow: &Flow) {
-        let stall = self.entry.common.stall;
+        let stall = self.entry.limits().stall;
         let relaying = async {
             match opened {
-                Datagrams::Direct(socket) => udp::relay(extension, socket, stall, meter).await,
+                Datagrams::Direct { socket, permit } => {
+                    tokio::select! {
+                        outcome = udp::relay(extension, socket, stall, meter) => outcome,
+                        fault = permit.revoked() => Err(fault),
+                    }
+                }
                 Datagrams::Session { tunnel, grant } => {
                     packet::relay(tunnel, extension, request, grant.mtu, stall, meter).await
                 }
@@ -282,10 +283,11 @@ impl Bridge {
         };
         let outcome = tokio::select! {
             outcome = relaying => outcome,
+            fault = flow.signal().aborted() => Err(fault),
             // UDP 没有连接结束的信号，长时间没有收发就释放。IP 会话由系统扩展控制寿命。
             () = idle(meter, stall), if matches!(request, Request::Udp(_)) => Ok(()),
         };
-        // 切网后按新的锁定条件主动结束会话，不是线路中断。
+        // 切网或换线后按新的条件主动结束会话，不是线路中断。
         if let Err(fault) = outcome
             && !fault.is("ERR_NETWORK_CHANGED")
         {
@@ -303,7 +305,7 @@ impl Bridge {
     }
 
     fn lifetime(&self) -> Lifetime {
-        let heartbeat = self.entry.common.heartbeat;
+        let heartbeat = self.entry.limits().heartbeat;
         Lifetime { own: heartbeat, peer: heartbeat }
     }
 }

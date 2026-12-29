@@ -245,10 +245,14 @@ fn invalid_profiles_are_rejected_instead_of_falling_back_to_defaults() {
         (first(ip(" ", "1.1.1.1")), "规则 1：规则 ID 缺失或重复"),
         (first(ip("\u{feff}", "1.1.1.1")), "规则 1：规则 ID 缺失或重复"),
         (first(with(ip("a", "1.1.1.1"), json!({ "enabled": null }))), "规则 1：启用状态无效"),
-        (first(rule("a", "ip", "1.1.1.1", "auto")), "规则 1：需要指定直连或代理"),
+        (first(rule("a", "ip", "1.1.1.1", "auto")), "规则 1：需要指定直连、代理或拒绝"),
         (
             first(with(rule("a", "domain", "example.com", "direct"), json!({ "routeID": "cf" }))),
             "规则 1：直连规则不能指定出口或线路",
+        ),
+        (
+            first(with(rule("a", "domain", "example.com", "reject"), json!({ "endpointID": "exit" }))),
+            "规则 1：拒绝规则不能指定出口或线路",
         ),
         (first(with(ip("a", "1.1.1.1"), json!({ "endpointID": "" }))), "规则 1：出口或线路标识无效"),
         (first(rule("r", "app", "", "proxy")), "规则 1：缺少匹配值"),
@@ -288,6 +292,52 @@ fn invalid_profiles_are_rejected_instead_of_falling_back_to_defaults() {
         let fault = policy.decide(&target).unwrap_err();
         assert_eq!((fault.code(), &*fault.to_string()), ("ERR_POLICY_TARGET", message), "{target:?}");
     }
+}
+
+/// 默认出口换成本机只改变没有写明去向的目标。用户写明的代理、拒绝和直连都不能因此失效。
+#[test]
+fn a_local_default_keeps_every_explicit_rule() {
+    let explicit = json!([
+        rule("forced", "domain", "forced.test", "proxy"),
+        with(rule("named", "domain", "named.test", "proxy"), json!({ "endpointID": "exit" })),
+        rule("blocked", "suffix", "blocked.test", "reject"),
+        rule("near", "domain", "near.test", "direct"),
+    ]);
+    for mode in ["smart", "proxy", "auto", "custom", "direct"] {
+        let profile = json!({
+            "mode": mode, "rules": explicit, "unknownAction": "proxy", "defaultAction": "reject",
+        });
+        let local = Policy::local(&profile.into(), &sample()).unwrap();
+        let decide = |name: &str| local.decide(&host(name)).unwrap();
+        for (name, action, endpoint) in [
+            ("forced.test", Action::Proxy, None),
+            ("named.test", Action::Proxy, Some("exit")),
+            ("a.blocked.test", Action::Reject, None),
+            ("near.test", Action::Direct, None),
+        ] {
+            let decision = decide(name);
+            assert_eq!((decision.action, decision.endpoint_id.as_deref()), (action, endpoint), "{mode} {name}");
+        }
+        for name in ["foreign.test", "unclassified.example", "198.51.100.7"] {
+            let decision = decide(name);
+            assert_eq!((decision.action, &*decision.reason), (Action::Direct, "默认出口 · 本机直连"), "{mode} {name}");
+        }
+        assert!(local.may_proxy());
+    }
+    assert!(!Policy::local(&json!({ "mode": "smart" }).into(), &sample()).unwrap().may_proxy());
+    // 切到本机直连不能掩盖一份无效的策略。
+    assert_eq!(Policy::local(&json!({ "mode": "other" }).into(), &sample()).unwrap_err().code(), "ERR_POLICY");
+}
+
+/// 系统路由只能表达经过隧道或留在外面，拒绝必须在接管之前指出，不能悄悄变成其中一种。
+#[test]
+fn routes_cannot_express_a_rejection() {
+    let blocked = policy(json!({ "mode": "proxy", "rules": [rule("blocked", "cidr", "192.0.2.0/24", "reject")] }));
+    assert_eq!(blocked.routes(&[], &[]).unwrap().unsupported, ["blocked"]);
+    let everything = policy(json!({ "mode": "custom", "defaultAction": "reject" }));
+    let fault = everything.routes(&[], &[]).unwrap_err();
+    assert_eq!((fault.code(), fault.field.as_deref()), ("ERR_POLICY", Some("policy")));
+    assert_eq!(everything.decide(&host("unclassified.example")).unwrap().action, Action::Reject);
 }
 
 #[test]

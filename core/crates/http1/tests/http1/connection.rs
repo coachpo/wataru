@@ -247,6 +247,7 @@ fn a_response_of_any_other_version_is_treated_as_1_0() {
 fn fixed_replies_are_exact() {
     for (status, line) in [
         (400, "400 Bad Request"),
+        (403, "403 Forbidden"),
         (417, "417 Expectation Failed"),
         (502, "502 Bad Gateway"),
         (504, "504 Gateway Timeout"),

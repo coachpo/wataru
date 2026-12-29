@@ -3,21 +3,22 @@
 use crate::{
     desktop::Starter,
     kernel,
-    support::{Fixture, alive, eventually, kill},
+    support::{Fixture, alive, eventually, kill, route},
 };
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, time::Duration};
-use wataru_base::{Abort, Fault, profile::Network};
-use wataru_supervisor::{Command as Control, Launch, command, launch};
+use wataru_base::{Abort, Fault};
+use wataru_supervisor::{Command as Control, Launch, Setup, Work, command, launch};
+use wataru_transports::{Components, Location};
 
 /// UU 组件替身，行为由状态目录中的脚本决定，运行中可以改写。
-struct Helper {
-    program: PathBuf,
-    state: PathBuf,
+pub struct Helper {
+    pub program: PathBuf,
+    pub state: PathBuf,
 }
 
 impl Helper {
-    fn new(fixture: &Fixture, script: Value) -> Self {
+    pub fn new(fixture: &Fixture, script: Value) -> Self {
         let program = fixture.root.join("uu-client");
         let state = fixture.root.join("uu");
         fs::create_dir(&state).unwrap();
@@ -33,62 +34,71 @@ impl Helper {
         helper
     }
 
-    fn set(&self, script: Value) {
+    pub fn set(&self, script: Value) {
         fs::write(self.state.join("next.json"), script.to_string()).unwrap();
         fs::rename(self.state.join("next.json"), self.state.join("script.json")).unwrap();
     }
 
-    fn route(&self) -> Value {
-        json!({"id": "uu", "endpointID": "exit", "kind": "uu", "uu": {
-            "helper": self.program, "stateDir": self.state, "deviceID": "linux", "target": "127.0.0.1:57723",
-            "listenPort": 0,
-        }})
+    pub fn route(&self) -> Value {
+        let uu = json!({"deviceID": "linux", "exitHost": "127.0.0.1", "exitPort": 57723});
+        json!({"id": "uu", "endpointID": "exit", "kind": "uu", "uu": uu})
+    }
+
+    pub fn components(&self) -> Components {
+        let text = |path: &PathBuf| path.to_str().unwrap().to_owned();
+        let uu = Location { helper: text(&self.program), state_dir: text(&self.state) };
+        Components { uu: Some(uu), cloudflare: None }
     }
 
     /// 启动过的每一代组件。
-    fn runs(&self) -> Vec<u32> {
+    pub fn runs(&self) -> Vec<u32> {
         let text = fs::read_to_string(self.state.join("runs")).unwrap_or_default();
         text.lines().map(|line| line.parse().unwrap()).collect()
     }
 }
 
 fn plain() -> Value {
-    json!({
-        "id": "plain", "endpointID": "exit", "kind": "tcp", "dialHost": "192.0.2.1", "dialPort": 57723,
-        "tokenFile": "/identity/client.token",
-    })
+    route("plain")
 }
 
-fn network(routes: Value, policy: &str, capture: &str) -> Network {
-    let selected = routes[0]["id"].clone();
-    serde_json::from_value(json!({
-        "routes": routes, "endpointID": "exit", "selectedRouteID": selected, "routePolicy": "automatic",
-        "policy": {"mode": policy}, "capture": {"mode": capture, "mtu": 1280, "dnsProxy": false},
-        "networkID": "wifi/one",
-    }))
-    .unwrap()
+/// `routes` 里的第一条是所选线路。
+struct Case<'a> {
+    routes: Value,
+    policy: &'a str,
+    capture: &'a str,
+    helper: Option<&'a Helper>,
+}
+
+/// 只有一条直接拨号的线路。
+fn direct<'a>(policy: &'a str) -> Case<'a> {
+    Case { routes: json!([plain()]), policy, capture: "manual", helper: None }
+}
+
+/// 所选线路是 UU。
+fn through(helper: &Helper) -> Case<'_> {
+    Case { routes: json!([helper.route()]), policy: "proxy", capture: "manual", helper: Some(helper) }
 }
 
 impl Fixture {
-    fn managed(&self, network: &Network, behave: Value) -> Launch {
-        self.start_with(0, behave, Some(network.clone()))
+    fn managed(&self, case: &Case<'_>, behave: Value) -> Launch {
+        let mut setup: Setup = self.setup_with(0, behave, case.routes.clone(), case.policy);
+        setup.configuration.capture = serde_json::from_value(json!({"mode": case.capture, "mtu": 1280})).unwrap();
+        setup.components = case.helper.map(Helper::components).unwrap_or_default();
+        self.start_with(setup)
     }
 
-    async fn launch_managed(&self, network: &Network, behave: Value) -> Value {
-        launch(&kernel(), self.managed(network, behave), &Abort::new()).await.unwrap()
+    async fn launch_managed(&self, case: &Case<'_>, behave: Value) -> Value {
+        launch(&kernel(), self.managed(case, behave), &Abort::new()).await.unwrap()
     }
 
     async fn act(&self, action: &str, expected: &Value, network_id: Option<&str>) -> Value {
-        let control = Control {
-            expected: Some(expected.clone()),
-            network_id: network_id.map(str::to_owned),
-            ..self.control(action)
-        };
+        let mut control = Control { expected: Some(expected.clone()), ..self.control(action) };
+        control.details.extend(network_id.map(|id| ("networkID".to_owned(), json!(id))));
         self.send(control).await.unwrap()
     }
 }
 
-fn events<'a>(snapshot: &'a Value, kind: &str) -> Vec<&'a Value> {
+pub fn events<'a>(snapshot: &'a Value, kind: &str) -> Vec<&'a Value> {
     snapshot["events"].as_array().unwrap().iter().filter(|event| event["kind"] == kind).collect()
 }
 
@@ -98,17 +108,18 @@ fn pid(value: &Value) -> u32 {
 
 pub async fn a_managed_worker_learns_its_routes_first() {
     let fixture = Fixture::new();
-    let network = network(json!([plain()]), "smart", "manual");
+    let network = direct("smart");
     let live = fixture.launch_managed(&network, json!({})).await;
     let [worker] = &fixture.workers()[..] else { panic!("应当只有一个入口") };
-    assert_eq!((&worker["desktop"], &worker["network"]), (&json!("1"), &json!("1")));
-    let [message] = &fixture.received("network")[..] else { panic!("运行配置只发一次") };
-    assert_eq!(message["profile"], json!(network));
+    assert_eq!((&worker["desktop"], &worker["args"]), (&json!("1"), &json!([])));
+    let [message] = &fixture.received("configure")[..] else { panic!("运行配置只发一次") };
+    let Work::Client(setup) = fixture.managed(&network, json!({})).work else { unreachable!() };
+    assert_eq!(message["configuration"], json!(setup.configuration));
+    assert_eq!(message["networkID"], "wifi/one");
     assert_eq!(message["rulesFile"], json!(fixture.file("rules.json")));
     let state = &message["states"][0];
     assert_eq!((&state["id"], &state["state"]), (&json!("plain"), &json!("ready")));
     assert_eq!((&state["dialHost"], &state["dialPort"]), (&json!("192.0.2.1"), &json!(57723)));
-    assert!(state.get("tokenFile").is_none());
     assert!(message.get("bridgePort").is_none() && message.get("bridgeIdentity").is_none());
 
     // 线路先于入口启动，此时还没有任何一代入口。
@@ -128,7 +139,7 @@ pub async fn a_managed_worker_learns_its_routes_first() {
 
 pub async fn a_start_must_name_the_selected_route() {
     let fixture = Fixture::new();
-    let network = network(json!([plain()]), "smart", "manual");
+    let network = direct("smart");
     let start = Launch { route_id: "other".into(), ..fixture.managed(&network, json!({})) };
     let refused = launch(&kernel(), start, &Abort::new()).await.unwrap_err();
     assert_eq!((refused.code(), refused.to_string().as_str()), ("ERR_CONFIG", "启动线路与所选线路不一致"));
@@ -137,15 +148,14 @@ pub async fn a_start_must_name_the_selected_route() {
 
 pub async fn direct_profiles_start_their_routes_only_for_a_probe() {
     let fixture = Fixture::new();
-    let network = network(json!([plain()]), "direct", "manual");
+    let network = direct("direct");
     let live = fixture.launch_managed(&network, json!({})).await;
-    assert_eq!(fixture.received("network")[0]["states"][0]["state"], "stopped");
+    assert_eq!(fixture.received("configure")[0]["states"][0]["state"], "stopped");
     assert!(events(&live, "route.state").is_empty());
     assert_eq!(live["outside"], json!([]), "没有启动的线路不会拨号");
     let result = json!({"probeID": "check", "results": []});
     let probe = json!({"probeID": "check", "replies": [{"type": "probeResult", "data": result}]});
-    let check = Control { expected: Some(live.clone()), probe: Some(probe), ..fixture.control("probe") };
-    assert_eq!(fixture.send(check).await.unwrap(), result);
+    assert_eq!(fixture.send(fixture.act_on(&live, "probe", "probe", probe)).await.unwrap(), result);
     // 入口开始检查时线路必须已经可用。
     let order: Vec<_> = fixture.messages().iter().map(|message| message["type"].clone()).collect();
     let routes = order.iter().position(|kind| kind == "routes").unwrap();
@@ -159,7 +169,7 @@ pub async fn direct_profiles_start_their_routes_only_for_a_probe() {
 
 pub async fn the_bridge_identity_lives_as_long_as_its_supervisor() {
     let fixture = Fixture::new();
-    let network = network(json!([plain()]), "direct", "transparent");
+    let network = Case { capture: "transparent", ..direct("direct") };
     let first = fixture.launch_managed(&network, json!({})).await;
     let mut fields: Vec<_> = first["bridge"].as_object().unwrap().keys().cloned().collect();
     fields.sort();
@@ -171,7 +181,7 @@ pub async fn the_bridge_identity_lives_as_long_as_its_supervisor() {
     let next = fixture.until("重新监听", |now| now["state"] == "listening").await;
     assert_eq!(next["supervisorID"], first["supervisorID"]);
     assert_eq!(next["bridge"], first["bridge"], "入口换代沿用端口、证书和令牌");
-    let messages = fixture.received("network");
+    let messages = fixture.received("configure");
     assert_eq!(messages[0]["bridgeIdentity"], messages[1]["bridgeIdentity"]);
     assert_eq!((messages[0].get("bridgePort"), &messages[1]["bridgePort"]), (None, &first["bridge"]["bridgePort"]));
     fixture.stop(&next).await.unwrap();
@@ -195,7 +205,7 @@ pub async fn the_bridge_identity_lives_as_long_as_its_supervisor() {
 pub async fn the_selected_session_is_reported_apart_from_outside_addresses() {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({"outside": ["198.51.100.7"]}));
-    let network = network(json!([helper.route()]), "proxy", "manual");
+    let network = through(&helper);
     let live = fixture.launch_managed(&network, json!({})).await;
     let connected = fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
     let transport = &connected["transport"];
@@ -203,9 +213,7 @@ pub async fn the_selected_session_is_reported_apart_from_outside_addresses() {
     assert_eq!((&transport["generation"], transport.get("problem")), (&json!(1), None));
     // 外层地址只用于防环：交给入口，并在快照中单独列出，不混入会话状态、事件和日志。
     let replies = json!([{"type": "refreshOutside"}, {"type": "probeResult", "data": {}}]);
-    let ask =
-        Control { expected: Some(live.clone()), probe: Some(json!({"replies": replies})), ..fixture.control("probe") };
-    fixture.send(ask).await.unwrap();
+    fixture.send(fixture.act_on(&live, "probe", "probe", json!({"replies": replies}))).await.unwrap();
     let outside = eventually("外层地址", async || fixture.received("outside").pop()).await;
     assert_eq!(outside["states"][0]["outside"], json!(["198.51.100.7"]));
     assert!(transport.get("outside").is_none());
@@ -260,7 +268,7 @@ pub async fn mapping_diagnostics_reach_the_console_without_private_text() {
         },
     });
     let helper = Helper::new(&fixture, script.clone());
-    let network = network(json!([helper.route()]), "proxy", "manual");
+    let network = through(&helper);
     fixture.launch_managed(&network, json!({})).await;
     let first = fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
     let transport = &first["transport"];
@@ -313,7 +321,7 @@ pub async fn mapping_diagnostics_reach_the_console_without_private_text() {
 pub async fn outer_failures_are_attributed_once_per_item() {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({}));
-    let network = network(json!([helper.route(), plain()]), "proxy", "manual");
+    let network = Case { routes: json!([helper.route(), plain()]), ..through(&helper) };
     let live = fixture.launch_managed(&network, json!({})).await;
     fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
     let item = |case: &str, stage: &str, code: Option<&str>| {
@@ -349,7 +357,7 @@ pub async fn outer_failures_are_attributed_once_per_item() {
     let mut progress = Vec::new();
     let kernel = kernel();
     let signal = Abort::new();
-    let control = Control { expected: Some(live.clone()), probe: Some(probe), ..fixture.control("probe") };
+    let control = fixture.act_on(&live, "probe", "probe", probe);
     let check = command(&kernel, control, &signal, |item| progress.push(item));
     let disturb = async {
         fixture.until("第一项结束", |now| !events(now, "probe.stage").is_empty()).await;
@@ -396,7 +404,7 @@ pub async fn outer_failures_are_attributed_once_per_item() {
 pub async fn a_sample_handled_after_the_worker_exited_is_not_a_success() {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({"silent": true}));
-    let network = network(json!([helper.route()]), "proxy", "manual");
+    let network = through(&helper);
     let broken = json!({"type": "event", "event": {"source": "client", "kind": "tunnel.interrupted",
         "message": "隧道中断", "routeID": "uu", "stage": "RESPONSE", "code": "ECONNRESET"}});
     // 组件不答复，每条事件最多等一秒。入口早在轮到样本之前就已退出。
@@ -420,7 +428,7 @@ pub async fn a_sample_handled_after_the_worker_exited_is_not_a_success() {
 pub async fn workers_and_components_are_replaced_independently() {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({}));
-    let network = network(json!([helper.route()]), "proxy", "manual");
+    let network = through(&helper);
     fixture.launch_managed(&network, json!({})).await;
     let first = fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
     kill(first["childPID"].as_u64().unwrap());
@@ -428,7 +436,7 @@ pub async fn workers_and_components_are_replaced_independently() {
     assert_eq!(helper.runs().len(), 1);
     let port = &second["transport"]["dialPort"];
     assert_eq!((&second["transport"]["generation"], port), (&json!(1), &first["transport"]["dialPort"]));
-    assert_eq!(fixture.received("network")[1]["states"][0]["dialPort"], *port);
+    assert_eq!(fixture.received("configure")[1]["states"][0]["dialPort"], *port);
 
     // 组件文件暂时不在，重新拉起会一直失败。
     let moved = helper.program.with_extension("moved");
@@ -453,7 +461,7 @@ pub async fn workers_and_components_are_replaced_independently() {
 pub async fn a_killed_supervisor_leaves_no_process_behind() {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({}));
-    let network = network(json!([helper.route()]), "proxy", "manual");
+    let network = through(&helper);
     let live = fixture.launch_managed(&network, json!({})).await;
     kill(live["pid"].as_u64().unwrap());
     eventually("入口与组件退出", async || {
@@ -469,7 +477,7 @@ pub async fn a_killed_supervisor_leaves_no_process_behind() {
 pub async fn a_stuck_component_delays_the_stop_answer() {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({"stubborn": true}));
-    let network = network(json!([helper.route()]), "proxy", "manual");
+    let network = through(&helper);
     let live = fixture.launch_managed(&network, json!({})).await;
     eventually("组件启动", async || helper.runs().pop()).await;
     fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
@@ -483,7 +491,7 @@ pub async fn a_stuck_component_delays_the_stop_answer() {
 pub async fn a_start_that_fails_takes_its_components_down() {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({}));
-    let network = network(json!([helper.route()]), "proxy", "manual");
+    let network = through(&helper);
     let start = fixture.managed(&network, json!({"fail": "EADDRINUSE"}));
     let refused = launch(&kernel(), start, &Abort::new()).await.unwrap_err();
     assert_eq!((refused.code(), refused.unknown), ("EADDRINUSE", false));
@@ -506,7 +514,7 @@ pub async fn a_start_that_fails_takes_its_components_down() {
 
 pub async fn network_actions_reach_this_and_the_next_generation() {
     let fixture = Fixture::new();
-    let network = network(json!([plain()]), "smart", "manual");
+    let network = direct("smart");
     let live = fixture.launch_managed(&network, json!({})).await;
     assert_eq!(fixture.act("networkChanged", &live, Some("wired/two")).await, json!({}));
     assert_eq!(fixture.act("clearLearning", &live, None).await, json!({}));
@@ -514,7 +522,7 @@ pub async fn network_actions_reach_this_and_the_next_generation() {
     assert_eq!(fixture.received("networkChanged")[0]["networkID"], "wired/two");
     kill(live["childPID"].as_u64().unwrap());
     let next = fixture.until("入口恢复", |now| now["state"] == "listening" && now["runID"] != live["runID"]).await;
-    assert_eq!(fixture.received("network")[1]["profile"]["networkID"], "wired/two");
+    assert_eq!(fixture.received("configure")[1]["networkID"], "wired/two");
     assert_eq!(fixture.act("networkChanged", &next, None).await, json!({}));
     assert!(fixture.received("networkChanged")[1].get("networkID").is_none());
     // 退避期间没有入口，停止只需等线路结束。

@@ -1,0 +1,34 @@
+[package]
+name = "wataru-roles"
+description = "入口和出口的角色外壳：命令行、父子通道、信号与出口身份文件"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 只供测试：链路检查信任公开夹具的 CA。
+fixture-site = []
+
+[dependencies]
+base64.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+wataru-base.workspace = true
+wataru-client.workspace = true
+wataru-config.workspace = true
+wataru-policy.workspace = true
+wataru-process.workspace = true
+wataru-routing.workspace = true
+wataru-server.workspace = true
+wataru-tls.workspace = true
+wataru-tunnel.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

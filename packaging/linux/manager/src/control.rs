@@ -3,7 +3,6 @@
 use crate::{
     MANAGER,
     command::spawn_failed,
-    files::{create_dir, open_log},
     package::{Environment, Package, Role},
     service::Component,
     settings::Settings,
@@ -22,6 +21,9 @@ use tokio::{
 use wataru_base::{
     Fault, Result,
     clock::{Timer, within},
+};
+use wataru_process::{
+    files::{create_dir, open_log},
     instance::{connect, is_absent, read_pid},
     ipc,
 };
@@ -211,7 +213,7 @@ mod tests {
     use super::*;
     use crate::testing::Sandbox;
     use std::{fs, future::pending};
-    use wataru_base::instance::Channel;
+    use wataru_process::instance::Channel;
 
     /// 由用例扮演监管者。没有应答时一直保持连接。
     async fn answered(sandbox: &Sandbox, answer: Option<&str>) -> Result<Option<Value>> {

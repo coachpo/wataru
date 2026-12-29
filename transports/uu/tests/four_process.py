@@ -26,7 +26,7 @@ import time
 
 REPOSITORY = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(REPOSITORY / "tests/support")]
-from console import Console
+from console import Console, configuration
 from direct import LO, NAME, OTHER, TIMEOUT, require, stop, wait_until
 from lab import Client, Lab, Target, everything, exactly, isolated, pattern, reset
 
@@ -189,16 +189,17 @@ class Joint:
         reply = self.uu_command("login", on_progress=confirm)
         require(reply["outcome"] == "succeeded", reply)
 
+    def route(self):
+        """The managed UU line to this exit."""
+        return {"id": "uu", "kind": "uu", "uu": {"deviceID": "host", "exitHost": LO, "exitPort": self.exit_port}}
+
     def config(self, **changes):
         identity = {"serverName": "localhost", "caFile": str(self.ca), "tokenFile": str(self.token)}
         identity = {key: changes.pop(key, value) for key, value in identity.items()}
-        uu = {"helper": str(self.helper), "stateDir": str(self.uu), "deviceID": "host",
-              "exitHost": LO, "exitPort": self.exit_port}
-        return {"listenHost": LO, "listenPort": 0, **identity, "endpointID": "exit", "selectedRouteID": "uu",
-                "routes": [{"id": "uu", "kind": "uu", "endpointID": "exit", **identity, "uu": uu}],
-                "routePolicy": "locked", "policy": {"mode": "proxy"}, "capture": {"mode": "manual"},
-                "networkID": "other/test", "connectTimeoutMs": 15000, "heartbeatTimeoutMs": 6000,
-                "stallTimeoutMs": 300000, "maxConnections": 1024, **changes}
+        components = {"uu": {"helper": str(self.helper), "stateDir": str(self.uu)}, **changes.pop("components", {})}
+        settings = {"routes": [self.route()], "networkID": "other/test", "connectTimeoutMs": 15000,
+                    "heartbeatTimeoutMs": 6000, "stallTimeoutMs": 300000, **changes}
+        return configuration(identity, components=components, **settings)
 
     def start(self, **changes):
         self.revision += 1
@@ -479,11 +480,8 @@ def managed(joint, stack):
     proxied, local = "ip6-localhost", "ip6-loopback"
     rules = [{"id": "proxy-name", "type": "domain", "value": proxied, "action": "proxy"},
              {"id": "local-name", "type": "domain", "value": local, "action": "direct"}]
-    config = joint.config()
-    identity = {key: config[key] for key in ("caFile", "tokenFile", "serverName")}
-    spare_route = {"id": "spare", "kind": "tcp", "endpointID": "exit", **identity,
-                   "dialHost": LO, "dialPort": backup_port}
-    profile = dict(routes=[*config["routes"], spare_route], policy={"mode": "smart", "rules": rules},
+    spare_route = {"id": "spare", "kind": "tcp", "dialHost": LO, "dialPort": backup_port}
+    profile = dict(routes=[joint.route(), spare_route], policy={"mode": "smart", "rules": rules},
                    networkID="wifi/test", routePolicies={"ethernet": "locked"})
     first = joint.start(routePolicy="preferUU", **profile)
     port = first["boundPort"]

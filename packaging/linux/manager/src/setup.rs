@@ -5,25 +5,21 @@
 
 use crate::{
     check::{Profile, check, check_name, check_server},
-    command::execute,
-    files::{create_dir, failed, write_new},
     options::{Edits, parse},
     package::{Package, Role, normalize},
-    settings::{Identity, Settings},
+    settings::Settings,
 };
-use aws_lc_rs::rand;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 use std::{
     env, fs,
     path::{Path, PathBuf},
 };
-use tokio::process::Command;
 use uuid::Uuid;
-use wataru_base::{
-    Fault, Result,
+use wataru_base::{Fault, Result};
+use wataru_process::files::{create_dir, failed, write_new};
+use wataru_roles::{
     cli::{parse_integer, parse_port},
-    config::TOKEN_LENGTH,
+    identity::{Files, issue},
 };
 
 /// 保存后的配置，以及在客户端上配置这个出口所需的内容。
@@ -57,7 +53,7 @@ pub async fn setup(package: &Package, args: Vec<String>) -> Result<Outcome> {
     let mut pending = settings.clone();
     if fresh {
         let directory = stage.0.join("identity");
-        issue(package, settings.text("name"), &directory).await?;
+        issue(settings.text("name"), &directory)?;
         pending.set("identity", directory.to_string_lossy());
     }
     let mut profile = check_server(package, &pending).await?;
@@ -71,7 +67,7 @@ pub async fn setup(package: &Package, args: Vec<String>) -> Result<Outcome> {
     }
     rename(&config, &package.config_file())?;
 
-    let Identity { token, ca, .. } = settings.identity();
+    let Files { token, ca, .. } = settings.identity();
     profile.token_file = token;
     profile.ca_file = profile.ca_file.map(|_| ca);
     Ok(Outcome {
@@ -122,16 +118,6 @@ fn merge(package: &Package, previous: Option<&Settings>, edits: &Edits) -> Resul
     }
     check_name(settings.text("name"))?;
     Ok(settings)
-}
-
-/// 在新目录中签发一套独立的 CA、证书和客户端凭据。
-async fn issue(package: &Package, name: &str, directory: &Path) -> Result<()> {
-    create_dir(directory)?;
-    let mut command = Command::new(package.root.join("lib/wataru-identity"));
-    execute(command.arg(name).current_dir(directory).env_clear()).await?;
-    let mut secret = [0; TOKEN_LENGTH];
-    rand::fill(&mut secret).expect("系统随机数可用");
-    write_new(&Identity::at(directory).token, &format!("{}\n", URL_SAFE_NO_PAD.encode(secret)))
 }
 
 fn rename(from: &Path, to: &Path) -> Result<()> {

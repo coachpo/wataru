@@ -34,8 +34,8 @@ impl Local {
 
     /// 转发到两端都关闭，中断时记录原因。
     pub async fn relay(self, entry: &Entry, channel: Channel, flow: &Flow, protocol: Protocol, target: &Target) {
-        let stall = Stall { limit: entry.common.stall, tunnels: false };
-        if let Err(fault) = relay(channel, Channel::Tcp(self.tcp), stall).await {
+        let stall = Stall { limit: entry.limits().stall, tunnels: false };
+        if let Err(fault) = relay(channel, Channel::Tcp(self.tcp), stall, flow.signal()).await {
             flow.interrupted(&fault);
             log(format_args!("中断 [{}] {} → {target}: {fault}", protocol.label(), self.peer));
         }

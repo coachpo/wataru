@@ -3,10 +3,6 @@
 //! PID 只说明去哪里找监管者。能否查询或停止由持有套接字的进程判断，绝不向 PID 发信号：
 //! 它可能已被无关进程复用。文件名、套接字名和清理锁在新旧版本之间共用，不能改变。
 
-use crate::{
-    config::file_fault,
-    fault::{Fault, Result},
-};
 use std::{
     env,
     fs::{self, File, OpenOptions, Permissions},
@@ -21,6 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::net::{UnixListener, UnixStream};
+use wataru_base::{Fault, Result, config::file_fault};
 
 /// 读取 PID 文件，不存在时返回 `None`。
 ///

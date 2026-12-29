@@ -82,7 +82,6 @@ async fn a_rejected_setup_changes_nothing() {
         (&["--allow-target", "localhost:8080"][..], "--allow-target 只允许 TCP，不能启用 UDP 或 IP 隧道"),
         (&["--no-udp", "--allow-target", "localhost"], "--allow-target 需要主机:端口或 [IPv6]:端口"),
         (&["--name", "wrong.test"], "证书身份不符，请用 --name 指定证书的 DNS 名或 IP"),
-        (&["--new-identity", "--name", "exit.test"], "证书身份不符，请用 --name 指定证书的 DNS 名或 IP"),
         (&["--new-identity", "--name", "test..tls"], "--name 需要有效的证书 DNS 名或 IP，国际化域名请使用 Punycode"),
         (&["--mtu", "1200"], "MTU 应为 1280 到 9000"),
         (&["--mtu=9001"], "MTU 应为 1280 到 9000"),
@@ -115,17 +114,14 @@ async fn a_rejected_setup_changes_nothing() {
 async fn a_failed_first_setup_leaves_no_identity() {
     let user = User::new();
     let directory = user.config_file().parent().unwrap().to_owned();
-    // 签发工具只会生成 127.0.0.1 的证书，与默认名称不符。
-    let output = user.run(&["setup"]).await;
-    assert_eq!(output.reason(), "证书身份不符，请用 --name 指定证书的 DNS 名或 IP");
-    assert_eq!(names(&directory), [""; 0]);
-    let tool = user.root.join("lib/wataru-identity");
-    fs::remove_file(&tool).unwrap();
-    crate::support::script(&tool, "echo \"no entropy for $1\" >&2; exit 3\n");
-    let output = user.run(&["setup", "--name", "127.0.0.1"]).await;
-    let expected = format!("wataru: Command failed: {} 127.0.0.1\nno entropy for 127.0.0.1", tool.display());
-    assert!(output.code == 1 && output.stderr.contains(&expected), "{output:?}");
-    assert_eq!(names(&directory), [""; 0]);
+    // 身份已经签发，随后的检查才失败。
+    for (options, reason) in
+        [(["--port", "0"], "请指定监听 IP 和非零端口"), (["--cloudflare-token", "missing"], "ENOENT")]
+    {
+        let output = user.run(&[&["setup"][..], &options].concat()).await;
+        assert!(output.code == 1 && output.reason().contains(reason), "{output:?}");
+        assert_eq!(names(&directory), [""; 0]);
+    }
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ mod certificate;
 mod client;
 mod der;
 mod fault;
+mod issue;
 mod names;
 mod pem;
 mod server;
@@ -13,6 +14,8 @@ mod trust;
 pub use bridge::BridgeIdentity;
 pub use client::{ClientTls, TlsDial, WebTls};
 pub use fault::{HANDSHAKE_TIMED_OUT, received};
+pub use issue::ExitIdentity;
+pub use names::check_certificate_name;
 pub use pem::check_pem;
 pub use server::{Leaf, ServerTls, describe};
 pub use trust::Trust;
@@ -66,6 +69,12 @@ fn tunnel_provider() -> Arc<CryptoProvider> {
         kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519],
         ..aws_lc_rs::default_provider()
     })
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    ::aws_lc_rs::rand::fill(&mut bytes).expect("系统随机数可用");
+    bytes
 }
 
 fn alpn(protocols: &[Protocol]) -> Vec<Vec<u8>> {

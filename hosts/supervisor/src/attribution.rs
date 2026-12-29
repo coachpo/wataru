@@ -6,8 +6,12 @@ use crate::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
-use tokio::{select, sync::mpsc};
-use wataru_base::{Abort, ipc};
+use tokio::{
+    select,
+    sync::{mpsc, watch},
+};
+use wataru_base::Abort;
+use wataru_process::ipc;
 use wataru_transports::Pool;
 
 /// 依次读出入口的消息，归因后交给监管循环，直到通道关闭。
@@ -25,16 +29,16 @@ pub async fn relay(mut messages: ipc::Receiver, mut attribution: Option<Attribut
 /// 一代入口的归因状态。
 pub struct Attribution {
     pool: Pool,
-    /// 链路检查始终经过的所选线路。
-    route_id: String,
+    /// 链路检查始终经过的所选线路，随切换更新。
+    selected: watch::Receiver<String>,
     /// 进行中的检查里已经结束的分项。每个分项只在结束时归因一次，线路此后的变化不能改写它的结论。
     finished: HashMap<String, Vec<Value>>,
     exited: Abort,
 }
 
 impl Attribution {
-    pub fn new(pool: Pool, route_id: String, exited: Abort) -> Self {
-        Self { pool, route_id, finished: HashMap::new(), exited }
+    pub fn new(pool: Pool, selected: watch::Receiver<String>, exited: Abort) -> Self {
+        Self { pool, selected, finished: HashMap::new(), exited }
     }
 
     async fn apply(&mut self, message: FromWorker) -> FromWorker {
@@ -44,7 +48,8 @@ impl Attribution {
                 FromWorker::Event { event: self.explain(route.as_deref(), event).await }
             }
             FromWorker::ProbeProgress { id, data, event } => {
-                let data = self.explain(Some(&self.route_id), data).await;
+                let route_id = self.selected.borrow().clone();
+                let data = self.explain(Some(&route_id), data).await;
                 if data.contains_key("outcome") {
                     self.finished.entry(id.clone()).or_default().push(Value::Object(data.clone()));
                 }

@@ -3,7 +3,7 @@
 //! 同时只有一个 IP 会话。系统扩展在装载路由之前取得第一份投影，之后通过一条订阅连接接收更新。
 //! 线路、组件和物理 DNS 自身的地址必须排除在外，否则隧道会把自己的外层流量再送进隧道。
 
-use crate::{desktop::Desktop, resolvers::system_resolvers};
+use crate::Host;
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -19,7 +19,8 @@ use wataru_base::{
     clock::{Tick, within},
     resolve::Resolver,
 };
-use wataru_routing::Network;
+use wataru_config::Route;
+use wataru_routing::Router;
 use wataru_tunnel::{Tunnel, link::Observer};
 
 /// 交给系统扩展安装的一份路由。
@@ -33,11 +34,8 @@ pub struct Plan {
 }
 
 pub struct IpRoutes {
-    network: Arc<Network>,
-    desktop: Arc<Desktop>,
-    /// 名称解析可占用的时间。
-    budget: Duration,
-    stall: Duration,
+    router: Arc<Router>,
+    host: Arc<dyn Host>,
     session: Mutex<Option<Session>>,
     /// 每次有新的订阅者时递增，旧的订阅随即结束。
     subscriber: watch::Sender<u64>,
@@ -51,15 +49,13 @@ struct Session {
 }
 
 impl IpRoutes {
-    pub fn new(network: Arc<Network>, desktop: Arc<Desktop>, connect: Duration, stall: Duration) -> Arc<Self> {
-        let subscriber = watch::channel(0).0;
-        // 离线的备选线路可能一直解析不出来，只能占用建链预算的一部分。
-        Arc::new(Self { network, desktop, budget: connect / 2, stall, session: Mutex::default(), subscriber })
+    pub fn new(router: Arc<Router>, host: Arc<dyn Host>) -> Self {
+        Self { router, host, session: Mutex::default(), subscriber: watch::channel(0).0 }
     }
 
     /// 登记刚建立的 IP 会话并返回初始投影。传输连接已经建立、路由尚未安装，此时核对一次真实外层地址。
     pub async fn activate(&self, tunnel: &Tunnel, mtu: u16) -> Result<Plan> {
-        self.desktop.refresh_outside().await?;
+        self.host.refresh_outside().await?;
         let session = Session { peer: tunnel.peer().ip().to_canonical(), mtu, tunnel: tunnel.observer() };
         let plan = self.plan(&session).await?;
         if session.tunnel.is_closed() {
@@ -70,23 +66,25 @@ impl IpRoutes {
     }
 
     async fn plan(&self, session: &Session) -> Result<Plan> {
-        let profile = self.network.profile();
-        let mut outside: BTreeSet<String> = profile.bypass.iter().flatten().cloned().collect();
+        let network = self.router.current();
+        let configuration = network.plan().configuration();
+        let mut outside: BTreeSet<String> = configuration.bypass.iter().cloned().collect();
         outside.insert(ip_text(session.peer));
-        if profile.capture.dns_proxy {
-            outside.extend(system_resolvers().into_iter().map(ip_text));
+        if configuration.capture.dns_proxy {
+            outside.extend(self.host.system_resolvers().into_iter().map(ip_text));
         }
         let mut names = BTreeSet::new();
-        let hosts = profile.routes.iter().filter_map(|route| route.dial_host.clone());
-        for host in self.network.outside().into_iter().chain(hosts) {
+        let hosts = network.plan().routes().iter().filter_map(Route::host).map(str::to_owned);
+        for host in network.outside().into_iter().chain(hosts) {
             if is_ip(&host) {
                 outside.insert(split_zone(&host).0.to_owned());
             } else if !host.is_empty() {
                 names.insert(host);
             }
         }
-        outside.extend(addresses(&Resolver::new(Duration::ZERO), names, self.budget).await);
-        let projection = self.network.routes(&outside.into_iter().collect::<Vec<_>>())?;
+        // 离线的备选线路可能一直解析不出来，只能占用建链预算的一部分。
+        outside.extend(addresses(&Resolver::new(Duration::ZERO), names, network.limits().connect / 2).await);
+        let projection = network.routes(&outside.into_iter().collect::<Vec<_>>())?;
         if !projection.unsupported.is_empty() {
             return Err(Fault::new("ERR_POLICY", "当前策略无法投影为 IP 路由"));
         }
@@ -94,7 +92,7 @@ impl IpRoutes {
             mtu: session.mtu,
             included_routes: projection.included,
             excluded_routes: projection.excluded,
-            dns_servers: self.network.resolvers().to_vec(),
+            dns_servers: network.resolvers().to_vec(),
         })
     }
 
@@ -104,7 +102,7 @@ impl IpRoutes {
         let session = session.ok_or_else(|| Fault::new("ERR_TUNNEL_CLOSED", "没有活动 IP 会话"))?;
         self.subscriber.send_modify(|count| *count += 1);
         let mut replaced = self.subscriber.subscribe();
-        let mut changes = self.network.changes();
+        let mut changes = self.router.changes();
         extension.write("{\"ok\":true}\n").await?;
         let updates = async {
             loop {
@@ -113,7 +111,8 @@ impl IpRoutes {
                 if !changes.has_changed().unwrap_or_default() {
                     let mut line = serde_json::to_vec(&with_ok(&plan)).expect("路由都可序列化");
                     line.push(b'\n');
-                    let written = within(self.stall, extension.write(line)).await;
+                    let stall = self.router.current().limits().stall;
+                    let written = within(stall, extension.write(line)).await;
                     written.unwrap_or_else(|| Err(Fault::timed_out("路由更新未被接收")))?;
                     let _ = changes.changed().await;
                 }

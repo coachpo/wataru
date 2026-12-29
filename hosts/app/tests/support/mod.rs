@@ -8,6 +8,7 @@ use wataru_lab::{HOST, role::Core, soon};
 
 pub const CORE: &str = env!("CARGO_BIN_EXE_wataru-core");
 
+#[allow(dead_code, reason = "只有部分测试文件使用")]
 pub fn core() -> Core {
     Core::new(CORE)
 }

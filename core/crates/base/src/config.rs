@@ -1,11 +1,8 @@
-//! 两端共用的配置来源。优先级为命令行、环境变量、默认值；环境变量为空串也算已设置。
+//! 两端共用的参数、凭据与文件读取。
 
-use crate::{
-    cli::{Options, parse_integer, parse_port, parse_timeout},
-    fault::{Fault, Result, errno_name},
-};
+use crate::fault::{Fault, Result, errno_name};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use std::{collections::HashMap, fmt, io, time::Duration};
+use std::{fmt, io, time::Duration};
 
 /// 握手阶段的期限：TLS 握手为绝对期限，协商与认证为空闲期限。
 pub const HANDSHAKE: Duration = Duration::from_secs(30);
@@ -14,25 +11,14 @@ pub const HEARTBEAT: Duration = Duration::from_secs(90);
 pub const STALL: Duration = Duration::from_secs(300);
 pub const MAX_CONNECTIONS: usize = 1024;
 pub const TOKEN_LENGTH: usize = 32;
+/// 期限的上限，协议字段也以它为界。
+pub const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
+/// IP 隧道的 MTU，下限是 IPv6 的最小值。
+pub const DEFAULT_MTU: u16 = 1280;
+const MAX_MTU: u16 = 9000;
 
-/// 进程环境的快照。测试传入自己的变量，不改写整个进程的环境。
-#[derive(Clone, Debug, Default)]
-pub struct Env(HashMap<String, String>);
-
-impl Env {
-    pub fn process() -> Self {
-        Self(std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect())
-    }
-
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.get(name).map(String::as_str)
-    }
-}
-
-impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for Env {
-    fn from_iter<I: IntoIterator<Item = (K, V)>>(items: I) -> Self {
-        Self(items.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
-    }
+pub fn valid_mtu(mtu: u64) -> bool {
+    (u64::from(DEFAULT_MTU)..=u64::from(MAX_MTU)).contains(&mtu)
 }
 
 /// 隧道客户端凭据。不实现可打印的内容，避免进入日志和诊断。
@@ -58,8 +44,20 @@ impl Token {
             .ok_or_else(|| Fault::plain("客户端凭据不是规范的 32 字节 base64url 编码"))
     }
 
+    /// 从文件读取。只去掉末尾一个换行，其余字节参与格式校验。
+    pub fn load(path: &str) -> Result<Self> {
+        let text = String::from_utf8_lossy(&read_file(path)?).into_owned();
+        let trimmed = text.strip_suffix('\n').map(|text| text.strip_suffix('\r').unwrap_or(text));
+        Self::parse(trimmed.unwrap_or(&text))
+    }
+
     pub fn expose(&self) -> &[u8; TOKEN_LENGTH] {
         &self.0
+    }
+
+    /// 写入凭据文件的内容，[`Token::load`] 可以读回。
+    pub fn to_file_text(&self) -> String {
+        format!("{}\n", URL_SAFE_NO_PAD.encode(self.0))
     }
 }
 
@@ -79,20 +77,6 @@ pub fn file_fault(error: &io::Error, path: &str) -> Fault {
     let text = error.to_string();
     let reason = text.split(" (os error").next().unwrap_or_default().to_lowercase();
     Fault::new(code, format!("{code}: {reason}, open '{path}'"))
-}
-
-/// 凭据文件优先于环境变量中的凭据。文件只去掉末尾一个换行，其余字节参与格式校验。
-pub fn load_token(file: Option<&str>, env: &Env) -> Result<Token> {
-    let text = if let Some(path) = file.or_else(|| env.get("TUNNEL_TOKEN_FILE")) {
-        let text = String::from_utf8_lossy(&read_file(path)?).into_owned();
-        let trimmed = text.strip_suffix('\n').map(|text| text.strip_suffix('\r').unwrap_or(text));
-        trimmed.unwrap_or(&text).to_owned()
-    } else if let Some(text) = env.get("TUNNEL_TOKEN") {
-        text.to_owned()
-    } else {
-        return Err(Fault::plain("必须设置客户端凭据（--token-file / TUNNEL_TOKEN_FILE / TUNNEL_TOKEN）"));
-    };
-    Token::parse(&text)
 }
 
 /// 预期的服务器身份。允许与拨号地址不同；转发器不参与认证。
@@ -115,31 +99,17 @@ pub struct Common {
     pub max_connections: usize,
 }
 
-pub fn load_common(options: &Options, env: &Env, default_port: u16, port_name: &str) -> Result<Common> {
-    let pick = |key: &str, name: &str| options.get(key).or_else(|| env.get(name));
-    let host = pick("host", "TUNNEL_HOST").unwrap_or("127.0.0.1").to_owned();
-    if host.is_empty() {
-        // 空串在系统接口里表示全部地址。没有写明的地址不能扩大监听范围。
-        return Err(Fault::plain("监听地址不能为空").with_field("listenHost"));
+impl Default for Common {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 0,
+            connect: CONNECT,
+            heartbeat: HEARTBEAT,
+            stall: STALL,
+            max_connections: MAX_CONNECTIONS,
+        }
     }
-    let port = pick("port", "TUNNEL_PORT").map_or(Ok(default_port), |value| parse_port(value, port_name))?;
-    let limit = |key, name, default: Duration, label| {
-        pick(key, name).map_or(Ok(default), |value| parse_timeout(value, label).map(Duration::from_millis))
-    };
-    Ok(Common {
-        host,
-        port,
-        connect: limit("connectTimeoutMs", "TUNNEL_CONNECT_TIMEOUT_MS", CONNECT, "连接超时(毫秒)")?,
-        heartbeat: limit("heartbeatTimeoutMs", "TUNNEL_HEARTBEAT_TIMEOUT_MS", HEARTBEAT, "隧道存活超时(毫秒)")?,
-        stall: limit("stallTimeoutMs", "TUNNEL_STALL_TIMEOUT_MS", STALL, "无进展超时(毫秒)")?,
-        max_connections: pick("maxConnections", "TUNNEL_MAX_CONNECTIONS").map_or(
-            Ok::<_, Fault>(MAX_CONNECTIONS),
-            |value| {
-                let count = parse_integer(value, "连接上限")?;
-                Ok(usize::try_from(count).unwrap_or(usize::MAX))
-            },
-        )?,
-    })
 }
 
 #[cfg(test)]
@@ -159,27 +129,14 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_wins_over_the_environment() {
-        let env = Env::from_iter([("TUNNEL_PORT", "1000"), ("TUNNEL_CONNECT_TIMEOUT_MS", "20")]);
-        let options = Options::parse(["--port=2000".to_owned()], &[("--port", "port")]).unwrap();
-        let common = load_common(&options, &env, 57723, "端口").unwrap();
-        assert_eq!((common.port, common.connect, common.stall), (2000, Duration::from_millis(20), STALL));
-        let empty = Env::from_iter([("TUNNEL_PORT", "")]);
-        assert_eq!(load_common(&Options::default(), &empty, 1, "端口").unwrap_err().to_string(), "端口不合法: ");
-    }
-
-    /// cloudflared 也使用 `TUNNEL_TOKEN`，终端里残留的连接器令牌不能顶替写明的凭据文件。
-    #[test]
-    fn a_token_file_outranks_every_environment_value() {
-        let path = std::env::temp_dir().join(format!("token-{}", std::process::id()));
-        std::fs::write(&path, format!("{}\r\n", URL_SAFE_NO_PAD.encode([9u8; 32]))).unwrap();
-        let file = path.to_str().unwrap();
-        for (given, env) in [
-            (Some(file), Env::from_iter([("TUNNEL_TOKEN", "connector")])),
-            (Some(file), Env::from_iter([("TUNNEL_TOKEN_FILE", "/nonexistent"), ("TUNNEL_TOKEN", "connector")])),
-            (None, Env::from_iter([("TUNNEL_TOKEN_FILE", file), ("TUNNEL_TOKEN", "connector")])),
-        ] {
-            assert_eq!(load_token(given, &env).unwrap().expose(), &[9; 32]);
+    fn token_files_lose_only_one_trailing_line_break() {
+        let path = std::env::temp_dir().join(format!("token-load-{}", std::process::id()));
+        std::fs::write(&path, Token::new([9; 32]).to_file_text()).unwrap();
+        assert_eq!(Token::load(path.to_str().unwrap()).unwrap().expose(), &[9; 32]);
+        let text = URL_SAFE_NO_PAD.encode([9u8; 32]);
+        for (ending, accepted) in [("", true), ("\n", true), ("\r\n", true), ("\n\n", false), (" ", false)] {
+            std::fs::write(&path, format!("{text}{ending}")).unwrap();
+            assert_eq!(Token::load(path.to_str().unwrap()).is_ok(), accepted, "{ending:?}");
         }
         std::fs::remove_file(&path).unwrap();
     }
@@ -198,7 +155,7 @@ mod tests {
 
     #[test]
     fn missing_files_report_the_path_but_never_content() {
-        let fault = load_token(Some("/nonexistent/token"), &Env::default()).unwrap_err();
+        let fault = Token::load("/nonexistent/token").unwrap_err();
         assert_eq!(fault.to_string(), "ENOENT: no such file or directory, open '/nonexistent/token'");
         assert_eq!(fault.code(), "ENOENT");
     }

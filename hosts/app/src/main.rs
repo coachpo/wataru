@@ -6,9 +6,11 @@ use std::{
     path::{Path, PathBuf},
     process::exit,
 };
-use wataru_base::{Abort, Fault, Result, listener::local_host, log::fail, process};
+use wataru_base::{Abort, Fault, Result, listener::local_host};
 use wataru_fetch::Https;
 use wataru_policy::{database::install_database, source};
+use wataru_process::log::fail;
+use wataru_roles::{client, server};
 use wataru_supervisor::Kernel;
 use wataru_tls::BridgeIdentity;
 use wataru_transports::Program;
@@ -28,7 +30,7 @@ subscription 与 recommended 由应用内部使用。
 ";
 
 fn main() {
-    process::enter();
+    wataru_process::enter();
     let mut args = env::args();
     let program = args.next().unwrap_or_default();
     // GNU Linux 软件包只有一个可执行文件，管理命令与出口由程序名区分。
@@ -40,7 +42,7 @@ fn main() {
         }
         Some("wataru-server") => {
             require_native();
-            wataru_server::main(args)
+            server::main(args)
         }
         _ => {}
     }
@@ -48,8 +50,8 @@ fn main() {
     let _ = program;
     let role = args.next().unwrap_or_default();
     match role.as_str() {
-        "client" => wataru_client::main(args),
-        "server" => wataru_server::main(args),
+        "client" => client::main(args),
+        "server" => server::main(args),
         "daemon" => wataru_supervisor::main(kernel(), args.collect()),
         "supervise" => wataru_supervisor::hosted(kernel()),
         "desktop" => wataru_control::main(kernel(), guard(), args.collect()),

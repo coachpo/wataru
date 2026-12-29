@@ -18,8 +18,9 @@ use tokio::{
     net::{TcpListener, UnixStream},
     process::{Child, Command},
 };
-use wataru_base::{Abort, Fault, instance, ipc};
-use wataru_supervisor::{Command as Control, Launch, command, launch};
+use wataru_base::{Abort, Fault};
+use wataru_process::{instance, ipc};
+use wataru_supervisor::{Command as Control, Exit, Launch, Role, Work, command, launch};
 
 fn kinds(snapshot: &Value) -> Vec<&str> {
     snapshot["events"].as_array().unwrap().iter().map(|event| event["kind"].as_str().unwrap()).collect()
@@ -29,7 +30,7 @@ fn kinds(snapshot: &Value) -> Vec<&str> {
 fn request(launch: &Launch) -> Value {
     json!({
         "stateDir": launch.state_dir, "requestID": launch.request_id, "routeID": launch.route_id,
-        "configRevision": launch.config_revision, "args": launch.args, "network": launch.network,
+        "configRevision": launch.config_revision, "work": launch.work,
     })
 }
 
@@ -310,10 +311,7 @@ pub async fn instances_are_independent_and_requests_name_their_generation() {
         assert!(event["at"].as_str().unwrap().ends_with('Z') && event["at"].as_str().unwrap().len() == 24);
     }
     let [worker] = &a.workers()[..] else { panic!("应当只有一个入口") };
-    assert_eq!(
-        (&worker["supervised"], &worker["desktop"], &worker["network"]),
-        (&json!("1"), &json!("1"), &Value::Null)
-    );
+    assert_eq!((&worker["supervised"], &worker["desktop"], &worker["args"]), (&json!("1"), &json!("1"), &json!([])));
     assert_eq!((&worker["pid"], &worker["supervisor"]), (&first["childPID"], &first["pid"]));
 
     let since =
@@ -392,12 +390,14 @@ pub async fn a_failed_first_listen_keeps_its_code_and_is_not_retried() {
     let fixture = Fixture::new();
     let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = busy.local_addr().unwrap().port();
-    let refused = launch(&kernel(), fixture.start_with(port, json!({}), None), &Abort::new()).await.unwrap_err();
+    let start = fixture.start_with(fixture.setup(port, json!({})));
+    let refused = launch(&kernel(), start, &Abort::new()).await.unwrap_err();
     assert_eq!((refused.code(), refused.unknown), ("EADDRINUSE", false));
     assert_eq!(refused.to_string(), "本地监听端口已被占用");
     let current = fixture.snapshot().await;
     assert_eq!(current["state"], "absent");
-    assert_eq!(kinds(&current), ["service.starting", "service.failed", "service.exited", "service.stopped"]);
+    let expected = ["service.starting", "service.failed", "service.exited", "service.stopping", "service.stopped"];
+    assert_eq!(kinds(&current), expected);
     assert_eq!(current["events"][1]["code"], "EADDRINUSE");
     // 其他原因原样带回，由控制台按错误码说明。
     for code in ["ERR_SELF", "EADDRNOTAVAIL"] {
@@ -417,13 +417,15 @@ pub async fn a_start_is_refused_before_anything_is_created() {
         change(&mut launch);
         launch
     };
-    for change in [
-        (|launch| launch.request_id.clear()) as fn(&mut Launch),
-        |launch| launch.route_id.clear(),
-        |launch| launch.config_revision.clear(),
+    let missing = "缺少启动请求或配置标识";
+    for (change, message) in [
+        ((|launch| launch.request_id.clear()) as fn(&mut Launch), missing),
+        (|launch| launch.config_revision.clear(), missing),
+        (|launch| launch.route_id.clear(), "启动线路与所选线路不一致"),
+        (|launch| launch.route_id = "other".into(), "启动线路与所选线路不一致"),
     ] {
         let refused = launch(&kernel(), request(change), &Abort::new()).await.unwrap_err();
-        assert_eq!((refused.code(), refused.to_string().as_str()), ("ERR_CONFIG", "缺少启动请求、线路或配置标识"));
+        assert_eq!((refused.code(), refused.to_string().as_str()), ("ERR_CONFIG", message));
     }
     let signal = Abort::new();
     signal.abort(Fault::aborted("离开"));
@@ -504,7 +506,7 @@ pub async fn a_worker_lost_after_the_claim_is_reported_as_unknown() {
     assert_eq!((lost.code(), lost.unknown), ("ERR_STARTUP", true));
     let view = fixture.snapshot().await;
     assert_eq!(view["state"], "absent");
-    assert_eq!(kinds(&view), ["service.starting", "service.exited", "service.stopped"]);
+    assert_eq!(kinds(&view), ["service.starting", "service.exited", "service.stopping", "service.stopped"]);
     assert!(fixture.log("client").contains("子进程退出（code=44 signal=null 存活 "));
     fixture.finish().await;
 }
@@ -556,7 +558,7 @@ pub async fn a_start_that_never_completes_times_out() {
 /// 一次检查。`replies` 由入口替身原样发回。
 fn probe(fixture: &Fixture, expected: &Value, id: &str, replies: Value) -> Control {
     let probe = json!({"mode": "quick", "probeID": id, "replies": replies});
-    Control { expected: Some(expected.clone()), probe: Some(probe), ..fixture.control("probe") }
+    fixture.act_on(expected, "probe", "probe", probe)
 }
 
 pub async fn leaving_a_probe_withdraws_only_that_probe() {
@@ -577,7 +579,7 @@ pub async fn leaving_a_probe_withdraws_only_that_probe() {
     });
     let second = command(&kernel, probe(&fixture, &ready, "probe-2", json!([])), &kept, |_| {});
     let observe = async {
-        let withdrawn = eventually("撤销检查", async || fixture.received("cancelProbe").pop()).await;
+        let withdrawn = eventually("撤销检查", async || fixture.received("cancel").pop()).await;
         let probes = fixture.received("probe");
         let of = |id: &str| probes.iter().find(|message| message["probe"]["probeID"] == id).unwrap()["id"].clone();
         assert_eq!(withdrawn["id"], of("probe-1"));
@@ -588,17 +590,21 @@ pub async fn leaving_a_probe_withdraws_only_that_probe() {
         assert_eq!((&event["kind"], &event["stage"]), (&json!("probe.stage"), &json!("TCP/TLS")));
         assert_eq!((&event["probeID"], &event["caseID"]), (&json!("probe-1"), &json!("connect-1")));
         assert_eq!(event["runID"], ready["runID"]);
-        assert_eq!(fixture.received("cancelProbe").len(), 1);
+        assert_eq!(fixture.received("cancel").len(), 1);
         kept.abort(Fault::aborted("离开"));
-        eventually("撤销第二次检查", async || (fixture.received("cancelProbe").len() == 2).then_some(())).await;
+        eventually("撤销第二次检查", async || (fixture.received("cancel").len() == 2).then_some(())).await;
     };
     let (first, second, ()) = tokio::join!(first, second, observe);
     assert_eq!(first.unwrap_err().code(), "ABORT_ERR");
     assert_eq!(second.unwrap_err().code(), "ABORT_ERR");
     assert_eq!(progress, [stage]);
 
-    let result = json!({"probeID": "next", "results": [{"caseID": "connect-1", "code": "ETIMEDOUT"}]});
-    let reply = json!([{"type": "probeResult", "data": result}]);
+    // 各分项的结论取自归因之后的进度。
+    let item = json!({"probeID": "next", "caseID": "connect-1", "outcome": "failed", "code": "ETIMEDOUT"});
+    let event = json!({"source": "probe", "kind": "probe.failed", "message": "检查失败"});
+    let done = json!({"type": "probeProgress", "data": item, "event": event});
+    let reply = json!([done, {"type": "probeResult", "data": {"probeID": "next", "results": []}}]);
+    let result = json!({"probeID": "next", "results": [item]});
     assert_eq!(fixture.send(probe(&fixture, &ready, "next", reply)).await.unwrap(), result);
     let reply = json!([{"type": "probeResult", "error": {"code": "ERR_PROBE_CONFIG", "message": "无法执行链路检查"}}]);
     let refused = fixture.send(probe(&fixture, &ready, "bad", reply)).await.unwrap_err();
@@ -739,8 +745,8 @@ pub async fn malformed_control_requests_change_nothing() {
     let entry = entry.to_str().unwrap();
     let unknown = json!({"error": {"code": "ERR_ACTION", "message": "未知监管操作"}});
     assert_eq!(raw.line(&request(entry, "restart")).await, unknown);
-    // 没有线路配置的会话不接受网络动作。
-    assert_eq!(raw.line(&request(entry, "networkChanged")).await, unknown);
+    let broken = json!({"error": {"code": "ERR_CONTROL"}});
+    assert_eq!(raw.line(&request(entry, "apply")).await["error"]["code"], broken["error"]["code"]);
     // 只有命令行请求以 FIN 结束。没有换行的桌面请求不会被执行。
     let truncated = request(entry, "stop");
     assert_eq!(raw.closed(truncated.trim_end()).await, "1 监管请求与当前入口或状态不符");
@@ -770,9 +776,9 @@ pub async fn a_caller_that_stops_reading_cannot_hold_the_supervisor() {
 
 pub async fn an_instance_outlives_the_console_that_started_it() {
     let fixture = Fixture::new();
-    let args = serde_json::to_string(&fixture.worker(0, json!({}))).unwrap();
+    let work = serde_json::to_string(&fixture.start(json!({})).work).unwrap();
     let console = Command::new(kernel().program)
-        .args(["console", fixture.state.to_str().unwrap(), &args])
+        .args(["console", fixture.state.to_str().unwrap(), &work])
         .current_dir(&fixture.root)
         .stdout(Stdio::piped())
         .spawn()
@@ -822,6 +828,40 @@ pub async fn an_undelivered_result_stops_the_instance() {
     let current = fixture.snapshot().await;
     assert_eq!(current["state"], "absent");
     assert_eq!(kinds(&current), ["service.starting", "service.listening", "service.stopping", "service.stopped"]);
+    fixture.finish().await;
+}
+
+/// 出口与入口在同一状态目录里也各有各的记录，互不影响。
+pub async fn an_exit_is_supervised_apart_from_the_entry() {
+    let fixture = Fixture::new();
+    let entry = fixture.launch().await;
+    let start = Launch {
+        state_dir: fixture.state.clone(),
+        request_id: "exit-1".into(),
+        route_id: String::new(),
+        config_revision: "e1".into(),
+        work: Work::Server(Exit { args: fixture.worker(0, json!({})), connector: None }),
+    };
+    let exit = launch(&kernel(), start, &Abort::new()).await.unwrap();
+    assert_eq!((&exit["state"], &exit["routeID"]), (&json!("listening"), &json!("")));
+    assert_eq!(exit["metrics"]["activeCount"], 0);
+    assert!(["selection", "generation", "outside", "connector"].iter().all(|field| exit.get(*field).is_none()));
+    assert_eq!(exit["events"][0]["message"], "正在启动网络出口");
+    assert!(exit["events"][0].get("routeID").is_none());
+    let control = |action: &str| Control {
+        expected: Some(exit.clone()),
+        ..Control::new(Role::Server, fixture.state.clone(), action)
+    };
+    // 出口没有选路，入口的动作对它无效。
+    for action in ["apply", "probe", "networkChanged"] {
+        assert_eq!(fixture.send(control(action)).await.unwrap_err().code(), "ERR_ACTION");
+    }
+    assert_eq!(fixture.send(control("stop")).await.unwrap()["state"], "absent");
+    assert_eq!(fixture.snapshot().await["runID"], entry["runID"]);
+    let log = fixture.log("server");
+    assert!(log.contains("监控 /nonexistent/Wataru.app/内核 core/server.js"), "{log}");
+    fixture.stop(&entry).await.unwrap();
+    assert!(fixture.files().contains(&"server.events.ndjson".to_owned()));
     fixture.finish().await;
 }
 

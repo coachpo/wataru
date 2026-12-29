@@ -6,12 +6,8 @@ use crate::{
 };
 use serde::Serialize;
 use std::time::Duration;
-use wataru_base::{
-    Abort, Fault,
-    clock::iso_now,
-    fault::Text,
-    profile::{RouteState, RouteStatus},
-};
+use wataru_base::{Abort, Fault, clock::iso_now, fault::Text};
+use wataru_config::{RouteState, RouteStatus};
 use wataru_tunnel::{open::stage, packet::Capabilities, proto::CAPABILITY};
 
 #[derive(Default)]
@@ -22,6 +18,8 @@ pub(crate) struct LineState {
     pub health: Option<Health>,
     /// 只计入主动探测。业务建链的耗时还包含目标拨号，不能相互比较。
     pub latency: Option<Latency>,
+    /// 最近一次建链或探测失败的原因，成功后清除。
+    pub fault: Option<Fault>,
     /// 最近一次因线路故障失败，尚未恢复。
     pub unreachable: bool,
     /// 等待探测。
@@ -33,16 +31,18 @@ pub(crate) struct LineState {
 /// 最近一次结果，字段名与控制台的线路状态一致。
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Health {
+pub struct Health {
+    /// 出口启用的能力，得知过一次就保留。
     #[serde(flatten)]
     pub capabilities: Option<Capabilities>,
-    checked_at: String,
-    healthy: bool,
-    stage: Text,
-    latency_ms: u64,
+    pub checked_at: String,
+    pub healthy: bool,
+    /// 走到了哪一步。
+    pub stage: Text,
+    pub latency_ms: u64,
     /// 由调用方与组件的错误码合并后输出。
     #[serde(skip)]
-    pub code: Option<Text>,
+    pub(crate) code: Option<Text>,
 }
 
 /// 其中任何一项变化，旧的测量和在途结果都不再适用。
@@ -96,6 +96,7 @@ impl LineState {
     }
 
     fn record(&mut self, elapsed: Duration, capabilities: Option<Capabilities>, stage: Text, fault: Option<&Fault>) {
+        self.fault = fault.cloned();
         self.health = Some(Health {
             capabilities: capabilities.or(self.capabilities()),
             checked_at: iso_now(),

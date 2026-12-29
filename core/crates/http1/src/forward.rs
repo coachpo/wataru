@@ -14,7 +14,7 @@ pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 /// CONNECT 建链成功的应答，其后就是隧道数据。
 pub const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
 
-/// 入口自己的错误应答：没有正文，写出后关闭连接。只有 400、417、502、504。
+/// 入口自己的错误应答：没有正文，写出后关闭连接。只有 400、403、417、502、504。
 pub fn error_response(status: u16) -> &'static [u8] {
     macro_rules! reply {
         ($line:literal) => {
@@ -23,6 +23,7 @@ pub fn error_response(status: u16) -> &'static [u8] {
     }
     match status {
         400 => reply!("400 Bad Request"),
+        403 => reply!("403 Forbidden"),
         417 => reply!("417 Expectation Failed"),
         502 => reply!("502 Bad Gateway"),
         504 => reply!("504 Gateway Timeout"),

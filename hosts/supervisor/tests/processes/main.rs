@@ -8,6 +8,7 @@ mod desktop;
 mod fake;
 mod routes;
 mod support;
+mod switching;
 
 use serde_json::{Value, json};
 use std::{
@@ -86,6 +87,7 @@ tests! {
         a_desktop_instance_answers_the_command_line
         an_unrecognized_reply_is_not_an_absent_instance
         malformed_control_requests_change_nothing
+        an_exit_is_supervised_apart_from_the_entry
         a_caller_that_stops_reading_cannot_hold_the_supervisor
         an_instance_outlives_the_console_that_started_it
         a_stuck_worker_is_killed_before_the_stop_is_answered;
@@ -103,6 +105,18 @@ tests! {
         a_stuck_component_delays_the_stop_answer
         a_start_that_fails_takes_its_components_down
         network_actions_reach_this_and_the_next_generation;
+    switching:
+        a_switch_keeps_the_worker_and_is_kept_by_the_next_one
+        a_local_start_runs_no_component_until_an_exit_is_chosen
+        former_components_stay_until_their_connections_end
+        a_refused_switch_changes_nothing
+        the_latest_of_several_switches_wins
+        a_caller_that_leaves_withdraws_its_switch
+        a_worker_lost_while_committing_restarts_with_the_old_configuration
+        requests_for_another_generation_are_refused
+        a_uu_login_in_use_needs_a_restart
+        a_line_is_checked_without_being_chosen
+        only_the_costs_are_compared;
 }
 
 /// 归属标识用的内核目录。它不必存在。
@@ -121,7 +135,7 @@ fn identity() -> Value {
 }
 
 fn main() {
-    wataru_base::process::enter();
+    wataru_process::enter();
     let args: Vec<String> = env::args().skip(1).collect();
     if env::var_os(ROLES).is_none() {
         // SAFETY: 此时还没有启动其他线程。

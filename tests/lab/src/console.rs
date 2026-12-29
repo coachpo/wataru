@@ -41,19 +41,24 @@ impl Scratch {
         self.0.join("测试凭据.token").to_str().unwrap().to_owned()
     }
 
-    /// 只有一条通用 TCP 线路的配置，`changes` 覆盖顶层字段。
+    /// 出口的身份，`changes` 覆盖其中的字段。
+    pub fn identity(&self, changes: &Value) -> Value {
+        let identity = json!({"id": "exit", "serverName": "localhost", "caFile": fixture::path("tls-ca.pem"), "tokenFile": self.token()});
+        merge(identity, changes)
+    }
+
+    /// 只有一条通用 TCP 线路的运行配置。`changes` 覆盖业务配置的顶层字段，`inbound` 逐项覆盖。
     pub fn config(&self, exit: u16, changes: &Value) -> Value {
-        let identity =
-            json!({"serverName": "localhost", "caFile": fixture::path("tls-ca.pem"), "tokenFile": self.token()});
         let route = json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": HOST, "dialPort": exit});
-        let mut config = json!({
-            "listenHost": HOST, "listenPort": 0, "endpointID": "exit", "selectedRouteID": "tcp",
-            "routes": [merge(route, &identity)], "routePolicy": "locked", "policy": {"mode": "proxy"},
-            "capture": {"mode": "manual"}, "networkID": "other/test",
-            "connectTimeoutMs": 5000, "heartbeatTimeoutMs": 90000, "stallTimeoutMs": 300000, "maxConnections": 64,
+        let inbound = json!({"listenPort": 0, "connectTimeoutMs": 5000, "maxConnections": 64});
+        let mut changes = changes.clone();
+        let inbound = merge(inbound, &changes["inbound"].take().as_object().map_or(json!({}), |own| json!(own)));
+        changes["inbound"] = inbound;
+        let configuration = json!({
+            "version": 2, "endpoints": [self.identity(&json!({}))], "routes": [route],
+            "selection": {"routeID": "tcp", "policy": "locked"}, "policy": {"mode": "proxy"},
         });
-        config = merge(config, &identity);
-        merge(config, changes)
+        json!({"configuration": merge(configuration, &changes), "networkID": "other/test"})
     }
 }
 
@@ -99,8 +104,18 @@ pub struct Console {
 impl Console {
     /// `program` 是内核可执行文件，`state` 是状态目录的绝对路径。
     pub fn open(program: impl AsRef<Path>, state: &Path) -> Self {
-        let mut child = Command::new(program.as_ref())
+        Self::spawn(program.as_ref(), state, &[])
+    }
+
+    /// 管理本机网络出口的适配器。
+    pub fn exit(program: impl AsRef<Path>, state: &Path) -> Self {
+        Self::spawn(program.as_ref(), state, &["--role", "server"])
+    }
+
+    fn spawn(program: &Path, state: &Path, role: &[&str]) -> Self {
+        let mut child = Command::new(program)
             .args(["desktop".as_ref(), "--state-dir".as_ref(), state.as_os_str()])
+            .args(role)
             // 终端里残留的设置不得影响控制台。
             .envs([("TUNNEL_PORT", "invalid"), ("TUNNEL_TOKEN_FILE", "unknown"), ("TUNNEL_TARGET", "bad")])
             .stdin(Stdio::piped())
@@ -162,6 +177,7 @@ impl Console {
         reply["data"].take()
     }
 
+    /// 启动后台实例，`config` 须锁定在 `tcp` 线路。
     pub async fn start(&mut self, config: &Value) -> Value {
         self.expect("start", json!({"routeID": "tcp", "configRevision": "v1", "config": config})).await
     }

@@ -2,7 +2,7 @@
 
 use crate::{
     package::{Environment, Package},
-    settings::{Identity, Settings},
+    settings::Settings,
 };
 use std::{
     env, fs,
@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
+use wataru_roles::identity::Files;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../core/test/fixtures");
 /// 公开的测试凭据。
@@ -60,7 +61,7 @@ impl Sandbox {
     pub fn settings(&self) -> Settings {
         let directory = self.path("identity");
         fs::create_dir_all(&directory).unwrap();
-        let Identity { cert, key, token, ca } = Identity::at(&directory);
+        let Files { cert, key, token, ca } = Files::at(&directory);
         for (from, to) in [("tls-server.pem", cert), ("tls-server-key.pem", key), ("tls-ca.pem", ca)] {
             fs::copy(Path::new(FIXTURES).join(from), to).unwrap();
         }

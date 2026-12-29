@@ -5,7 +5,7 @@
 
 use crate::{
     Path, Watch,
-    faults::{is_link_failure, outdated},
+    faults::{is_link_failure, outdated, superseded},
     selection::{Attempt, Selection},
 };
 use std::{
@@ -17,8 +17,8 @@ use std::{
 use wataru_base::{
     Abort, Fault, Result, Target,
     clock::{Tick, sleep, within},
-    profile::RouteKind,
 };
+use wataru_config::RouteKind;
 use wataru_tunnel::{
     Tunnel,
     open::{Exit, Observer, open_packet, open_tcp, stage},
@@ -128,17 +128,22 @@ impl Drop for Opening<'_> {
 }
 
 impl Selection {
-    /// 返回首个建成的连接和它所在的线路。调用方取消或切网时返回取消的原因。
+    /// 返回首个建成的连接和它所在的线路。调用方取消或切网时返回取消的原因；快照在提交目标之前被取代时
+    /// 返回 `ERR_SUPERSEDED`，此时目标没有被访问过，可以在新快照上重新判定。
     pub async fn connect<O: Open>(&self, wanted: Wanted<'_>, target: &O) -> Result<(O::Link, usize)> {
         let signal = self.pending(wanted.signal);
         let work = async {
-            let mut lines = self.candidates(&wanted, target).await?;
-            let opening = Opening::new(self, self.lines[lines[0]].endpoint);
-            // 探测和每条候选各占一份时间，一条迟迟没有应答的线路不能耗尽全部备选的期限。
-            if opening.outlast_probe(budget(wanted.deadline, lines.len() + 1)).await {
-                // 探测结果可能改变次序，等待期间线路也可能已经变化。
-                lines = self.candidates(&wanted, target).await?;
-            }
+            let preparing = async {
+                let mut lines = self.candidates(&wanted, target).await?;
+                let opening = Opening::new(self, self.lines[lines[0]].endpoint);
+                // 探测和每条候选各占一份时间，一条迟迟没有应答的线路不能耗尽全部备选的期限。
+                if opening.outlast_probe(budget(wanted.deadline, lines.len() + 1)).await {
+                    // 探测结果可能改变次序，等待期间线路也可能已经变化。
+                    lines = self.candidates(&wanted, target).await?;
+                }
+                Ok((lines, opening))
+            };
+            let (lines, _opening) = self.retired.attempt(preparing).await?;
             self.try_each(&lines, &wanted, &signal, target).await
         };
         // 取消往往同时引起别的失败，以取消的原因为准。
@@ -174,6 +179,7 @@ impl Selection {
         let mut last = None;
         for (tried, &line) in lines.iter().enumerate() {
             signal.check()?;
+            self.retired.check()?;
             let attempt = self.begin(line);
             let path = self.path(&self.lock(), line, &wanted.path);
             wanted.watch.path(path);
@@ -215,8 +221,10 @@ impl Selection {
         let observer = |stage| {
             if stage == stage::OPEN {
                 submitted.store(true, Relaxed);
-                if !self.is_current(attempt) {
-                    // 结果注定作废，不必再惊动目标。
+                // 结果注定作废，或者应当改走新的路径，都不必再惊动目标。
+                if self.retired.is_aborted() {
+                    own.abort(superseded());
+                } else if !self.is_current(attempt) {
                     own.abort(outdated());
                 }
             }
@@ -232,10 +240,19 @@ impl Selection {
             }
             pending::<Infallible>().await
         };
+        let retirement = async {
+            let reason = self.retired.aborted().await;
+            // 已经提交目标的留在原路径上完成，不能让目标收到两次。
+            if !submitted.load(Relaxed) {
+                own.abort(reason);
+            }
+            pending::<Infallible>().await
+        };
         let link = tokio::select! {
             biased;
             link = target.open(&exit, &own, &observer) => link?,
             never = expiry => match never {},
+            never = retirement => match never {},
         };
         Ok((link, exit.server.port))
     }

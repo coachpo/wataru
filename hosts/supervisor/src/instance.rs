@@ -11,7 +11,8 @@ use tokio::{
     net::UnixStream,
     signal::unix::{Signal, SignalKind, signal},
 };
-use wataru_base::{Fault, Result, clock::within, instance};
+use wataru_base::{Fault, Result, clock::within};
+use wataru_process::instance;
 
 /// 消去 `.`、`..` 和重复的分隔符，得到绝对路径。不解析符号链接，也不要求路径存在。
 ///
@@ -44,10 +45,10 @@ pub struct Answer {
 }
 
 impl Identity {
-    /// 桌面入口固定使用状态目录中的 `client.pid`。
-    pub fn desktop(kernel: &Kernel, state_dir: &Path) -> Result<Self> {
-        let role = Role::Client;
-        Ok(Self { role, entry: kernel.entry(role), pid_file: resolve(state_dir.join("client.pid"))? })
+    /// 桌面实例固定使用状态目录中的 `client.pid` 或 `server.pid`。
+    pub fn desktop(kernel: &Kernel, role: Role, state_dir: &Path) -> Result<Self> {
+        let pid_file = resolve(state_dir.join(format!("{}.pid", role.name())))?;
+        Ok(Self { role, entry: kernel.entry(role), pid_file })
     }
 
     /// 命令行请求的正文。监管者比较整段文本，写法不能改变。

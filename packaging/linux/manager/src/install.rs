@@ -3,10 +3,7 @@
 //! 两个命令共用一个版本指针 `wataru-current`，升级或回退只切换这一个链接，不复制程序，也不改动用户的
 //! 配置、身份和旧软件包。链接的位置和目标在各版本之间保持不变。
 
-use crate::{
-    files::{create_dir, failed},
-    package::Package,
-};
+use crate::package::Package;
 use serde_json::{Map, Value, json};
 use std::{
     fs, io,
@@ -15,6 +12,7 @@ use std::{
     process,
 };
 use wataru_base::{Fault, Result};
+use wataru_process::files::{create_dir, failed};
 
 /// 本产品使用的链接。
 struct Links {

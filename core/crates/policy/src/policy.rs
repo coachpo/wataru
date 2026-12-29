@@ -51,6 +51,13 @@ impl From<Value> for PolicyProfile {
     }
 }
 
+impl PolicyProfile {
+    /// 收到的原文。
+    pub fn as_value(&self) -> &Value {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Smart,
@@ -78,7 +85,7 @@ pub struct Request<'a> {
 pub struct Projection {
     pub included: Vec<String>,
     pub excluded: Vec<String>,
-    /// 无法表示为 IP 路由的规则标识：不按地址匹配，或指定了出口、线路。
+    /// 无法表示为 IP 路由的规则标识：不按地址匹配、指定了出口或线路，或者要求拒绝。
     pub unsupported: Vec<String>,
 }
 
@@ -99,10 +106,15 @@ pub struct Policy {
 impl Policy {
     /// 校验并编译策略。失败时 `code` 为 `ERR_POLICY`，`field` 为 `policy`。
     pub fn new(profile: &PolicyProfile, database: &Database) -> Result<Self> {
-        Self::compile(profile, database).map_err(|fault| fault.or_code("ERR_POLICY").with_field("policy"))
+        Self::compile(profile, database, false).map_err(|fault| fault.or_code("ERR_POLICY").with_field("policy"))
     }
 
-    fn compile(profile: &PolicyProfile, database: &Database) -> Result<Self> {
+    /// 默认出口是本机时的策略：用户规则照常生效，没有命中的目标全部直连，不看分流模式。
+    pub fn local(profile: &PolicyProfile, database: &Database) -> Result<Self> {
+        Self::compile(profile, database, true).map_err(|fault| fault.or_code("ERR_POLICY").with_field("policy"))
+    }
+
+    fn compile(profile: &PolicyProfile, database: &Database, local: bool) -> Result<Self> {
         let invalid = || Fault::plain("分流模式、默认动作或规则集合无效");
         let profile = profile.0.as_object().ok_or_else(invalid)?;
         let mode = match profile.get("mode").map(Value::as_str) {
@@ -118,6 +130,7 @@ impl Policy {
             Some(Some("direct")) => Ok(Action::Direct),
             Some(Some("proxy")) => Ok(Action::Proxy),
             Some(Some("auto")) => Ok(Action::Auto),
+            Some(Some("reject")) => Ok(Action::Reject),
             _ => Err(invalid()),
         };
         let default_action = action("defaultAction", Action::Proxy)?;
@@ -128,6 +141,8 @@ impl Policy {
             Some(_) => return Err(invalid()),
         };
         let rules = Rule::compile(rules)?;
+        // 以上仍按原来的模式检查，切到本机直连不能掩盖一份无效的策略。
+        let mode = if local { Mode::Direct } else { mode };
 
         let name = |test, action, reason| (Test::Name(test), Decision::new(action, reason));
         let address = |test, action, reason| (Test::Address(test), Decision::new(action, reason));
@@ -146,6 +161,7 @@ impl Policy {
         let fallback = match mode {
             Mode::Smart => Decision::new(unknown_action, "未分类目标"),
             Mode::Custom => Decision::new(default_action, "自定义默认动作"),
+            Mode::Direct if local => Decision::new(Action::Direct, "默认出口 · 本机直连"),
             Mode::Direct => Decision::new(Action::Direct, "全局直连"),
             Mode::Proxy => Decision::new(Action::Proxy, "全局代理"),
             Mode::Auto => Decision::new(Action::Auto, "自动代理"),
@@ -202,6 +218,9 @@ impl Policy {
         let resolvers = coalesce(resolvers.collect::<Result<_>>()?);
         self.check_infrastructure(&outside, &resolvers)?;
 
+        if self.fallback.action == Action::Reject {
+            return Err(Fault::new("ERR_POLICY", "系统路由无法表达“拒绝未匹配的目标”").with_field("policy"));
+        }
         let capture = self.fallback.action != Action::Direct;
         let entries = self.entries().rev().map(|(test, decision)| (test, decision.action));
         let [outside, resolvers] = [outside, resolvers].map(|ranges| Test::Address(AddressTest::Ranges(ranges)));
@@ -219,7 +238,10 @@ impl Policy {
         }
         let prefixes = cidrs(&exceptions);
         let unsupported = self.rules.iter().filter(|Rule { test, decision, .. }| {
-            !matches!(test, Test::Address(_)) || decision.endpoint_id.is_some() || decision.route_id.is_some()
+            !matches!(test, Test::Address(_))
+                || decision.endpoint_id.is_some()
+                || decision.route_id.is_some()
+                || decision.action == Action::Reject
         });
         let unsupported = unsupported.filter_map(|rule| rule.decision.rule_id.clone()).collect();
         if !capture {
@@ -245,6 +267,10 @@ impl Policy {
                 break;
             }
             let ranges = test.ranges(&self.database);
+            if *action == Action::Reject {
+                // 投影会把它列为无法表达，这里不必再判断它与排除项的关系。
+                continue;
+            }
             if *action == Action::Proxy {
                 if overlaps(&bypass, ranges) {
                     let message = format!("{reason}：强制代理范围与 TUN 防循环排除项冲突。");

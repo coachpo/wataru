@@ -1,26 +1,26 @@
-//! 一个入口进程的选路。
+//! 一份配置得出的选路快照。
 //!
 //! 流、DNS 与系统扩展共用同一份规则、线路状态和学习结果。固定映射、链路检查和线路自身的拨号不经过
-//! 分流规则。
+//! 分流规则。配置变化时由 [`Router`](crate::Router) 换上新的快照，旧快照里的结果不会带到新的里面。
 
 use crate::{
-    Destination, Learned, Path, Watch,
+    Destination, Learned, Lease, Path, Preview, Purpose, Watch,
     connect::{Session, Stream, Wanted},
-    faults::{NETWORK_CHANGED, network_changed},
+    decide::{decide, preview},
+    faults::{NETWORK_CHANGED, REJECTED, SUPERSEDED},
     learning::{Learning, Subject},
-    selection::Selection,
+    selection::{LineReport, Selection},
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{self, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 use tokio::{
     net::{TcpStream, UdpSocket},
-    sync::watch,
     task::JoinSet,
 };
 use wataru_base::{
@@ -31,20 +31,19 @@ use wataru_base::{
     dial::Dial,
     fault::{RESET, TIMED_OUT},
     listener::{SELF, conflicts},
-    profile::{self, CaptureMode, Route, RouteStatus},
     resolve::Resolver,
+    tasks,
 };
+use wataru_config::{CaptureMode, Plan, Route, RouteStatus};
 use wataru_dns::{Context, Dns, Question};
 use wataru_policy::{
-    self as policy, Action, Decision, Policy, PolicyProfile, Projection, database::read_database,
-    domains::normalize_host,
+    self as policy, Action, Decision, Policy, Projection, database::read_database, domains::normalize_host,
 };
 use wataru_tunnel::{
     Channel, Tcp, Tunnel,
-    link::Observer,
     open::{Identity, stage},
     packet::{Grant, Request, udp},
-    proto::{Exact, TARGET},
+    proto::{Exact, TARGET, status},
 };
 
 const DIRECT: &str = "DIRECT";
@@ -53,27 +52,40 @@ const DNS_PORT: u16 = 53;
 const SYSTEM_RESOLVER: &str = "com.apple.mDNSResponder";
 
 /// 线路真实建链成功后的通知，参数为线路标识与拨号端口。
-pub type Notify = Box<dyn Fn(&str, u16) + Send + Sync>;
+pub type Notify = Arc<dyn Fn(&str, u16) + Send + Sync>;
 
+/// 各份快照共用的环境。
+#[derive(Clone)]
 pub struct Options {
-    pub common: Common,
-    /// 手动模式直接给出的出口身份。省略时各出口从自己的文件加载。
-    pub identity: Option<Identity>,
+    /// 直接给出的出口身份，键为出口标识。没有给出的从配置引用的文件加载。
+    pub identities: HashMap<String, Identity>,
     /// 在线更新的规则库。不存在时使用随包快照。
     pub rules_file: Option<PathBuf>,
     pub notify: Option<Notify>,
+    /// 直连目标的系统解析。线路自身的拨号不受影响。
+    pub resolver: Resolver,
+    pub network_id: Option<String>,
+    /// 定期检查各线路能否到达出口。
+    pub monitor: bool,
 }
 
-/// 一个入口进程的选路状态，流、DNS 与系统扩展共用同一份决策。
+impl Default for Options {
+    fn default() -> Self {
+        // 系统解析保留 hosts、搜索域和本地名称，但不给出有效期，因此逐次解析。
+        let resolver = Resolver::new(Duration::ZERO);
+        Self { identities: HashMap::new(), rules_file: None, notify: None, resolver, network_id: None, monitor: true }
+    }
+}
+
+/// 一份配置的选路状态，流、DNS 与系统扩展共用同一份决策。
 pub struct Network {
-    profile: profile::Network,
+    limits: Limits,
     rules_file: Option<PathBuf>,
-    selection: Arc<Selection>,
+    pub(crate) selection: Arc<Selection>,
     learning: Learning,
     dns: Dns<Decision>,
     /// 切网和重载规则全程持有这把锁。开始建链时在锁内取得全部依据，不会用到一半新、一半旧的状态。
     current: Mutex<Current>,
-    changes: watch::Sender<u64>,
     /// 出口一侧的解析器，用于判为代理的查询。
     upstream: Vec<String>,
     resolvers: Vec<String>,
@@ -81,6 +93,18 @@ pub struct Network {
     bootstrap: BTreeSet<String>,
     /// 线路探测，随本对象一起结束。
     probes: Mutex<JoinSet<()>>,
+    monitor: bool,
+}
+
+/// 一条业务从建链到结束适用的期限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// 拨号、隧道握手与目标应答的共同期限。
+    pub connect: Duration,
+    /// 隧道存活超时。
+    pub heartbeat: Duration,
+    /// 背压、半关闭和普通 HTTP 无进展的期限。
+    pub stall: Duration,
 }
 
 struct Current {
@@ -99,16 +123,6 @@ struct Basis {
     revision: u64,
 }
 
-/// 为什么建链。决定是否应用分流规则。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Purpose {
-    Business,
-    /// 固定 TCP 映射：总是经过出口。
-    Fixed,
-    /// 出口链路检查：总是经过所选线路，不更换业务正在使用的线路。
-    Check,
-}
-
 /// 已接通、尚未交接的通道。
 pub struct Ready {
     pub channel: Channel,
@@ -122,49 +136,61 @@ impl From<Channel> for Ready {
 }
 
 /// 数据报会话的去向。
-pub enum Datagrams {
+pub enum Opened {
     /// 由本机直接收发，仅限 UDP。
     Direct(UdpSocket),
-    /// 经出口转发。切网后不再允许使用这条线路时，会话以 `ERR_NETWORK_CHANGED` 取消。
+    /// 经出口转发。
     Session { tunnel: Tunnel, grant: Grant },
 }
 
+/// 已选定去向的数据报会话。
+pub(crate) struct Placed {
+    pub opened: Opened,
+    pub path: Path,
+    /// 所在线路的编号，直连时为 0。
+    pub number: u64,
+}
+
 impl Network {
-    pub fn new(profile: profile::Network, states: Vec<RouteStatus>, options: Options) -> Result<Arc<Self>> {
-        // 系统解析保留 hosts、搜索域和本地名称，但不给出有效期，因此逐次解析。
-        Self::with_resolver(profile, states, options, Resolver::new(Duration::ZERO))
+    /// `leases` 与计划的线路一一对应。
+    pub(crate) fn new(
+        plan: Plan,
+        states: Vec<RouteStatus>,
+        options: &Options,
+        leases: Vec<Arc<Lease>>,
+    ) -> Result<Arc<Self>> {
+        let policy = compile(&plan, options.rules_file.as_deref())?;
+        let resolvers = match plan.configuration().capture.mode {
+            CaptureMode::Tun => plan.tunnel_resolvers(),
+            _ => plan.resolvers(),
+        };
+        let (upstream, bootstrap) = (plan.resolvers(), bootstrap(plan.routes()));
+        let Common { connect, heartbeat, stall, .. } = plan.configuration().inbound.common();
+        let selection = Arc::new(Selection::new(plan, options, &states, leases)?);
+        let network = Self {
+            limits: Limits { connect, heartbeat, stall },
+            upstream,
+            resolvers,
+            bootstrap,
+            rules_file: options.rules_file.clone(),
+            learning: Learning::default(),
+            dns: Dns::with_resolver(selection.connect, options.resolver.clone()),
+            current: Mutex::new(Current { policy: Arc::new(policy), outside: BTreeSet::new() }),
+            selection,
+            probes: Mutex::default(),
+            monitor: options.monitor,
+        };
+        network.update(states);
+        Ok(Arc::new(network))
     }
 
-    /// 使用给定的系统解析。它只用于直连目标，线路自身的拨号不受影响。
-    pub fn with_resolver(
-        profile: profile::Network,
-        states: Vec<RouteStatus>,
-        options: Options,
-        resolver: Resolver,
-    ) -> Result<Arc<Self>> {
-        let Options { common, identity, rules_file, notify } = options;
-        let selection = Arc::new(Selection::new(&profile, &common, identity, notify)?);
-        let policy = compile(&profile, rules_file.as_deref())?;
-        let resolvers = match profile.capture.mode {
-            CaptureMode::Tun => profile.tunnel_resolvers(),
-            _ => profile.resolvers(),
-        };
-        let network = Self {
-            upstream: profile.resolvers(),
-            resolvers,
-            bootstrap: bootstrap(&profile.routes),
-            profile,
-            rules_file,
-            selection,
-            learning: Learning::default(),
-            dns: Dns::with_resolver(common.connect, resolver),
-            current: Mutex::new(Current { policy: Arc::new(policy), outside: BTreeSet::new() }),
-            changes: watch::Sender::new(0),
-            probes: Mutex::default(),
-        };
-        let network = Arc::new(network);
-        network.update(states);
-        Ok(network)
+    pub fn plan(&self) -> &Plan {
+        &self.selection.plan
+    }
+
+    /// 建链、存活和无进展的期限。
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     fn current(&self) -> MutexGuard<'_, Current> {
@@ -181,10 +207,10 @@ impl Network {
         }
     }
 
-    /// 入口已开始监听。端点指回监听时返回 `ERR_SELF`，否则启动健康检查。
-    pub fn bind(self: &Arc<Self>, listener: Target) -> Result<()> {
+    /// 入口已开始监听。端点指回监听时返回 `ERR_SELF`，否则启动健康检查。`verify` 表示有人在等检查的结果。
+    pub(crate) fn bind(&self, listener: Target, verify: bool) -> Result<()> {
         self.selection.bind(listener)?;
-        if self.profile.needs_routes() {
+        if self.plan().needs_routes() && (self.monitor || verify) {
             let mut probes = self.probes.lock().expect("探测任务锁");
             let selection = self.selection.clone();
             probes.spawn(async move { match selection.schedule().await {} });
@@ -196,8 +222,8 @@ impl Network {
         Ok(())
     }
 
-    /// 写入各线路的最新状态。状态、端点或组件变化的线路重新探测。
-    pub fn update(self: &Arc<Self>, states: Vec<RouteStatus>) {
+    /// 写入各线路的最新状态。状态、端点或组件变化的线路重新探测。返回外层地址是否变化。
+    pub(crate) fn update(&self, states: Vec<RouteStatus>) -> bool {
         let outside: BTreeSet<_> = states.iter().flat_map(|status| &status.outside).cloned().collect();
         let moved = {
             let mut current = self.current();
@@ -206,21 +232,16 @@ impl Network {
             moved
         };
         self.selection.update(states);
-        if moved {
-            self.changed();
-        }
+        moved
     }
 
     /// 切换网络：清除学习结果与 DNS 缓存，取消在途建链，并重新评估线路。已交接的 TCP 不受影响。
-    pub fn network_changed(self: &Arc<Self>, id: Option<String>) {
-        {
-            let _current = self.current();
-            self.learning.clear();
-            // 先取消建链再作废解析：正在解析的直连报告的是切网，而不是解析失败。
-            self.selection.change_network(id);
-            self.dns.invalidate();
-        }
-        self.changed();
+    pub(crate) fn network_changed(&self, id: Option<String>) {
+        let _current = self.current();
+        self.learning.clear();
+        // 先取消建链再作废解析：正在解析的直连报告的是切网，而不是解析失败。
+        self.selection.change_network(id);
+        self.dns.invalidate();
     }
 
     pub fn clear_learning(&self) {
@@ -228,16 +249,31 @@ impl Network {
     }
 
     /// 重新读取规则库。失败时保留原规则。
-    pub fn reload_rules(&self) -> Result<()> {
-        let policy = Arc::new(compile(&self.profile, self.rules_file.as_deref())?);
-        {
-            let mut current = self.current();
-            current.policy = policy;
-            self.learning.clear();
-            self.dns.invalidate();
-        }
-        self.changed();
+    pub(crate) fn reload_rules(&self) -> Result<()> {
+        let policy = Arc::new(compile(self.plan(), self.rules_file.as_deref())?);
+        let mut current = self.current();
+        current.policy = policy;
+        self.learning.clear();
+        self.dns.invalidate();
         Ok(())
+    }
+
+    /// 等到默认出口有一条线路通过认证。
+    pub(crate) async fn verified(&self, signal: &Abort) -> Result<()> {
+        self.selection.verified(signal).await
+    }
+
+    /// 已被新的快照取代。停止探测，作废在途的查询，尚未提交目标的建链以 `ERR_SUPERSEDED` 结束。
+    pub(crate) fn retire(&self) {
+        let _current = self.current();
+        self.selection.retire();
+        self.dns.invalidate();
+        self.probes.lock().expect("探测任务锁").abort_all();
+    }
+
+    /// 各线路此刻的状态。
+    pub fn reports(&self) -> Vec<LineReport> {
+        self.selection.reports()
     }
 
     /// 线路、规则版本与学习结果，字段并入计量快照。
@@ -246,6 +282,12 @@ impl Network {
         sample.insert("databaseVersion".into(), json!(self.current().policy.version()));
         sample.insert("learned".into(), json!(self.learning.list()));
         sample
+    }
+
+    /// 预览一个目标的去向，不访问网络。
+    pub fn preview(&self, purpose: Purpose, request: &policy::Request<'_>) -> Result<Preview> {
+        let policy = self.current().policy.clone();
+        preview(self.plan(), &policy, purpose, request, &self.selection.network())
     }
 
     /// 为一条流选择直连或线路并建链。
@@ -261,15 +303,9 @@ impl Network {
     ) -> Result<Ready> {
         let Basis { signal, policy, network, revision } = self.basis(signal);
         signal.check()?;
+        self.selection.retired.check()?;
         let Destination { target, app, .. } = destination;
-        let decision = match purpose {
-            Purpose::Business => policy.decide(&request(destination))?,
-            Purpose::Fixed => Decision::new(Action::Proxy, "固定 TCP · 出口目标"),
-            Purpose::Check => {
-                let route_id = Some(self.profile.selected_route_id.clone());
-                Decision { route_id, ..Decision::new(Action::Proxy, "出口链路检查") }
-            }
-        };
+        let decision = decide(self.plan(), &policy, purpose, &request(destination))?;
         let auto = decision.action == Action::Auto;
         let mut path = self.path(decision, destination);
         let subject = if auto { Some(Subject::new(network, app.clone(), "tcp", target)?) } else { None };
@@ -281,14 +317,20 @@ impl Network {
         if known.is_some() {
             path.reason = "当前网络近期建链成功".into();
         }
+        if path.action == Action::Reject {
+            watch.path(path);
+            return Err(rejected());
+        }
         if path.action == Action::Direct || auto && known != Some(Action::Proxy) {
             watch.stage(DIRECT);
             watch.path(Path { action: Action::Direct, ..path.clone() });
             // 自动模式要给可能的代理连接留出时间。
             let limit = if auto { self.selection.connect / 2 } else { self.selection.connect };
-            match self.dial(&dialed(destination), limit, &signal).await {
+            // 还没有接通的直连没有访问过目标，选路更新后可以重新判定。
+            let current = Abort::any(&[signal.clone(), self.selection.retired.clone()]);
+            match self.dial(&dialed(destination), limit, &current).await {
                 Ok(stream) => return Ok(ready(Channel::Tcp(Tcp::new(stream)), Action::Direct)),
-                Err(fault) if auto && !signal.is_aborted() && is_unreachable(&fault) => {
+                Err(fault) if auto && !current.is_aborted() && is_unreachable(&fault) => {
                     path.reason = format!("直连建链失败 · {}", fault.code());
                 }
                 Err(fault) => return Err(fault),
@@ -297,7 +339,8 @@ impl Network {
         path.action = Action::Proxy;
         watch.path(path.clone());
         let wanted = Wanted { path, signal: &signal, deadline, adopt: purpose != Purpose::Check, watch };
-        let (tunnel, _) = self.selection.connect(wanted, &Stream(target)).await?;
+        let (tunnel, line) = self.selection.connect(wanted, &Stream(target)).await?;
+        tunnel.hold(self.selection.lease(line));
         Ok(ready(Channel::Tunnel(tunnel), Action::Proxy))
     }
 
@@ -311,53 +354,71 @@ impl Network {
     }
 
     fn path(&self, decision: Decision, destination: &Destination) -> Path {
-        let system = self.profile.capture.mode == CaptureMode::System;
+        let system = self.plan().configuration().capture.mode == CaptureMode::System;
         let capture = destination.capture.unwrap_or(if system { "system" } else { "manual" });
         Path { app: destination.app.clone(), capture: Some(capture), ..path(decision) }
     }
 
     /// 为一个数据报会话选择去向。UDP 按 `destination` 应用规则，IP 总是经过出口。
-    pub async fn datagrams(
-        self: &Arc<Self>,
+    pub(crate) async fn datagrams(
+        &self,
         request: &Request,
         destination: &Destination,
         signal: &Abort,
         watch: &dyn Watch,
-    ) -> Result<Datagrams> {
-        let decision = if let Request::Udp(_) = request {
-            let policy = self.current().policy.clone();
-            policy.decide(&self::request(destination))?
-        } else {
-            // 接管之前已经按规则投影成系统路由，到这里的包都要经过出口。
-            Decision::new(Action::Proxy, "系统 IP 路由")
-        };
-        let path = self.path(decision, destination);
-        if path.action != Action::Proxy {
+    ) -> Result<Placed> {
+        self.selection.retired.check()?;
+        let path = self.path(self.decide_datagrams(request, destination)?, destination);
+        match path.action {
+            Action::Reject => {
+                watch.path(path);
+                Err(rejected())
+            }
             // UDP 没有可以判断目标是否可达的握手。自动模式按直连处理，不为试探重发报文。
-            watch.stage(DIRECT);
-            watch.path(Path { action: Action::Direct, ..path });
-            return udp::connect(&dialed(destination), &self.dns, signal).await.map(Datagrams::Direct);
+            Action::Direct | Action::Auto => {
+                let path = Path { action: Action::Direct, ..path };
+                watch.stage(DIRECT);
+                watch.path(path.clone());
+                let socket = udp::connect(&dialed(destination), &self.dns, signal).await?;
+                Ok(Placed { opened: Opened::Direct(socket), path, number: 0 })
+            }
+            Action::Proxy => {
+                watch.path(path.clone());
+                let deadline = Tick::now() + self.selection.connect;
+                let wanted = Wanted { path: path.clone(), signal, deadline, adopt: true, watch };
+                let ((tunnel, grant), line) = self.selection.connect(wanted, &Session(request)).await?;
+                tunnel.hold(self.selection.lease(line));
+                let path = self.selection.path(&self.selection.lock(), line, &path);
+                Ok(Placed { opened: Opened::Session { tunnel, grant }, path, number: self.selection.number(line) })
+            }
         }
-        watch.path(path.clone());
-        let wanted = Wanted { path, signal, deadline: Tick::now() + self.selection.connect, adopt: true, watch };
-        let ((tunnel, grant), line) = self.selection.connect(wanted, &Session(request)).await?;
-        self.guard(line, tunnel.observer());
-        Ok(Datagrams::Session { tunnel, grant })
     }
 
-    /// 会话还要承载之后的新报文，切网后的锁定策略不再允许这条线路时必须结束。
-    fn guard(&self, line: usize, tunnel: Observer) {
-        let selection = self.selection.clone();
-        let mut changes = self.changes.subscribe();
-        tokio::spawn(async move {
-            while selection.allows(&selection.lock(), line) {
-                tokio::select! {
-                    () = tunnel.closed() => return,
-                    changed = changes.changed() => if changed.is_err() { return },
-                }
+    fn decide_datagrams(&self, request: &Request, destination: &Destination) -> Result<Decision> {
+        if let Request::Udp(_) = request {
+            let policy = self.current().policy.clone();
+            return policy.decide(&self::request(destination));
+        }
+        // 接管之前已经按规则投影成系统路由，到这里的包都要经过出口。
+        Ok(Decision::new(Action::Proxy, "系统 IP 路由"))
+    }
+
+    /// 按现在的规则、线路和网络，这个会话是否仍可以留在原来的路径上。会话还要承载之后的新报文，不允许时
+    /// 必须结束，不能假装迁移。`number` 是它所在线路的编号。
+    pub(crate) fn permits(&self, request: &Request, destination: &Destination, path: &Path, number: u64) -> bool {
+        let Ok(decision) = self.decide_datagrams(request, destination) else { return false };
+        match decision.action {
+            Action::Reject => false,
+            Action::Direct | Action::Auto => path.action == Action::Direct,
+            Action::Proxy if path.action != Action::Proxy => false,
+            Action::Proxy => {
+                let lines = self.selection.eligible(&self::path(decision)).unwrap_or_default();
+                lines.into_iter().any(|line| {
+                    let same = Some(&self.selection.lines[line].id) == path.route_id.as_ref();
+                    same && self.selection.number(line) == number
+                })
             }
-            tunnel.destroy(network_changed());
-        });
+        }
     }
 
     /// 应答一条 DNS 查询。规则判为直连时返回 `ERR_DNS_LOCAL`，由系统扩展交还原解析器。
@@ -390,8 +451,11 @@ impl Network {
     ///
     /// 问题提交之后不重发，任何失败都不能改用本机解析。
     async fn exchange(&self, query: Bytes, signal: Abort, decision: Decision) -> Result<Bytes> {
-        if decision.action != Action::Proxy {
-            return Err(Fault::new("ERR_DNS_LOCAL", "使用原解析器"));
+        match decision.action {
+            Action::Proxy => {}
+            // 拒绝不等于允许直连：不能交还给原解析器。
+            Action::Reject => return Err(rejected()),
+            Action::Direct | Action::Auto => return Err(Fault::new("ERR_DNS_LOCAL", "使用原解析器")),
         }
         let tunnel = self.reach_resolver(path(decision), &signal).await?;
         let mut message = BytesMut::with_capacity(2 + query.len());
@@ -405,7 +469,7 @@ impl Network {
             length => tunnel.read_exact(length.into()).await?,
         };
         // 解析器可能一直不关闭连接，收尾不能耽误已经收齐的应答。
-        tokio::spawn(tunnel.settle(self.selection.connect));
+        tasks::spawn(tunnel.settle(self.selection.connect));
         Ok(answer)
     }
 
@@ -417,23 +481,19 @@ impl Network {
             let deadline = Tick::now() + self.selection.connect;
             let wanted = Wanted { path: path.clone(), signal, deadline, adopt: false, watch: &Unobserved };
             match self.selection.connect(wanted, &Stream(&target)).await {
-                Ok((tunnel, _)) => return Ok(tunnel),
+                Ok((tunnel, line)) => {
+                    tunnel.hold(self.selection.lease(line));
+                    return Ok(tunnel);
+                }
                 Err(fault) if fault.is(TARGET) => refused = Some(fault),
-                // 切网随后会作废整个查询，以那个原因为准。
-                Err(fault) if fault.is(NETWORK_CHANGED) => return Err(signal.aborted().await),
+                // 切网和选路更新随后会作废整个查询，以那个原因为准。
+                Err(fault) if fault.is(NETWORK_CHANGED) || fault.is(SUPERSEDED) => {
+                    return Err(signal.aborted().await);
+                }
                 Err(fault) => return Err(fault),
             }
         }
         Err(refused.expect("至少有一个解析器"))
-    }
-
-    fn changed(&self) {
-        self.changes.send_modify(|version| *version += 1);
-    }
-
-    /// 路由投影可能变化时递增。
-    pub fn changes(&self) -> watch::Receiver<u64> {
-        self.changes.subscribe()
     }
 
     /// 当前策略的地址路由投影。隧道内的 DNS 服务器总是经过出口。
@@ -451,10 +511,10 @@ impl Network {
     pub fn outside(&self) -> Vec<String> {
         self.current().outside.union(&self.bootstrap).cloned().collect()
     }
+}
 
-    pub fn profile(&self) -> &profile::Network {
-        &self.profile
-    }
+fn rejected() -> Fault {
+    Fault::new(REJECTED, "规则拒绝访问此目标").at("POLICY").with_status(status::NOT_ALLOWED)
 }
 
 /// 查询 DNS 时的建链过程不对外报告。
@@ -468,19 +528,12 @@ impl Watch for Unobserved {
 
 /// 名称采用 DNS 问题的写法，才能与查询比较。
 fn bootstrap(routes: &[Route]) -> BTreeSet<String> {
-    let hosts = routes.iter().filter_map(|route| match &route.cloudflare {
-        Some(cloudflare) => Some(&cloudflare.hostname),
-        None => route.dial_host.as_ref(),
-    });
+    let hosts = routes.iter().filter_map(Route::host);
     hosts.filter(|host| !is_ip(host)).filter_map(|host| normalize_host(host).ok()).collect()
 }
 
-fn compile(profile: &profile::Network, rules_file: Option<&path::Path>) -> Result<Policy> {
-    let policy = match &profile.policy {
-        Value::Null => PolicyProfile::default(),
-        policy => policy.clone().into(),
-    };
-    Policy::new(&policy, &read_database(rules_file)?)
+fn compile(plan: &Plan, rules_file: Option<&path::Path>) -> Result<Policy> {
+    plan.compile(&read_database(rules_file)?)
 }
 
 fn request(destination: &Destination) -> policy::Request<'_> {

@@ -22,13 +22,13 @@ use tokio::{
 use wataru_base::{
     Abort, Fault, Result, Target,
     clock::Tick,
-    config::{Common, HANDSHAKE, Token},
-    profile::{self, RouteStatus},
+    config::{HANDSHAKE, Token},
     resolve::{Addresses, Resolver},
     service::{Slots, listen, serve},
     sock,
 };
-use wataru_routing::{Destination, Network, Notify, Options, Path, Purpose, Ready, Watch};
+use wataru_config::{Configuration, Plan, RouteStatus};
+use wataru_routing::{Destination, LineID, Notify, Options, Path, Purpose, Ready, Router, Watch};
 use wataru_tls::{ClientTls, Protocol, ServerTls, Trust};
 use wataru_tunnel::{
     Channel, Tunnel,
@@ -585,6 +585,18 @@ impl Line {
         Self { endpoint, ..self }
     }
 
+    /// 写进配置的线路。组件的本地端点不属于配置，由状态给出。
+    fn route(&self) -> Value {
+        let transport = match self.kind {
+            "uu" => json!({"uu": {"deviceID": "device", "exitHost": LOCAL, "exitPort": 57723}}),
+            "cloudflare" => json!({"cloudflare": {"hostname": "exit.example.com"}}),
+            _ => json!({"dialHost": self.host, "dialPort": self.port}),
+        };
+        let mut route = json!({"id": self.id, "endpointID": self.endpoint, "kind": self.kind});
+        route.as_object_mut().unwrap().extend(transport.as_object().unwrap().clone());
+        route
+    }
+
     pub fn host(self, host: &'static str) -> Self {
         Self { host, ..self }
     }
@@ -612,39 +624,78 @@ pub fn identity() -> Identity {
     Identity { name: "localhost".into(), tls: ClientTls::new(&Trust::from_pem(&ca)), token: Token::new(TOKEN) }
 }
 
-/// 首条线路是所选线路。`options` 覆盖网络配置，另有 `connectMs`（建链期限）和 `rulesFile`。
-pub fn network_with(lines: &[Line], names: &Names, mut options: Value, notify: Option<Notify>) -> Arc<Network> {
+/// 首条线路是所选线路。`options` 并入配置，另有：`routePolicy`（所选出口的线路策略）、`direct`（默认出口是
+/// 本机）、`connectMs`（建链期限）、`fixed`（固定 TCP 映射）。
+pub fn plan(lines: &[Line], mut options: Value) -> Plan {
     let fields = options.as_object_mut().unwrap();
-    let connect = fields.shift_remove("connectMs").and_then(|ms| ms.as_u64()).unwrap_or(20_000);
-    let rules_file = fields.shift_remove("rulesFile").map(|path| path.as_str().unwrap().into());
-    let routes = lines.iter().map(|line| {
-        json!({"id": line.id, "endpointID": line.endpoint, "kind": line.kind, "dialHost": line.host, "dialPort": line.port})
+    let mut take = |name: &str, default: Value| fields.shift_remove(name).unwrap_or(default);
+    let selection = json!({
+        "direct": take("direct", json!(false)), "routeID": lines.first().map(|line| line.id),
+        "policy": take("routePolicy", json!("automatic")),
     });
-    let mut profile = json!({
-        "routes": routes.collect::<Vec<_>>(), "endpointID": lines[0].endpoint, "selectedRouteID": lines[0].id,
-        "routePolicy": "automatic", "policy": {"mode": "proxy"}, "capture": {"mode": "manual"}, "networkID": "wifi/one",
+    let fixed = take("fixed", json!(false)) == true;
+    let inbound = json!({
+        "listenPort": 0, "connectTimeoutMs": take("connectMs", json!(20_000)), "stallTimeoutMs": 20_000,
+        "fixedTarget": fixed.then_some("fixed.test:1"),
     });
-    profile.as_object_mut().unwrap().extend(fields.clone());
-    let profile: profile::Network = serde_json::from_value(profile).unwrap();
-    let common = Common {
-        host: LOCAL.into(),
-        port: 0,
-        connect: Duration::from_millis(connect),
-        heartbeat: Duration::from_secs(90),
-        stall: Duration::from_secs(20),
-        max_connections: 0,
-    };
-    let options = Options { common, identity: Some(identity()), rules_file, notify };
-    let states = lines.iter().map(|line| line.status(json!({}))).collect();
-    Network::with_resolver(profile, states, options, names.resolver()).unwrap()
+    let mut owners: Vec<_> = lines.iter().map(|line| line.endpoint).collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let mut configuration = json!({
+        "version": 2, "inbound": inbound, "selection": selection, "policy": {"mode": "proxy"},
+        "endpoints": owners.iter().map(|id| json!({"id": id})).collect::<Vec<_>>(),
+        "routes": lines.iter().map(Line::route).collect::<Vec<_>>(),
+    });
+    configuration.as_object_mut().unwrap().extend(fields.clone().into_iter().filter(|(_, value)| !value.is_null()));
+    Plan::new(Configuration::parse(configuration).unwrap()).unwrap()
 }
 
-pub fn network(lines: &[Line], names: &Names, options: Value) -> Arc<Network> {
+/// 记录不再使用的线路。
+pub type Released = Arc<Mutex<Vec<LineID>>>;
+
+/// 选路环境，全部出口使用同一份测试身份。
+pub struct Setup {
+    pub options: Options,
+    pub released: Released,
+}
+
+impl Setup {
+    pub fn new(names: &Names) -> Self {
+        let identities = ["exit", "other", "other-exit"].map(|id| (id.to_owned(), identity())).into();
+        let network_id = Some("wifi/one".to_owned());
+        let options = Options { identities, resolver: names.resolver(), network_id, ..Options::default() };
+        Self { options, released: Released::default() }
+    }
+
+    pub fn start(&self, plan: Plan, states: Vec<RouteStatus>) -> Arc<Router> {
+        let released = self.released.clone();
+        let notify = Arc::new(move |line: &LineID| released.lock().unwrap().push(line.clone()));
+        Router::new(plan, states, self.options.clone(), notify).unwrap()
+    }
+}
+
+pub fn states(lines: &[Line]) -> Vec<RouteStatus> {
+    lines.iter().map(|line| line.status(json!({}))).collect()
+}
+
+/// `options` 见 [`plan`]，另可用 `rulesFile` 和 `networkID`。
+pub fn network_with(lines: &[Line], names: &Names, mut options: Value, notify: Option<Notify>) -> Arc<Router> {
+    let mut setup = Setup::new(names);
+    let fields = options.as_object_mut().unwrap();
+    if let Some(network) = fields.shift_remove("networkID") {
+        setup.options.network_id = network.as_str().map(str::to_owned);
+    }
+    setup.options.rules_file = fields.shift_remove("rulesFile").map(|path| path.as_str().unwrap().into());
+    setup.options.notify = notify;
+    setup.start(plan(lines, options), states(lines))
+}
+
+pub fn network(lines: &[Line], names: &Names, options: Value) -> Arc<Router> {
     network_with(lines, names, options, None)
 }
 
 /// 开始探测线路。监听地址与任何线路都不冲突。
-pub fn bind(network: &Arc<Network>) {
+pub fn bind(network: &Arc<Router>) {
     network.bind(Target::new(LOCAL, 1)).unwrap();
 }
 
@@ -656,13 +707,13 @@ pub fn from_app(app: &str, host: &str, port: u16) -> Destination {
     Destination { app: Some(app.to_owned()), capture: Some("transparent"), ..target(host, port) }
 }
 
-pub async fn open(network: &Network, destination: &Destination, purpose: Purpose, watch: &Recorder) -> Result<Ready> {
+pub async fn open(network: &Router, destination: &Destination, purpose: Purpose, watch: &Recorder) -> Result<Ready> {
     let deadline = Tick::now() + Duration::from_secs(20);
     soon(network.tcp(destination, purpose, &Abort::new(), deadline, watch)).await
 }
 
 /// 提交一次完整的请求，返回应答者的名称和报告过的过程。
-pub async fn post(network: &Network, destination: &Destination, body: &'static str) -> (Result<String>, Recorder) {
+pub async fn post(network: &Router, destination: &Destination, body: &'static str) -> (Result<String>, Recorder) {
     let watch = Recorder::default();
     let reply = match open(network, destination, Purpose::Business, &watch).await {
         Ok(ready) => {
@@ -714,14 +765,14 @@ impl Watch for Recorder {
 }
 
 /// 一条线路当前的采样。
-pub fn sample(network: &Network, id: &str) -> Value {
+pub fn sample(network: &Router, id: &str) -> Value {
     let sample = Value::Object(network.sample());
     let routes = sample["routes"].as_array().unwrap();
     routes.iter().find(|route| route["id"] == id).unwrap().clone()
 }
 
 /// 等到线路的采样满足条件。
-pub async fn settled(network: &Network, id: &str, condition: impl Fn(&Value) -> bool) -> Value {
+pub async fn settled(network: &Router, id: &str, condition: impl Fn(&Value) -> bool) -> Value {
     eventually(|| condition(&sample(network, id))).await;
     sample(network, id)
 }

@@ -17,6 +17,7 @@ wataru-http1 = { path = "crates/http1" }
 wataru-tunnel = { path = "crates/tunnel" }
 wataru-dns = { path = "crates/dns" }
 wataru-policy = { path = "crates/policy" }
+wataru-config = { path = "crates/config" }
 wataru-routing = { path = "crates/routing" }
 wataru-client = { path = "crates/client" }
 wataru-server = { path = "crates/server" }

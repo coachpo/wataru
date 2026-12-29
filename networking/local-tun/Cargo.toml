@@ -21,6 +21,7 @@ tokio.workspace = true
 wataru-base.workspace = true
 wataru-dns.workspace = true
 wataru-policy.workspace = true
+wataru-process.workspace = true
 wataru-rule-sources.workspace = true
 
 [dev-dependencies]

@@ -25,7 +25,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
 from bridge import Channel, authenticate, connect, exactly
-from console import Console
+from console import Console, configuration
 import dns
 from tunnel import CANCEL, END, TCP_ALPN, Exit, data, frame, secret
 
@@ -65,21 +65,17 @@ class Lab:
                 process.communicate(timeout=10)
 
     def route(self, name, port):
-        return {"id": name, "endpointID": "exit", "kind": "tcp", "dialHost": LO, "dialPort": port,
-                "serverName": "localhost", "caFile": CA, "tokenFile": str(self.token)}
+        return {"id": name, "kind": "tcp", "dialHost": LO, "dialPort": port}
 
     @contextmanager
     def instance(self, *routes, **changes):
-        first = routes[0]
-        config = {
-            "listenHost": LO, "listenPort": 0, "endpointID": "exit", "selectedRouteID": first["id"],
-            **{key: first[key] for key in ("serverName", "caFile", "tokenFile")}, "routes": list(routes),
-            "routePolicy": "locked", "policy": {"mode": "direct"}, "networkID": "wifi/a",
-            "capture": {"mode": "transparent", "dnsProxy": True}, "dnsServers": [LO], "connectTimeoutMs": 9000,
-            "heartbeatTimeoutMs": 30000, "stallTimeoutMs": 30000, "maxConnections": 32, **changes,
-        }
+        identity = {"serverName": "localhost", "caFile": CA, "tokenFile": str(self.token)}
+        config = configuration(identity, routes, **{
+            "policy": {"mode": "direct"}, "capture": {"mode": "transparent", "dnsProxy": True}, "dnsServers": [LO],
+            "connectTimeoutMs": 9000, "maxConnections": 32, **changes,
+        })
         self.revision += 1
-        running = self.console.call("start", routeID=first["id"], configRevision=str(self.revision), config=config)
+        running = self.console.call("start", routeID=routes[0]["id"], configRevision=str(self.revision), config=config)
         try:
             yield running
         finally:

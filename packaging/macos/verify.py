@@ -122,14 +122,14 @@ def preflight(core, helpers, work):
     """经控制接口预检一条 UU 线路，由内核自己确认随包组件配套，不拨号、不登录。"""
     token = Path(work) / "client.token"
     token.write_text(secrets.token_urlsafe(32))
-    identity = {"endpointID": "exit", "serverName": "exit.wataru.test", "tokenFile": str(token)}
-    uu = {"helper": str(helpers / "uu-client"), "stateDir": f"{work}/uu",
-          "deviceID": "verify", "exitHost": "127.0.0.1", "exitPort": 57723}
+    device = {"deviceID": "verify", "exitHost": "127.0.0.1", "exitPort": 57723}
     config = {
-        **identity, "listenHost": "127.0.0.1", "listenPort": 57724, "selectedRouteID": "uu",
-        "routes": [{"id": "uu", "kind": "uu", **identity, "uu": uu}], "routePolicy": "locked",
-        "policy": {"mode": "smart", "rules": []}, "capture": {"mode": "manual"},
-        "connectTimeoutMs": 15000, "heartbeatTimeoutMs": 90000, "stallTimeoutMs": 300000, "maxConnections": 16,
+        "configuration": {
+            "version": 2, "endpoints": [{"id": "exit", "serverName": "exit.wataru.test", "tokenFile": str(token)}],
+            "routes": [{"id": "uu", "endpointID": "exit", "kind": "uu", "uu": device}],
+            "selection": {"routeID": "uu", "policy": "locked"},
+        },
+        "components": {"uu": {"helper": str(helpers / "uu-client"), "stateDir": f"{work}/uu"}},
     }
     request = {"requestID": "verify", "action": "preflight", "config": config}
     with subprocess.Popen([core, "desktop", "--state-dir", f"{work}/state"], text=True, cwd=work,

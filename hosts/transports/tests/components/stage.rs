@@ -34,11 +34,9 @@ use tokio::{
     process::Child,
     sync::watch,
 };
-use wataru_base::{
-    ipc,
-    profile::{CloudflareRoute, Route, RouteKind, RouteStatus, UuRoute},
-};
-use wataru_transports::{Pool, Program};
+use wataru_config::RouteStatus;
+use wataru_process::ipc;
+use wataru_transports::{Carrier, Line, Pool, Program, cloudflare, uu};
 
 /// 失败时才会等满的上限。
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -377,36 +375,35 @@ pub fn state(port: u16, asked: u64, changes: Value) -> Value {
     json!({"event": "state", "asked": asked, "state": state})
 }
 
-pub fn route(id: &str, kind: RouteKind) -> Route {
-    Route {
-        id: id.to_owned(),
-        endpoint_id: "exit".to_owned(),
-        kind,
-        server_name: None,
-        ca_file: None,
-        token_file: Some("secret-path".to_owned()),
-        dial_host: None,
-        dial_port: None,
-        uu: None,
-        cloudflare: None,
-    }
+fn line(id: &str, carrier: Carrier) -> Line {
+    Line { id: id.to_owned(), endpoint_id: "exit".to_owned(), carrier }
 }
 
-pub fn uu_route(id: &str, helper: &str, state_dir: &str) -> Route {
-    let uu = UuRoute {
+pub fn tcp_route(id: &str, port: u16) -> Line {
+    line(id, Carrier::Tcp { host: "127.0.0.1".to_owned(), port })
+}
+
+pub fn uu_route(id: &str, helper: &str, state_dir: &str) -> Line {
+    let config = uu::Config {
         helper: helper.to_owned(),
         state_dir: state_dir.to_owned(),
         device_id: "device-private-id".to_owned(),
         target: "127.0.0.1:57723".to_owned(),
         listen_port: 57_724,
     };
-    Route { uu: Some(uu), ..route(id, RouteKind::Uu) }
+    line(id, Carrier::Uu(config))
 }
 
-pub fn cloudflare_route(id: &str, helper: &str, state_dir: &str) -> Route {
+pub fn cloudflare_route(id: &str, helper: &str, state_dir: &str) -> Line {
     let hostname = format!("{id}.example.test");
-    let cloudflare = CloudflareRoute { hostname, helper: helper.to_owned(), state_dir: state_dir.to_owned() };
-    Route { cloudflare: Some(cloudflare), ..route(id, RouteKind::Cloudflare) }
+    let access = cloudflare::Access { hostname, helper: helper.to_owned(), state_dir: state_dir.to_owned() };
+    line(id, Carrier::Cloudflare(access))
+}
+
+pub fn connector(helper: &str, state_dir: &str, token_file: &str) -> Line {
+    let (helper, state_dir) = (helper.to_owned(), state_dir.to_owned());
+    let config = cloudflare::Connector { helper, state_dir, token_file: token_file.to_owned() };
+    line("connector", Carrier::Connector(config))
 }
 
 /// 运行中的线路池和它的全部通知。
@@ -416,20 +413,20 @@ pub struct Run {
 }
 
 impl Run {
-    pub fn new(routes: Vec<Route>, guard: Program) -> Self {
+    pub fn new(routes: Vec<Line>, guard: Program) -> Self {
         Self::with(routes, guard, |pool| pool)
     }
 
     /// 退避缩短到不必等待。
-    pub fn eager(routes: Vec<Route>, guard: Program) -> Self {
+    pub fn eager(routes: Vec<Line>, guard: Program) -> Self {
         Self::with(routes, guard, |pool| pool.with_delays(Duration::ZERO, Duration::from_secs(1)))
     }
 
-    pub fn with(routes: Vec<Route>, guard: Program, adjust: impl FnOnce(Pool) -> Pool) -> Self {
+    pub fn with(routes: Vec<Line>, guard: Program, adjust: impl FnOnce(Pool) -> Pool) -> Self {
         let (record, history) = watch::channel(Vec::new());
-        let pool = Pool::new(routes, guard, move |states| record.send_modify(|history| history.push(states)));
+        let pool = Pool::new(guard, move |states| record.send_modify(|history| history.push(states)));
         let pool = adjust(pool);
-        pool.start();
+        pool.prepare(routes, true).unwrap();
         Self { pool, history }
     }
 
@@ -451,21 +448,34 @@ impl Run {
 }
 
 /// 在另一个进程里运行线路池，返回进程和它逐行输出的快照。
-pub fn own(routes: &[Route]) -> (Child, Lines<BufReader<tokio::process::ChildStdout>>) {
+pub fn own(routes: &[Line]) -> (Child, Lines<BufReader<tokio::process::ChildStdout>>) {
     let mut command = tokio::process::Command::new(env::current_exe().unwrap());
-    command.args(["role", "--exact", "--nocapture", "--", "owner", &serde_json::to_string(routes).unwrap()]);
+    command.args(["role", "--exact", "--nocapture", "--", "owner"]);
+    for Line { id, carrier, .. } in routes {
+        match carrier {
+            Carrier::Uu(config) => command.args(["uu", id, &config.helper, &config.state_dir]),
+            Carrier::Cloudflare(access) => command.args(["cloudflare", id, &access.helper, &access.state_dir]),
+            Carrier::Tcp { .. } | Carrier::Connector(_) => panic!("没有用到"),
+        };
+    }
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
     let output = child.stdout.take().unwrap();
     (child, BufReader::new(output).lines())
 }
 
 /// 监管者角色的入口。
-pub fn owner(mut args: impl Iterator<Item = String>) -> ! {
-    let routes = serde_json::from_str(&args.next().unwrap()).unwrap();
+pub fn owner(args: impl Iterator<Item = String>) -> ! {
+    wataru_process::log::install();
+    let args: Vec<_> = args.collect();
+    let routes = args.chunks(4).map(|route| match route {
+        [kind, id, helper, state_dir] if kind == "uu" => uu_route(id, helper, state_dir),
+        [_, id, helper, state_dir] => cloudflare_route(id, helper, state_dir),
+        _ => panic!("参数不完整"),
+    });
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let pool = Pool::new(routes, guard(), |states| println!("\n{}", json!(states)));
-        pool.start();
+        let pool = Pool::new(guard(), |states| println!("\n{}", json!(states)));
+        pool.prepare(routes.collect(), true).unwrap();
         std::future::pending().await
     })
 }

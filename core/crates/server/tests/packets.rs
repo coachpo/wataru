@@ -53,15 +53,16 @@ const ECHO: &str = "printf '\\000\\000'; exec cat";
 #[tokio::test]
 async fn probing_reports_capabilities_without_touching_anything() {
     let helper = Helper::new(ECHO);
-    for (args, expected) in [
-        (vec![], Grant { capabilities: Capabilities::default(), mtu: 0 }),
-        (
-            vec!["--udp=1".to_owned(), helper.argument(), "--mtu=1400".to_owned()],
-            Grant { capabilities: Capabilities { udp: true, ip: true }, mtu: 1400 },
-        ),
+    for (enabled, expected) in [
+        (false, Grant { capabilities: Capabilities::default(), mtu: 0 }),
+        (true, Grant { capabilities: Capabilities { udp: true, ip: true }, mtu: 1400 }),
     ] {
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let exit = TestExit::start(&args).await;
+        let exit = TestExit::start(|config| {
+            if enabled {
+                (config.udp, config.tun_helper, config.mtu) = (true, helper.path(), 1400);
+            }
+        })
+        .await;
         assert_eq!(open(&exit.exit(), &Request::Probe).await.unwrap().1, expected);
         assert!(exit.names.asked().is_empty() && helper.opened().is_empty());
         exit.drained().await;
@@ -70,7 +71,7 @@ async fn probing_reports_capabilities_without_touching_anything() {
 
 #[tokio::test]
 async fn disabled_features_are_refused_without_a_lookup() {
-    let exit = TestExit::start(&[]).await;
+    let exit = TestExit::start(|_| {}).await;
     for request in [udp("target.test", 53), Request::Ip { mtu: 1280 }] {
         let fault = open(&exit.exit(), &request).await.err().unwrap();
         assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_TUNNEL_CAPABILITY", Some(stage::OPEN)));
@@ -81,7 +82,7 @@ async fn disabled_features_are_refused_without_a_lookup() {
 
 #[tokio::test]
 async fn udp_targets_are_resolved_at_the_exit() {
-    let exit = TestExit::start(&["--udp=1"]).await;
+    let exit = TestExit::start(|config| config.udp = true).await;
     let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let (tunnel, _) = open(&exit.exit(), &udp("only-at-exit.test", site.local_addr().unwrap().port())).await.unwrap();
     tunnel.write(framed(b"question")).await.unwrap();
@@ -97,7 +98,11 @@ async fn udp_targets_are_resolved_at_the_exit() {
 
 #[tokio::test]
 async fn udp_lookup_failures_are_not_line_failures() {
-    let exit = TestExit::start(&["--udp=1", "--connect-timeout=60"]).await;
+    let exit = TestExit::start(|config| {
+        config.udp = true;
+        config.common.connect = Duration::from_millis(60);
+    })
+    .await;
     let missing = open(&exit.exit(), &udp("missing.test", 53)).await.err().unwrap();
     exit.names.hold();
     let expired = open(&exit.exit(), &udp("slow.test", 53)).await.err().unwrap();
@@ -109,7 +114,7 @@ async fn udp_lookup_failures_are_not_line_failures() {
 
 #[tokio::test]
 async fn leaving_during_a_udp_lookup_opens_no_socket() {
-    let exit = TestExit::start(&["--udp=1"]).await;
+    let exit = TestExit::start(|config| config.udp = true).await;
     let site = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     exit.names.hold();
     let (view, request, cancel) = (exit.exit(), udp("target.test", site.local_addr().unwrap().port()), signal());
@@ -127,7 +132,11 @@ async fn leaving_during_a_udp_lookup_opens_no_socket() {
 #[tokio::test]
 async fn ip_sessions_negotiate_the_mtu_and_keep_packets_intact() {
     let helper = Helper::new(ECHO);
-    let exit = TestExit::start(&[&helper.argument(), "--mtu=1400"]).await;
+    let exit = TestExit::start(|config| {
+        config.tun_helper = helper.path();
+        config.mtu = 1400;
+    })
+    .await;
     for (requested, granted) in [(1280, 1280), (9000, 1400)] {
         let (tunnel, grant) = open(&exit.exit(), &Request::Ip { mtu: requested }).await.unwrap();
         assert_eq!(grant.mtu, granted);
@@ -150,7 +159,11 @@ async fn ip_sessions_negotiate_the_mtu_and_keep_packets_intact() {
 async fn an_unready_interface_is_never_reported_as_usable() {
     for script in ["exit 3", "printf '\\000\\001'; exec cat", "exec sleep 60"] {
         let helper = Helper::new(script);
-        let exit = TestExit::start(&[&helper.argument(), "--connect-timeout=200"]).await;
+        let exit = TestExit::start(|config| {
+            config.tun_helper = helper.path();
+            config.common.connect = Duration::from_millis(200);
+        })
+        .await;
         let fault = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.err().unwrap();
         assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_TUN_DEVICE", Some(stage::OPEN)), "{script}");
         exit.drained().await;
@@ -165,7 +178,7 @@ async fn an_interface_that_fails_while_draining_is_not_a_clean_end() {
     for script in ["printf '\\000\\000'; cat >/dev/null; exit 4", "printf '\\000\\000'; head -c 22 >/dev/null; exit 0"]
     {
         let helper = Helper::new(script);
-        let exit = TestExit::start(&[&helper.argument()]).await;
+        let exit = TestExit::start(|config| config.tun_helper = helper.path()).await;
         let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();
         tunnel.write(framed(&ipv4(20))).await.unwrap();
         if script.contains("exit 4") {
@@ -180,7 +193,11 @@ async fn an_interface_that_fails_while_draining_is_not_a_clean_end() {
 #[tokio::test]
 async fn an_interface_holding_stdout_open_after_end_is_released() {
     let helper = Helper::new("printf '\\000\\000'; cat >/dev/null; exec sleep 60");
-    let exit = TestExit::start(&[&helper.argument(), "--stall-timeout=150"]).await;
+    let exit = TestExit::start(|config| {
+        config.tun_helper = helper.path();
+        config.common.stall = Duration::from_millis(150);
+    })
+    .await;
     let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();
     tunnel.finish();
     assert_eq!(soon(tunnel.failed()).await.code(), "ERR_PACKET_CANCELLED");
@@ -194,7 +211,7 @@ async fn invalid_packets_and_lost_clients_release_the_interface() {
     wrong[3] = 41;
     for wire in [Some(framed(&wrong)), Some(framed(&ipv4(1281))), Some(vec![0, 19]), None] {
         let helper = Helper::new(ECHO);
-        let exit = TestExit::start(&[&helper.argument()]).await;
+        let exit = TestExit::start(|config| config.tun_helper = helper.path()).await;
         let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();
         match wire {
             Some(wire) => {
@@ -212,7 +229,11 @@ async fn invalid_packets_and_lost_clients_release_the_interface() {
 #[tokio::test]
 async fn a_blocked_interface_is_released_after_the_stall_limit() {
     let helper = Helper::new("printf '\\000\\000'; exec sleep 60");
-    let exit = TestExit::start(&[&helper.argument(), "--stall-timeout=150"]).await;
+    let exit = TestExit::start(|config| {
+        config.tun_helper = helper.path();
+        config.common.stall = Duration::from_millis(150);
+    })
+    .await;
     let (tunnel, _) = open(&exit.exit(), &Request::Ip { mtu: 1280 }).await.unwrap();
     let body = Bytes::from(framed(&ipv4(1280)).repeat(50));
     soon(async { while tunnel.write(body.clone()).await.is_ok() {} }).await;

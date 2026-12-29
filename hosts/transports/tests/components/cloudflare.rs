@@ -2,15 +2,11 @@
 
 use crate::stage::{Frozen, Puppet, Stage, guard, is_alive, kill};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
-use wataru_base::{Abort, Fault, profile::CloudflareRoute};
-use wataru_transports::cloudflare::{check, login};
+use wataru_base::{Abort, Fault};
+use wataru_transports::cloudflare::{Access, check, login};
 
-fn config(helper: &str, state_dir: &str) -> CloudflareRoute {
-    CloudflareRoute {
-        hostname: "exit.example.test".to_owned(),
-        helper: helper.to_owned(),
-        state_dir: state_dir.to_owned(),
-    }
+fn config(helper: &str, state_dir: &str) -> Access {
+    Access { hostname: "exit.example.test".to_owned(), helper: helper.to_owned(), state_dir: state_dir.to_owned() }
 }
 
 #[tokio::test]
@@ -19,7 +15,7 @@ async fn the_check_rejects_everything_but_a_plain_host_name_and_the_bundled_prog
     let (component, dir) = (stage.cloudflared("cloudflared", ""), stage.path("Cloudflare Access"));
     let good = config(&component.path, &dir);
     check(&good).await.unwrap();
-    check(&CloudflareRoute { hostname: "Exit-1.Example.TEST".to_owned(), ..good.clone() }).await.unwrap();
+    check(&Access { hostname: "Exit-1.Example.TEST".to_owned(), ..good.clone() }).await.unwrap();
 
     let long = format!("x.{}", "a".repeat(64));
     let total = ["a".repeat(63).as_str(); 4].join(".");
@@ -42,7 +38,7 @@ async fn the_check_rejects_everything_but_a_plain_host_name_and_the_bundled_prog
         &long,
         &total,
     ] {
-        let fault = check(&CloudflareRoute { hostname: hostname.to_owned(), ..good.clone() }).await.unwrap_err();
+        let fault = check(&Access { hostname: hostname.to_owned(), ..good.clone() }).await.unwrap_err();
         assert_eq!((fault.code(), fault.field.as_deref()), ("ERR_CONFIG", Some("hostname")), "{hostname}");
         assert_eq!(fault.to_string(), "请填写 Cloudflare Tunnel 主机名，不带协议、端口或路径。");
     }
@@ -115,7 +111,7 @@ async fn login_passes_only_the_application_address_and_reports_the_outcome() {
         assert_gone(processes);
     }
     // 说明原因后立即退出，守卫同时看到输出和退出，最后一行不能丢。
-    let hasty = CloudflareRoute { helper: stage.script("hasty", "echo 'ERR Access denied' >&2; exit 1"), ..config };
+    let hasty = Access { helper: stage.script("hasty", "echo 'ERR Access denied' >&2; exit 1"), ..config };
     for _ in 0..10 {
         assert_eq!(login(&guard, &hasty, &Abort::new()).await.unwrap_err().code(), "ERR_CLOUDFLARE_DENIED");
     }

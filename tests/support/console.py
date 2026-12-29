@@ -7,6 +7,27 @@ import threading
 import uuid
 
 
+INBOUND = {"listenHost", "listenPort", "fixedTarget", "connectTimeoutMs", "heartbeatTimeoutMs", "stallTimeoutMs",
+           "maxConnections"}
+
+
+def configuration(identity, routes, *, components=None, selected=None, routePolicy="locked", networkID="wifi/a",
+                  **settings):
+    """只有一个出口的运行配置，在回环的动态端口监听，全部目标都经过出口。
+
+    `identity` 是出口的 serverName、caFile 和 tokenFile。没有写明 `selected` 时选用第一条线路。其余参数是业务配置的
+    顶层字段，入口的各项直接写名称。
+    """
+    inbound = {"listenPort": 0, "connectTimeoutMs": 10000, "heartbeatTimeoutMs": 30000, "stallTimeoutMs": 30000}
+    inbound.update((name, settings.pop(name)) for name in INBOUND & settings.keys())
+    return {"networkID": networkID, "components": components or {}, "configuration": {
+        "version": 2, "inbound": inbound, "endpoints": [{"id": "exit", **identity}],
+        "routes": [{"endpointID": "exit", **route} for route in routes],
+        "selection": {"routeID": selected or routes[0]["id"], "policy": routePolicy},
+        "policy": {"mode": "proxy"}, **settings,
+    }}
+
+
 class Console:
     """一个适配器进程。退出它不影响已经在后台运行的实例。"""
 

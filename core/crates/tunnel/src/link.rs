@@ -13,6 +13,7 @@ use crate::{
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::{
+    any::Any,
     collections::VecDeque,
     future::poll_fn,
     net::SocketAddr,
@@ -29,8 +30,8 @@ use tokio::{
 use wataru_base::{
     Fault, Result,
     clock::{Tick, Timer, within},
-    service::Slot,
     sock::LINGER,
+    tasks,
 };
 use wataru_tls::{Protocol, TlsStream, received};
 
@@ -91,8 +92,8 @@ struct State {
     /// 对端完整结束自己的方向之后关闭了 TLS。失败只影响我方未发完的数据，已收到的仍可读取。
     cut: bool,
     closed: bool,
-    /// 连接关闭时归还的接入名额。
-    slot: Option<Slot>,
+    /// 随连接关闭释放。
+    held: Vec<Box<dyn Any + Send>>,
     reader: Option<Waker>,
     writer: Option<Waker>,
     driver: Option<Waker>,
@@ -190,7 +191,7 @@ impl Tunnel {
             shut: false,
         };
         driver.accept(early)?;
-        tokio::spawn(driver.run());
+        tasks::attend(driver.run());
         Ok(Self { shared })
     }
 
@@ -201,11 +202,11 @@ impl Tunnel {
         State::wake(&mut state.driver);
     }
 
-    /// 由这条连接持有接入名额，直到它关闭。
-    pub fn hold(&self, slot: Slot) {
+    /// 由这条连接持有名额、线路租约等资源，直到它关闭。
+    pub fn hold(&self, held: impl Any + Send) {
         let mut state = self.shared.state();
         if !state.closed {
-            state.slot = Some(slot);
+            state.held.push(Box::new(held));
         }
     }
 
@@ -429,11 +430,14 @@ impl Driver {
         let Self { tls, shared, .. } = self;
         drop(tls);
         shared.meter.close();
-        let mut state = shared.state();
-        state.closed = true;
-        state.slot = None;
-        State::wake(&mut state.reader);
-        drop(state);
+        let held = {
+            let mut state = shared.state();
+            state.closed = true;
+            State::wake(&mut state.reader);
+            std::mem::take(&mut state.held)
+        };
+        // 释放时可能回头查询这条隧道，不能仍持有状态锁。
+        drop(held);
         shared.changed.notify_waiters();
     }
 

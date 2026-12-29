@@ -8,8 +8,12 @@ use tokio::{
     select,
     signal::unix::{SignalKind, signal},
 };
-use wataru_base::{Abort, instance, ipc, log, service};
-use wataru_supervisor::{Command, Launch, command, launch};
+use wataru_base::{Abort, listener::address_text, log::log, service};
+use wataru_process::{
+    instance, ipc,
+    log::{exit as leave, fail, on_skipped},
+};
+use wataru_supervisor::{Command, Launch, Role, command, launch};
 
 /// 替身无人理会时最多停留这么久，用例中途失败也不会留下进程。
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -18,13 +22,13 @@ const PATIENCE: Duration = Duration::from_secs(30);
 pub fn flood_log(args: &[String]) -> ! {
     let [lines, width] = [0, 1].map(|index| args[index].parse::<usize>().unwrap());
     let (skipped, gap) = mpsc::channel();
-    log::on_skipped(move |count| skipped.send(count).unwrap());
+    on_skipped(move |count| skipped.send(count).unwrap());
     let line = "a".repeat(width);
-    (0..lines).for_each(|_| log::log(&line));
+    (0..lines).for_each(|_| log(&line));
     eprintln!("写完");
     eprintln!("{}", gap.recv_timeout(PATIENCE).expect("没有报告跳过的条数"));
-    log::log("恢复之后");
-    log::exit(0)
+    log("恢复之后");
+    leave(0)
 }
 
 fn block_on(work: impl Future<Output = ()>) -> ! {
@@ -43,51 +47,70 @@ fn replies(messages: &Value, id: &Value) -> Vec<Value> {
     messages
 }
 
-/// 入口替身：像真实入口一样监听并应答监管者，把收到的一切记入 `--trace` 指定的文件。
+/// 入口替身：像真实入口一样监听并应答监管者，把收到的一切记入 `trace` 指定的文件。
 ///
-/// `--behave` 是一个 JSON 对象：
+/// 命令行启动时由 `--trace`、`--behave` 给出，桌面启动时写在配置的 `policy.test` 里。`behave` 是一个 JSON 对象：
 /// - `fail`：不监听，报告这个启动错误后退出；
 /// - `mute`：一直不报告监听；
 /// - `exitOnSample`：收到首个采样请求时发出 `lastWords` 中的消息，再以这个退出码退出；
 /// - `samples`：最多应答这么多次采样；
-/// - `stubborn`：忽略停止信号。
+/// - `stubborn`：忽略停止信号；
+/// - `switch`：写在换上的配置里，`hold` 一直准备不好，`crash` 在生效时退出，对象则作为错误应答；
+/// - `draining`：写在换上的配置里，生效后原来的线路仍有连接。
 pub fn worker(args: &[String]) -> ! {
-    let behave: Value = option(args, "--behave").map_or(json!({}), |text| serde_json::from_str(text).unwrap());
-    let trace = option(args, "--trace").expect("测试总是记录入口").to_owned();
-    let (host, port) = (option(args, "--host").unwrap_or("127.0.0.1"), option(args, "--port").unwrap_or("0"));
-    let record = |entry: Value| {
-        let mut file = OpenOptions::new().append(true).create(true).open(&trace).unwrap();
-        file.write_all(format!("{entry}\n").as_bytes()).unwrap();
-    };
+    let variable = |name| env::var(name).ok();
+    let desktop = variable("WATARU_DESKTOP");
     block_on(async {
         let (channel, mut messages) = ipc::inherited().expect("入口由监管者派生").unwrap();
         let mut interrupt = signal(SignalKind::interrupt()).unwrap();
         let mut terminate = signal(SignalKind::terminate()).unwrap();
-        let variable = |name| env::var(name).ok();
+        // 出口的参数照常来自命令行。
+        let configured = option(args, "--trace").is_none();
+        let configuration = if configured {
+            let Some(message) = messages.recv::<Value>().await else { return };
+            assert_eq!(message["type"], "configure", "运行配置必须是第一条消息");
+            message
+        } else {
+            Value::Null
+        };
+        let given = |name: &str| option(args, &format!("--{name}")).map(str::to_owned);
+        let test = &configuration["configuration"]["policy"]["test"];
+        let trace = given("trace").or(test["trace"].as_str().map(str::to_owned)).expect("测试总是记录入口");
+        let behave = given("behave").map_or(test["behave"].clone(), |text| serde_json::from_str(&text).unwrap());
+        let inbound = &configuration["configuration"]["inbound"];
+        let host = given("host").or(inbound["listenHost"].as_str().map(str::to_owned)).unwrap_or("127.0.0.1".into());
+        let port = given("port").map(|port| port.parse().unwrap()).or(inbound["listenPort"].as_u64()).unwrap_or(0);
+        let record = |entry: Value| {
+            let mut file = OpenOptions::new().append(true).create(true).open(&trace).unwrap();
+            file.write_all(format!("{entry}\n").as_bytes()).unwrap();
+        };
         record(json!({"started": {
             "pid": std::process::id(), "supervisor": std::os::unix::process::parent_id(), "args": args,
             "directory": env::current_dir().unwrap(), "supervised": variable("WATARU_SUPERVISED"),
-            "desktop": variable("WATARU_DESKTOP"), "network": variable("WATARU_NETWORK"),
+            "desktop": desktop,
         }}));
-        if variable("WATARU_NETWORK").is_some() {
-            let Some(message) = messages.recv::<Value>().await else { return };
-            assert_eq!(message["type"], "network", "运行配置必须是第一条消息");
-            let identity = &message["bridgeIdentity"];
+        if configured {
+            let identity = &configuration["bridgeIdentity"];
             if !identity.is_null() {
-                let port = message["bridgePort"].as_u64().unwrap_or(40_000 + u64::from(std::process::id()) % 10_000);
+                let port = configuration["bridgePort"].as_u64();
+                let port = port.unwrap_or(40_000 + u64::from(std::process::id()) % 10_000);
                 channel.send(&json!({"type": "bridge", "bridge": {
                     "bridgePort": port, "token": identity["token"], "certificate": identity["certificate"],
                 }}));
             }
-            record(json!({"received": message}));
+            record(json!({"received": configuration}));
         }
         let failure = match behave["fail"].as_str() {
             Some(code) => Some(code.to_owned()),
             None if behave["mute"] == true => None,
-            None => match service::listen(host, port.parse().unwrap()).await {
+            None => match service::listen(&host, port.try_into().unwrap()).await {
                 Ok(listening) => {
-                    channel.send(&listening.announcement(host));
-                    log::log(format_args!("已监听 {}", listening.address));
+                    let address = listening.address;
+                    channel.send(&json!({
+                        "type": "listening", "host": host, "port": address.port(),
+                        "boundAddress": address_text(&address), "boundFamily": "IPv4",
+                    }));
+                    log(format_args!("已监听 {address}"));
                     std::mem::forget(listening);
                     None
                 }
@@ -97,10 +120,10 @@ pub fn worker(args: &[String]) -> ! {
         if let Some(code) = failure {
             channel.send(&json!({"type": "startupError", "code": code}));
             channel.flushed().await;
-            log::fail(code);
+            fail(code);
         }
-        let mut samples = 0u64;
-        let mut later = Vec::new();
+        let (mut samples, mut generation) = (0u64, 1u64);
+        let (mut later, mut prepared) = (Vec::new(), None);
         loop {
             let stop = select! {
                 message = messages.recv::<Value>() => Ok(message),
@@ -111,12 +134,12 @@ pub fn worker(args: &[String]) -> ! {
                 Ok(message) => message,
                 Err(_) if behave["stubborn"] == true => continue,
                 Err(signal) => {
-                    log::log(format_args!("入口收到 {signal}"));
-                    log::exit(0);
+                    log(format_args!("入口收到 {signal}"));
+                    leave(0);
                 }
             };
             // 监管者结束，入口随之退出。
-            let Some(message) = message else { log::exit(0) };
+            let Some(message) = message else { leave(0) };
             record(json!({"received": message}));
             let id = &message["id"];
             match message["type"].as_str().unwrap() {
@@ -136,7 +159,36 @@ pub fn worker(args: &[String]) -> ! {
                     replies(&message["probe"]["replies"], id).iter().for_each(|reply| _ = channel.send(reply));
                     later = replies(&message["probe"]["later"], id);
                 }
-                "networkChanged" | "clearLearning" | "reloadRules" => {
+                "prepare" => {
+                    let switch = &message["configuration"]["policy"]["test"]["behave"]["switch"];
+                    match switch {
+                        Value::Object(_) => _ = channel.send(&json!({"type": "updated", "id": id, "error": switch})),
+                        _ if switch == "hold" => {}
+                        _ => _ = channel.send(&json!({"type": "prepared", "id": id})),
+                    }
+                    prepared = Some(message);
+                }
+                "commit" => {
+                    let next = prepared.take().filter(|next| next["id"] == *id).expect("先准备再生效");
+                    let configuration = &next["configuration"];
+                    let behave = &configuration["policy"]["test"]["behave"];
+                    if behave["switch"] == "crash" {
+                        exit(45);
+                    }
+                    let own = |state: &&Value| {
+                        let mut routes = configuration["routes"].as_array().into_iter().flatten();
+                        behave["draining"] == true || routes.any(|route| route["id"] == state["id"])
+                    };
+                    let states = next["states"].as_array().unwrap().iter().filter(own);
+                    let lines: Vec<_> = states.map(|state| &state["line"]).collect();
+                    generation += 1;
+                    channel.send(&json!({"type": "applied", "id": id, "generation": generation, "lines": lines}));
+                }
+                "check" => {
+                    let selected = &message["configuration"]["selection"]["routeID"];
+                    channel.send(&json!({"type": "updated", "id": id, "data": {"id": selected, "healthy": true}}));
+                }
+                "networkChanged" | "clearLearning" | "reloadRules" | "disconnect" => {
                     // `later` 留到下一个动作才发，供测试在两批消息之间改变线路状态。
                     later.drain(..).for_each(|reply| _ = channel.send(&reply));
                     channel.send(&json!({"type": "updated", "id": id, "data": {}}));
@@ -222,18 +274,13 @@ pub fn console(args: &[String]) -> ! {
             request_id: "console".into(),
             route_id: "route-1".into(),
             config_revision: "v1".into(),
-            args: serde_json::from_str(&args[1]).unwrap(),
-            network: None,
+            work: serde_json::from_str(&args[1]).unwrap(),
         };
         let (kernel, signal) = (kernel(), Abort::new());
         let live = launch(&kernel, start, &signal).await.unwrap();
         let snapshot = Command {
-            state_dir: args[0].clone().into(),
-            action: "snapshot".into(),
-            expected: None,
-            probe: None,
             cursor: Some(live["cursor"].clone()),
-            network_id: None,
+            ..Command::new(Role::Client, args[0].clone().into(), "snapshot")
         };
         // 连接较深的状态目录要临时切换工作目录，等待应答时必须已经恢复。
         let mut query = pin!(command(&kernel, snapshot, &signal, |_| {}));

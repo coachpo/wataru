@@ -19,13 +19,13 @@ use tokio::{
 };
 use wataru_base::{
     Abort, Target,
-    config::{Env, Token},
+    config::Token,
     dial::Dial,
     resolve::Resolver,
     service::{Slots, listen, serve},
 };
 use wataru_server::{Config, Server};
-use wataru_tls::{ClientTls, TlsDial, TlsStream, Trust};
+use wataru_tls::{ClientTls, ServerTls, TlsDial, TlsStream, Trust};
 use wataru_tunnel::open::{Exit, Identity};
 
 pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/fixtures");
@@ -91,6 +91,33 @@ impl Drop for Names {
     }
 }
 
+/// 使用公开测试身份的出口参数，存活期限足够长。
+pub fn configured(change: impl FnOnce(&mut Config)) -> Config {
+    let read = |name: &str| fs::read(format!("{FIXTURES}/{name}")).unwrap();
+    let tls = ServerTls::new(&read("tls-server.pem"), &read("tls-server-key.pem")).unwrap();
+    let mut config = Config::new(Token::parse(TOKEN).unwrap(), tls);
+    change(&mut config);
+    config.check().unwrap();
+    config
+}
+
+/// 持有正确凭据的客户端，由调用方填写拨号地址。
+pub fn client() -> Exit {
+    let ca = fs::read(format!("{FIXTURES}/tls-ca.pem")).unwrap();
+    Exit {
+        server: Target::new("127.0.0.1", 0),
+        resolver: Resolver::new(Duration::ZERO),
+        identity: Identity {
+            name: "localhost".into(),
+            tls: ClientTls::new(&Trust::from_pem(&ca)),
+            token: Token::parse(TOKEN).unwrap(),
+        },
+        avoid: None,
+        connect: Duration::from_secs(5),
+        heartbeat: Duration::from_secs(5),
+    }
+}
+
 pub struct TestExit {
     pub address: SocketAddr,
     pub names: Names,
@@ -101,15 +128,11 @@ pub struct TestExit {
 }
 
 impl TestExit {
-    pub async fn start(extra: &[&str]) -> Self {
-        let files =
-            [format!("--cert-file={FIXTURES}/tls-server.pem"), format!("--key-file={FIXTURES}/tls-server-key.pem")];
-        let args = files.into_iter().chain(extra.iter().map(|arg| (*arg).to_owned()));
-        let env = Env::from_iter([("TUNNEL_TOKEN", TOKEN)]);
-        let config = Config::load(args, &env).unwrap().unwrap();
+    pub async fn start(change: impl FnOnce(&mut Config)) -> Self {
+        let config = configured(change);
         let slots = Slots::new(config.common.max_connections);
         let names = Names::default();
-        let server = Arc::new(Server { resolver: names.resolver(), ..Server::new(config) });
+        let server = Arc::new(Server::with_resolver(config, names.resolver()));
         let listening = listen("127.0.0.1", 0).await.unwrap();
         let address = listening.address;
         let used = slots.clone();
@@ -120,7 +143,7 @@ impl TestExit {
             let accept = |stream, peer: SocketAddr, slot| {
                 let server = shared.clone();
                 running.lock().unwrap().spawn(async move {
-                    server.serve(stream, &peer.to_string()).await;
+                    server.serve(stream, &peer.to_string(), &Abort::new()).await;
                     drop(slot);
                 });
             };
@@ -131,19 +154,7 @@ impl TestExit {
 
     /// 客户端看到的出口。
     pub fn exit(&self) -> Exit {
-        let ca = fs::read(format!("{FIXTURES}/tls-ca.pem")).unwrap();
-        Exit {
-            server: Target::new(self.address.ip().to_string(), self.address.port()),
-            resolver: Resolver::new(Duration::ZERO),
-            identity: Identity {
-                name: "localhost".into(),
-                tls: ClientTls::new(&Trust::from_pem(&ca)),
-                token: Token::parse(TOKEN).unwrap(),
-            },
-            avoid: None,
-            connect: Duration::from_secs(5),
-            heartbeat: Duration::from_secs(5),
-        }
+        Exit { server: Target::new(self.address.ip().to_string(), self.address.port()), ..client() }
     }
 
     /// 只完成 TLS 和应用协议协商的客户端，之后的字节由用例给出。
@@ -224,8 +235,8 @@ impl Helper {
         Self(directory)
     }
 
-    pub fn argument(&self) -> String {
-        format!("--tun-helper={}", self.0.join("wataru-tun").display())
+    pub fn path(&self) -> Option<String> {
+        Some(self.0.join("wataru-tun").to_string_lossy().into_owned())
     }
 
     /// 每次启动时收到的 MTU。

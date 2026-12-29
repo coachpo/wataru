@@ -1080,8 +1080,6 @@ dependencies = [
  "idna",
  "libc",
  "pin-project-lite",
- "rustix",
- "serde",
  "serde_json",
  "socket2",
  "time",
@@ -1096,7 +1094,6 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "bytes",
- "libc",
  "rustls",
  "serde",
  "serde_json",
@@ -1105,6 +1102,7 @@ dependencies = [
  "url",
  "uuid",
  "wataru-base",
+ "wataru-config",
  "wataru-dns",
  "wataru-http1",
  "wataru-policy",
@@ -1112,6 +1110,16 @@ dependencies = [
  "wataru-server",
  "wataru-tls",
  "wataru-tunnel",
+]
+
+[[package]]
+name = "wataru-config"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wataru-base",
+ "wataru-policy",
 ]
 
 [[package]]
@@ -1158,6 +1166,7 @@ dependencies = [
  "socket2",
  "tokio",
  "wataru-base",
+ "wataru-config",
  "wataru-dns",
  "wataru-policy",
  "wataru-tls",
@@ -1170,6 +1179,7 @@ version = "1.0.0"
 dependencies = [
  "bytes",
  "rustix",
+ "serde",
  "serde_json",
  "socket2",
  "tokio",

@@ -6,9 +6,12 @@ use wataru_base::{
 };
 use wataru_tunnel::open::stage;
 
-pub const RULE: &str = "ERR_ROUTE_RULE";
 pub const UNAVAILABLE: &str = "ERR_ROUTE_UNAVAILABLE";
 pub const NETWORK_CHANGED: &str = "ERR_NETWORK_CHANGED";
+/// 规则不允许访问这个目标。
+pub const REJECTED: &str = "ERR_POLICY_REJECT";
+/// 快照已被取代，而目标还没有被访问。只在选路内部使用，不会交给调用方。
+pub const SUPERSEDED: &str = "ERR_SUPERSEDED";
 
 /// 尚未开始连接出口。
 pub const TRANSPORT: &str = "TRANSPORT";
@@ -37,6 +40,10 @@ pub fn outdated() -> Fault {
 
 pub fn network_changed() -> Fault {
     Fault::new(NETWORK_CHANGED, "网络环境已变更，请新建连接").at(TRANSPORT)
+}
+
+pub fn superseded() -> Fault {
+    Fault::new(SUPERSEDED, "选路已更新").at(TRANSPORT)
 }
 
 /// 失败发生在提交目标之前。此后的失败属于目标，不说明线路有问题。
@@ -80,8 +87,10 @@ mod tests {
             "ERR_TUN_DEVICE",
             "ERR_PACKET_PROTOCOL",
             "ERR_SELF",
-            RULE,
+            wataru_config::RULE,
             NETWORK_CHANGED,
+            REJECTED,
+            SUPERSEDED,
             "EAI_FAIL",
             "EADDRNOTAVAIL",
             "ABORT_ERR",

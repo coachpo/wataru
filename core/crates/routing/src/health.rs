@@ -3,13 +3,17 @@
 //! 每次探测都完成一次真实的 TLS 与认证，得到耗时和出口能力，不访问任何目标。同一出口的探测依次进行，
 //! 不与正在建链的业务争用出口名额。
 
-use crate::selection::{Selection, State};
+use crate::{
+    faults::UNAVAILABLE,
+    selection::{Selection, State},
+};
 use std::{convert::Infallible, mem, time::Duration};
 use wataru_base::{
-    Abort, Result,
+    Abort, Fault, Result,
     clock::{Tick, sleep},
-    fault::TIMED_OUT,
+    fault::{TIMED_OUT, Text},
 };
+use wataru_config::{Wanted, category};
 use wataru_tunnel::{
     open::{open_packet, stage},
     packet::{Capabilities, Request},
@@ -22,6 +26,35 @@ impl Selection {
     pub fn probing(&self, state: &State, endpoint: usize) -> Option<Abort> {
         let mut lines = self.lines.iter().zip(&state.lines).filter(|(line, _)| line.endpoint == endpoint);
         lines.find_map(|(_, state)| state.probe.clone())
+    }
+
+    /// 等到默认出口有一条线路通过认证。没有一条还值得等待时，返回所选线路失败的原因。
+    pub async fn verified(&self, signal: &Abort) -> Result<()> {
+        let lines = self.plan.eligible(Wanted::default(), category(&self.network()))?;
+        signal.attempt(self.until(|state| self.conclusion(state, &lines))).await
+    }
+
+    fn conclusion(&self, state: &State, lines: &[usize]) -> Option<Result<()>> {
+        let mut reason = None;
+        for &line in lines {
+            let current = &state.lines[line];
+            let online = current.is_online();
+            match (&current.health, &current.fault) {
+                (Some(_), None) if online => return Some(Ok(())),
+                (_, Some(fault)) if online => {
+                    reason.get_or_insert_with(|| fault.clone().with_route(&self.lines[line].id));
+                }
+                // 还没有轮到探测，或者组件仍在连接。
+                _ if online || current.may_recover() => return None,
+                _ => {
+                    let code = current.status.as_ref().and_then(|status| status.code.clone());
+                    let code = code.map_or(Text::from(UNAVAILABLE), Text::from);
+                    let fault = Fault::new(code, "线路没有就绪").at("TRANSPORT").with_route(&self.lines[line].id);
+                    reason.get_or_insert(fault);
+                }
+            }
+        }
+        Some(Err(reason.unwrap_or_else(|| Fault::new(UNAVAILABLE, "没有可用线路"))))
     }
 
     /// 定期安排全部线路。正在探测的线路等到下一个周期。
@@ -129,7 +162,10 @@ mod tests {
         selection.update(vec![status("a", "uu", json!({}))]);
         assert_eq!(started(&selection), [0]);
 
-        assert_eq!(started(&lines(json!({"routePolicy": "locked"}))), [0]);
+        // 锁定后只剩所选线路，以及规则点名的另一个出口。
+        let locked = lines(json!({"routePolicy": "locked"}));
+        let names: Vec<_> = started(&locked).into_iter().map(|line| locked.lines[line].id.as_str()).collect();
+        assert_eq!(names, ["a", "far"]);
     }
 
     #[test]

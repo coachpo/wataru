@@ -1,19 +1,22 @@
-//! 内置 cloudflared：离线预检、Access 登录，以及经守卫进程运行的本地转发。
+//! 内置 cloudflared：离线预检、Access 登录，以及经守卫进程运行的本地转发和出口连接器。
 //!
 //! cloudflared 不监视标准输入，监管者被强制结束后仍会继续监听，因此每个实例都由一个守卫进程独占。
 //! 它的输出可能含有一次性登录链接，守卫只上报固定分类，原文不离开守卫。
 
+pub mod connector;
 mod guard;
 mod sockets;
 
 pub use guard::guard;
 
 use crate::{Event, Exit, Program, SHUTDOWN, expired, log_refusal};
-use guard::{Notice, Request};
+use guard::{Mode, Notice, Request};
+use rustix::fs::{Access as Permission, access};
 use rustix::{
     io::Errno,
     process::{Pid, Signal, kill_process_group},
 };
+use serde::Deserialize;
 use std::{
     fs, io,
     os::unix::fs::DirBuilderExt,
@@ -33,9 +36,8 @@ use wataru_base::{
     Abort, Fault, Result,
     addr::is_ip,
     clock::{Timer, sleep, within},
-    ipc::{self, Receiver, Sender},
-    profile::CloudflareRoute,
 };
+use wataru_process::ipc::{self, Receiver, Sender};
 
 pub(crate) const HELPER: &str = "ERR_CLOUDFLARE_HELPER";
 pub(crate) const LOGIN_REQUIRED: &str = "ERR_CLOUDFLARE_LOGIN_REQUIRED";
@@ -43,6 +45,12 @@ pub(crate) const BROWSER: &str = "ERR_CLOUDFLARE_BROWSER";
 pub(crate) const DENIED: &str = "ERR_CLOUDFLARE_DENIED";
 pub(crate) const CONNECT: &str = "ERR_CLOUDFLARE_CONNECT";
 const LOGIN_FAILED: &str = "ERR_CLOUDFLARE_LOGIN_FAILED";
+/// 连接器令牌无效，更换之前重试没有意义。
+pub(crate) const TOKEN: &str = "ERR_CLOUDFLARE_TOKEN";
+/// Cloudflare 不接受连接器令牌：隧道已删除，或令牌已经轮换。
+const REFUSED: &str = "ERR_CLOUDFLARE_REFUSED";
+/// 连接器还没有到 Cloudflare 的连接。
+pub(crate) const EDGE: &str = "ERR_CLOUDFLARE_EDGE";
 /// 不能确认守卫创建的进程已经全部回收。
 const CLEANUP: &str = "ERR_CLOUDFLARE_CLEANUP";
 
@@ -53,8 +61,31 @@ const SYNC_LIMIT: Duration = Duration::from_secs(1);
 const RECLAIM_LIMIT: Duration = Duration::from_secs(10);
 const RECLAIM_POLL: Duration = Duration::from_millis(20);
 
+/// 经 Cloudflare 到达出口的一条线路。
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Access {
+    #[serde(default)]
+    pub helper: String,
+    /// Access 会话所在的目录，与用户自装的 cloudflared 分开。
+    #[serde(default)]
+    pub state_dir: String,
+    pub hostname: String,
+}
+
+/// 出口一侧的连接器。隧道和主机名在 Cloudflare 一侧配置，这里只有它的令牌。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Connector {
+    pub helper: String,
+    /// 连接器自己的目录，不与入口的 Access 会话共用。
+    pub state_dir: String,
+    /// 连接器令牌的文件，绝对路径。它与隧道客户端凭据无关。
+    pub token_file: String,
+}
+
 /// 主机名必须是普通 DNS 名称；不接受协议、端口、路径和地址。
-fn validate(config: &CloudflareRoute) -> Result<()> {
+fn validate(config: &Access) -> Result<()> {
     let hostname = &config.hostname;
     let is_label = |label: &str| {
         (1..=63).contains(&label.len())
@@ -79,10 +110,30 @@ fn environment(state_dir: &str) -> [(&'static str, &str); 3] {
 }
 
 /// 离线预检。不会连接 Cloudflare、读取用户的 Access 令牌或打开浏览器。
-pub async fn check(config: &CloudflareRoute) -> Result<()> {
+pub async fn check(config: &Access) -> Result<()> {
     validate(config)?;
-    let mut command = Command::new(&config.helper);
-    command.arg("--version").env_clear().envs(environment(&config.state_dir)).stdin(Stdio::null()).kill_on_drop(true);
+    check_helper(&config.helper, &config.state_dir).await
+}
+
+/// 连接器的离线预检。不解析令牌内容，格式错误由连接器启动时自己报告。
+pub async fn check_connector(connector: &Connector) -> Result<()> {
+    let Connector { helper, state_dir, token_file } = connector;
+    let refused = |message| Err(Fault::new("ERR_CONFIG", message).with_field("connectorToken"));
+    if !Path::new(token_file).is_absolute() || access(token_file.as_str(), Permission::READ_OK).is_err() {
+        return refused("无法读取 Cloudflare 连接器令牌，请重新选择文件。");
+    }
+    if !fs::metadata(token_file).is_ok_and(|info| info.is_file() && info.len() > 0) {
+        return refused("Cloudflare 连接器令牌文件为空或不是普通文件。");
+    }
+    if !Path::new(helper).is_absolute() || !Path::new(state_dir).is_absolute() {
+        return Err(Fault::new(HELPER, "缺少内置 cloudflared 或连接器的独立目录。"));
+    }
+    check_helper(helper, state_dir).await
+}
+
+async fn check_helper(helper: &str, state_dir: &str) -> Result<()> {
+    let mut command = Command::new(helper);
+    command.arg("--version").env_clear().envs(environment(state_dir)).stdin(Stdio::null()).kill_on_drop(true);
     match within(VERSION_LIMIT, command.output()).await {
         Some(Ok(output)) if output.status.success() && is_version(&String::from_utf8_lossy(&output.stdout)) => Ok(()),
         _ => Err(Fault::new(HELPER, "内置 cloudflared 无法运行，请重新安装应用。")),
@@ -100,13 +151,15 @@ fn is_version(output: &str) -> bool {
 }
 
 /// 主动验证或刷新 Access 会话，cloudflared 退出后才返回。成功不代表 Tunnel 路由、TLS 或出口认证已经通过。
-pub async fn login(guard: &Program, config: &CloudflareRoute, signal: &Abort) -> Result<()> {
+pub async fn login(guard: &Program, config: &Access, signal: &Abort) -> Result<()> {
     let cancelled = || Fault::aborted("操作已取消。");
     if signal.is_aborted() {
         return Err(cancelled());
     }
-    prepare(config)?;
-    let mut session = Session::start(guard, config, "login").map_err(|_| unavailable())?;
+    validate(config)?;
+    prepare(&config.state_dir)?;
+    let start = Session::start(guard, &config.helper, &config.state_dir, &config.hostname, Mode::Login);
+    let mut session = start.map_err(|_| unavailable())?;
     let mut deadline = Some(Timer::after(LOGIN_LIMIT));
     let (mut stopping, mut overdue) = (false, false);
     let code = loop {
@@ -151,10 +204,8 @@ fn unavailable() -> Fault {
     Fault::new(HELPER, "无法启动内置 cloudflared。")
 }
 
-/// 核对配置并建立 Access 状态目录。在这里失败，重试也不会成功。
-fn prepare(config: &CloudflareRoute) -> Result<()> {
-    validate(config)?;
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(&config.state_dir).map_err(|_| unavailable())
+fn prepare(state_dir: &str) -> Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(state_dir).map_err(|_| unavailable())
 }
 
 /// 一个守卫进程的共享句柄。
@@ -206,24 +257,38 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// 启动本地转发。
-    pub fn forward(program: &Program, config: &CloudflareRoute) -> Result<Self, Exit> {
-        prepare(config).map_err(|fault| Exit::fatal(fault.code()))?;
-        Self::start(program, config, "tcp").map_err(|error| {
+    /// 启动本地转发。配置有误时重试也不会成功。
+    pub fn forward(program: &Program, config: &Access) -> Result<Self, Exit> {
+        let Access { helper, state_dir, hostname } = config;
+        let prepared = validate(config).and_then(|()| prepare(state_dir));
+        prepared.map_err(|fault| Exit::fatal(fault.code()))?;
+        Self::spawn(program, helper, state_dir, hostname, Mode::Forward)
+    }
+
+    /// 启动出口连接器。
+    pub fn connect(program: &Program, config: &Connector) -> Result<Self, Exit> {
+        let Connector { helper, state_dir, token_file } = config;
+        prepare(state_dir).map_err(|fault| Exit::fatal(fault.code()))?;
+        Self::spawn(program, helper, state_dir, token_file, Mode::Connector)
+    }
+
+    fn spawn(program: &Program, helper: &str, state_dir: &str, subject: &str, mode: Mode) -> Result<Self, Exit> {
+        Self::start(program, helper, state_dir, subject, mode).map_err(|error| {
             log_refusal("Cloudflare", &program.path, &error);
             Exit::new(HELPER)
         })
     }
 
-    fn start(program: &Program, config: &CloudflareRoute, mode: &str) -> io::Result<Self> {
+    /// `subject` 是主机名，或者连接器的令牌文件。
+    fn start(program: &Program, helper: &str, state_dir: &str, subject: &str, mode: Mode) -> io::Result<Self> {
         let ((channel, inbox), stdin) = ipc::pair()?;
         let guard = Command::new(&program.path)
             .args(&program.args)
-            .args([&config.helper, &config.hostname, mode])
+            .args([helper, subject, mode.name()])
             .env_clear()
-            .envs(environment(&config.state_dir))
+            .envs(environment(state_dir))
             .env(ipc::ENV, "stdin")
-            .current_dir(&config.state_dir)
+            .current_dir(state_dir)
             .stdin(stdin)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -246,11 +311,16 @@ impl Session {
             match self.inbox.recv().await {
                 Some(Notice::Port(port)) => return Event::Port(port),
                 Some(Notice::Code(code)) => return Event::Code(code),
+                Some(Notice::Running) => return Event::Running,
+                Some(Notice::Edge(ready)) => return Event::Edge(ready),
                 Some(Notice::Sync(number)) => replies.synced.send_modify(|seen| *seen = number.max(*seen)),
                 Some(Notice::Outside(addresses)) => {
                     let _ = replies.samples.send(addresses);
                 }
-                Some(Notice::Done(code)) => self.exit = Some(Exit { code, fatal: false }),
+                Some(Notice::Done(code)) => {
+                    let fatal = code.as_deref() == Some(TOKEN);
+                    self.exit = Some(Exit { code, fatal });
+                }
                 None => self.replies = None,
             }
         }

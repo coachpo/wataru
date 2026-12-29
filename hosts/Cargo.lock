@@ -1190,16 +1190,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "wataru-base",
- "wataru-client",
  "wataru-control",
  "wataru-fetch",
  "wataru-lab",
  "wataru-local-tun",
  "wataru-manager",
  "wataru-policy",
+ "wataru-process",
+ "wataru-roles",
  "wataru-rule-import",
  "wataru-rule-sources",
- "wataru-server",
  "wataru-supervisor",
  "wataru-tls",
  "wataru-transports",
@@ -1213,8 +1213,6 @@ dependencies = [
  "idna",
  "libc",
  "pin-project-lite",
- "rustix",
- "serde",
  "serde_json",
  "socket2",
  "time",
@@ -1229,19 +1227,29 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "bytes",
- "libc",
  "serde",
  "serde_json",
  "tokio",
  "url",
  "uuid",
  "wataru-base",
+ "wataru-config",
  "wataru-dns",
  "wataru-http1",
  "wataru-policy",
  "wataru-routing",
  "wataru-tls",
  "wataru-tunnel",
+]
+
+[[package]]
+name = "wataru-config"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wataru-base",
+ "wataru-policy",
 ]
 
 [[package]]
@@ -1252,13 +1260,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "wataru-base",
- "wataru-client",
+ "wataru-config",
  "wataru-fetch",
  "wataru-policy",
+ "wataru-process",
+ "wataru-roles",
+ "wataru-routing",
  "wataru-supervisor",
  "wataru-tls",
  "wataru-transports",
- "wataru-tunnel",
 ]
 
 [[package]]
@@ -1307,6 +1317,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "wataru-base",
+ "wataru-config",
  "wataru-dns",
  "wataru-policy",
  "wataru-routing",
@@ -1330,6 +1341,7 @@ dependencies = [
  "wataru-base",
  "wataru-dns",
  "wataru-policy",
+ "wataru-process",
  "wataru-rule-sources",
 ]
 
@@ -1337,8 +1349,6 @@ dependencies = [
 name = "wataru-manager"
 version = "1.0.0"
 dependencies = [
- "aws-lc-rs",
- "base64",
  "libc",
  "rustix",
  "serde",
@@ -1346,8 +1356,10 @@ dependencies = [
  "tokio",
  "uuid",
  "wataru-base",
- "wataru-server",
+ "wataru-process",
+ "wataru-roles",
  "wataru-tls",
+ "wataru-transports",
  "wataru-tunnel",
 ]
 
@@ -1365,6 +1377,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "wataru-process"
+version = "1.0.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wataru-base",
+]
+
+[[package]]
+name = "wataru-roles"
+version = "1.0.0"
+dependencies = [
+ "base64",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+ "wataru-base",
+ "wataru-client",
+ "wataru-config",
+ "wataru-policy",
+ "wataru-process",
+ "wataru-routing",
+ "wataru-server",
+ "wataru-tls",
+ "wataru-tunnel",
+]
+
+[[package]]
 name = "wataru-routing"
 version = "1.0.0"
 dependencies = [
@@ -1373,6 +1418,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "wataru-base",
+ "wataru-config",
  "wataru-dns",
  "wataru-policy",
  "wataru-tunnel",
@@ -1415,6 +1461,7 @@ version = "1.0.0"
 dependencies = [
  "bytes",
  "rustix",
+ "serde",
  "serde_json",
  "tokio",
  "wataru-base",
@@ -1433,6 +1480,9 @@ dependencies = [
  "tokio",
  "uuid",
  "wataru-base",
+ "wataru-config",
+ "wataru-process",
+ "wataru-roles",
  "wataru-transports",
 ]
 
@@ -1462,6 +1512,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "wataru-base",
+ "wataru-config",
+ "wataru-process",
 ]
 
 [[package]]

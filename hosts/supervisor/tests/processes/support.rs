@@ -11,8 +11,10 @@ use std::{
     time::Duration,
 };
 use tokio::{process::Command, time::Instant};
-use wataru_base::{Abort, Result, instance::read_pid, profile::Network};
-use wataru_supervisor::{Command as Control, Launch, command, launch};
+use wataru_base::{Abort, Result};
+use wataru_config::{Configuration, Plan};
+use wataru_process::instance::read_pid;
+use wataru_supervisor::{Command as Control, Launch, Role, Setup, Work, command, launch};
 
 /// 等待条件成立，返回它给出的值。
 pub async fn eventually<T>(what: &str, mut check: impl AsyncFnMut() -> Option<T>) -> T {
@@ -92,6 +94,11 @@ fn reap(root: &Path) {
     }
 }
 
+/// 直接拨号的一条线路。
+pub fn route(id: &str) -> Value {
+    json!({"id": id, "endpointID": "exit", "kind": "tcp", "dialHost": "192.0.2.1", "dialPort": 57723})
+}
+
 /// 状态目录默认超过套接字地址的长度上限，并含有空格。
 pub struct Fixture {
     pub root: PathBuf,
@@ -128,7 +135,7 @@ impl Fixture {
         eventually(text, async || self.log(role).contains(text).then_some(())).await;
     }
 
-    /// 入口替身的参数。
+    /// 命令行启动的入口替身的参数。
     pub fn worker(&self, port: u16, behave: Value) -> Vec<String> {
         let trace = self.root.join("trace").into_os_string().into_string().unwrap();
         ["--port".into(), port.to_string(), "--trace".into(), trace, "--behave".into(), behave.to_string()].into()
@@ -174,18 +181,34 @@ impl Fixture {
         ["--entry".into(), role.into(), "--pid-file".into(), pid_file]
     }
 
-    pub fn start(&self, behave: Value) -> Launch {
-        self.start_with(0, behave, None)
+    /// 只有一条闲置线路的配置。替身从分流策略里读到自己的行为，监管者不解释它。
+    pub fn setup(&self, port: u16, behave: Value) -> Setup {
+        self.setup_with(port, behave, json!([route("route-1")]), "direct")
     }
 
-    pub fn start_with(&self, port: u16, behave: Value, network: Option<Network>) -> Launch {
+    /// `routes` 都属于同一个出口，第一条是所选线路。
+    pub fn setup_with(&self, port: u16, behave: Value, routes: Value, mode: &str) -> Setup {
+        let trace = self.root.join("trace");
+        let configuration = json!({
+            "version": 2, "inbound": {"listenPort": port}, "endpoints": [{"id": "exit"}],
+            "selection": {"routeID": routes[0]["id"]}, "routes": routes,
+            "policy": {"mode": mode, "test": {"trace": trace, "behave": behave}},
+        });
+        let configuration = Configuration::parse(configuration).unwrap();
+        Setup { configuration, components: Default::default(), network_id: Some("wifi/one".into()) }
+    }
+
+    pub fn start(&self, behave: Value) -> Launch {
+        self.start_with(self.setup(0, behave))
+    }
+
+    pub fn start_with(&self, setup: Setup) -> Launch {
         Launch {
             state_dir: self.state.clone(),
             request_id: "start-1".into(),
-            route_id: network.as_ref().map_or("route-1".into(), |network| network.selected_route_id.clone()),
+            route_id: Plan::new(setup.configuration.clone()).unwrap().route_id().to_owned(),
             config_revision: "v1".into(),
-            args: self.worker(port, behave),
-            network,
+            work: Work::Client(Box::new(setup)),
         }
     }
 
@@ -194,14 +217,13 @@ impl Fixture {
     }
 
     pub fn control(&self, action: &str) -> Control {
-        Control {
-            state_dir: self.state.clone(),
-            action: action.into(),
-            expected: None,
-            probe: None,
-            cursor: None,
-            network_id: None,
-        }
+        Control::new(Role::Client, self.state.clone(), action)
+    }
+
+    /// 针对 `expected` 的一个动作，内容放在 `name` 下。
+    pub fn act_on(&self, expected: &Value, action: &str, name: &str, value: Value) -> Control {
+        let details = [(name.to_owned(), value)].into_iter().collect();
+        Control { expected: Some(expected.clone()), details, ..self.control(action) }
     }
 
     pub async fn send(&self, control: Control) -> Result<Value> {

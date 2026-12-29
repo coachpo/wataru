@@ -1,11 +1,13 @@
-# 内核的宿主：可执行程序、后台监管、传输组件和平台集成。与 transports/uu、packaging/linux/identity
-# 分开锁定依赖：升级这里的依赖不应连带重新验收 UU 组件，也不把 GPL 组件链接进来。
+# 内核的宿主：可执行程序、后台监管、传输组件和平台集成。与 transports/uu 分开锁定依赖：升级这里的
+# 依赖不应连带重新验收 UU 组件，也不把 GPL 组件链接进来。
 [workspace]
 resolver = "3"
 members = [
     "app",
     "control",
     "fetch",
+    "process",
+    "roles",
     "supervisor",
     "transports",
     "../networking/local-tun",
@@ -28,10 +30,13 @@ wataru-http1 = { path = "../core/crates/http1" }
 wataru-tunnel = { path = "../core/crates/tunnel" }
 wataru-dns = { path = "../core/crates/dns" }
 wataru-policy = { path = "../core/crates/policy" }
+wataru-config = { path = "../core/crates/config" }
 wataru-routing = { path = "../core/crates/routing" }
 wataru-client = { path = "../core/crates/client" }
 wataru-server = { path = "../core/crates/server" }
 
+wataru-process = { path = "process" }
+wataru-roles = { path = "roles" }
 wataru-transports = { path = "transports" }
 wataru-supervisor = { path = "supervisor" }
 wataru-fetch = { path = "fetch" }

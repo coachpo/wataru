@@ -21,8 +21,8 @@ use tokio::{
 use wataru_base::{
     Abort, Fault, Result,
     clock::{Timer, iso, within},
-    profile::{UuRoute, UuStatus},
 };
+use wataru_config::UuStatus;
 
 /// 机器接口的版本。参数、事件或字段不兼容时双方都会改变它。
 const CONTROL: u64 = 1;
@@ -89,6 +89,19 @@ fn present(value: Value) -> Report {
     let Value::Object(mut fields) = value else { unreachable!("状态是对象") };
     fields.retain(|_, value| !value.is_null());
     fields
+}
+
+/// 经 UU 到达出口的一条线路。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub helper: String,
+    /// 登录状态所在的目录，同时只能由一个常驻组件使用。
+    pub state_dir: String,
+    pub device_id: String,
+    /// 从那台设备访问出口的端点。
+    pub target: String,
+    /// 本地入口的端口，组件分配自己的端口时要避开它。
+    pub listen_port: u16,
 }
 
 /// 一次性命令。
@@ -448,12 +461,12 @@ pub(crate) struct Transport {
 }
 
 impl Transport {
-    pub fn start(route: &UuRoute) -> Result<Self, Exit> {
-        let port = route.listen_port.to_string();
-        let args = ["run", "--device", &route.device_id, "--target", &route.target, "--avoid-port", &port];
-        let started = Component::start(&route.helper, &route.state_dir, &args, Stdio::inherit());
+    pub fn start(config: &Config) -> Result<Self, Exit> {
+        let port = config.listen_port.to_string();
+        let args = ["run", "--device", &config.device_id, "--target", &config.target, "--avoid-port", &port];
+        let started = Component::start(&config.helper, &config.state_dir, &args, Stdio::inherit());
         let mut component = started.map_err(|error| {
-            log_refusal("UU", route.helper.as_ref(), &error);
+            log_refusal("UU", config.helper.as_ref(), &error);
             Exit::new(HELPER)
         })?;
         let inner = Inner { stdin: component.stdin.take(), asked: 0, state: None };
