@@ -16,12 +16,12 @@ use std::{
 use wataru_base::{
     Abort, Fault, Result, Target,
     clock::within,
-    config::{Token, check_identity, read_file},
+    config::{Token, read_file},
     dial::Dial,
     fault::RESET,
     resolve::Resolver,
 };
-use wataru_tls::{ClientTls, TlsDial, Trust};
+use wataru_tls::{ClientTls, TlsDial, Trust, check_identity};
 
 /// 失败阶段。只有前两个阶段的线路错误允许换线。
 pub mod stage {

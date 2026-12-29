@@ -6,13 +6,13 @@ use std::{collections::HashMap, path::Path};
 use wataru_base::{
     Fault, Result, Target,
     addr::{is_ip, parse_authority, parse_fixed_target, split_zone},
-    config::{Env, check_identity, load_token, read_file},
+    config::{Env, load_token, read_file},
     listener::conflicts,
     profile::{Capture, CaptureMode, CloudflareRoute, Network, Route, RouteKind, RoutePolicy, UuRoute},
 };
 use wataru_client::Config;
 use wataru_policy::{Policy, address::parse_range, database::read_database};
-use wataru_tls::check_pem;
+use wataru_tls::{check_identity, check_pem};
 use wataru_transports::{cloudflare, uu};
 use wataru_tunnel::packet::valid_mtu;
 

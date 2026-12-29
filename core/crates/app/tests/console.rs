@@ -22,6 +22,21 @@ fn failure(reply: &Value) -> (&str, Option<&str>) {
 }
 
 #[tokio::test]
+async fn invalid_tls_names_fail_before_starting_a_worker() {
+    let scratch = Scratch::new();
+    let mut console = Console::open(CORE, &scratch.state());
+    for name in ["localhost..", "127.1", "fe80::1%lo0"] {
+        let mut config = scratch.config(1, &json!({"serverName": name}));
+        config["routes"][0]["serverName"] = name.into();
+        for (command, key) in [("identity", "identity"), ("preflight", "config")] {
+            let reply = console.send(command, json!({key: config})).await;
+            assert_eq!(failure(&reply), ("ERR_CONFIG", Some("serverName")));
+        }
+    }
+    console.close().await;
+}
+
+#[tokio::test]
 async fn policy_defaults_only_when_omitted() {
     let scratch = Scratch::new();
     let mut console = Console::open(CORE, &scratch.state());

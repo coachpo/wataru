@@ -11,6 +11,15 @@ use wataru_base::{
 /// 证书中没有所要求的身份。
 pub const MISMATCH: &str = "ERR_TLS_CERT_ALTNAME_INVALID";
 
+/// 预期的服务器身份。允许与拨号地址不同；转发器不参与认证。
+pub fn check_identity(identity: &str) -> Result<()> {
+    // U+FEFF 不属于空白，但看不见，常随带 BOM 的文本一起复制进来。
+    if identity.contains(|c: char| c.is_whitespace() || c == '\u{feff}') || server_name(identity).is_err() {
+        return Err(Fault::plain("TLS 服务器身份名称不合法").with_field("serverName"));
+    }
+    Ok(())
+}
+
 /// 配置中的身份：IP 字面量（IPv6 可带方括号）或域名，国际化域名按 ASCII 写法使用。
 /// IP 只与 IP 备用名比较，也不作为 SNI 发送。
 pub fn server_name(name: &str) -> Result<ServerName<'static>> {
@@ -85,6 +94,18 @@ fn covers(pattern: &str, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identities_must_be_visible_names_or_addresses() {
+        for identity in ["exit.example.test", "localhost", "::1", "例子.test"] {
+            assert_eq!(check_identity(identity), Ok(()), "{identity}");
+        }
+        for identity in
+            ["", "local host", "\u{feff}localhost", "localhost\u{a0}", "local\0host", "user@host", "host/a", "a\\b"]
+        {
+            assert_eq!(check_identity(identity).unwrap_err().field.as_deref(), Some("serverName"), "{identity:?}");
+        }
+    }
 
     #[test]
     fn wildcards_replace_only_the_leftmost_label() {

@@ -13,6 +13,7 @@ mod trust;
 pub use bridge::BridgeIdentity;
 pub use client::{ClientTls, TlsDial, WebTls};
 pub use fault::{HANDSHAKE_TIMED_OUT, received};
+pub use names::check_identity;
 pub use pem::check_pem;
 pub use server::{Leaf, ServerTls, describe};
 pub use trust::Trust;

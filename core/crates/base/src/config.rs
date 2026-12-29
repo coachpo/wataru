@@ -105,15 +105,6 @@ pub fn load_token(file: Option<&str>, env: &Env) -> Result<Token> {
     Token::parse(&text)
 }
 
-/// 预期的服务器身份。允许与拨号地址不同；转发器不参与认证。
-pub fn check_identity(identity: &str) -> Result<()> {
-    // U+FEFF 不属于空白，但看不见，常随带 BOM 的文本一起复制进来。
-    if identity.is_empty() || identity.contains(|c: char| c.is_whitespace() || "\0/@?#\\\u{feff}".contains(c)) {
-        return Err(Fault::plain("TLS 服务器身份名称不合法").with_field("serverName"));
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug)]
 pub struct Common {
     pub host: String,
@@ -192,18 +183,6 @@ mod tests {
             assert_eq!(load_token(given, &env).unwrap().expose(), &[9; 32]);
         }
         std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn identities_must_be_visible_names_or_addresses() {
-        for identity in ["exit.example.test", "localhost", "::1", "例子.test"] {
-            assert_eq!(check_identity(identity), Ok(()), "{identity}");
-        }
-        for identity in
-            ["", "local host", "\u{feff}localhost", "localhost\u{a0}", "local\0host", "user@host", "host/a", "a\\b"]
-        {
-            assert_eq!(check_identity(identity).unwrap_err().field.as_deref(), Some("serverName"), "{identity:?}");
-        }
     }
 
     #[test]

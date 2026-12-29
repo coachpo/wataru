@@ -127,7 +127,7 @@ systemctl --user status wataru.service
 
 ### 从携带 Node.js 的候选包升级与退回
 
-这里的旧版指根目录名为 `wataru/`、其中带有 `runtime/` 和 `core/` 的 1.0.0 候选包。两版的配置、身份、UU 授权和连接器令牌通用，不需要重新初始化，也不要复制运行状态目录。
+这里的旧版指根目录名为 `wataru/`、其中带有 `runtime/` 和 `core/` 的 1.0.0 候选包。两版的配置、身份文件格式、UU 授权和连接器令牌通用，不需要重新初始化，也不要复制运行状态目录。自备证书仍要通过新版 TLS 校验。例如，新版不接受带邮箱名称约束的私有 CA，也不读取 `NODE_EXTRA_CA_CERTS`。
 
 根目录名为 `twinferry/` 的更早候选包不适用本节：命令、服务名、配置与状态目录和隧道协议都不同。先用它自己的命令停止并卸载，再按[初始化与连接](#初始化与连接)设置本版，两端一起更换。
 
@@ -135,7 +135,7 @@ systemctl --user status wataru.service
 
 1. 用 `ldd --version` 确认 glibc 不低于 2.34。旧版出口在更旧的 glibc 上也能运行，本版不能。
 2. 用旧版停止服务：执行 `wataru stop`，由 systemd 管理时执行 `systemctl --user stop wataru.service`。
-3. 把新包解压到另一个目录并保留旧目录，两个软件包同名时换一个目录名。在新目录执行 `bin/wataru install`。用户服务文件没有变化，不必重新安装。
+3. 把新包解压到另一个目录并保留旧目录，两个软件包同名时换一个目录名。先在新目录执行 `bin/wataru doctor`，启用出口时核对 `checks.server` 中的身份和指纹。如果身份校验失败，保留原链接，用旧版恢复服务；通过后再执行 `bin/wataru install`。用户服务文件没有变化，不必重新安装。
 4. 使用 IP 出口时，在新目录重新授予 helper 权限，见 [Linux IP 出口](linux-tun.md)。
 5. 重新启动服务，用 `wataru doctor` 核对证书指纹、地址和能力，再从 Mac 检查链路。
 
