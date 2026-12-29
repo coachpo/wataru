@@ -68,8 +68,13 @@ pub struct Request {
     pid_file: String,
     action: String,
     /// 省略时为全部组件。
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "requested_role")]
     role: Option<String>,
+}
+
+// 缺省值由 Request 的 default 提供。显式 null 不能把单组件操作变成全部组件操作。
+fn requested_role<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 impl Request {

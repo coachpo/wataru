@@ -276,6 +276,25 @@ async fn a_vanished_working_directory_is_not_a_stopped_manager() {
 }
 
 #[tokio::test]
+async fn null_is_not_permission_to_manage_every_component() {
+    let user = User::configured(&["--uu"]).await;
+    let before = user.manage(&["start"], 0).await;
+    let manager = pid(&before["manager"]);
+    for action in ["restart", "stop"] {
+        let request = json!({
+            "root": user.root, "configFile": user.config_file(), "pidFile": user.pid_file(),
+            "action": action, "role": null,
+        });
+        let mut stream = user.connect(manager);
+        stream.write_all(request.to_string().as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        assert_eq!(answer(stream).await, json!({"error": "未知监管请求"}));
+        assert_eq!(user.manage(&["status"], 0).await, before);
+    }
+    user.stop().await;
+}
+
+#[tokio::test]
 async fn an_unfinished_request_delays_nobody() {
     let user = User::configured(&[]).await;
     let manager = pid(&user.manage(&["start"], 0).await["manager"]);
