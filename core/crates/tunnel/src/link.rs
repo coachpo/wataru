@@ -473,7 +473,7 @@ impl Drop for Tunnel {
     }
 }
 
-/// END 编入最后一批便不能再发 CANCEL，但只有该批刷出后才能认可对端的 TLS EOF。
+/// END 一经编码便不能再发 CANCEL，但只有刷出后才能认可对端的 TLS EOF。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
     Open,
@@ -623,7 +623,10 @@ impl Driver {
             self.shared.meter.add_up(queued - state.queued);
             State::wake(&mut state.writer);
         }
-        if state.queued == 0 && state.local_end && state.failure.is_none() && self.end == End::Open {
+        // DATA 先刷出，END 才能交给不可撤回的 TLS 队列。否则另一端在半关闭后中断时，
+        // 既不能重发这一批，也不能只交付其中仍可排空的数据。
+        let flushed = state.queued == 0 && self.batch.is_empty() && self.unflushed == 0;
+        if flushed && state.local_end && state.failure.is_none() && self.end == End::Open {
             self.end = End::Encoded;
             if frames {
                 self.batch.extend(END_FRAME);

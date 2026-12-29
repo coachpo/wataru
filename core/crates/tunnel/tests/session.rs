@@ -256,7 +256,7 @@ async fn a_queued_finish_is_not_a_sent_end() {
     assert_eq!(closed.unwrap_err().to_string(), "隧道被截断：双向应用 END 完成前 TLS 已结束");
 }
 
-/// 数据和 END 装得进同一批，但 TLS 无法把整批刷进小窗口。
+/// 数据和 END 一起排队，但 TLS 无法把全部数据刷进小窗口。
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_buffered_end_is_not_a_flushed_end() {

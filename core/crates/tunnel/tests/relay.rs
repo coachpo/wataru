@@ -544,6 +544,52 @@ async fn a_reader_resuming_within_the_tail_receives_all_queued_data() {
     }
 }
 
+/// 来源发来 DATA 和 END 后，没有等反向 END 就断开。前缀仍需交付给暂时停读的另一端，
+/// 但不能替这次中断补发一个正常结束。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_half_close_before_failure_does_not_discard_the_blocked_tail() {
+    use wataru_tunnel::{
+        frame::{Decoder, SEND_PAYLOAD, data_header},
+        link::{Framing, Lifetime},
+    };
+
+    let (near, mut extension) = against_raw(Protocol::Bridge, PATIENCE).await;
+    let (tls, mut reader) = narrow(Protocol::Tcp).await;
+    let far = Tunnel::start(tls, &[], Framing::Frames, Lifetime { own: PATIENCE, peer: PATIENCE }).unwrap();
+    let body = pattern(60_000, 76);
+    for data in body.chunks(SEND_PAYLOAD) {
+        extension.write_all(&data_header(data.len())).await.unwrap();
+        extension.write_all(data).await.unwrap();
+    }
+    extension.write_all(&END_FRAME).await.unwrap();
+    extension.flush().await.unwrap();
+    soon(near.ended()).await;
+    let left = near.observer();
+    let stall = Stall { limit: PATIENCE, tunnels: true };
+    let mut forwarding = std::pin::pin!(relay(Channel::Tunnel(far), Channel::Tunnel(near), stall));
+    let mut wire = vec![0; 3];
+    let disconnect = async {
+        reader.read_exact(&mut wire).await.unwrap();
+        extension.shutdown().await.unwrap();
+        left.closed().await;
+    };
+    // 先让转发任务观察到来源失效，才恢复对末批 DATA 的读取。
+    tokio::select! {
+        biased;
+        result = &mut forwarding => panic!("对端还没读完末批数据：{result:?}"),
+        () = soon(disconnect) => {}
+    }
+    let (result, read) = soon(async { tokio::join!(&mut forwarding, reader.read_to_end(&mut wire)) }).await;
+    assert!(result.is_err());
+    read.unwrap();
+    let mut decoder = Decoder::new(false);
+    let mut received = Vec::new();
+    decoder.feed(&wire, |part| received.extend_from_slice(part)).unwrap();
+    assert_eq!(received.len(), body.len());
+    assert!(received == body && decoder.is_complete() && !decoder.ended());
+}
+
 /// 独立撤销仍按本端存活期限和通知上限的较小值等待，不使用 TCP 转发的尾部期限。
 #[cfg(target_os = "linux")]
 #[tokio::test]
