@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{
     env,
+    os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -153,7 +154,7 @@ impl Role {
             let pid = rustix::process::Pid::from_raw(pid.cast_signed()).expect("PID 为正");
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
         }
-        soon(self.child.wait()).await.expect("等待子进程")
+        self.wait().await
     }
 
     /// 在连接排空后停止只允许单一 TCP 目标的出口，读到 EOF 再核对建链数、中断和日志缺口。
@@ -163,9 +164,25 @@ impl Role {
         assert_eq!(observed, ExitTunnels { opened, ..ExitTunnels::default() }, "{}", self.log());
     }
 
-    /// 不给机会清理。
+    /// 强制结束进程并确认退出原因。
     pub async fn kill(&mut self) {
-        self.child.kill().await.expect("结束子进程");
+        self.start_kill();
+        self.wait_killed().await;
+    }
+
+    /// 同步发出强制终止信号。会话可能先于进程等待结束，调用方另用 wait_killed 核对退出原因。
+    pub fn start_kill(&mut self) {
+        self.child.start_kill().expect("结束子进程");
+    }
+
+    /// 进程提前退出或因其他信号终止，不能证明强制终止生效。
+    pub async fn wait_killed(&mut self) {
+        let status = self.wait().await;
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}：{}", self.log());
+    }
+
+    async fn wait(&mut self) -> ExitStatus {
+        soon(self.child.wait()).await.expect("等待子进程")
     }
 }
 

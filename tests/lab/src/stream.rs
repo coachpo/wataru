@@ -18,14 +18,14 @@ pub async fn frames(
     tunnel: &Tunnel,
     mut input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
-    end: impl AsyncFnOnce(),
+    end: impl FnOnce(),
 ) -> Result<()> {
     let upload = async {
         let mut buffer = BytesMut::new();
         loop {
             buffer.reserve(64 * 1024);
             if input.read_buf(&mut buffer).await? == 0 {
-                end().await;
+                end();
                 return Ok::<_, Fault>(());
             }
             tunnel.write(buffer.split().freeze()).await?;
@@ -78,7 +78,7 @@ pub async fn run(port: &str, ca_file: &str, token_file: &str, request: &str) {
     }
     match specification["cancel"].as_str() {
         None => {
-            let carried = frames(&tunnel, stdin(), stdout(), async || tunnel.finish()).await;
+            let carried = frames(&tunnel, stdin(), stdout(), || tunnel.finish()).await;
             carried.expect("数据报会话中断");
         }
         Some("abort") => {

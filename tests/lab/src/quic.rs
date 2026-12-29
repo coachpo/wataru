@@ -51,7 +51,7 @@ pub async fn exercise(exit: &Exit, kind: &str, version: u8, dns: &Value) -> Valu
         .expect("启动对端");
     let (output, input) = (tester.stdout.take().expect("已接管"), tester.stdin.take().expect("已接管"));
     let limit = Duration::from_secs(100);
-    tokio::time::timeout(limit, frames(&tunnel, output, input, async || tunnel.finish()))
+    tokio::time::timeout(limit, frames(&tunnel, output, input, || tunnel.finish()))
         .await
         .expect("QUIC 对端超时")
         .expect("数据报会话中断");
