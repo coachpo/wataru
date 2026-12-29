@@ -115,6 +115,28 @@ pub struct Service {
     commands: mpsc::UnboundedSender<Command>,
 }
 
+/// 只记录异步查询的结果和归属，等所有组件都查完后再读取进程状态。
+pub struct Observation<'a> {
+    service: &'a Service,
+    pid: Option<u32>,
+    restarts: u32,
+    details: Option<Details>,
+}
+
+impl Observation<'_> {
+    pub fn snapshot(self) -> (Role, Component) {
+        let role = self.service.role;
+        let mut current = self.service.component.borrow().clone();
+        // 操作按序执行，查询期间只有自动重启会换代。即使复用了 PID，重启次数也不同。
+        if (current.pid, current.restarts) == (self.pid, self.restarts) {
+            current.details = self.details;
+        } else if role == Role::Cloudflare && current.pid.is_some() {
+            current.details = Some(Details::EdgeReady(None));
+        }
+        (role, current)
+    }
+}
+
 impl Service {
     pub fn new(role: Role, package: Arc<Package>, settings: Arc<Settings>) -> Self {
         let (component, view) = watch::channel(Component::idle(settings.enabled(role)));
@@ -150,22 +172,20 @@ impl Service {
         stopped
     }
 
-    pub async fn snapshot(&self) -> Component {
-        let before = self.component.borrow().clone();
+    pub async fn inspect(&self) -> Observation<'_> {
+        let (pid, restarts, metrics_port) = {
+            let component = self.component.borrow();
+            (component.pid, component.restarts, component.metrics_port)
+        };
         let details = match self.role {
-            Role::Uu if before.pid.is_some() => Some(match uu::status(&self.package, &self.settings).await {
+            Role::Uu if pid.is_some() => Some(match uu::status(&self.package, &self.settings).await {
                 Ok(account) => Details::Account(account),
                 Err(fault) => Details::StatusError(fault.to_string()),
             }),
-            Role::Cloudflare if before.pid.is_some() => Some(Details::EdgeReady(edge_ready(before.metrics_port).await)),
+            Role::Cloudflare if pid.is_some() => Some(Details::EdgeReady(edge_ready(metrics_port).await)),
             _ => None,
         };
-        let mut component = self.component.borrow().clone();
-        // 查询期间进程可能已经换代，旧进程的内容不能算在新进程上。
-        if component.pid == before.pid {
-            component.details = details;
-        }
-        component
+        Observation { service: self, pid, restarts, details }
     }
 }
 
@@ -402,6 +422,10 @@ mod tests {
     }
 
     impl Service {
+        async fn snapshot(&self) -> Component {
+            self.inspect().await.snapshot().1
+        }
+
         fn state(&self) -> State {
             self.component.borrow().state
         }
@@ -498,6 +522,7 @@ mod tests {
         // 等待期间再次启动不会提前拉起。
         service.start().await.unwrap();
         assert_eq!(service.state(), State::Backoff);
+        let pending_report = service.inspect().await;
 
         // 检查不通过时继续等待，恢复之后自行启动。
         let token = sandbox.path("connector.token");
@@ -514,6 +539,10 @@ mod tests {
         tokio::time::resume();
         let recovered = service.until(|component| component.state == State::Running).await;
         assert_eq!((recovered.restarts, recovered.error, recovered.retry_at), (4, None, None));
+        // 若汇总时连接器已经恢复，报告新进程，尚未查过的就绪状态为 null。
+        let (_, current) = pending_report.snapshot();
+        assert_eq!(current.pid, recovered.pid);
+        assert!(matches!(current.details, Some(Details::EdgeReady(None))));
         service.stop().await.unwrap();
     }
 

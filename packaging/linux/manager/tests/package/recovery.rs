@@ -38,6 +38,44 @@ async fn a_crashed_component_recovers_alone() {
 }
 
 #[tokio::test]
+async fn status_observes_an_exit_while_waiting_for_another_component() {
+    let user = User::configured(&["--uu"]).await;
+    let before = user.manage(&["start"], 0).await["components"].clone();
+    let server = pid(&before["server"]["pid"]);
+    let host = user.root.join("bin/uu-host");
+    // 只阻塞接下来的状态查询，不影响已启动的 uu-host。
+    fs::remove_file(&host).unwrap();
+    script(
+        &host,
+        r#"
+[ "$1" = status ] || exit 1
+: > "$0.asked"
+while [ ! -f "$0.answer" ]; do sleep 0.02; done
+echo '{"session":"ready"}'"#,
+    );
+    let crash = async {
+        eventually("UU 状态查询", async || host.with_extension("asked").exists().then_some(())).await;
+        // 即使触发自动重试也无法恢复监听。
+        fs::remove_file(user.config_file().with_file_name("identity/server-key.pem")).unwrap();
+        kill(server, Signal::KILL);
+        eventually("监管者确认出口退出", async || {
+            user.log("server").contains("退出 code=null signal=SIGKILL").then_some(())
+        })
+        .await;
+        fs::write(host.with_extension("answer"), "").unwrap();
+    };
+    let (report, ()) = tokio::join!(user.manage(&["status"], 1), crash);
+    let server = &report["components"]["server"];
+    assert_eq!(server["state"], "backoff");
+    assert_eq!(server["lastExit"]["signal"], "SIGKILL");
+    assert_eq!((server.get("pid"), server.get("listening")), (None, None));
+    let uu = &report["components"]["uu"];
+    assert_eq!(uu["pid"], before["uu"]["pid"]);
+    assert_eq!(uu["account"]["session"], "ready");
+    user.stop().await;
+}
+
+#[tokio::test]
 async fn exits_are_seen_even_if_the_caller_ignores_its_children() {
     let user = User::configured(&["--uu"]).await;
     // 忽略 SIGCHLD 会继承下来，系统随即自行回收子进程。
