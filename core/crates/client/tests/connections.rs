@@ -2,6 +2,8 @@
 
 #[path = "support/lab.rs"]
 mod lab;
+#[path = "support/reset.rs"]
+mod reset;
 #[path = "support/http.rs"]
 mod support;
 
@@ -292,6 +294,102 @@ async fn http_rechecks_the_application_at_the_actual_handoff() {
     assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
     assert_eq!(total["recentClosed"], json!([]));
     assert_eq!(gateway.connections(), 1);
+}
+
+/// 同一轮询里先收到 RESULT，应用带着早到数据复位，不能发布成功、转发或学习。
+async fn reset_during_confirmation(protocol: Protocol) {
+    let mut gateway = Gateway::start(LONG).await;
+    let mut lab = patient(gateway.address);
+    let (mut app, local) = local().await;
+    let target = Target::new("unreachable.test", 443);
+    let mut input = if protocol == Protocol::Http {
+        b"POST http://unreachable.test/ HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n".to_vec()
+    } else {
+        request(protocol, &target.host, target.port)
+    };
+    input.extend_from_slice(b"once");
+    app.write_all(&input).await.unwrap();
+    let reset = reset::reset_now(app, local.tcp.stream());
+    let notify = Box::new(move |_: &str, _| reset());
+    let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
+    let network = network("auto", gateway.address, &lab.entry.common, resolver, Some(notify));
+    let entry = Arc::get_mut(&mut lab.entry).unwrap();
+    entry.egress = Egress::Network(network.clone());
+    entry.target = (protocol == Protocol::Tcp).then_some(target.clone());
+    let entry = lab.entry.clone();
+    let serving = tokio::spawn(async move {
+        match protocol {
+            Protocol::Tcp => fixed::serve(&entry, local, &target).await,
+            Protocol::Socks5 => socks5::serve(&entry, local).await,
+            Protocol::Connect | Protocol::Http => http::serve(entry, local).await,
+        }
+    });
+    let session = gateway.next().await;
+    session.grant();
+    soon(serving).await.unwrap();
+    let event = lab.event().await;
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ABORT_ERR")), "{protocol:?}");
+    assert!(soon(session.tunnel.read()).await.is_err(), "应用复位后仍交付了早到数据");
+    assert_eq!(network.sample()["learned"], json!([]));
+    let total = sample(lab.entry.metrics.as_ref().unwrap());
+    assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
+    assert_eq!(total["recentClosed"], json!([]));
+    assert_eq!(gateway.connections(), 1);
+}
+
+#[tokio::test]
+async fn fixed_tcp_checks_the_socket_before_handoff() {
+    reset_during_confirmation(Protocol::Tcp).await;
+}
+
+#[tokio::test]
+async fn socks_checks_the_socket_before_handoff() {
+    reset_during_confirmation(Protocol::Socks5).await;
+}
+
+#[tokio::test]
+async fn connect_checks_the_socket_before_handoff() {
+    reset_during_confirmation(Protocol::Connect).await;
+}
+
+#[tokio::test]
+async fn http_checks_the_socket_before_handoff() {
+    reset_during_confirmation(Protocol::Http).await;
+}
+
+/// AUTH 已成功、OPEN 尚未发送时复位，同样不能等待异步错误通知。
+#[tokio::test]
+async fn a_reset_during_authentication_cannot_submit_the_target() {
+    use wataru_base::{Abort, clock::Tick, config::Token};
+    use wataru_client::checks::Progress;
+    use wataru_tls::ServerTls;
+    use wataru_tunnel::{handshake::admit, open::stage};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lab = patient(listener.local_addr().unwrap());
+    let (app, mut local) = local().await;
+    let (peer, entry) = local.origin(metrics::Protocol::Connect).ends.unwrap();
+    let reset = reset::reset_now(app, local.tcp.stream());
+    let report = move |progress| {
+        if progress == Progress::Stage(stage::OPEN) {
+            reset();
+        }
+    };
+    let _registration = lab.checks.register(peer, entry, &Abort::new(), Tick::now() + LONG, report);
+    local.check = Some(lab.checks.claim(peer, entry).unwrap());
+    let origin = local.origin(metrics::Protocol::Connect);
+    let target = Target::new("held.test", 443).into();
+    let opening = open(&lab.entry, origin, &target, local.gone());
+    let exit = async {
+        let read = |file| std::fs::read(format!("{FIXTURES}/{file}")).unwrap();
+        let tls = ServerTls::new(&read("tls-server.pem"), &read("tls-server-key.pem")).unwrap();
+        let (tls, _) = tls.accept(listener.accept().await.unwrap().0).await.unwrap();
+        let tunnel = admit(tls, &Token::parse(TOKEN).unwrap(), LONG, LONG).await.unwrap();
+        tunnel.read().await
+    };
+    let (result, first) = soon(async { tokio::join!(opening, exit) }).await;
+    assert_eq!(result.err().unwrap().code, "ABORT_ERR");
+    assert!(first.is_err(), "应用复位后仍发出 OPEN: {first:?}");
 }
 
 /// 交给代理的名称只由出口解析。本机哪怕多查一次，用户访问的域名就会泄漏给当地的解析器。

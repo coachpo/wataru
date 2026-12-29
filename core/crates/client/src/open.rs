@@ -11,7 +11,7 @@ use std::{
     future::poll_fn,
     pin::{Pin, pin},
     sync::Arc,
-    task::{Poll, ready},
+    task::{Context, Poll, ready},
 };
 use wataru_base::{
     Abort, Fault, Result, Target,
@@ -19,10 +19,10 @@ use wataru_base::{
     config::Common,
     log::log,
 };
-use wataru_routing::{Destination, Network, Purpose, Ready, Watch};
+use wataru_routing::{Destination, Network, Path, Purpose, Ready, Watch};
 use wataru_tunnel::{
     Channel,
-    open::{Exit, open_tcp_until},
+    open::{Exit, open_tcp_until, stage},
     proto::connect_status,
 };
 
@@ -43,6 +43,11 @@ pub enum Egress {
     Network(Arc<Network>),
 }
 
+/// 唤醒通知不保证已经覆盖本轮轮询内发生的复位。取走待决错误即放弃这条本地连接。
+pub(crate) trait Applicant: Sync {
+    fn connected(&self) -> bool;
+}
+
 /// 发起建链的本地连接。
 pub struct Origin<'a> {
     /// 应用的地址，只用于日志。
@@ -51,6 +56,7 @@ pub struct Origin<'a> {
     pub ends: Option<Ends>,
     pub check: Option<&'a Arc<Check>>,
     pub protocol: Protocol,
+    pub(crate) applicant: &'a dyn Applicant,
 }
 
 /// 已交接的业务通道。`flow` 丢弃时视为业务结束，须与通道一起保留到两端都关闭。
@@ -68,15 +74,17 @@ pub struct Refused {
 
 /// 先检查本地连接再提交工作；最后一次轮询本身也可能触发撤销，交接前再检查一次，不等待。
 pub(crate) async fn before_departure<T>(
+    applicant: &dyn Applicant,
     mut gone: Pin<&mut impl Future>,
     mut work: Pin<&mut impl Future<Output = T>>,
 ) -> Option<T> {
     poll_fn(|cx| {
-        if gone.as_mut().poll(cx).is_ready() {
+        let mut present = |cx: &mut Context<'_>| applicant.connected() && gone.as_mut().poll(cx).is_pending();
+        if !present(cx) {
             return Poll::Ready(None);
         }
         let result = ready!(work.as_mut().poll(cx));
-        Poll::Ready(gone.as_mut().poll(cx).is_pending().then_some(result))
+        Poll::Ready(present(cx).then_some(result))
     })
     .await
 }
@@ -88,7 +96,7 @@ pub async fn open(
     destination: &Destination,
     gone: impl Future<Output = Fault>,
 ) -> Result<Opened, Refused> {
-    let Origin { peer, ends, check, protocol } = origin;
+    let Origin { peer, ends, check, protocol, applicant } = origin;
     let target = &destination.target;
     let trace = Trace::begin(entry.metrics.as_ref(), check, target, protocol);
     let limit = entry.common.connect;
@@ -98,12 +106,13 @@ pub async fn open(
         None => (Abort::new(), deadline),
     };
     let outcome = {
-        let work = pin!(until(deadline, connect(entry, destination, check.is_some(), &signal, deadline, &trace)));
-        match before_departure(pin!(gone), work).await {
+        let opening = Opening { trace: &trace, applicant, signal: &signal };
+        let work = pin!(until(deadline, connect(entry, destination, check.is_some(), deadline, &opening)));
+        match before_departure(applicant, pin!(gone), work).await {
             Some(Some(result)) => result,
             Some(None) => Err(Fault::timed_out(format!("建链超时（{}ms）", limit.as_millis()))),
             None => {
-                let fault = Fault::aborted("本地连接已关闭，取消建链");
+                let fault = departed();
                 signal.abort(fault.clone());
                 Err(fault)
             }
@@ -131,18 +140,42 @@ pub async fn open(
     }
 }
 
+fn departed() -> Fault {
+    Fault::aborted("本地连接已关闭，取消建链")
+}
+
+struct Opening<'a> {
+    trace: &'a Trace,
+    applicant: &'a dyn Applicant,
+    signal: &'a Abort,
+}
+
+impl Watch for Opening<'_> {
+    fn stage(&self, stage: &'static str) {
+        self.trace.stage(stage);
+        // AUTH 与提交目标之间不一定让出线程。进度通知返回后仍要在 OPEN 之前撤销。
+        if stage == stage::OPEN && !self.applicant.connected() {
+            self.signal.abort(departed());
+        }
+    }
+
+    fn path(&self, path: Path) {
+        self.trace.path(path);
+    }
+}
+
 async fn connect(
     entry: &Entry,
     destination: &Destination,
     checking: bool,
-    signal: &Abort,
     deadline: Tick,
-    trace: &Trace,
+    opening: &Opening<'_>,
 ) -> Result<Ready> {
+    let signal = opening.signal;
     match &entry.egress {
         Egress::Exit(exit) => {
             let tunnel =
-                open_tcp_until(exit, &destination.target, signal, deadline, &|stage| trace.stage(stage)).await?;
+                open_tcp_until(exit, &destination.target, signal, deadline, &|stage| opening.stage(stage)).await?;
             Ok(Ready::from(Channel::Tunnel(tunnel)))
         }
         Egress::Network(network) => {
@@ -151,7 +184,7 @@ async fn connect(
                 Some(_) => Purpose::Fixed,
                 None => Purpose::Business,
             };
-            network.tcp(destination, purpose, signal, deadline, trace).await
+            network.tcp(destination, purpose, signal, deadline, opening).await
         }
     }
 }

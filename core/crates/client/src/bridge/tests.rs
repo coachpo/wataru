@@ -1,5 +1,7 @@
 //! 本机桥在接管、排空与释放之间的边界。
 
+#[path = "../../tests/support/reset.rs"]
+mod reset;
 #[path = "../../../tunnel/tests/support/mod.rs"]
 mod support;
 
@@ -17,6 +19,13 @@ use wataru_tunnel::{
     frame::{CANCEL_FRAME, END_FRAME},
     packet::{Capabilities, Grant},
 };
+
+// 内存流没有底层 TCP 错误，取消只通过读取端的就绪通知表达。
+impl Applicant for Provider<'_, tokio::io::DuplexStream> {
+    fn connected(&self) -> bool {
+        true
+    }
+}
 
 #[tokio::test(start_paused = true)]
 async fn an_abandoned_provider_prevents_a_ready_submission_and_success() {
@@ -46,6 +55,19 @@ async fn a_provider_leaving_during_the_final_poll_prevents_handover() {
         Ok(())
     };
     let fault = while_connected(&mut bridge, Duration::ZERO, opening).await.unwrap_err();
+    assert_eq!(fault.code(), "ABORT_ERR");
+}
+
+#[tokio::test]
+async fn a_provider_reset_before_io_notification_still_prevents_handoff() {
+    let (mut bridge, provider) = channel(Alpn::Bridge).await;
+    let TlsStream::Server(stream) = provider else { panic!("应为服务端") };
+    let reset = reset::reset_now(stream.into_inner().0.into_tcp(), bridge.get_ref().0.tcp());
+    let opening = async {
+        reset();
+        Ok(())
+    };
+    let fault = while_connected(&mut bridge, STALL, opening).await.unwrap_err();
     assert_eq!(fault.code(), "ABORT_ERR");
 }
 

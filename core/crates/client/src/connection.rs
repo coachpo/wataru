@@ -3,7 +3,7 @@
 use crate::{
     checks::Check,
     metrics::{Flow, Protocol},
-    open::{Entry, Origin},
+    open::{Applicant, Entry, Origin},
 };
 use std::{net::SocketAddr, sync::Arc};
 use wataru_base::{Fault, Target, log::log, sock};
@@ -22,9 +22,15 @@ pub struct Local {
     pub check: Option<Arc<Check>>,
 }
 
+impl Applicant for Tcp {
+    fn connected(&self) -> bool {
+        sock::check_connected(self.stream()).is_ok()
+    }
+}
+
 impl Local {
     pub fn origin(&self, protocol: Protocol) -> Origin<'_> {
-        Origin { peer: &self.peer, ends: ends(&self.tcp), check: self.check.as_ref(), protocol }
+        Origin { peer: &self.peer, ends: ends(&self.tcp), check: self.check.as_ref(), protocol, applicant: &self.tcp }
     }
 
     /// 应用已复位连接。只结束写侧不算离开，它仍可能在等待响应。

@@ -8,16 +8,22 @@ use crate::{
     desktop::Desktop,
     ip_routes::{IpRoutes, with_ok},
     metrics::{Addresses, Flow, Protocol, Trace},
-    open::{Egress, Entry, Opened, Origin, before_departure, open},
+    open::{Applicant, Egress, Entry, Opened, Origin, before_departure, open},
 };
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::BytesMut;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io::ErrorKind, pin::pin, sync::Arc, time::Duration};
+use std::{
+    future::poll_fn,
+    io::ErrorKind,
+    pin::{Pin, pin},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
 };
 use wataru_base::{
@@ -28,7 +34,7 @@ use wataru_base::{
     log::log,
     profile::CaptureMode,
     service::{Slot, Slots, listen, serve},
-    sock::LINGER,
+    sock::{LINGER, check_connected},
 };
 use wataru_dns::{Context, Transport};
 use wataru_policy::address::{format_ip, parse_ip};
@@ -213,12 +219,11 @@ impl Bridge {
     }
 
     async fn connect(&self, mut tls: TlsStream, destination: Destination, slot: Slot) {
-        let origin = Origin { peer: "NE", ends: None, check: None, protocol: Protocol::Tcp };
-        let leaving = async {
-            abandoned(&mut tls).await;
-            gone()
+        let opened = {
+            let provider = Provider(Mutex::new(&mut tls));
+            let origin = Origin { peer: "NE", ends: None, check: None, protocol: Protocol::Tcp, applicant: &provider };
+            open(&self.entry, origin, &destination, provider.abandoned()).await
         };
-        let opened = open(&self.entry, origin, &destination, leaving).await;
         let opened = match opened {
             Ok(opened) => opened,
             Err(refused) => {
@@ -385,19 +390,38 @@ async fn receive(tls: &mut TlsStream, input: &mut BytesMut) -> Result<()> {
     }
 }
 
-/// 轮询业务本身就可能提交 DNS 查询或 OPEN，须先检查扩展是否已放弃。已就绪的结果仍优先于期限。
-async fn while_connected<T>(
-    tls: &mut (impl AsyncRead + Unpin),
-    limit: Duration,
-    work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let outcome = before_departure(pin!(abandoned(tls)), pin!(within(limit, work))).await.ok_or_else(gone)?;
-    outcome.ok_or_else(expired)?
+/// 同一任务内轮流读取 TLS 和同步核实底层套接字，不跨等待持锁。
+struct Provider<'a, S>(Mutex<&'a mut S>);
+
+impl Applicant for Provider<'_, TlsStream> {
+    fn connected(&self) -> bool {
+        check_connected(self.0.lock().expect("扩展连接锁").get_ref().0.tcp()).is_ok()
+    }
 }
 
-/// 确认接管之前扩展无权发送业务数据，也没有半关闭。此时收到任何内容或结束都表示它已放弃。
-async fn abandoned(tls: &mut (impl AsyncRead + Unpin)) {
-    let _ = tls.read(&mut [0]).await;
+impl<S: AsyncRead + Unpin> Provider<'_, S> {
+    /// 确认接管之前扩展无权发送业务数据，也没有半关闭。收到任何内容或结束都表示它已放弃。
+    async fn abandoned(&self) -> Fault {
+        poll_fn(|cx| {
+            let mut stream = self.0.lock().expect("扩展连接锁");
+            Pin::new(&mut **stream).poll_read(cx, &mut ReadBuf::new(&mut [0])).map(|_| gone())
+        })
+        .await
+    }
+}
+
+/// 轮询业务本身就可能提交 DNS 查询或 OPEN，须先检查扩展是否已放弃。已就绪的结果仍优先于期限。
+async fn while_connected<'a, S: AsyncRead + Unpin, T>(
+    tls: &'a mut S,
+    limit: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T>
+where
+    Provider<'a, S>: Applicant,
+{
+    let provider = Provider(Mutex::new(tls));
+    let outcome = before_departure(&provider, pin!(provider.abandoned()), pin!(within(limit, work))).await;
+    outcome.ok_or_else(gone)?.ok_or_else(expired)?
 }
 
 fn gone() -> Fault {

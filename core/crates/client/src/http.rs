@@ -14,7 +14,7 @@ use crate::{
     checks::Check,
     connection::{Ends, Local, ends},
     metrics::{Protocol, reject},
-    open::{Entry, Opened, open},
+    open::{Applicant, Entry, Opened, open},
 };
 use bytes::{Bytes, BytesMut};
 use exchange::Request;
@@ -126,6 +126,17 @@ struct Session<'a> {
     last: watch::Sender<u64>,
 }
 
+impl Applicant for Session<'_> {
+    fn connected(&self) -> bool {
+        if self.client.upgrade().is_some_and(|tcp| tcp.connected()) {
+            return true;
+        }
+        // 系统只报告一次复位。由某个请求先发现时，同步撤销其余请求。
+        self.stop_after(0);
+        false
+    }
+}
+
 impl<'a> Session<'a> {
     fn new(entry: &'a Entry, peer: &'a str, tcp: &Arc<Tcp>, check: Option<&'a Arc<Check>>) -> Self {
         let (slots, last) = (Semaphore::new(MAX_ACTIVE as usize), watch::Sender::new(u64::MAX));
@@ -149,22 +160,6 @@ impl<'a> Session<'a> {
     async fn cancelled(&self, sequence: u64) -> Fault {
         let _ = self.last.subscribe().wait_for(|last| *last < sequence).await;
         Fault::aborted("应用已取消请求")
-    }
-
-    /// 外层负责监听复位，但一次轮询内可以有多条建链完成。交接前还要核对套接字：
-    /// 若这里先取走系统错误，必须同步撤销全部请求，不能让下一次读取把它当作 FIN。
-    async fn opening_cancelled(&self, sequence: u64) -> Fault {
-        let mut cancelled = pin!(self.cancelled(sequence));
-        poll_fn(|cx| {
-            if let Some(tcp) = self.client.upgrade()
-                && let Err(fault) = sock::check_connected(tcp.stream())
-            {
-                self.stop_after(0);
-                return Poll::Ready(fault);
-            }
-            cancelled.as_mut().poll(cx)
-        })
-        .await
     }
 
     /// 收发普通请求，直到连接应当关闭或改作隧道。返回时未完成的请求仍留在 `exchanges` 中。
