@@ -3,6 +3,8 @@
 password
 *.password
 *.token
+.uu-state/
+*.account.json
 tunnel.env
 apps/macos/.build/
 apps/macos/.swiftpm/
