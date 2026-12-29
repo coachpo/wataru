@@ -133,6 +133,29 @@ async fn ownership_is_checked_against_the_literal_symlink_target() {
 }
 
 #[tokio::test]
+async fn an_unrelated_wataru_command_does_not_identify_a_package() {
+    let user = User::new();
+    let links = Links::of(&user);
+    let bin = user.home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(links.active.parent().unwrap()).unwrap();
+    symlink(&user.home, &links.active).unwrap();
+    let refused = async || {
+        let reason = format!("无法核对原安装，请检查 {}", links.active.display());
+        assert_eq!(user.run(&["install"]).await.reason(), reason);
+        assert_eq!(links.targets(), [None, None, Some(user.home.clone())]);
+    };
+    let command = bin.join("wataru");
+    fs::create_dir(&command).unwrap();
+    refused().await;
+    fs::remove_dir(&command).unwrap();
+    script(&command, "exit 0");
+    refused().await;
+    symlink("other", bin.join("wataru-server")).unwrap();
+    refused().await;
+}
+
+#[tokio::test]
 async fn foreign_files_are_never_replaced() {
     let user = User::new();
     let links = Links::of(&user);
