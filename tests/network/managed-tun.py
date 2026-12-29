@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/support"))
@@ -48,6 +49,21 @@ def instance(console, config, route, revision):
         assert console.call("stop", expected=console.call("snapshot"))["state"] == "absent"
 
 
+def closed_snapshot(console, tunnel_id):
+    """本机数据与订阅通道关闭时，出口 TLS 可能还在收尾。等本次 IP 会话的关闭回执。"""
+    deadline = time.monotonic() + 3
+    while True:
+        snapshot = console.call("snapshot")
+        metrics = snapshot["metrics"]
+        if metrics["activeCount"] == 0:
+            receipt, = metrics["recentClosed"]
+            assert receipt["tunnelID"] == tunnel_id, receipt
+            return snapshot, receipt
+        current, = metrics["tunnels"]
+        assert current["tunnelID"] == tunnel_id and time.monotonic() < deadline, current
+        time.sleep(0.01)
+
+
 def check_lock(console, config, route):
     """换到锁定线路的网络后，原先经备用线承载的 IP 会话不能继续，也不能悄悄换线。"""
     with socket.create_server((LO, 0)) as unavailable:
@@ -65,7 +81,8 @@ def check_lock(console, config, route):
             console.call("networkChanged", networkID="metered/latest", expected=console.call("snapshot"))
             session.ended()
             routes.ended(updates=True)
-            metrics = console.call("snapshot")["metrics"]
+            snapshot, _ = closed_snapshot(console, row["tunnelID"])
+            metrics = snapshot["metrics"]
             assert (metrics["routePolicy"], metrics["activeCount"]) == ("locked", 0), metrics
             refused = Channel(running["bridge"], "ip", accept=False)
             assert not refused.reply["ok"] and refused.reply["code"] == "ETIMEDOUT", refused.reply
@@ -126,10 +143,9 @@ def exchange(console, config, running):
     deliver(b"\0\0")
     session.relay(sys.stdin.fileno(), deliver)
     routes.ended()
-    snapshot = console.call("snapshot")
+    snapshot, receipt = closed_snapshot(console, row["tunnelID"])
     metrics = snapshot["metrics"]
     assert metrics["proxyUpBytes"] > 0 and metrics["proxyDownBytes"] > 0 and metrics["directUpBytes"] == 0, metrics
-    receipt, = metrics["recentClosed"]
     assert receipt["protocol"] == "IP" and not ENDS & receipt.keys(), receipt
     assert not any(ENDS & event.keys() for event in snapshot["events"])
 
