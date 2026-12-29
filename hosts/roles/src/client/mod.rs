@@ -22,22 +22,22 @@ pub fn main(args: impl IntoIterator<Item = String>) -> ! {
 }
 
 async fn run(args: Vec<String>) -> Result<()> {
-    let env = Env::process();
-    match Parent::inherited(&env) {
+    match Parent::inherited() {
         Some((parent, receiver)) if parent.desktop => desktop::run(args, parent, receiver).await,
-        parent => standalone(args, &env, parent).await,
+        parent => standalone(args, &Env::process(), parent).await,
     }
 }
 
 /// 命令行启动的入口。父进程只关心它是否就绪。
-async fn standalone(args: Vec<String>, env: &Env, parent: Option<(Parent, Receiver)>) -> Result<()> {
+async fn standalone(args: Vec<String>, env: &Env, mut parent: Option<(Parent, Receiver)>) -> Result<()> {
     let Some(CommandLine { settings, server }) = config::load(args, env)? else {
         print!("{HELP}");
         return Ok(());
     };
     shell::guard();
     let engine = Engine::new(Standalone, settings)?;
-    let Listening { address, .. } = engine.start().await?;
+    let Some(started) = shell::started(parent.as_mut(), engine.start()).await else { return Ok(()) };
+    let Listening { address, .. } = started?;
     let signals = Signals::watch();
     let configuration = engine.configuration();
     describe(&configuration, &address, &format!("加密隧道 {server}"));

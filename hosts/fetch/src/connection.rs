@@ -1,6 +1,7 @@
 //! 一条已核对网站身份的 HTTP/1.1 连接。
 
 use bytes::BytesMut;
+use std::io::ErrorKind;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -80,9 +81,12 @@ impl Connection {
             && self.input.is_empty()
     }
 
-    /// 继续读取，对端已关闭时返回 false。
+    /// 只有收到 TLS close_notify 才能用关闭定界。按长度或分块收全的正文不再调用这里。
     async fn fill(&mut self) -> Result<bool> {
-        Ok(received(self.stream.read_buf(&mut self.input).await)? > 0)
+        match self.stream.read_buf(&mut self.input).await {
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Err(cut_short()),
+            result => Ok(received(result)? > 0),
+        }
     }
 }
 

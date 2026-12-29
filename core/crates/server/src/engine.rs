@@ -110,11 +110,13 @@ impl Engine {
         Ok(address)
     }
 
-    /// 停止监听并断开全部会话，返回时端口和连接都已释放。没有运行时直接返回。
+    /// 停止监听并断开全部会话，返回时端口和连接都已释放。没有运行时直接返回。中途放弃等待时，剩下的会话
+    /// 立即断开。
     pub async fn stop(&self) {
         let _turn = self.turn.lock().await;
         let running = self.running.lock().expect("出口状态锁").take();
         if let Some(Running { tasks, stopping, .. }) = running {
+            let _abandoned = tasks.cancel_on_drop(Fault::aborted("出口已停止"));
             stopping.abort(Fault::aborted("出口已停止"));
             // 对端可能停止读取，中断和礼貌关闭都有期限，不能因此停不下来。
             within(LINGER, self.server.connections.idle()).await;

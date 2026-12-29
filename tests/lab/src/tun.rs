@@ -27,14 +27,24 @@ pub async fn run(helper: &str, ending: &str) {
     let mut output = stdout();
     output.write_all(&[0, 0]).await.expect("写出就绪信号");
     output.flush().await.expect("写出就绪信号");
-    let end = async || match ending {
-        "crash" => role.kill().await,
-        "finish" => tunnel.finish(),
-        _ => tunnel.destroy(Fault::aborted("测试取消")),
+    let mut input_ended = false;
+    let end = || {
+        assert!(tunnel.observer().packet_active(), "IP 会话提前中断：{:?}", tunnel.failure());
+        match ending {
+            "crash" => role.start_kill(),
+            "finish" => tunnel.finish(),
+            _ => tunnel.destroy(Fault::aborted("测试取消")),
+        }
+        input_ended = true;
     };
     let ended = frames(&tunnel, stdin(), output, end).await;
+    // 下载失败会撤销仍在等待标准输入的上传分支。不能把这种失败算作预定结束动作的结果。
+    assert!(input_ended, "IP 会话提前中断：{ended:?}");
     match ending {
-        "crash" => assert!(ended.is_err(), "出口崩溃必须传给会话"),
+        "crash" => {
+            role.wait_killed().await;
+            assert!(ended.is_err(), "出口崩溃必须传给会话");
+        }
         "finish" => assert_eq!(ended, Ok(())),
         _ => assert_eq!(ended.expect_err("已取消").code(), "ABORT_ERR"),
     }

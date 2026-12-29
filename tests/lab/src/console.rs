@@ -135,14 +135,43 @@ impl Console {
         input.flush().await.unwrap();
     }
 
-    /// 适配器已写出但还没有读取的字节，用来确认应答确实积压。
-    pub fn unread(&mut self) -> u64 {
-        rustix::io::ioctl_fionread(self.output.get_ref().get_ref()).expect("查询管道")
+    /// 等到下一条应答开始写出，不读完整行。管道容量由系统决定。
+    pub async fn wait_for_output(&mut self) {
+        let bytes = soon(self.output.get_mut().fill_buf()).await.unwrap();
+        assert!(!bytes.is_empty(), "适配器提前退出");
     }
 
     /// 关闭输入，相当于控制台退出。
     pub fn leave(&mut self) {
         self.input = None;
+    }
+
+    /// 先保存终态，进度交给当前等待者。
+    async fn receive(&mut self) -> Option<Value> {
+        let line = self.output.next_line().await.unwrap().expect("适配器提前退出");
+        assert!(!line.contains(fixture::TOKEN), "应答包含凭据");
+        let packet: Value = serde_json::from_str(&line).unwrap();
+        if packet.get("outcome").is_some() {
+            self.early.insert(packet["requestID"].as_str().unwrap_or_default().to_owned(), packet);
+            return None;
+        }
+        Some(packet)
+    }
+
+    /// 等到指定检查的下一条目标进度；途中收到的终态仍可通过 `reply` 获取。
+    pub async fn probe_stage(&mut self, id: &str, stage: &str) {
+        soon(async {
+            while !self.early.contains_key(id) {
+                if let Some(packet) = self.receive().await
+                    && packet["requestID"] == id
+                    && packet["progress"]["stage"] == stage
+                {
+                    return;
+                }
+            }
+            panic!("检查 {id} 未到达 {stage} 就结束");
+        })
+        .await
     }
 
     /// 指定请求的终态，途中其他请求的终态留待以后读取。
@@ -152,12 +181,7 @@ impl Console {
                 if let Some(reply) = self.early.remove(id) {
                     return reply;
                 }
-                let line = self.output.next_line().await.unwrap().expect("适配器提前退出");
-                assert!(!line.contains(fixture::TOKEN), "应答包含凭据");
-                let packet: Value = serde_json::from_str(&line).unwrap();
-                if packet.get("outcome").is_some() {
-                    self.early.insert(packet["requestID"].as_str().unwrap_or_default().to_owned(), packet);
-                }
+                self.receive().await;
             }
         })
         .await

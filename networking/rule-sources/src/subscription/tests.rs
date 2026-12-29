@@ -9,7 +9,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use wataru_base::clock::Tick;
 
 const SOURCE: &str = "https://feed.example/list?auth=hidden";
 const PUBLIC: &str = "1.1.1.1";
@@ -21,10 +20,13 @@ struct Local {
 }
 
 impl Connect for Local {
-    async fn connect(&self, target: &Target, addresses: Addresses) -> Result<TcpStream> {
+    async fn connect(&self, target: &Target, addresses: Addresses, deadline: Tick) -> Result<Option<TcpStream>> {
+        if Tick::now() >= deadline {
+            return Ok(None);
+        }
         let addresses = addresses.iter().map(|address| address.ip().to_string()).collect();
         self.dialed.lock().unwrap().push((target.clone(), addresses));
-        Ok(TcpStream::connect(("127.0.0.1", self.port)).await?)
+        Ok(Some(TcpStream::connect(("127.0.0.1", self.port)).await?))
     }
 }
 
@@ -210,6 +212,33 @@ async fn same_origin_hops_carry_no_credentials_and_pin_each_resolved_target() {
 }
 
 #[tokio::test]
+async fn a_late_redirect_cannot_repeat_the_system_lookup() {
+    use tokio::sync::Notify;
+
+    let (asked, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (arrived, gate) = (asked.clone(), release.clone());
+    let site = Site::start(move |_| {
+        arrived.notify_one();
+        let head = b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n";
+        Step::Held(head.to_vec(), gate.clone())
+    })
+    .await;
+    let lab = Lab::new(site.port);
+    let stored = Validators::default();
+    let download = lab.network.download(SOURCE, None, &stored, Tick::now() + DEADLINE);
+    let delay = async {
+        asked.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(DEADLINE).await;
+        tokio::time::resume();
+        release.notify_one();
+    };
+    let (result, ()) = tokio::join!(download, delay);
+    assert_eq!(result, Err(Failure::Shown(TIMED_OUT)));
+    assert_eq!((lab.lookups(), lab.dialed().len()), (1, 1));
+}
+
+#[tokio::test]
 async fn a_literal_address_is_dialed_as_written_and_named_in_the_certificate() {
     let site = Site::start(|_| reply(200, &[], "by address")).await;
     let lab = Lab::new(site.port);
@@ -267,8 +296,54 @@ async fn the_checked_addresses_are_dialed_without_another_lookup() {
     let port = listener.local_addr().unwrap().port();
     // 这个名称无法解析，能接通说明用的是给出的地址。
     let target = Target::new("unresolvable.invalid", port);
-    let stream = System.connect(&target, vec!["127.0.0.1:0".parse().unwrap()]).await.unwrap();
+    let addresses = vec!["127.0.0.1:0".parse().unwrap()];
+    let stream = System.connect(&target, addresses, Tick::now() + DEADLINE).await.unwrap().unwrap();
     assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_download_cannot_start_a_direct_or_proxied_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = Target::new("feed.example", port);
+    let addresses = vec!["127.0.0.1:0".parse().unwrap()];
+    let deadline = Tick::now();
+    assert!(System.connect(&target, addresses, deadline).await.unwrap().is_none());
+    let proxy = wataru_base::clock::within(DEADLINE, open_tunnel(port, PUBLIC, deadline)).await;
+    assert_eq!(proxy.unwrap().unwrap_err(), Failure::Shown("下载超时。"));
+    assert!(wataru_base::clock::within(DEADLINE, listener.accept()).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_proxy_socket_cannot_send_connect() {
+    use std::task::{Context, Waker};
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut connecting = Box::pin(with_deadline(DEADLINE, |deadline| open_tunnel(port, PUBLIC, deadline)));
+    assert!(connecting.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    let (mut peer, _) = listener.accept().await.unwrap();
+    tokio::time::advance(DEADLINE).await;
+    let result = connecting.await;
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(result.unwrap().unwrap_err(), Failure::Shown("下载超时。"));
+}
+
+#[tokio::test]
+async fn the_subscription_deadline_resets_an_unanswered_connect() {
+    let (port, incoming) = crate::testing::pending_connect("1.1.1.1:443").await;
+    let lab = Lab::new(1);
+    let expire = async {
+        let proxy = incoming.await;
+        tokio::time::pause();
+        tokio::time::advance(DEADLINE).await;
+        tokio::time::resume();
+        proxy
+    };
+    let (fault, proxy) = tokio::join!(lab.fault(through(port)), expire);
+    assert_eq!(fault, "下载超时。");
+    crate::testing::expect_reset(proxy).await;
 }
 
 /// 正文之后带有尾部字段的完整应答，字段值长 `length` 字节。
@@ -314,6 +389,23 @@ async fn partial_empty_encoded_and_interrupted_responses_are_not_files() {
         let site = Site::start(move |_| complete.lock().unwrap().take().unwrap()).await;
         assert_eq!(Lab::new(site.port).get(SOURCE).await, file("ok"));
     }
+}
+
+#[tokio::test]
+async fn only_self_delimited_files_survive_a_missing_tls_close_notify() {
+    let site = Site::start(|request| {
+        let body = match path(request) {
+            "/length" => "Content-Length: 2\r\n\r\nok",
+            "/chunks" => "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            _ => "Connection: close\r\n\r\nok",
+        };
+        Step::Cut(format!("HTTP/1.1 200 OK\r\n{body}").into_bytes())
+    })
+    .await;
+    let lab = Lab::new(site.port);
+    assert_eq!(lab.get("https://feed.example/length").await, file("ok"));
+    assert_eq!(lab.get("https://feed.example/chunks").await, file("ok"));
+    assert_eq!(lab.get(SOURCE).await, Err(DIRECT_FAILED));
 }
 
 #[tokio::test]

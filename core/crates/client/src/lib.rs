@@ -17,4 +17,4 @@ pub mod probe;
 pub mod socks5;
 
 pub use engine::{Bridge, Check, Engine, Listening, Prepared, Settings, Snapshot};
-pub use host::{Host, Standalone};
+pub use host::{Host, IpSession, Standalone};

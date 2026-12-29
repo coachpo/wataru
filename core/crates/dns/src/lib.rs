@@ -20,8 +20,8 @@ use std::{
 };
 use wataru_base::{
     Abort, Fault, Result,
-    clock::within,
-    resolve::{Addresses, Lookup, Resolver},
+    clock::{Tick, within},
+    resolve::{Addresses, Lookup, Resolver, UdpLookup},
 };
 
 const STAGE: &str = "DNS";
@@ -84,8 +84,12 @@ impl<D: Clone + Eq + Hash> Dns<D> {
         let decision = decide(&query.question)?;
         let packet = Bytes::copy_from_slice(packet);
         let key = query.cacheable.then(|| Key::new(&packet, context, decision.clone()));
-        if let Some(hit) = key.as_ref().and_then(|key| self.lock().cache.get(key, query.id)) {
-            return Ok(hit);
+        if let Some(key) = &key {
+            let mut state = self.lock();
+            if let Some(hit) = state.cache.get(key, query.id) {
+                current.check()?;
+                return Ok(hit);
+            }
         }
         current.check()?;
         let work = pin!(exchange(packet, current.clone(), decision));
@@ -124,17 +128,33 @@ impl<D: Clone + Eq + Hash> Dns<D> {
         work.await
     }
 
+    /// 仅供已判为直连的目标。失败一律标注 `DNS` 阶段，不能被当成建链失败而改走代理；取消时返回取消原因。
+    async fn lookup(
+        &self,
+        current: &Abort,
+        work: Pin<&mut impl Future<Output = Result<Addresses>>>,
+    ) -> Result<Addresses> {
+        let result = self.bounded(current, work).await;
+        result.map_err(|fault| current.reason().unwrap_or_else(|| fault.with_stage(STAGE)))
+    }
+
     fn lock(&self) -> MutexGuard<'_, State<D>> {
         self.state.lock().expect("DNS 状态锁")
     }
 }
 
-/// 仅供已判为直连的目标。失败一律标注 `DNS` 阶段，不能被当成建链失败而改走代理；调用方取消时返回取消原因。
 impl<D: Clone + Eq + Hash + Send + Sync> Lookup for Dns<D> {
-    async fn resolve(&self, host: &str, signal: &Abort) -> Result<Addresses> {
+    async fn resolve(&self, host: &str, signal: &Abort, deadline: Tick) -> Result<Addresses> {
         let current = self.scope(signal);
-        let work = pin!(self.resolver.resolve(host, &current));
-        let result = self.bounded(&current, work).await;
-        result.map_err(|fault| signal.reason().unwrap_or_else(|| fault.with_stage(STAGE)))
+        let deadline = deadline.min(Tick::now() + self.timeout);
+        self.lookup(&current, pin!(self.resolver.resolve(host, &current, deadline))).await
+    }
+}
+
+impl<D: Clone + Eq + Hash + Send + Sync> UdpLookup for Dns<D> {
+    async fn resolve_udp(&self, host: &str, signal: &Abort, deadline: Tick) -> Result<Addresses> {
+        let current = self.scope(signal);
+        let deadline = deadline.min(Tick::now() + self.timeout);
+        self.lookup(&current, pin!(self.resolver.resolve_udp(host, &current, deadline))).await
     }
 }

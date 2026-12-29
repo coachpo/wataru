@@ -5,6 +5,7 @@ import Foundation
 struct WorkerIdentity {
     let core: URL
     let identifier: String
+    let callerIsCurrent: () -> Bool
 
     static func caller() -> Self? {
         guard getuid() != 0, getuid() == geteuid(),
@@ -21,9 +22,11 @@ struct WorkerIdentity {
               contents.deletingLastPathComponent().pathExtension == "app",
               let stack = ProcessStamp.read(tool.parent), stack.executable == core, stack.parent > 1,
               ProcessRole.read(tool.parent) == .localTun,
-              SignedIdentity.read(tool.parent, executable: core)?.signingID == app + ".wataru-core",
-              ProcessStamp.read(tool.parent) == stack,
-              getppid() == tool.parent else { return nil }
-        return Self(core: core, identifier: app + ".wataru-core")
+              SignedIdentity.read(tool.parent, executable: core)?.signingID == app + ".wataru-core" else { return nil }
+        // 只缓存调用方的签名判断。控制台退出后管道可能还在，但协议栈的父进程已改变。
+        let identity = Self(core: core, identifier: app + ".wataru-core") { [pid = tool.parent] in
+            ProcessStamp.read(pid) == stack && getppid() == pid
+        }
+        return identity.callerIsCurrent() ? identity : nil
     }
 }

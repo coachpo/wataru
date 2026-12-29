@@ -18,12 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    convert::Infallible,
     future::poll_fn,
+    pin::Pin,
     task::{Context, Poll},
     time::{Duration, SystemTime},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 use wataru_base::{
     Fault, Result,
@@ -60,28 +60,20 @@ pub struct Owner {
     pub supervisor_id: String,
 }
 
-/// 采集期间的线路通知仍含旧的外层地址。采集结果必须排在它们之后，并且只交还给发起采集的入口。
-enum RouteUpdate {
-    Changed(Vec<RouteStatus>),
-    Outside { messages: ipc::Sender, states: Vec<RouteStatus> },
-}
-
 /// 线路组件与入口并列监管：组件重启或端口变化不影响本地监听和其他连接。
 struct Lines {
     pool: Pool,
-    updates: mpsc::UnboundedSender<RouteUpdate>,
-    changes: mpsc::UnboundedReceiver<RouteUpdate>,
+    changes: mpsc::UnboundedReceiver<Vec<RouteStatus>>,
 }
 
 impl Lines {
     fn new(kernel: &Kernel) -> Self {
         let guard = Program { path: kernel.program.clone(), args: vec!["cloudflared-guard".into()] };
         let (updates, changes) = mpsc::unbounded_channel();
-        let sender = updates.clone();
         let pool = Pool::new(guard, move |states| {
-            let _ = sender.send(RouteUpdate::Changed(states));
+            let _ = updates.send(states);
         });
-        Self { pool, updates, changes }
+        Self { pool, changes }
     }
 }
 
@@ -296,6 +288,8 @@ enum Kind {
 struct Current {
     pid: u32,
     messages: ipc::Sender,
+    /// 只在本代入口仍然存活时投递。排队的是等待采集的请求，不是可能已因切网失效的结果。
+    outside: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 pub struct Session {
@@ -307,8 +301,6 @@ pub struct Session {
     lines: Lines,
     /// 出口没有选路配置。
     client: Option<Client>,
-    /// 归因使用的所选线路，随切换更新。
-    selected: watch::Sender<String>,
     journal: Journal,
     state: State,
     /// 退避期间保留刚退出的一代。两次退避的状态相同，后一次不能接受针对前一次的停止请求。
@@ -402,7 +394,6 @@ impl Session {
             entry: identity.entry.clone(),
             pid_file: identity.pid_file.to_string_lossy().into_owned(),
             rules_file: state_dir.join("rules.json").to_string_lossy().into_owned(),
-            selected: watch::Sender::new(owner.route_id.clone()),
             owner,
             lines: pool,
             client,
@@ -426,11 +417,6 @@ impl Session {
     /// 全部线路组件。停机时与入口一起停止。
     pub fn pool(&self) -> Pool {
         self.lines.pool.clone()
-    }
-
-    /// 所选线路的标识，切换后更新。
-    pub fn selected(&self) -> watch::Receiver<String> {
-        self.selected.subscribe()
     }
 
     fn record(&mut self, event: Report) {
@@ -535,7 +521,7 @@ impl Session {
                 bridge_identity: client.identity.as_ref(),
             });
         }
-        self.worker = Some(Current { pid, messages });
+        self.worker = Some(Current { pid, messages, outside: Vec::new() });
     }
 
     pub fn listening(&mut self, listening: Listening) {
@@ -549,14 +535,19 @@ impl Session {
         self.note(json!({"kind": "service.listening", "message": "本地监听已启动"}));
     }
 
+    /// 进程已退出，保留本代归属，等通道中最后的诊断事件读尽。
+    pub fn draining(&mut self) {
+        self.bound = None;
+        self.worker = None;
+    }
+
     pub fn exited(&mut self, exit: Exit) {
+        self.draining();
         self.last_exit = Some(LastExit { code: exit.code, signal: exit.signal, at: iso_now() });
         if self.state != State::Stopping {
             let message = format!("{}异常退出", self.role.title());
             self.note(json!({"kind": "service.exited", "level": "ERROR", "message": message}));
         }
-        self.bound = None;
-        self.worker = None;
     }
 
     pub fn retry(&mut self, delay: Duration, restart_count: u64) {
@@ -605,14 +596,7 @@ impl Session {
         }
     }
 
-    fn route_update(&mut self, update: RouteUpdate) {
-        let states = match update {
-            RouteUpdate::Changed(states) => states,
-            RouteUpdate::Outside { messages, states } => {
-                messages.send(&ToWorker::Outside { states: &states });
-                return;
-            }
-        };
+    fn route_update(&mut self, states: Vec<RouteStatus>) {
         if self.client.is_some() {
             self.send(&ToWorker::Routes { states: &states });
         }
@@ -654,15 +638,13 @@ impl Session {
             FromWorker::Listening(_) => {}
             FromWorker::Bridge { bridge } => self.bridge = Some(bridge),
             FromWorker::Connected { route_id, dial_port } => self.lines.pool.connected(&route_id, dial_port),
-            FromWorker::RefreshOutside => {
-                if let Some(worker) = &self.worker {
-                    let (pool, messages) = (self.lines.pool.clone(), worker.messages.clone());
-                    let updates = self.lines.updates.clone();
-                    tokio::spawn(async move {
-                        pool.refresh_outside().await;
-                        // 采集结束到本任务恢复之间可能又有变化。在监管线程上取最新状态并立即入队。
-                        let _ = updates.send(RouteUpdate::Outside { messages, states: pool.snapshot() });
-                    });
+            FromWorker::RefreshOutside { id, peer } => {
+                if let Some(worker) = &mut self.worker {
+                    let (sample, messages) = (self.lines.pool.refresh_for(peer), worker.messages.clone());
+                    worker.outside.push(Box::pin(async move {
+                        let states = sample.await;
+                        messages.send(&ToWorker::Outside { id: &id, states: states.as_deref() });
+                    }));
                 }
             }
             FromWorker::Released { line } => {
@@ -755,38 +737,43 @@ impl Session {
         }
     }
 
-    /// 持续处理线路变化、事件落盘和请求到期，从不返回。每一步都同步完成，可以随时丢弃再重来。
-    pub async fn run(&mut self) -> Infallible {
-        loop {
-            match poll_fn(|cx| self.poll_next(cx)).await {
-                Some(update) => self.route_update(update),
-                None => self.expire(),
-            }
+    /// 持续处理线路变化和事件落盘，直到请求到期。应答前由监管循环核实入口仍然存活。
+    pub async fn until_expiry(&mut self) {
+        while let Some(update) = poll_fn(|cx| self.poll_next(cx)).await {
+            self.route_update(update);
         }
     }
 
-    /// 新的线路状态，或者有事项到期。
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<RouteUpdate>> {
+    /// 新的线路状态，或者有请求到期。
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<RouteStatus>>> {
         if let Poll::Ready(Some(update)) = self.lines.changes.poll_recv(cx) {
             return Poll::Ready(Some(update));
         }
-        let mut expired = self.journal.poll_due(cx).is_ready();
-        for pending in &mut self.pending {
-            expired |= pending.limit.poll_expired(cx).is_ready();
-            expired |= pending.pulse.as_mut().is_some_and(|pulse| pulse.poll_expired(cx).is_ready());
+        // 采集期间的线路通知仍含旧的排除项。先交完这些通知，再核对并投递采集结果。
+        if self.lines.changes.is_empty()
+            && let Some(worker) = &mut self.worker
+        {
+            worker.outside.retain_mut(|reply| reply.as_mut().poll(cx).is_pending());
         }
-        if expired { Poll::Ready(None) } else { Poll::Pending }
-    }
-
-    fn expire(&mut self) {
-        self.journal.flush();
-        let now = Tick::now();
-        for pending in &mut self.pending {
-            if pending.pulse.as_ref().is_some_and(|pulse| pulse.deadline() <= now) {
-                pending.pulse = Some(Timer::after(PULSE));
-                pending.caller.progress(json!({"stage": "TRANSPORT"}));
+        if self.journal.poll_due(cx).is_ready() {
+            self.journal.flush();
+        }
+        for Pending { caller, pulse, .. } in &mut self.pending {
+            while pulse.as_mut().is_some_and(|pulse| pulse.poll_expired(cx).is_ready()) {
+                caller.progress(json!({"stage": "TRANSPORT"}));
+                *pulse = Some(Timer::after(PULSE));
             }
         }
+        // 入口已退出时由退避或停机结束请求，不能因采样超时而仍报告监听中。
+        if self.worker.is_some() && self.pending.iter_mut().any(|pending| pending.limit.poll_expired(cx).is_ready()) {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    }
+
+    /// 结束已经到期的请求。
+    pub fn expire(&mut self) {
+        let now = Tick::now();
         while let Some(index) = self.pending.iter().position(|pending| pending.limit.deadline() <= now) {
             let Pending { caller, kind, .. } = self.pending.remove(index);
             match kind {
@@ -877,9 +864,13 @@ impl Session {
             "stop" => return Some(Stop { caller, cursor }),
             _ if self.client.is_none() => caller.fail(&Fault::new("ERR_ACTION", "未知监管操作")),
             "probe" => {
+                let Some(probe) = request["probe"].as_object() else {
+                    caller.fail(&Fault::new("ERR_PROBE_CONFIG", "无法执行链路检查"));
+                    return None;
+                };
                 // 纯直连的配置平时不启动线路，检查时才需要。
                 self.start_routes();
-                self.forward(caller, Kind::Action, &ToWorker::Probe { id: &id, probe: request.get("probe") });
+                self.forward(caller, Kind::Action, &ToWorker::Probe { id: &id, probe });
             }
             "apply" => {
                 let parsed = Apply::deserialize(request["apply"].take());
@@ -925,6 +916,7 @@ impl Session {
             && expected["configRevision"] == owner.config_revision
             && expected["runID"].as_str() == self.run_id.as_deref()
             && expected["state"] == json!(self.state)
+            && (action == "stop" || self.worker.is_some())
             && (self.state == State::Listening || (action == "stop" && retrying))
     }
 
@@ -1043,11 +1035,16 @@ impl Session {
 
     /// 入口已经确认新线路可用，要求它生效。
     fn commit(&mut self, id: &str) {
-        let candidate = self.client.as_mut().and_then(|client| client.candidate.as_mut());
+        let waiting = self.client.as_ref().and_then(|client| client.candidate.as_ref());
         // 调用方在此期间离开或改了主意，入口已经收到取消。
-        let Some(candidate) = candidate.filter(|candidate| candidate.id == id) else { return };
-        candidate.committing = true;
-        self.send(&ToWorker::Commit { id });
+        if waiting.is_none_or(|candidate| candidate.id != id) {
+            return;
+        }
+        // 没有送出的要求不会生效，入口的退出随后会结束这次切换。
+        let committing = self.send(&ToWorker::Commit { id });
+        if let Some(candidate) = self.client.as_mut().and_then(|client| client.candidate.as_mut()) {
+            candidate.committing = committing;
+        }
     }
 
     /// 新配置已经生效。从此以它为准，包括入口异常退出之后的重启。
@@ -1059,14 +1056,17 @@ impl Session {
         (client.plan, client.components, client.lines, client.generation) = (plan, components, lines, generation);
         self.adopt(owner);
         self.release_routes();
-        if let Some(Pending { caller, kind: Kind::Apply(cursor), .. }) = self.take(id) {
+        let Some(Pending { caller, kind: Kind::Apply(cursor), limit, .. }) = self.take(id) else { return };
+        if self.worker.is_some() {
             caller.succeed(self.snapshot(cursor.as_ref(), None));
+        } else {
+            // 入口刚生效就退出。与采样一样等到退避或停机，不能报告已经不存在的监听。
+            self.pending.push(Pending { caller, kind: Kind::Sample(cursor), limit, pulse: None });
         }
     }
 
     /// 实例改用这次请求给出的标识。
     fn adopt(&mut self, owner: Owner) {
-        self.selected.send_replace(owner.route_id.clone());
         self.owner = owner;
     }
 
@@ -1107,11 +1107,12 @@ impl Session {
     }
 
     fn network_changed(&mut self, network_id: Option<&str>) {
+        self.absorb_routes();
         // 下一代入口沿用新的网络标识。
         let client = self.client.as_mut().expect("只有入口接受此动作");
         client.network_id = network_id.map(str::to_owned);
-        let pool = self.lines.pool.clone();
-        tokio::spawn(async move { pool.network_changed().await });
+        // 通知入口之前就要使旧网络的采集失效，只有等待新采集完成可以异步进行。
+        tokio::spawn(self.lines.pool.network_changed());
     }
 
     /// 转给入口并等它答复。一次调用独占一条控制连接。
@@ -1161,6 +1162,11 @@ mod tests {
         }
 
         fn with(work: Work) -> Self {
+            let program = "/core/program".into();
+            Self::by(&Kernel { program, directory: "/core".into(), identity: || Value::Null }, work)
+        }
+
+        fn by(kernel: &Kernel, work: Work) -> Self {
             let directory = Directory::new("session");
             let pid_file = directory.path().join("client.pid");
             let identity = Identity { role: Role::Client, entry: "/core/client.js".into(), pid_file };
@@ -1170,9 +1176,7 @@ mod tests {
                 config_revision: "v1".into(),
                 supervisor_id: "supervisor".into(),
             };
-            let kernel =
-                Kernel { program: "/core/program".into(), directory: "/core".into(), identity: || Value::Null };
-            Self { session: Session::new(&kernel, &identity, owner, work).unwrap(), _directory: directory }
+            Self { session: Session::new(kernel, &identity, owner, work).unwrap(), _directory: directory }
         }
 
         /// 拉起新的一代入口。
@@ -1196,24 +1200,29 @@ mod tests {
             inbox
         }
 
-        fn request(&mut self, action: &str, expected: &Value) -> (Option<Stop>, Replies) {
-            let request = json!({
-                "entry": "/core/client.js", "pidFile": self.session.pid_file, "action": action, "expected": expected,
-            });
-            let (caller, replies) = Caller::observed(action);
+        fn request(&mut self, mut request: Value) -> (Option<Stop>, Replies) {
+            request["entry"] = json!("/core/client.js");
+            request["pidFile"] = json!(self.session.pid_file);
+            let (caller, replies) = Caller::observed(request["action"].as_str().unwrap());
             (self.session.request(&format!("{request}\n"), caller), Replies(replies))
         }
 
         /// 停止请求是否被接受，否则返回错误码。
         fn stop(&mut self, expected: &Value) -> Result<(), String> {
-            match self.request("stop", expected) {
+            match self.request(json!({"action": "stop", "expected": expected})) {
                 (Some(_), _) => Ok(()),
                 (None, mut replies) => Err(replies.next().unwrap()["error"]["code"].as_str().unwrap().into()),
             }
         }
 
         async fn pass(&mut self, time: Duration) {
-            assert!(within(time, self.session.run()).await.is_none());
+            let run = async {
+                loop {
+                    self.session.until_expiry().await;
+                    self.session.expire();
+                }
+            };
+            assert!(within(time, run).await.is_none());
         }
     }
 
@@ -1254,8 +1263,31 @@ mod tests {
         assert_eq!(restarting["state"], "starting");
         assert_eq!(stage.stop(&restarting), Ok(()));
         // 其他动作始终要等监听成功。
-        let (_, mut replies) = stage.request("probe", &restarting);
+        let (_, mut replies) = stage.request(json!({"action": "probe", "expected": restarting}));
         assert_eq!(replies.next().unwrap()["error"]["code"], "ERR_CONFLICT");
+    }
+
+    fn probe(expected: &Value) -> Value {
+        json!({"action": "probe", "expected": expected, "probe": {
+            "probeID": "check", "mode": "fixed", "cases": [{"caseID": "fixed", "protocol": "TCP"}],
+        }})
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_null_probe_is_refused_before_starting_routes() {
+        let mut stage = Stage::new();
+        let mut inbox = stage.listen();
+        assert_eq!(inbox.next().await["type"], "configure");
+        let live = stage.session.snapshot(None, None);
+        let missing = json!({"action": "probe", "expected": live});
+        for request in [missing, json!({"action": "probe", "expected": live, "probe": null})] {
+            let (_, mut replies) = stage.request(request);
+            let refused = json!({"error": {"code": "ERR_PROBE_CONFIG", "message": "无法执行链路检查"}});
+            assert_eq!(replies.next(), Some(refused));
+            assert_eq!(stage.session.snapshot(None, None)["outside"], json!([]));
+        }
+        let _sample = stage.request(json!({"action": "snapshot"}));
+        assert_eq!(inbox.next().await["type"], "sample", "没有检查可转发");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1264,7 +1296,7 @@ mod tests {
         let mut inbox = stage.listen();
         assert_eq!(inbox.next().await["type"], "configure");
         let live = stage.session.snapshot(None, None);
-        let (_, mut sample) = stage.request("snapshot", &Value::Null);
+        let (_, mut sample) = stage.request(json!({"action": "snapshot"}));
         assert_eq!(inbox.next().await, json!({"type": "sample", "id": "snapshot"}));
         stage.pass(SAMPLE_LIMIT - Duration::from_millis(1)).await;
         assert_eq!(sample.next(), None);
@@ -1272,9 +1304,10 @@ mod tests {
         let snapshot = &sample.next().unwrap()["data"];
         assert_eq!((&snapshot["state"], snapshot.get("metrics")), (&json!("listening"), None));
 
-        let (_, mut probe) = stage.request("probe", &live);
+        let request = probe(&live);
+        let (_, mut probe) = stage.request(request.clone());
         assert_eq!(inbox.next().await["type"], "routes", "直连的配置到检查时才启动线路");
-        assert_eq!(inbox.next().await, json!({"type": "probe", "id": "probe"}));
+        assert_eq!(inbox.next().await, json!({"type": "probe", "id": "probe", "probe": request["probe"]}));
         stage.pass(ACTION_LIMIT).await;
         // 不应答而直接断开，同时撤销检查。
         assert_eq!(probe.0.recv().await, None);
@@ -1285,7 +1318,7 @@ mod tests {
     async fn a_sample_that_races_with_a_stop_carries_no_stale_counts() {
         let mut stage = Stage::new();
         let _inbox = stage.listen();
-        let (_, mut replies) = stage.request("snapshot", &Value::Null);
+        let (_, mut replies) = stage.request(json!({"action": "snapshot"}));
         stage.session.stopping();
         stage.session.receive(FromWorker::Metrics { id: "snapshot".into(), metrics: json!({"seq": 1}) });
         let snapshot = &replies.next().unwrap()["data"];
@@ -1317,7 +1350,7 @@ mod tests {
         // 线路在两代入口之间变化，通知还在排队。
         pool.start();
         let mut inbox = stage.spawn();
-        pool.stop().await;
+        pool.stop().await.unwrap();
         stage.pass(Duration::from_millis(1)).await;
         for (kind, state) in [("configure", "ready"), ("routes", "stopped")] {
             let message = inbox.next().await;
@@ -1333,14 +1366,116 @@ mod tests {
         assert_eq!(inbox.next().await["type"], "configure");
         // 两份不同的排除项都还在排队。暂停监管循环，先让采集任务运行到完成。
         pool.start();
-        pool.stop().await;
-        stage.session.receive(FromWorker::RefreshOutside);
+        pool.stop().await.unwrap();
+        let request = json!({"type": "refreshOutside", "id": "request", "peer": "192.0.2.1:1"});
+        stage.session.receive(serde_json::from_value(request).unwrap());
         tokio::time::sleep(Duration::from_millis(1)).await;
         stage.pass(Duration::from_millis(1)).await;
         for (kind, addresses) in [("routes", json!(["192.0.2.1"])), ("routes", json!([])), ("outside", json!([]))] {
             let message = inbox.next().await;
             assert_eq!((&message["type"], &message["states"][0]["outside"]), (&json!(kind), &addresses));
+            if kind == "outside" {
+                assert_eq!(message["id"], "request");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn outside_waiters_crossing_a_network_change_receive_only_the_new_batch() {
+        let directory = Directory::new("outside");
+        let guard = r#"
+            echo '{"port":57725}' >&0
+            read -r request && echo '{"outside":[1,["192.0.2.1"]]}' >&0
+            read -r request && echo '{"outside":[2,["192.0.2.2"]]}' >&0
+            read -r request && echo '{"done":null}' >&0
+        "#;
+        std::fs::write(directory.path().join("cloudflared-guard"), guard).unwrap();
+        let configuration = json!({
+            "version": 2, "endpoints": [{"id": "exit"}], "selection": {"routeID": "route-1"},
+            "routes": [{
+                "id": "route-1", "endpointID": "exit", "kind": "cloudflare", "cloudflare": {"hostname": "edge.test"},
+            }],
+            "policy": {"mode": "proxy"}, "capture": {"mode": "tun", "mtu": 1280},
+        });
+        let access = json!({"helper": "/bin/false", "stateDir": directory.path()});
+        let work = Work::Client(Box::new(Setup {
+            configuration: Configuration::parse(configuration).unwrap(),
+            components: serde_json::from_value(json!({"cloudflare": access})).unwrap(),
+            network_id: None,
+        }));
+        let kernel = Kernel { program: "/bin/sh".into(), directory: "/core".into(), identity: || Value::Null };
+        let mut stage = Stage::by(&kernel, work);
+        let pool = stage.session.pool();
+        let ready = async {
+            loop {
+                let states = stage.session.lines.changes.recv().await.unwrap();
+                if states[0].state == RouteState::Ready {
+                    return states;
+                }
+            }
+        };
+        let ready = within(Duration::from_secs(5), ready).await.unwrap();
+        stage.session.route_update(ready);
+        let mut inbox = stage.listen();
+        assert_eq!(inbox.next().await["states"][0]["dialPort"], 57_725);
+        let live = stage.session.snapshot(None, None);
+        let request = json!({"type": "refreshOutside", "id": "pending", "peer": "127.0.0.1:57725"});
+        stage.session.receive(serde_json::from_value(request).unwrap());
+        // 监管循环尚未投递，旧网络的采样已全部完成。
+        let sampled = async {
+            while pool.snapshot()[0].outside.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        };
+        within(Duration::from_secs(5), sampled).await.unwrap();
+        assert_eq!(pool.snapshot()[0].outside, ["edge.test", "192.0.2.1"]);
+        let _change = stage.request(json!({"action": "networkChanged", "expected": live}));
+        let read = async {
+            assert_eq!(inbox.next().await["type"], "networkChanged");
+            loop {
+                let message = inbox.next().await;
+                if message["type"] == "outside" {
+                    return message;
+                }
+            }
+        };
+        let reply = tokio::select! {
+            biased;
+            () = stage.session.until_expiry() => panic!("未收到外层地址"),
+            reply = within(Duration::from_secs(5), read) => reply.unwrap(),
+        };
+        pool.stop().await.unwrap();
+        assert_eq!(reply["id"], "pending");
+        assert_eq!(reply["states"][0]["outside"], json!(["edge.test", "192.0.2.2"]));
+    }
+
+    /// 入口确认切换之后立即退出，确认与退出一前一后到达。换用的配置要留给重启，应答也不能说它还在监听。
+    #[tokio::test]
+    async fn a_switch_confirmed_by_a_dying_worker_is_kept_but_not_reported_as_listening() {
+        let mut stage = Stage::with(client(&["192.0.2.1", "192.0.2.2"], "proxy"));
+        let mut inbox = stage.listen();
+        assert_eq!(inbox.next().await["type"], "configure");
+        let live = stage.session.snapshot(None, None);
+        let mut configuration = json!(stage.session.client.as_ref().unwrap().plan.configuration());
+        configuration["selection"] = json!({"routeID": "route-2"});
+        let apply = json!({
+            "requestID": "switch", "routeID": "route-2", "configRevision": "v2", "configuration": configuration,
+        });
+        let (_, mut replies) = stage.request(json!({"action": "apply", "expected": live, "apply": apply}));
+        let receive = |stage: &mut Stage, message: Value| {
+            stage.session.receive(serde_json::from_value(message).unwrap());
+        };
+        receive(&mut stage, json!({"type": "prepared", "id": "apply"}));
+        stage.session.draining();
+        receive(&mut stage, json!({"type": "applied", "id": "apply", "generation": 2, "lines": [2]}));
+        assert_eq!(replies.next(), None, "还不能确定实例接下来的状态");
+        stage.session.exited(Exit { code: Some(1), signal: None });
+        stage.session.retry(Duration::from_secs(1), 1);
+        let snapshot = &replies.next().unwrap()["data"];
+        assert_eq!((&snapshot["state"], &snapshot["routeID"]), (&json!("backoff"), &json!("route-2")));
+        assert_eq!((&snapshot["requestID"], &snapshot["configRevision"]), (&json!("switch"), &json!("v2")));
+        let mut inbox = stage.spawn();
+        assert_eq!(inbox.next().await["configuration"]["selection"]["routeID"], "route-2");
     }
 
     /// 本地 TUN 据此排除代理自己的流量。没有监听就没有需要排除的流量，过时的地址也不能再留在快照里。
@@ -1374,7 +1509,7 @@ mod tests {
         while stage.session.send(&ToWorker::Sample { id: "" }) {
             tokio::task::yield_now().await;
         }
-        let (_, mut replies) = stage.request("probe", &live);
+        let (_, mut replies) = stage.request(probe(&live));
         let refused = json!({"error": {"code": "ERR_WORKER_IPC", "message": "无法联系客户端", "unknown": true}});
         assert_eq!(replies.next(), Some(refused));
     }

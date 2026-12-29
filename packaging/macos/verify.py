@@ -19,6 +19,7 @@ import notices
 
 VERSION = (ROOT / "VERSION").read_text().strip()
 LOCK = json.loads((ROOT / "packaging/runtime/lock.json").read_text())
+CS_RUNTIME = 0x00010000  # XNU kern/cs_blobs.h
 # 文件名 → 签名标识的后缀。系统服务的标识写在它自己的安装记录里。
 HELPERS = {"wataru-core": "wataru-core", "cloudflared": "cloudflared", "uu-client": "uu-client",
            "LocalTunOwner": "LocalTunOwner", "LocalTunService": "localtun"}
@@ -46,10 +47,13 @@ def native_arch():
 def inspect_binary(binary, identifier, arch, team):
     actual = subprocess.check_output(["lipo", "-archs", binary], text=True).strip()
     require(actual == arch, f"{binary}: 只允许本机原生架构 {arch}，实际 {actual}")
-    details = subprocess.check_output(
+    signature = subprocess.check_output(
         ["codesign", "-dvv", binary], text=True, stderr=subprocess.STDOUT
-    ).splitlines()
+    )
+    details = signature.splitlines()
     require(f"Identifier={identifier}" in details, f"{binary}: 签名标识不符")
+    flags = re.search(r"^CodeDirectory\b.*\bflags=(0x[0-9a-fA-F]+)\b", signature, re.M)
+    require(flags and int(flags[1], 16) & CS_RUNTIME, f"{binary}: 签名未启用强化运行时")
     if team != "LOCALBUILD":
         require(f"TeamIdentifier={team}" in details
                 and any(line.startswith("Authority=Developer ID Application:") for line in details),
@@ -137,13 +141,25 @@ def preflight(core, helpers, work):
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as adapter:
         limit = threading.Timer(20, adapter.kill)
         limit.start()
-        # 标准输入关闭表示控制台离开，会撤销未完成的请求，收到应答后才能关闭。
-        print(json.dumps(request), file=adapter.stdin, flush=True)
-        reply = adapter.stdout.readline()
-        adapter.stdin.close()
-        adapter.wait()
-        limit.cancel()
-    require(reply and json.loads(reply)["outcome"] == "succeeded", f"内核未通过随包组件预检: {reply.strip()}")
+        try:
+            # 标准输入关闭表示控制台离开，会撤销未完成的请求，收到应答后才能关闭。
+            print(json.dumps(request), file=adapter.stdin, flush=True)
+            reply = adapter.stdout.readline()
+            adapter.stdin.close()
+            status = adapter.wait()
+        finally:
+            limit.cancel()
+            if adapter.poll() is None:
+                adapter.kill()
+    require(status == 0, f"随包组件预检期间适配器异常退出: {status}")
+    result = json.loads(reply) if reply else {}
+    require(result.get("requestID") == request["requestID"] and result.get("outcome") == "succeeded",
+            f"内核未通过随包组件预检: {reply.strip()}")
+
+
+def check_uu(uu, application):
+    require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
+    require(uu["version"] == VERSION, f"uu-client 版本与 VERSION 不符: {uu['version']}")
 
 
 def inspect_helpers(contents, identifier, arch, team, application):
@@ -172,7 +188,7 @@ def inspect_helpers(contents, identifier, arch, team, application):
                 f"cloudflared 版本不符: {cf}")
         run(helpers / "cloudflared", "access", "tcp", "--help")
         uu = json.loads(run(helpers / "uu-client", "--state-dir", work, "version", "--json"))["data"]
-        require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
+        check_uu(uu, application)
         preflight(helpers / "wataru-core", helpers, work)
         print(f"wataru-core {core} · {cf} · uu-client {uu['version']} ({application})")
 

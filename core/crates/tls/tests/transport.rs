@@ -19,7 +19,11 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
-use wataru_base::{Abort, Fault, Target, dial::Dial, resolve::Resolver};
+use wataru_base::{
+    Abort, Fault, Result, Target,
+    dial::Dial,
+    resolve::{Addresses, Lookup, Resolver},
+};
 use wataru_tls::{
     ClientTls, HANDSHAKE_TIMED_OUT, Protocol, ServerTls, TlsDial, TlsStream, Trust, WebTls, finish, received,
 };
@@ -66,7 +70,7 @@ async fn delivers_tls13_with_the_fixed_algorithms_and_independent_half_closes() 
         assert_eq!(protocol, expected);
         for stream in [&client, &server] {
             let (tcp, session) = stream.get_ref();
-            assert!(tcp.nodelay().unwrap());
+            assert!(tcp.tcp().nodelay().unwrap());
             assert_eq!(session.alpn_protocol(), Some(expected.alpn()));
             assert_eq!(session.protocol_version(), Some(ProtocolVersion::TLSv1_3));
             assert_eq!(
@@ -136,13 +140,14 @@ async fn no_session_is_resumed_from_either_end() {
                 }
                 let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 let name = ServerName::try_from("localhost").unwrap();
-                TlsStream::from(eager_client.connect(name, stream).await.unwrap())
+                TlsStream::from(eager_client.connect(name, wataru_tls::Transport::from(stream)).await.unwrap())
             };
             let server = async {
                 if theirs {
                     return accept(&listener, &strict_server).await.unwrap().0;
                 }
-                TlsStream::from(eager_server.accept(listener.accept().await.unwrap().0).await.unwrap())
+                let stream = wataru_tls::Transport::from(listener.accept().await.unwrap().0);
+                TlsStream::from(eager_server.accept(stream).await.unwrap())
             };
             let (mut client, mut server) = tokio::join!(client, server);
             // 票据紧跟在握手之后，读到数据时已经收下。
@@ -305,6 +310,25 @@ async fn one_deadline_covers_resolution_connection_and_handshake() {
     assert_eq!(fault.to_string(), "TLS 建连超时（50ms）");
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_answer_at_the_tls_deadline_cannot_start_tcp() {
+    struct Late;
+    impl Lookup for Late {
+        async fn resolve(&self, _: &str, _: &Abort, _: wataru_base::clock::Tick) -> Result<Addresses> {
+            sleep(LIMIT).await;
+            Ok(vec!["127.0.0.1:0".parse().unwrap()])
+        }
+    }
+
+    let (listener, port) = listen().await;
+    let target = Target::new("late.test", port);
+    let dial = Dial { target: &target, timeout: LIMIT, resolver: &Late, avoid: None, signal: &Abort::new() };
+    let tls = ClientTls::new(&Trust::from_pem(CA));
+    let fault = TlsDial { dial, name: "localhost", tls: &tls, packet: false }.connect().await.unwrap_err();
+    no_more_connections(&listener).await;
+    assert_eq!(fault, Fault::timed_out("TLS 建连超时（5000ms）"));
+}
+
 #[tokio::test]
 async fn cancellation_returns_its_reason_and_releases_the_peer() {
     let (listener, port) = listen().await;
@@ -371,7 +395,7 @@ async fn reads_after_the_handshake_tell_endings_from_damage() {
         let attempt = Attempt::to(port);
         let (client, server) = tokio::join!(attempt.dial(), accept(&listener, &tls));
         let TlsStream::Server(server) = server.unwrap().0 else { unreachable!() };
-        let mut tcp = server.into_inner().0;
+        let mut tcp = server.into_inner().0.into_tcp();
         tcp.write_all(sent).await.unwrap();
         if reset {
             wataru_base::sock::reset(tcp, false);

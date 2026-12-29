@@ -17,7 +17,6 @@ mod testing;
 
 pub use decide::{Preview, Purpose, preview};
 pub use faults::REJECTED;
-pub use learning::Learned;
 pub use lease::{Lease, LineID, Released};
 pub use line::Health;
 pub use network::{Limits, Network, Notify, Options, Ready};

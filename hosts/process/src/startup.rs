@@ -1,5 +1,6 @@
 //! 本进程的启动、资源上限和停机信号，以及它们对子进程的影响。
 
+use crate::ipc::Receiver;
 use rustix::{
     io::{FdFlags, fcntl_setfd},
     process::{Resource, Rlimit, getrlimit, setrlimit},
@@ -83,5 +84,81 @@ impl Signals {
             _ = self.terminate.recv() => "SIGTERM",
             () = disconnected => "disconnect",
         }
+    }
+}
+
+/// 受管角色在启动期间失去监管者时返回 `None`。独立角色的通道只用来通知监听结果。
+pub async fn startup<T>(
+    supervised: bool,
+    messages: Option<&mut Receiver>,
+    start: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(parent) = messages.filter(|_| supervised) else { return Some(start.await) };
+    tokio::select! {
+        biased;
+        () = parent.disconnected() => None,
+        started = start => Some(started),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc;
+    use serde_json::Value;
+    use std::{io::Write, os::unix::net::UnixStream, time::Duration};
+    use tokio::time::timeout;
+    use wataru_base::service::listen;
+
+    #[tokio::test]
+    async fn startup_releases_the_listener_when_the_supervisor_leaves_during_lookup() {
+        let ((reply, mut inbox), channel) = ipc::pair().unwrap();
+        let (supervisor, mut events) = ipc::adopt(channel).unwrap();
+        assert!(supervisor.send(&"network"));
+        assert_eq!(inbox.recv::<String>().await.unwrap(), "network");
+
+        let start = async {
+            let bridge = listen("127.0.0.1", 0).await.unwrap();
+            assert!(reply.send(&bridge.address.port()));
+            std::future::pending::<()>().await;
+            bridge
+        };
+        let leave = async move {
+            let port = events.recv::<u16>().await.unwrap();
+            assert!(supervisor.send(&"routes"));
+            supervisor.flushed().await;
+            drop(supervisor);
+            port
+        };
+        let role = startup(true, Some(&mut inbox), start);
+        let (started, port) = timeout(Duration::from_secs(3), async { tokio::join!(role, leave) })
+            .await
+            .expect("监管者已退出，不能继续等待监听地址解析");
+        assert!(started.is_none());
+        listen("127.0.0.1", port).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_preserves_messages_after_setup_including_an_unfinished_line() {
+        let ((_reply, mut inbox), channel) = ipc::pair().unwrap();
+        let mut supervisor = UnixStream::from(channel);
+        supervisor.write_all(b"\"network\"\n\"routes\"\ninvalid\n\"sample\"\n\"net").unwrap();
+        assert_eq!(inbox.recv::<String>().await.unwrap(), "network");
+        startup(true, Some(&mut inbox), async {}).await.unwrap();
+        supervisor.write_all(b"workChanged\"\n\"probe\"\n").unwrap();
+        drop(supervisor);
+        for expected in ["routes", "sample", "networkChanged", "probe"] {
+            assert_eq!(inbox.recv::<String>().await.unwrap(), expected);
+        }
+        assert!(inbox.recv::<String>().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_closed_notification_channel_does_not_cancel_standalone_startup() {
+        let ((_reply, mut inbox), channel) = ipc::pair().unwrap();
+        drop(channel);
+        assert!(inbox.recv::<Value>().await.is_none());
+        let listening = startup(false, Some(&mut inbox), listen("127.0.0.1", 0)).await.unwrap().unwrap();
+        assert_ne!(listening.address.port(), 0);
     }
 }

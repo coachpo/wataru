@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{
     env,
+    os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex},
@@ -14,6 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
     sync::watch,
+    task::JoinHandle,
 };
 
 /// 保留的日志长度，只用于失败说明。
@@ -23,6 +25,27 @@ pub struct Role {
     child: Child,
     pub port: u16,
     log: Arc<Mutex<String>>,
+    output: JoinHandle<ExitTunnels>,
+}
+
+/// 专用出口的整段输出。只保留计数，不依赖用来说明失败的日志尾部。
+#[derive(Default, Debug, PartialEq, Eq)]
+struct ExitTunnels {
+    opened: usize,
+    interrupted: usize,
+    skipped: bool,
+}
+
+impl ExitTunnels {
+    fn record(&mut self, line: &str) {
+        if line.contains("中断 [出口]") {
+            self.interrupted += 1;
+        } else if line.contains("日志输出恢复，背压期间跳过") {
+            self.skipped = true;
+        } else if line.contains(" 隧道 ") && line.contains(" → ") {
+            self.opened += 1;
+        }
+    }
 }
 
 /// 被测内核，由启动两个角色的命令确定。
@@ -87,8 +110,10 @@ impl Role {
         let mut lines = BufReader::new(child.stdout.take().expect("已接管标准输出")).lines();
         let kept = log.clone();
         // 一直读到进程结束，不让它的日志管道写满。
-        tokio::spawn(async move {
-            while let Ok(Some(line)) = lines.next_line().await {
+        let output = tokio::spawn(async move {
+            let mut tunnels = ExitTunnels::default();
+            while let Some(line) = lines.next_line().await.expect("读取进程输出") {
+                tunnels.record(&line);
                 if let Some(port) = listening_port(&line) {
                     found.send_replace(Some(port));
                 }
@@ -99,10 +124,11 @@ impl Role {
                 let cut = log.ceil_char_boundary(excess);
                 log.drain(..cut);
             }
+            tunnels
         });
         let port = soon(listening.wait_for(Option::is_some)).await.map(|port| port.expect("刚核对过"));
         let port = port.unwrap_or_else(|_| panic!("{program:?} 未能监听：{}", log.lock().expect("日志锁")));
-        Self { child, port, log }
+        Self { child, port, log, output }
     }
 
     pub fn pid(&self) -> u32 {
@@ -128,12 +154,35 @@ impl Role {
             let pid = rustix::process::Pid::from_raw(pid.cast_signed()).expect("PID 为正");
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
         }
-        soon(self.child.wait()).await.expect("等待子进程")
+        self.wait().await
     }
 
-    /// 不给机会清理。
+    /// 在连接排空后停止只允许单一 TCP 目标的出口，读到 EOF 再核对建链数、中断和日志缺口。
+    pub async fn stop_after_tunnels(mut self, opened: usize) {
+        assert!(self.stop().await.success(), "出口异常退出：{}", self.log());
+        let observed = soon(&mut self.output).await.expect("出口输出");
+        assert_eq!(observed, ExitTunnels { opened, ..ExitTunnels::default() }, "{}", self.log());
+    }
+
+    /// 强制结束进程并确认退出原因。
     pub async fn kill(&mut self) {
-        self.child.kill().await.expect("结束子进程");
+        self.start_kill();
+        self.wait_killed().await;
+    }
+
+    /// 同步发出强制终止信号。会话可能先于进程等待结束，调用方另用 wait_killed 核对退出原因。
+    pub fn start_kill(&mut self) {
+        self.child.start_kill().expect("结束子进程");
+    }
+
+    /// 进程提前退出或因其他信号终止，不能证明强制终止生效。
+    pub async fn wait_killed(&mut self) {
+        let status = self.wait().await;
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status}：{}", self.log());
+    }
+
+    async fn wait(&mut self) -> ExitStatus {
+        soon(self.child.wait()).await.expect("等待子进程")
     }
 }
 

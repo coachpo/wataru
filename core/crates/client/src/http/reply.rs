@@ -11,10 +11,10 @@ use wataru_base::{
     Result,
     clock::{Tick, Timer},
 };
-use wataru_http1::error_response;
+use wataru_http1::{CONTINUE, error_response};
 use wataru_tunnel::Tcp;
 
-/// 排队的字节达到此值就停读对应的上游。写给应用时也按它分段，每写出一段算一次进展。
+/// 排队的字节达到此值就停读对应的上游。
 pub const BUFFER: usize = 64 * 1024;
 
 /// 响应写完之后如何处理连接。
@@ -36,6 +36,8 @@ pub struct Reply {
 struct State {
     /// 已经编码、尚未写出的字节。
     pending: BytesMut,
+    /// 已排入 100 Continue，尚未收到第一段正文或正文结束。
+    awaiting_upload: bool,
     /// 源站的响应头已经排入，不能再换成入口自己的应答。
     started: bool,
     end: Option<End>,
@@ -46,10 +48,18 @@ struct State {
     moved: Tick,
 }
 
+impl State {
+    /// 已收全、排满或等待应用收到 100 Continue，只有等前面的响应写完才能继续。
+    fn waiting_for_turn(&self) -> bool {
+        !self.current && (self.awaiting_upload || self.end.is_some() || self.pending.len() >= BUFFER)
+    }
+}
+
 impl Reply {
     pub fn new() -> Self {
         let state = State {
             pending: BytesMut::new(),
+            awaiting_upload: false,
             started: false,
             end: None,
             current: false,
@@ -88,16 +98,31 @@ impl Reply {
         self.state().moved = Tick::now();
     }
 
+    pub fn invite(&self) {
+        self.update(|state| {
+            state.pending.extend_from_slice(CONTINUE);
+            state.awaiting_upload = true;
+        });
+    }
+
+    /// 应用已经开始上传或结束了正文，即使邀请还没写出也不再等待它。
+    pub fn uploaded(&self) {
+        let mut state = self.state();
+        state.awaiting_upload = false;
+        state.moved = Tick::now();
+    }
+
     /// 排入一段响应。
     pub fn push(&self, write: impl FnOnce(&mut BytesMut)) {
         self.update(|state| write(&mut state.pending));
     }
 
-    /// 排入源站的响应头。
-    pub fn start<T>(&self, write: impl FnOnce(&mut BytesMut) -> T) -> T {
+    /// 源站响应头成功排入后才算开始，无法转发时仍可改回网关错误。
+    pub fn start<T>(&self, write: impl FnOnce(&mut BytesMut) -> Result<T>) -> Result<T> {
         self.update(|state| {
+            let result = write(&mut state.pending)?;
             state.started = true;
-            write(&mut state.pending)
+            Ok(result)
         })
     }
 
@@ -138,18 +163,13 @@ impl Reply {
     }
 
     /// 持续 `limit` 没有进展时返回。
-    ///
-    /// 还没轮到写出、又已收全或排满的响应只能等待，停顿由前面的请求负责。
     pub async fn stalled(&self, limit: Duration) {
         let mut timer = Timer::after(limit);
         loop {
             timer.expired().await;
             let left = {
-                let mut state = self.state();
-                if !state.current && (state.end.is_some() || state.pending.len() >= BUFFER) {
-                    state.moved = Tick::now();
-                }
-                limit.saturating_sub(state.moved.elapsed())
+                let state = self.state();
+                if state.waiting_for_turn() { limit } else { limit.saturating_sub(state.moved.elapsed()) }
             };
             if left.is_zero() {
                 return;
@@ -158,15 +178,23 @@ impl Reply {
         }
     }
 
+    fn take_turn(&self) {
+        let mut state = self.state();
+        if state.waiting_for_turn() {
+            state.moved = Tick::now();
+        }
+        state.current = true;
+    }
+
     /// 前面的响应都已写完，把这一条写给应用。
     pub async fn write_to(&self, tcp: &Tcp) -> Result<End> {
-        self.update(|state| state.current = true);
+        self.take_turn();
         loop {
             let next = self.until(|state| match state.end {
                 _ if !state.pending.is_empty() => Some(Ok(mem::take(&mut state.pending))),
                 end => end.map(Err),
             });
-            let mut data = match next.await {
+            let data = match next.await {
                 Ok(data) => data.freeze(),
                 Err(end) => {
                     self.update(|state| state.written = true);
@@ -174,10 +202,7 @@ impl Reply {
                 }
             };
             self.changed.notify_waiters();
-            while !data.is_empty() {
-                tcp.write(data.split_to(data.len().min(BUFFER)), None).await?;
-                self.touch();
-            }
+            tcp.write_with_progress(data, None, || self.touch()).await?;
         }
     }
 }
@@ -248,7 +273,7 @@ mod tests {
                     let reply = Reply::new();
                     reply.push(|out| out.resize(if blocked { BUFFER } else { BUFFER - 1 }, 0));
                     if !waiting {
-                        reply.update(|state| state.current = true);
+                        reply.take_turn();
                     }
                     let expired = tokio::time::timeout(LIMIT * 20, reply.stalled(LIMIT)).await.is_ok();
                     assert_eq!(expired, !(waiting && blocked));
@@ -256,7 +281,7 @@ mod tests {
                         // 轮到它之后重新计满一个期限。
                         let turn = async {
                             tokio::time::sleep(LIMIT * 5 / 2).await;
-                            reply.update(|state| state.current = true);
+                            reply.take_turn();
                         };
                         assert_eq!(tokio::join!(expiry(&reply), turn).0, LIMIT * 7 / 2);
                     }

@@ -6,28 +6,34 @@
 
 use crate::{
     Host,
-    ip_routes::{IpRoutes, with_ok},
+    ip_routes::{IpRoutes, while_active, with_ok},
     metrics::{Addresses, Flow, Protocol, Trace},
-    open::{Entry, Opened, Origin, open},
+    open::{Applicant, Entry, Opened, Origin, before_departure, open},
 };
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::BytesMut;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{io::ErrorKind, sync::Arc, time::Duration};
+use std::{
+    future::{pending, poll_fn},
+    io::ErrorKind,
+    pin::{Pin, pin},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
 };
 use wataru_base::{
     Abort, Fault, Result, Target,
     addr::is_ip,
-    clock::{sleep, within},
+    clock::within,
     config::{DEFAULT_MTU, HANDSHAKE},
     log::log,
     service::{Slot, Slots, listen, serve},
-    sock::LINGER,
+    sock::{LINGER, check_connected},
     tasks::Tasks,
 };
 use wataru_config::CaptureMode;
@@ -37,8 +43,8 @@ use wataru_routing::{Datagrams, Destination, Path, Watch};
 use wataru_tls::{BridgeIdentity, ServerTls, TlsStream, finish};
 use wataru_tunnel::{
     Channel, Tunnel,
-    link::{Framing, Lifetime},
-    meter::Meter,
+    link::{Framing, Lifetime, Observer},
+    meter::{Meter, Phase},
     packet::{self, Request, udp},
     relay::{Stall, relay},
 };
@@ -91,8 +97,14 @@ pub async fn start(
     });
     let listening = listen("127.0.0.1", port).await?;
     let port = listening.address.port();
-    // 多留一个名额给路由订阅。
-    let limit = if limit == 0 { 0 } else { limit + 1 };
+    // 同开独立 DNS 代理时，常驻的 IP 会话和路由订阅都不能占用 DNS 查询名额。
+    let network = bridge.entry.router.current();
+    let capture = &network.plan().configuration().capture;
+    let limit = match limit {
+        0 => 0,
+        max if capture.mode == CaptureMode::Tun && capture.dns_proxy => max + 2,
+        max => max + 1,
+    };
     let sessions = tasks.clone();
     tasks.spawn(async move {
         let slots = Slots::new(limit);
@@ -191,12 +203,8 @@ impl Bridge {
             let query = query.map_err(|_| Fault::new("ERR_DNS_PACKET", "DNS 报文无效或与查询不匹配"))?;
             let context = Context { host, port: 53, protocol, app: hello.app.as_deref(), component: None };
             let signal = Abort::new();
-            tokio::select! {
-                biased;
-                answer = self.entry.router.answer_dns(&query, &context, &signal) => answer,
-                () = abandoned(&mut tls) => Err(gone()),
-                () = sleep(self.entry.limits().connect) => Err(expired()),
-            }
+            let answering = self.entry.router.answer_dns(&query, &context, &signal);
+            while_connected(&mut tls, self.entry.limits().connect, answering).await
         }
         .await;
         match answered {
@@ -208,13 +216,12 @@ impl Bridge {
     }
 
     async fn connect(&self, mut tls: TlsStream, destination: Destination, slot: Slot) {
-        let origin = Origin { peer: "NE", ends: None, check: None, protocol: Protocol::Tcp };
-        let leaving = async {
-            abandoned(&mut tls).await;
-            gone()
+        let opened = {
+            let provider = Provider(Mutex::new(&mut tls));
+            let origin = Origin { peer: "NE", ends: None, check: None, protocol: Protocol::Tcp, applicant: &provider };
+            open(&self.entry, origin, &destination, provider.abandoned()).await
         };
-        let opened = open(&self.entry, origin, &destination, leaving).await;
-        let Opened { channel, flow } = match opened {
+        let opened = match opened {
             Ok(opened) => opened,
             Err(refused) => {
                 let code = if refused.code.is_empty() { "ERR_CONNECT".into() } else { refused.code };
@@ -222,11 +229,23 @@ impl Bridge {
             }
         };
         // 系统的 TLS 连接不能用普通 FIN 单独关闭一侧，沿用 DATA / END 表达业务半关闭。
-        let Ok(extension) = self.accept(tls, Framing::Frames, ACCEPTED, slot).await else { return };
-        let stall = Stall { limit: self.entry.limits().stall, tunnels: true };
+        let extension = self.accept(tls, Framing::Frames, ACCEPTED, slot).await;
+        Self::forward_tcp(opened, extension, &destination.target, self.entry.limits().stall).await;
+    }
+
+    async fn forward_tcp(opened: Opened, extension: Result<Tunnel>, target: &Target, limit: Duration) {
+        let Opened { channel, flow } = opened;
+        let extension = match extension {
+            Ok(extension) => extension,
+            Err(fault) => {
+                flow.interrupted(&fault);
+                return channel.abort(fault).await;
+            }
+        };
+        let stall = Stall { limit, tunnels: true };
         if let Err(fault) = relay(channel, Channel::Tunnel(extension), stall, flow.signal()).await {
             flow.interrupted(&fault);
-            log(format_args!("中断 [TCP] NE → {}: {fault}", destination.target));
+            log(format_args!("中断 [TCP] NE → {target}: {fault}"));
         }
     }
 
@@ -235,60 +254,103 @@ impl Bridge {
         let trace = Trace::begin(&self.entry.metrics, None, &destination.target, protocol);
         let observed = Observed { trace: &trace, destination: &destination };
         let signal = Abort::new();
+        // 等待首份路由时出口已经交接。即使投影被撤销，也要区分正常 END 和主动取消。
+        let mut pending = None;
         let opening = async {
             let opened = self.entry.router.datagrams(&request, &destination, &signal, &observed).await?;
-            let plan = match &opened {
+            match pending.insert(opened) {
                 Datagrams::Session { tunnel, grant } if protocol == Protocol::Ip => {
-                    Some(self.routes.activate(tunnel, grant.mtu).await?)
+                    let plan = self.routes.prepare(tunnel, grant.mtu).await?;
+                    Ok(Some(format!("{}\n", with_ok(&plan))))
                 }
-                _ => None,
-            };
-            Ok((opened, plan))
-        };
-        let opened = tokio::select! {
-            biased;
-            opened = opening => opened,
-            () = abandoned(&mut tls) => Err(gone()),
-            () = sleep(self.entry.limits().connect) => Err(expired()),
-        };
-        let (opened, plan) = match opened {
-            Ok(opened) => opened,
-            Err(fault) => {
-                trace.failed(&fault);
-                return refuse(tls, &fault).await;
+                _ => Ok(None),
             }
         };
+        let message = match while_connected(&mut tls, self.entry.limits().connect, opening).await {
+            Ok(message) => message,
+            Err(fault) => {
+                trace.failed(&fault);
+                let release = async {
+                    if let Some(Datagrams::Session { tunnel, .. }) = pending {
+                        release_pending(&tunnel, &fault).await;
+                    }
+                };
+                tokio::join!(refuse(tls, &fault), release);
+                return;
+            }
+        };
+        let opened = pending.expect("建链成功时已有数据报通路");
         let meter = Arc::new(Meter::default());
-        let flow = trace.hand_over(&meter, Addresses::default());
-        let accepted = plan.map_or_else(|| ACCEPTED.to_owned(), |plan| format!("{}\n", with_ok(&plan)));
         // IP 和 UDP 只有完整数据报，不采用 TCP 的独立半关闭，直接使用 TLS 明文。
-        let Ok(extension) = self.accept(tls, Framing::Raw, &accepted, slot).await else { return };
-        self.forward(opened, extension, &request, &meter, &flow).await;
+        let (flow, extension) = if let (Datagrams::Session { tunnel, grant }, Some(message)) = (&opened, message) {
+            let accepting = self.accept(tls, Framing::Raw, &message, slot);
+            let extension = match while_active(tunnel, accepting).await {
+                Ok(extension) => extension,
+                Err(fault) => {
+                    trace.failed(&fault);
+                    return release_pending(tunnel, &fault).await;
+                }
+            };
+            self.routes.activate(tunnel, &extension, grant.mtu);
+            (trace.hand_over(&meter, Addresses::default()), Ok(extension))
+        } else {
+            let flow = trace.hand_over(&meter, Addresses::default());
+            (flow, self.accept(tls, Framing::Raw, ACCEPTED, slot).await)
+        };
+        Self::forward(opened, extension, &request, &meter, flow, self.entry.limits().stall).await;
     }
 
-    async fn forward(&self, opened: Datagrams, extension: Tunnel, request: &Request, meter: &Meter, flow: &Flow) {
-        let stall = self.entry.limits().stall;
+    async fn forward(
+        opened: Datagrams,
+        extension: Result<Tunnel>,
+        request: &Request,
+        meter: &Meter,
+        flow: Flow,
+        stall: Duration,
+    ) {
+        let extension = match extension {
+            Ok(extension) => extension,
+            Err(fault) => {
+                flow.interrupted(&fault);
+                return match opened {
+                    Datagrams::Direct { socket, .. } => drop(socket),
+                    Datagrams::Session { tunnel, .. } => Channel::Tunnel(tunnel).abort(fault).await,
+                };
+            }
+        };
+        let provider = extension.observer();
         let relaying = async {
             match opened {
                 Datagrams::Direct { socket, permit } => {
-                    tokio::select! {
-                        outcome = udp::relay(extension, socket, stall, meter) => outcome,
-                        fault = permit.revoked() => Err(fault),
-                    }
+                    let relaying = udp::relay(extension, socket, stall, meter);
+                    relay_until(relaying, &provider, permit.revoked()).await
                 }
                 Datagrams::Session { tunnel, grant } => {
                     packet::relay(tunnel, extension, request, grant.mtu, stall, meter).await
                 }
             }
         };
-        let outcome = tokio::select! {
-            outcome = relaying => outcome,
-            fault = flow.signal().aborted() => Err(fault),
-            // UDP 没有连接结束的信号，长时间没有收发就释放。IP 会话由系统扩展控制寿命。
-            () = idle(meter, stall), if matches!(request, Request::Udp(_)) => Ok(()),
+        let quiet = Fault::aborted("UDP 会话空闲");
+        // UDP 没有连接结束的信号，长时间没有收发就释放。IP 会话由系统扩展控制寿命。
+        let idle = async {
+            if matches!(request, Request::Udp(_)) {
+                meter.idle(stall).await;
+                // 任一方向结束后由转发自己的排空期限收尾。
+                if meter.phase() == Phase::Forwarding {
+                    return quiet.clone();
+                }
+            }
+            pending().await
+        };
+        let stopped = async {
+            tokio::select! {
+                fault = flow.signal().aborted() => fault,
+                fault = idle => fault,
+            }
         };
         // 切网或换线后按新的条件主动结束会话，不是线路中断。
-        if let Err(fault) = outcome
+        if let Err(fault) = relay_until(relaying, &provider, stopped).await
+            && fault != quiet
             && !fault.is("ERR_NETWORK_CHANGED")
         {
             flow.interrupted(&fault);
@@ -297,8 +359,7 @@ impl Bridge {
 
     /// 告诉扩展可以开始发送业务数据，并接管连接。名额随这条连接归还。
     async fn accept(&self, mut tls: TlsStream, framing: Framing, message: &str, slot: Slot) -> Result<Tunnel> {
-        tls.write_all(message.as_bytes()).await?;
-        tls.flush().await?;
+        confirm(&mut tls, message, self.entry.limits().stall).await?;
         let extension = Tunnel::start(tls, &[], framing, self.lifetime())?;
         extension.hold(slot);
         Ok(extension)
@@ -308,6 +369,41 @@ impl Bridge {
         let heartbeat = self.entry.limits().heartbeat;
         Lifetime { own: heartbeat, peer: heartbeat }
     }
+}
+
+/// 转发到结束，或在 `stopped` 完成时撤销本机一侧。撤销不能代替转发等待两端释放，也不能掩盖已经发生的失败。
+async fn relay_until<T>(
+    relaying: impl Future<Output = T>,
+    provider: &Observer,
+    stopped: impl Future<Output = Fault>,
+) -> T {
+    let mut relaying = pin!(relaying);
+    tokio::select! {
+        biased;
+        outcome = &mut relaying => return outcome,
+        fault = stopped => provider.destroy(fault),
+    }
+    relaying.await
+}
+
+/// 尚未确认的会话没有可交付的本机报文。收到合法 END 时仍按原排空期限回送 END。
+async fn release_pending(tunnel: &Tunnel, fault: &Fault) {
+    if tunnel.received_end() && tunnel.failure().is_none() {
+        tunnel.finish();
+    } else {
+        tunnel.destroy(fault.clone());
+    }
+    let _ = tunnel.closed().await;
+}
+
+/// IP 首次确认包含完整路由表，可能超过本机套接字的发送缓冲区。超时后不可追加第二份应答。
+async fn confirm(out: &mut (impl AsyncWrite + Unpin), message: &str, stall: Duration) -> Result<()> {
+    let send = async {
+        out.write_all(message.as_bytes()).await?;
+        out.flush().await
+    };
+    within(stall, send).await.ok_or_else(|| Fault::timed_out("扩展未接收建链应答"))??;
+    Ok(())
 }
 
 /// 数据报会话的路径事件要补上来源应用与接入方式。
@@ -338,9 +434,38 @@ async fn receive(tls: &mut TlsStream, input: &mut BytesMut) -> Result<()> {
     }
 }
 
-/// 确认接管之前扩展无权发送业务数据，也没有半关闭。此时收到任何内容或结束都表示它已放弃。
-async fn abandoned(tls: &mut TlsStream) {
-    let _ = tls.read(&mut [0]).await;
+/// 同一任务内轮流读取 TLS 和同步核实底层套接字，不跨等待持锁。
+struct Provider<'a, S>(Mutex<&'a mut S>);
+
+impl Applicant for Provider<'_, TlsStream> {
+    fn connected(&self) -> bool {
+        check_connected(self.0.lock().expect("扩展连接锁").get_ref().0.tcp()).is_ok()
+    }
+}
+
+impl<S: AsyncRead + Unpin> Provider<'_, S> {
+    /// 确认接管之前扩展无权发送业务数据，也没有半关闭。收到任何内容或结束都表示它已放弃。
+    async fn abandoned(&self) -> Fault {
+        poll_fn(|cx| {
+            let mut stream = self.0.lock().expect("扩展连接锁");
+            Pin::new(&mut **stream).poll_read(cx, &mut ReadBuf::new(&mut [0])).map(|_| gone())
+        })
+        .await
+    }
+}
+
+/// 轮询业务本身就可能提交 DNS 查询或 OPEN，须先检查扩展是否已放弃。已就绪的结果仍优先于期限。
+async fn while_connected<'a, S: AsyncRead + Unpin, T>(
+    tls: &'a mut S,
+    limit: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T>
+where
+    Provider<'a, S>: Applicant,
+{
+    let provider = Provider(Mutex::new(tls));
+    let outcome = before_departure(&provider, pin!(provider.abandoned()), pin!(within(limit, work))).await;
+    outcome.ok_or_else(gone)?.ok_or_else(expired)?
 }
 
 fn gone() -> Fault {
@@ -364,16 +489,6 @@ async fn reply(tls: TlsStream, message: &Value) {
     finish(tls, format!("{message}\n").as_bytes()).await;
 }
 
-/// 在 `limit` 到 1.25 倍 `limit` 之间发现没有任何收发。
-async fn idle(meter: &Meter, limit: Duration) {
-    let mut seen = (meter.moves(), 0);
-    while seen.1 < 4 {
-        sleep(limit / 4).await;
-        let moves = meter.moves();
-        seen = if moves == seen.0 { (moves, seen.1 + 1) } else { (moves, 0) };
-    }
-}
-
 /// 目标和域名取自同一条系统流，不从反向 DNS 或共享的地址缓存猜测。
 fn destination(hello: &Hello) -> Result<Destination> {
     let host = hello.host.as_ref().and_then(Value::as_str).filter(|host| !host.is_empty());
@@ -392,27 +507,7 @@ fn destination(hello: &Hello) -> Result<Destination> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::time::Instant;
-
-    #[tokio::test(start_paused = true)]
-    async fn quiet_sessions_end_within_a_quarter_after_the_limit() {
-        let limit = Duration::from_secs(8);
-        for last in [0, 1, 1999, 5000] {
-            let (meter, started) = (Meter::default(), Instant::now());
-            let last = Duration::from_millis(last);
-            let traffic = async {
-                sleep(last).await;
-                meter.add_up(1);
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                () = idle(&meter, limit) => {}
-                () = traffic => unreachable!(),
-            }
-            let quiet = started.elapsed() - last;
-            assert!((limit..=limit * 5 / 4).contains(&quiet), "{last:?}: {quiet:?}");
-        }
-    }
-}
+#[path = "../../tunnel/tests/support/mod.rs"]
+pub(crate) mod support;
+#[cfg(test)]
+mod tests;

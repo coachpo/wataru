@@ -5,14 +5,15 @@
 //! 一代。等待组件应答的操作（采样、同步）可能跨越换代，完成后都要核对代次再采用结果。
 
 use crate::{
-    Carrier, Event, Exit, Line, Program, Report, SHUTDOWN,
+    Carrier, Event, Exit, Line, Program, Report, Step, Watch,
     cloudflare::{self, BROWSER, CONNECT, DENIED, EDGE, LOGIN_REQUIRED},
-    expired, text, uu,
+    text, uu,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    net::{Ipv4Addr, SocketAddr},
     path::{Component as Part, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime},
@@ -23,7 +24,7 @@ use tokio::{
 };
 use wataru_base::{
     Abort, Fault,
-    clock::{Tick, Timer, iso, sleep},
+    clock::{Tick, iso, sleep},
 };
 use wataru_config::{RouteKind, RouteState, RouteStatus};
 
@@ -96,16 +97,16 @@ struct State {
     generations: HashMap<String, u64>,
     /// 网络代次，每次切网加一。
     network: u64,
+    /// 每次发起新采样都递增，即使仍在同一个网络。
+    round: u64,
     /// 已有 IP 会话取过外层地址。此后切网要先重新采集，再通知。
     packet_routes: bool,
-    collecting: Option<Batch>,
+    /// 切网或有新的 IP 会话时，旧批次的等待者随同完成通知转到新批次。
+    collecting: Option<watch::Sender<()>>,
 }
 
-/// 一次外层地址采集。
-struct Batch {
-    network: u64,
-    result: watch::Sender<Option<Vec<RouteStatus>>>,
-}
+/// 守卫返回的线路编号、组件代次和外层地址。
+type Sample = (u64, u64, Vec<String>);
 
 struct Entry {
     line: Line,
@@ -115,6 +116,8 @@ struct Entry {
     diagnostics: Report,
     /// 组件正在使用的外层地址。
     outside: Vec<String>,
+    /// 最后一次确认 Cloudflare 外层地址的采样轮次。
+    confirmed: u64,
     /// 正在运行的组件。
     link: Option<Link>,
     /// 退避期间用于提前重启。取走它的一方负责换代。
@@ -210,6 +213,7 @@ impl Entry {
             status,
             diagnostics: Report::new(),
             outside: Vec::new(),
+            confirmed: 0,
             link: None,
             early: None,
             failures: 0,
@@ -251,6 +255,19 @@ impl Entry {
 
     fn fail(&mut self, code: Option<String>) {
         self.enter(RouteState::Failed).code = code;
+    }
+
+    /// 组件已经结束，但无法确认它的进程全部回收。
+    fn cleanup_failed(&self) -> bool {
+        self.status.state == RouteState::Failed && self.status.code.as_deref() == Some(cloudflare::CLEANUP)
+    }
+
+    fn apply_uu_outside(&mut self) {
+        if let Some(Link::Uu(link)) = &self.link
+            && let Some(outside) = link.take_outside()
+        {
+            self.outside = outside;
+        }
     }
 
     /// 只对退出的进程退避。UU 会话中断由组件自己恢复，不能再开一个重连循环。
@@ -326,6 +343,16 @@ impl State {
         lines.iter().map(check).collect()
     }
 
+    /// 记住承载本次 IP 会话的守卫。采样期间即使端口被复用也不能认领新组件。
+    fn forwarder(&self, peer: SocketAddr) -> Option<(u64, u64)> {
+        let carries = |entry: &&Entry| {
+            matches!(entry.line.carrier, Carrier::Cloudflare(_))
+                && peer.ip().to_canonical() == Ipv4Addr::LOCALHOST
+                && entry.status.dial_port == Some(peer.port())
+        };
+        self.entries.iter().find(carries).map(|entry| (entry.number(), entry.status.component_generation))
+    }
+
     /// 报告经过线路现有的一代组件时，返回它的编号。已有业务结论的报告不再归因。
     fn trace(&self, route_id: &str, report: &Report) -> Option<u64> {
         let number = |key| report.get(key).and_then(Value::as_u64).unwrap_or_default();
@@ -351,6 +378,7 @@ impl Pool {
             last: 0,
             generations: HashMap::new(),
             network: 0,
+            round: 0,
             packet_routes: false,
             collecting: None,
         };
@@ -447,14 +475,15 @@ impl Pool {
             if !leaving {
                 return;
             }
-            // 其余的由照看它的任务在组件退出之后移除。
-            state.entries.retain(|entry| !entry.is_leaving() || entry.attended);
+            // 其余的由照看它的任务在组件退出之后移除，无法确认已经回收的留到停止时报告。
+            state.entries.retain(|entry| !entry.is_leaving() || entry.attended || entry.cleanup_failed());
         }
         shared.removed();
     }
 
-    /// 停止全部线路，所有组件都已退出后返回。可以重复调用，中途放弃等待也不影响停止。
-    pub async fn stop(&self) {
+    /// 停止全部线路，只有确认所有组件都已回收才成功。无法确认的线路保留失败状态。可以重复调用并得到相同
+    /// 结果，中途放弃等待也不影响停止。
+    pub async fn stop(&self) -> Result<(), Fault> {
         let shared = &self.0;
         {
             let mut state = shared.lock();
@@ -467,6 +496,10 @@ impl Pool {
         }
         shared.settle();
         shared.reached(Phase::Stopped).await;
+        match shared.lock().entries.iter().find(|entry| entry.cleanup_failed()) {
+            Some(entry) => Err(cloudflare::cleanup_fault().with_route(entry.line.id.clone())),
+            None => Ok(()),
+        }
     }
 
     /// 全部线路此刻的状态，包括组件正在退出的。
@@ -487,33 +520,16 @@ impl Pool {
         Some(session)
     }
 
-    /// 切换网络后立即重试退避中的线路，并更新其余线路的状态。
-    pub async fn network_changed(&self) {
-        let shared = &self.0;
-        let (network, packet_routes) = {
-            let mut state = shared.lock();
-            if !shared.is_open() {
-                return;
+    /// 调用时即切换网络并重试退避中的线路。返回的任务等待重新采集并通知最新状态。
+    pub fn network_changed(&self) -> impl Future<Output = ()> + use<> {
+        let shared = self.0.clone();
+        let network = shared.switch_network();
+        async move {
+            let Some(network) = network else { return };
+            // 期间又切换过网络时，由最新的一次通知。
+            if shared.after_sampling(|state| state.network == network).await {
+                shared.changed();
             }
-            state.network += 1;
-            let State { entries, generations, packet_routes, .. } = &mut *state;
-            for entry in entries {
-                if let Some(early) = entry.early.take() {
-                    entry.begin(generations, RouteState::Starting);
-                    let _ = early.send(());
-                } else if !*packet_routes && let Some(Link::Uu(link)) = &entry.link {
-                    link.ask();
-                }
-            }
-            (state.network, state.packet_routes)
-        };
-        if packet_routes {
-            self.refresh_outside().await;
-        }
-        // 期间又切换过网络时，由最新的一次通知。
-        let latest = shared.lock().network == network;
-        if latest {
-            shared.changed();
         }
     }
 
@@ -521,27 +537,46 @@ impl Pool {
     ///
     /// 采集期间网络又变化时，等到新网络的结果才返回，调用方不会带着已失效的地址装载路由。
     pub async fn refresh_outside(&self) -> Vec<RouteStatus> {
-        let shared = &self.0;
-        let mut result = {
+        self.refresh(None).await.expect("未指定守卫时总有快照")
+    }
+
+    /// 调用时登记 IP 会话实际使用的受管监听并启动采集，交付时核对最新一批结果。正在承载会话的
+    /// cloudflared 必须在建链后确认活动对端；其他线路的单次采样失败只保留原排除项。
+    pub fn refresh_for(&self, peer: SocketAddr) -> impl Future<Output = Option<Vec<RouteStatus>>> + use<> {
+        self.refresh(Some(peer))
+    }
+
+    fn refresh(&self, peer: Option<SocketAddr>) -> impl Future<Output = Option<Vec<RouteStatus>>> + use<> {
+        let shared = self.0.clone();
+        let required = {
             let mut state = shared.lock();
-            if !shared.is_open() {
-                return shared.snapshot(&state);
-            }
-            state.packet_routes = true;
-            let network = state.network;
-            let batch = match state.collecting.take() {
-                Some(batch) if batch.network == network => batch,
-                stale => {
-                    tokio::spawn(shared.clone().collect(network));
-                    // 沿用旧批次的结果通道，为旧网络等待的请求随之改为等待新批次。
-                    let result = stale.map_or_else(|| watch::Sender::new(None), |batch| batch.result);
-                    Batch { network, result }
+            let required = peer.and_then(|peer| state.forwarder(peer));
+            if shared.is_open() {
+                state.packet_routes = true;
+                if required.is_some() || state.collecting.is_none() {
+                    shared.collect(&mut state);
                 }
-            };
-            state.collecting.insert(batch).result.subscribe()
+            }
+            required
         };
-        let finished = result.wait_for(Option::is_some).await.expect("采集任务总会交付结果");
-        finished.clone().expect("已经等到结果")
+        async move {
+            shared
+                .after_sampling(|state| {
+                    if let Some((number, generation)) = required {
+                        // 期间停止、换代或移除的组件，地址已经不再使用。
+                        let entry = &state.entries[state.position(number)?];
+                        if !shared.is_open()
+                            || entry.status.component_generation != generation
+                            || entry.confirmed != state.round
+                            || entry.outside.is_empty()
+                        {
+                            return None;
+                        }
+                    }
+                    Some(shared.snapshot(state))
+                })
+                .await
+        }
     }
 
     /// 经某条线路的本地端点真实建链成功，清除 cloudflared 留下的旧提示。端点已经更换时不生效。
@@ -648,7 +683,7 @@ impl Shared {
             if busy || *self.phase.borrow() != Phase::Stopping {
                 return;
             }
-            for entry in &mut state.entries {
+            for entry in state.entries.iter_mut().filter(|entry| !entry.cleanup_failed()) {
                 entry.enter(RouteState::Stopped);
             }
             self.snapshot(&state)
@@ -694,9 +729,10 @@ impl Shared {
         let leaving = {
             let mut state = self.lock();
             let index = state.position(number).expect("线路只由照看它的任务移除");
-            state.entries[index].attended = false;
-            let leaving = state.entries[index].is_leaving();
-            if leaving {
+            let entry = &mut state.entries[index];
+            entry.attended = false;
+            let (leaving, lost) = (entry.is_leaving(), entry.cleanup_failed());
+            if leaving && !lost {
                 state.entries.remove(index);
             }
             leaving
@@ -739,39 +775,26 @@ impl Shared {
                 Err(exit) => return Some(exit),
             }
         };
-        let mut deadline = Some(Timer::after(STARTUP));
-        let mut stopping = false;
+        let mut watch = Watch::new(STARTUP);
         let mut unready = None;
         loop {
-            let stop = tokio::select! {
-                event = component.next() => {
-                    match event {
-                        Event::Exited(exit) if exit.fatal => return Some(exit),
-                        Event::Exited(exit) => return Some(unready.map_or(exit, Exit::new)),
-                        // 已要求退出的组件不再改变线路状态。
-                        event if !stopping => if self.adopt(number, event) {
-                            deadline = None;
-                        },
-                        _ => {}
-                    }
-                    false
+            let stop = async {
+                tokio::select! {
+                    () = self.reached(Phase::Stopping) => {}
+                    _ = leave.aborted() => {}
                 }
-                () = expired(&mut deadline) => {
-                    deadline = None;
-                    if stopping {
-                        component.kill();
-                    } else {
+            };
+            match watch.step(stop, component.next(), |event| self.adopt(number, event)).await {
+                Step::Progress => {}
+                Step::Stop { timed_out } => {
+                    if timed_out {
                         unready = Some(component.unready());
                     }
-                    !stopping
+                    component.stop();
                 }
-                () = self.reached(Phase::Stopping), if !stopping => true,
-                _ = leave.aborted(), if !stopping => true,
-            };
-            if stop {
-                stopping = true;
-                component.stop();
-                deadline = Some(Timer::after(SHUTDOWN));
+                Step::Kill => component.kill(),
+                Step::Exited(exit) if exit.fatal => return Some(exit),
+                Step::Exited(exit) => return Some(unready.map_or(exit, Exit::new)),
             }
         }
     }
@@ -790,8 +813,8 @@ impl Shared {
             match event {
                 Event::State(report) => {
                     // 采集期间保留在用的排除项，由批次一次替换。
-                    if !collecting && let Some(outside) = &report.outside {
-                        entry.outside.clone_from(outside);
+                    if !collecting {
+                        entry.apply_uu_outside();
                     }
                     let uu = report.status();
                     let status = entry.enter(RouteState::Ready);
@@ -825,7 +848,7 @@ impl Shared {
                     }
                     status.code = Some(code);
                 }
-                Event::Exited(_) => unreachable!("退出由 supervise 处理"),
+                Event::Exited(_) => unreachable!("退出由 Watch 处理"),
             }
         }
         self.changed();
@@ -838,6 +861,11 @@ impl Shared {
         let entry = state.entry(number)?;
         entry.link = None;
         entry.outside.clear();
+        // 停止和移除都等着组件结束，回收失败时必须留下记录。
+        let lost = exit.fatal && exit.code.as_deref() == Some(cloudflare::CLEANUP);
+        if lost && (!self.is_open() || entry.is_leaving()) {
+            entry.fail(exit.code.clone());
+        }
         if !self.is_open() {
             drop(state);
             self.settle();
@@ -876,48 +904,90 @@ impl Shared {
         self.changed();
     }
 
-    /// 为一个网络代次采集各组件的外层地址，全部返回后一次替换。失败的组件保留旧值，空集则清除旧值。
-    async fn collect(self: Arc<Self>, network: u64) {
-        let mut sampling = JoinSet::new();
-        for entry in &self.lock().entries {
-            let (number, generation) = (entry.number(), entry.status.component_generation);
-            if entry.status.state == RouteState::Ready
-                && let Some(link) = entry.link.clone()
+    /// 切网和启动新批次共用一次加锁，旧批次不能在两者之间发布地址。
+    fn switch_network(self: &Arc<Self>) -> Option<u64> {
+        let mut state = self.lock();
+        if !self.is_open() {
+            return None;
+        }
+        state.network += 1;
+        let State { entries, generations, packet_routes, .. } = &mut *state;
+        for entry in entries {
+            if let Some(early) = entry.early.take() {
+                entry.begin(generations, RouteState::Starting);
+                let _ = early.send(());
+            } else if (!*packet_routes || entry.status.state != RouteState::Ready)
+                && let Some(Link::Uu(link)) = &entry.link
             {
-                sampling.spawn(async move {
-                    match link {
-                        // 地址随状态一起交付。
-                        Link::Uu(link) => {
-                            link.refresh().await;
-                            None
-                        }
-                        Link::Cloudflare(link) => Some((number, generation, link.outside().await?)),
-                    }
-                });
+                link.ask_outside();
             }
         }
+        if state.packet_routes {
+            self.collect(&mut state);
+        }
+        Some(state.network)
+    }
+
+    /// 收到完成通知到任务恢复之间可能又开始采集。确认没有在途批次和读取结果必须在同一次加锁内。
+    async fn after_sampling<T>(&self, read: impl FnOnce(&State) -> T) -> T {
+        loop {
+            let mut pending = {
+                let state = self.lock();
+                let Some(batch) = &state.collecting else { return read(&state) };
+                batch.subscribe()
+            };
+            pending.changed().await.expect("采集任务总会交付结果");
+        }
+    }
+
+    /// 按批次创建顺序发出 UU 索取，不能让异步任务的调度次序决定哪次索取属于新网络。
+    fn collect(self: &Arc<Self>, state: &mut State) {
+        state.round += 1;
+        let round = state.round;
+        let mut sampling = JoinSet::new();
+        for entry in state.entries.iter().filter(|entry| entry.status.state == RouteState::Ready) {
+            match entry.link.clone() {
+                Some(Link::Uu(link)) => {
+                    let Some(number) = link.ask_outside() else { continue };
+                    sampling.spawn(async move {
+                        link.wait_for(number).await;
+                        None
+                    });
+                }
+                Some(Link::Cloudflare(link)) => {
+                    let (number, generation) = (entry.number(), entry.status.component_generation);
+                    sampling.spawn(async move { Some((number, generation, link.outside(round).await?)) });
+                }
+                None => {}
+            }
+        }
+        tokio::spawn(self.clone().finish(round, sampling));
+        state.collecting.get_or_insert_with(|| watch::Sender::new(()));
+    }
+
+    /// 全部返回后一次替换。失败的组件保留旧值，空集则清除旧值。
+    async fn finish(self: Arc<Self>, round: u64, sampling: JoinSet<Option<Sample>>) {
         let samples = sampling.join_all().await;
         let mut state = self.lock();
-        // 网络又变了，由接替的批次交付结果。
-        let Some(batch) = state.collecting.take_if(|batch| batch.network == network) else { return };
+        // 网络又变了或有新 IP 会话，由接替的批次交付结果。
+        if round != state.round {
+            return;
+        }
+        let Some(batch) = state.collecting.take() else { return };
         if self.is_open() {
             for (number, generation, outside) in samples.into_iter().flatten() {
                 // 采样期间退出、换代或移除的组件，地址已经不再使用。
                 let current =
                     |entry: &&mut Entry| entry.status.component_generation == generation && entry.link.is_some();
                 if let Some(entry) = state.entry(number).filter(current) {
-                    entry.outside = outside;
+                    (entry.outside, entry.confirmed) = (outside, round);
                 }
             }
             for entry in &mut state.entries {
-                if let Some(Link::Uu(link)) = &entry.link
-                    && let Some(outside) = link.outside()
-                {
-                    entry.outside = outside;
-                }
+                entry.apply_uu_outside();
             }
         }
-        batch.result.send_replace(Some(self.snapshot(&state)));
+        batch.send_replace(());
     }
 }
 
@@ -967,6 +1037,74 @@ mod tests {
         pool.0.phase.send_replace(Phase::Stopping);
         pool.0.adopt(1, Event::Port(4000));
         assert_eq!(pool.snapshot()[0].state, RouteState::Starting);
+    }
+
+    #[tokio::test]
+    async fn stopping_preserves_a_cleanup_failure_before_or_during_shutdown() {
+        enum Case {
+            Running,
+            Stopping,
+            /// 切换之后不再使用的线路，它的组件还没有结束。
+            Leaving,
+        }
+        for case in [Case::Running, Case::Stopping, Case::Leaving] {
+            let (record, notified) = std::sync::mpsc::channel();
+            let guard = Program { path: PathBuf::new(), args: Vec::new() };
+            let pool = Pool::new(guard, move |states| record.send(states).unwrap());
+            let other = Line { id: "other".into(), ..line() };
+            assert_eq!(pool.prepare(vec![line(), other], false), Ok(vec![1, 2]));
+            // 普通配置错误同样不允许重启，但不妨碍回收。
+            assert!(pool.0.retire(2, Duration::ZERO, Exit::fatal("ERR_CONFIG")).is_none());
+            match case {
+                Case::Running => {}
+                Case::Stopping => _ = pool.0.phase.send_replace(Phase::Stopping),
+                Case::Leaving => {
+                    pool.0.lock().entry(1).unwrap().attended = true;
+                    pool.retain(|number| number != 1);
+                }
+            }
+            assert!(pool.0.retire(1, Duration::ZERO, Exit::fatal(cloudflare::CLEANUP)).is_none());
+            if let Case::Leaving = case {
+                pool.0.lock().entry(1).unwrap().attended = false;
+                // 之后再换配置也不能忘记它。
+                pool.retain(|_| false);
+            }
+            let fault = pool.stop().await.unwrap_err();
+            assert_eq!((fault.code(), fault.route_id.as_deref()), (cloudflare::CLEANUP, Some("r")));
+            assert!(fault.unknown);
+            assert_eq!(pool.stop().await.unwrap_err(), fault);
+            let states = pool.snapshot();
+            assert_eq!((states[0].state, states[0].code.as_deref()), (RouteState::Failed, Some(cloudflare::CLEANUP)));
+            assert!(states[1..].iter().all(|status| status.state == RouteState::Stopped));
+            assert_eq!(notified.try_iter().last(), Some(states));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_endpoint_beats_the_deadline_but_not_a_stop() {
+        use std::future::{pending, ready};
+
+        let pool = Pool::new(Program { path: PathBuf::new(), args: Vec::new() }, |_| {});
+        assert_eq!(pool.prepare(vec![line()], false), Ok(vec![1]));
+        let adopt = |event| pool.0.adopt(1, event);
+        let mut watch = Watch::new(Duration::ZERO);
+        let step = watch.step(pending::<()>(), ready(Event::Port(4000)), adopt).await;
+        assert!(matches!(step, Step::Progress));
+        assert_eq!(pool.snapshot()[0].dial_port, Some(4000));
+
+        let mut watch = Watch::new(Duration::ZERO);
+        let step = watch.step(ready(()), ready(Event::Port(4001)), adopt).await;
+        assert!(matches!(step, Step::Stop { timed_out: false }));
+        // 即使还有端点不断到达，既不发布，也不延迟强制结束。
+        tokio::time::advance(crate::SHUTDOWN).await;
+        let step = watch.step(pending::<()>(), ready(Event::Port(4002)), adopt).await;
+        assert!(matches!(step, Step::Kill));
+        assert_eq!(pool.snapshot()[0].dial_port, Some(4000));
+
+        let mut watch = Watch::new(Duration::ZERO);
+        let hint = Event::Code(LOGIN_REQUIRED.into());
+        let step = watch.step(pending::<()>(), ready(hint), |_| false).await;
+        assert!(matches!(step, Step::Stop { timed_out: true }));
     }
 
     #[test]

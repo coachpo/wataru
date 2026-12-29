@@ -2,13 +2,16 @@
 
 #![allow(dead_code, reason = "各测试文件只用到其中一部分")]
 
+mod mapping;
+
+pub use mapping::Mapping;
 use std::{
     fs,
     net::SocketAddr,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,6 +40,31 @@ pub async fn soon<T>(work: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), work).await.expect("等待超时")
 }
 
+/// 反复检查，直到条件成立。
+pub async fn eventually(what: &str, limit: Duration, mut ready: impl FnMut() -> bool) {
+    let waiting = async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::time::timeout(limit, waiting).await.unwrap_or_else(|_| panic!("等待超时：{what}"));
+}
+
+/// 经不传播关闭的映射连接出口，存活期限足够长。
+pub async fn mapped(port: u16) -> (Mapping, Exit) {
+    let mapping = Mapping::start(port).await;
+    let view = Exit { server: Target::new("127.0.0.1", mapping.port), ..client() };
+    (mapping, view)
+}
+
+/// 早于目标建链和存活期限，且两端都已自行关闭，不能靠丢弃映射释放。
+pub async fn released_without_fin(mapping: &Mapping, release: impl Future<Output = ()>) {
+    let limit = SECOND * 5;
+    tokio::time::timeout(limit, release).await.expect("撤销通知未及时释放对端");
+    eventually("映射两端自行关闭", limit, || mapping.connections() == 0).await;
+    assert_eq!(mapping.hidden(), 2);
+}
+
 /// 由测试控制何时返回的名称解析，并记录被查询的名称。
 #[derive(Clone, Default)]
 pub struct Names(Arc<Gate>);
@@ -46,6 +74,7 @@ struct Gate {
     held: Mutex<bool>,
     released: Condvar,
     asked: Mutex<Vec<String>>,
+    answered: AtomicUsize,
 }
 
 impl Names {
@@ -55,6 +84,7 @@ impl Names {
         Resolver::with_lookup(Duration::ZERO, move |host, _| {
             gate.asked.lock().unwrap().push(host.to_owned());
             drop(gate.released.wait_while(gate.held.lock().unwrap(), |held| *held).unwrap());
+            gate.answered.fetch_add(1, Ordering::Relaxed);
             if host == "missing.test" {
                 return Err(wataru_base::Fault::new("ENOTFOUND", "getaddrinfo ENOTFOUND missing.test"));
             }
@@ -69,6 +99,12 @@ impl Names {
     pub fn release(&self) {
         *self.0.held.lock().unwrap() = false;
         self.0.released.notify_all();
+    }
+
+    pub async fn answer_pending(&self) {
+        let pending = self.asked().len();
+        self.release();
+        eventually("迟到的解析返回", SECOND * 5, || self.0.answered.load(Ordering::Relaxed) == pending).await;
     }
 
     pub fn asked(&self) -> Vec<String> {
@@ -115,6 +151,7 @@ pub fn client() -> Exit {
         avoid: None,
         connect: Duration::from_secs(5),
         heartbeat: Duration::from_secs(5),
+        stall: wataru_base::config::STALL,
     }
 }
 

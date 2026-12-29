@@ -50,7 +50,11 @@ pub struct Timer {
 
 impl Timer {
     pub fn after(delay: Duration) -> Self {
-        Self { deadline: Tick::now() + delay, sleep: Box::pin(tokio::time::sleep(delay)), wake: imp::Wake::new() }
+        Self::new(Tick::now() + delay, delay)
+    }
+
+    fn new(deadline: Tick, delay: Duration) -> Self {
+        Self { deadline, sleep: Box::pin(tokio::time::sleep(delay)), wake: imp::Wake::new() }
     }
 
     pub fn reset(&mut self, delay: Duration) {
@@ -91,7 +95,18 @@ pub async fn sleep(delay: Duration) {
 
 /// 期限到返回 `None`，从调用时算起。结果与期限同时就绪时以结果为准：进程停顿恢复后不能误杀已经完成的工作。
 pub fn within<F: Future>(limit: Duration, work: F) -> Within<F> {
-    Within { work, timer: Timer::after(limit) }
+    with_deadline(limit, |_| work)
+}
+
+/// 同 [`within`]，但沿用已经开始的总期限。
+pub fn until<F: Future>(deadline: Tick, work: F) -> Within<F> {
+    Within { work, timer: Timer::new(deadline, deadline.saturating_since(Tick::now())) }
+}
+
+/// 同 [`within`]，并把同一定时器的到期时刻交给工作方，供开始下一步前核对剩余期限。
+pub fn with_deadline<F: Future>(limit: Duration, work: impl FnOnce(Tick) -> F) -> Within<F> {
+    let timer = Timer::after(limit);
+    Within { work: work(timer.deadline()), timer }
 }
 
 pin_project! {

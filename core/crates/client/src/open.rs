@@ -7,14 +7,19 @@ use crate::{
     connection::Ends,
     metrics::{Addresses, Flow, Metrics, Protocol, Trace},
 };
-use std::{pin::pin, sync::Arc, time::Duration};
+use std::{
+    future::poll_fn,
+    pin::{Pin, pin},
+    sync::Arc,
+    task::{Context, Poll, ready},
+};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    clock::{Tick, within},
+    clock::{Tick, until},
     log::log,
 };
-use wataru_routing::{Destination, Limits, Purpose, Ready, Router};
-use wataru_tunnel::{Channel, proto::connect_status};
+use wataru_routing::{Destination, Limits, Path, Purpose, Ready, Router, Watch};
+use wataru_tunnel::{Channel, open::stage, proto::connect_status};
 
 /// 入口的运行环境，由全部本地连接共用。
 pub struct Entry {
@@ -42,6 +47,11 @@ impl Entry {
     }
 }
 
+/// 唤醒通知不保证已经覆盖本轮轮询内发生的复位。取走待决错误即放弃这条本地连接。
+pub(crate) trait Applicant: Sync {
+    fn connected(&self) -> bool;
+}
+
 /// 发起建链的本地连接。
 pub struct Origin<'a> {
     /// 应用的地址，只用于日志。
@@ -50,6 +60,7 @@ pub struct Origin<'a> {
     pub ends: Option<Ends>,
     pub check: Option<&'a Arc<Check>>,
     pub protocol: Protocol,
+    pub(crate) applicant: &'a dyn Applicant,
 }
 
 /// 已交接的业务通道。`flow` 丢弃时视为业务结束，须与通道一起保留到两端都关闭。
@@ -65,6 +76,23 @@ pub struct Refused {
     pub code: String,
 }
 
+/// 先检查本地连接再提交工作；最后一次轮询本身也可能触发撤销，交接前再检查一次，不等待。
+pub(crate) async fn before_departure<T>(
+    applicant: &dyn Applicant,
+    mut gone: Pin<&mut impl Future>,
+    mut work: Pin<&mut impl Future<Output = T>>,
+) -> Option<T> {
+    poll_fn(|cx| {
+        let mut present = |cx: &mut Context<'_>| applicant.connected() && gone.as_mut().poll(cx).is_pending();
+        if !present(cx) {
+            return Poll::Ready(None);
+        }
+        let result = ready!(work.as_mut().poll(cx));
+        Poll::Ready(present(cx).then_some(result))
+    })
+    .await
+}
+
 /// 建立一条业务通道。`gone` 在本地连接已不可用时完成。
 pub async fn open(
     entry: &Entry,
@@ -72,30 +100,37 @@ pub async fn open(
     destination: &Destination,
     gone: impl Future<Output = Fault>,
 ) -> Result<Opened, Refused> {
-    let Origin { peer, ends, check, protocol } = origin;
+    let Origin { peer, ends, check, protocol, applicant } = origin;
     let target = &destination.target;
     let trace = Trace::begin(&entry.metrics, check, target, protocol);
-    let signal = Abort::new();
     let limit = entry.limits().connect;
+    let deadline = Tick::now() + limit;
+    let (signal, deadline) = match check {
+        Some(check) => check.pending(deadline),
+        None => (Abort::new(), deadline),
+    };
     let outcome = {
-        let mut work = pin!(within(limit, connect(entry, destination, check.is_some(), &signal, limit, &trace)));
-        tokio::select! {
-            biased;
-            _ = gone => {
-                signal.abort(Fault::aborted("本地连接已关闭，取消建链"));
-                work.await
+        let opening = Opening { trace: &trace, applicant, signal: &signal };
+        let work = pin!(until(deadline, connect(entry, destination, check.is_some(), deadline, &opening)));
+        match before_departure(applicant, pin!(gone), work).await {
+            Some(Some(result)) => result,
+            Some(None) => Err(Fault::timed_out(format!("建链超时（{}ms）", limit.as_millis()))),
+            None => {
+                let fault = departed();
+                signal.abort(fault.clone());
+                Err(fault)
             }
-            result = &mut work => result,
         }
     };
-    let expired = || Err(Fault::timed_out(format!("建链超时（{}ms）", limit.as_millis())));
-    match outcome.unwrap_or_else(expired) {
-        Ok(Ready { channel, learned }) => {
-            learned.commit();
+    match signal.check().and(outcome).and_then(Ready::hand_over) {
+        Ok(channel) => {
             let upstream = match &channel {
                 Channel::Tcp(tcp) => tcp.stream().peer_addr().ok(),
                 Channel::Tunnel(_) => None,
             };
+            if let Some(check) = check {
+                check.hand_over(&channel);
+            }
             let flow = trace.hand_over(channel.meter(), Addresses { ends, upstream });
             Ok(Opened { channel, flow })
         }
@@ -109,15 +144,38 @@ pub async fn open(
     }
 }
 
+fn departed() -> Fault {
+    Fault::aborted("本地连接已关闭，取消建链")
+}
+
+struct Opening<'a> {
+    trace: &'a Trace,
+    applicant: &'a dyn Applicant,
+    signal: &'a Abort,
+}
+
+impl Watch for Opening<'_> {
+    fn stage(&self, stage: &'static str) {
+        self.trace.stage(stage);
+        // AUTH 与提交目标之间不一定让出线程。进度通知返回后仍要在 OPEN 之前撤销。
+        if stage == stage::OPEN && !self.applicant.connected() {
+            self.signal.abort(departed());
+        }
+    }
+
+    fn path(&self, path: Path) {
+        self.trace.path(path);
+    }
+}
+
 async fn connect(
     entry: &Entry,
     destination: &Destination,
     checking: bool,
-    signal: &Abort,
-    limit: Duration,
-    trace: &Trace,
+    deadline: Tick,
+    opening: &Opening<'_>,
 ) -> Result<Ready> {
     let business = Entry::purpose(entry.target.is_some(), entry.unfiltered);
     let purpose = if checking { Purpose::Check } else { business };
-    entry.router.tcp(destination, purpose, signal, Tick::now() + limit, trace).await
+    entry.router.tcp(destination, purpose, opening.signal, deadline, opening).await
 }

@@ -81,7 +81,7 @@ async fn a_connector_is_ready_only_while_the_edge_accepts_it() {
     assert_eq!((states[0].component_generation, &states[0].code), (1, &None), "恢复不需要重启");
 
     let processes = [component.pid(), component.parent()];
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert!(!processes.into_iter().any(is_alive));
 }
 
@@ -96,13 +96,13 @@ async fn an_invalid_token_is_not_retried() {
     let states = run.until(|states| states[0].state == RouteState::Failed).await;
     assert_eq!(states[0].code.as_deref(), Some("ERR_CLOUDFLARE_TOKEN"));
     // 其他退出照常退避重启。
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     let mut run = Run::eager(vec![connector(&cloudflared.path, &stage.path("Connector"), "/token")], guard());
     cloudflared.started().await.exit(1).await;
     let _second = cloudflared.started().await;
     let states = run.until(|states| states[0].component_generation == 2).await;
     assert_eq!(states[0].state, RouteState::Starting);
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 }
 
 #[tokio::test]

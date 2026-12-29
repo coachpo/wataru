@@ -53,6 +53,7 @@ tests! {
         recovery_does_not_depend_on_inherited_signal_settings
         a_stuck_role_is_killed_before_the_stop_is_answered
         a_start_is_withdrawn_when_its_launcher_leaves
+        interrupted_detach_waits_for_the_supervisor_to_exit
         a_start_that_never_listens_is_given_up
         signals_are_forwarded_and_the_exit_code_is_kept
         invalid_commands_fail_before_touching_an_instance
@@ -73,6 +74,10 @@ tests! {
         a_failed_first_listen_keeps_its_code_and_is_not_retried
         a_start_is_refused_before_anything_is_created
         a_cancelled_or_abandoned_start_leaves_nothing
+        cancellation_wins_over_a_buffered_launch_reply
+        failed_cleanup_overrides_cancellation_and_timeout
+        a_dead_supervisors_buffered_reply_cannot_confirm_start_or_cancellation
+        a_frozen_supervisor_cannot_block_cancellation
         a_lost_worker_or_a_wrong_claim_is_never_published
         a_worker_lost_after_the_claim_is_reported_as_unknown
         a_supervisor_killed_during_the_handoff_is_reported_as_unknown

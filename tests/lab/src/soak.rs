@@ -20,6 +20,7 @@ struct Counts {
     success: u64,
     failures: u64,
     cycles: u64,
+    exchanges: u64,
     bytes: u64,
 }
 
@@ -58,7 +59,7 @@ pub async fn run(model: Model, seconds: u64) {
     let empty = soak.sample("warm", 0).await;
     let entry = soak.route.proxy();
     let mut active = App::open(entry, Proxy::Socks5, soak.echo.site()).await.expect("建立隧道");
-    let mut idle = App::open(entry, Proxy::Connect, soak.echo.site()).await.expect("建立隧道");
+    let idle = App::open(entry, Proxy::Connect, soak.echo.site()).await.expect("建立隧道");
     let held = soak.sample("open", 2).await;
 
     let begin = Instant::now();
@@ -69,6 +70,7 @@ pub async fn run(model: Model, seconds: u64) {
         let block = soak.data(128 * 1024);
         let (exchanged, ()) = tokio::join!(active.exchange(&block), soak.batch());
         exchanged.expect("长连接往返");
+        soak.counts.exchanges += 1;
         soak.counts.bytes += block.len() as u64;
         if Instant::now() >= next {
             assert_eq!(soak.sample("stream", 2).await, held);
@@ -79,11 +81,13 @@ pub async fn run(model: Model, seconds: u64) {
             break;
         }
     }
-    for app in [&mut active, &mut idle] {
-        app.exchange(&soak.data(512)).await.expect("空闲之后仍可用");
+    for mut app in [active, idle] {
+        let payload = soak.data(512);
+        app.exchange(&payload).await.expect("空闲之后仍可用");
+        app.finish().await;
+        soak.counts.bytes += payload.len() as u64;
+        soak.counts.success += 1;
     }
-    active.finish().await;
-    idle.finish().await;
     assert_eq!(soak.sample("idle-reuse", 0).await, empty);
 
     next = Instant::now() + MINUTE;
@@ -160,12 +164,15 @@ impl Soak {
         .await;
         sleep(Duration::from_millis(50)).await;
         let [client, exit] = roles.map(|role| role.resources());
-        let Counts { success, failures, cycles, bytes } = self.counts;
+        let Counts { success, failures, cycles, exchanges, bytes } = self.counts;
+        // 每轮故障只在切断前接通过一次，断开期间的三次 POST 均不得到达目标。
+        let accepted = (self.echo.accepted() + self.origin.accepted()) as u64;
+        assert_eq!(accepted, success + cycles + kept as u64, "目标接入数与会话计数不符");
         println!(
             "{}",
             json!({
                 "model": self.model.name(), "phase": phase, "seconds": self.started.elapsed().as_secs(),
-                "success": success, "failures": failures, "cycles": cycles, "bytes": bytes,
+                "success": success, "failures": failures, "cycles": cycles, "exchanges": exchanges, "bytes": bytes,
                 "client": client.json(), "exit": exit.json(),
             })
         );

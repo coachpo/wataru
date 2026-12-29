@@ -256,6 +256,150 @@ struct LifecycleTests {
         }
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func cancelledLaunchRetainsCleanupFailureAfterListenerDisappears(compensatingStop: Bool, lateExit: Bool) async throws {
+        try await withFixture { model, control in
+            let saved = model.config
+            var candidate = saved
+            candidate.proxy.listenPort = "0"
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            let failCleanup: () throws -> Void = {
+                if !lateExit { control.current = ServiceSnapshot(state: .absent) }
+                throw failure
+            }
+            control.onStart = {
+                model.cancelStart()
+                if !compensatingStop { try failCleanup() }
+            }
+            control.onStop = failCleanup
+            model.submit(candidate, launch: true) { Issue.record("取消的启动不应提交") }
+            await model.operation?.value
+            #expect(model.feedbackMessage.contains(failure.message))
+            if lateExit {
+                try #require(model.recovery == .cancelledStart)
+                control.current = ServiceSnapshot(state: .absent)
+            }
+            await model.syncStatus()
+            #expect(model.snapshot.state == .absent && model.recovery == nil)
+            #expect(model.issue?.contains(failure.message) == true && model.feedbackMessage.contains(failure.message))
+            let stored = try model.store.load()
+            #expect(stored.current == saved && stored.pending == nil)
+            #expect(control.actions.filter { $0 == .stop }.count == (compensatingStop ? 1 : 0))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func cancellingDuringTheStatusRecheckPreservesTheLaunchFailure(failMark: Bool) async throws {
+        try await withFixture { model, control in
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            let lock = model.store.directory.appending(path: "config.lock")
+            control.onStart = {
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            control.onSnapshot = {
+                control.onSnapshot = nil
+                try #require(model.canCancelStart && model.issue == failure.message)
+                if failMark {
+                    try FileManager.default.removeItem(at: lock)
+                    try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+                }
+                model.cancelStart()
+            }
+            model.start()
+            await model.operation?.value
+            if failMark {
+                #expect(model.feedbackMessage.contains("重试保存") && model.feedbackMessage.contains(failure.message))
+                try FileManager.default.removeItem(at: lock)
+                try #require(model.saveCancellationIfNeeded())
+                await model.syncStatus()
+            }
+            #expect(model.snapshot.state == .absent && model.recovery == nil)
+            #expect(model.issue == failure.message && model.feedbackMessage == failure.message)
+            #expect(try model.store.load().pending == nil)
+            #expect(control.actions.filter { $0 == .start }.count == 1 && !control.actions.contains(.stop))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func retryingCancellationStorageDoesNotDismissTheCleanupFailure(failMark: Bool) async throws {
+        try await withFixture { model, control in
+            let files = FileManager.default
+            let lock = model.store.directory.appending(path: "config.lock")
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            control.onStart = {
+                if !failMark { model.cancelStart() }
+                try files.removeItem(at: lock)
+                try files.createDirectory(at: lock, withIntermediateDirectories: false)
+                if failMark { model.cancelStart() }
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            model.start()
+            await model.operation?.value
+            try #require(model.saveFailed && model.snapshot.state == .absent && model.recovery == .cancelledStart)
+            #expect(model.feedbackMessage.contains("重试保存") && model.feedbackMessage.contains(failure.message))
+            if failMark { #expect(!model.saveCancellationIfNeeded()) } else { model.abandonChange() }
+            #expect(model.feedbackMessage.contains("重试保存") && model.feedbackMessage.contains(failure.message))
+            try files.removeItem(at: lock)
+            if failMark {
+                try #require(model.saveCancellationIfNeeded())
+                await model.syncStatus()
+            } else {
+                model.abandonChange()
+            }
+            #expect(!model.saveFailed && model.recovery == nil)
+            #expect(try model.store.load().pending == nil)
+            #expect(!model.feedbackMessage.contains("重试保存") && model.feedbackMessage.contains(failure.message))
+            #expect(!control.actions.contains(.stop))
+        }
+    }
+
+    @Test(arguments: ["preferences", "replacement", "failedReload"])
+    func reloadingAfterCancellationConflictPreservesCleanupFailureAndConcurrentSave(path: String) async throws {
+        try await withFixture { model, control in
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            var other = model.config
+            other.preferences.showMenuBar.toggle()
+            let replaced = path == "replacement"
+            let replacement = PendingChange(phase: .starting, config: other)
+            control.onStart = { model.cancelStart() }
+            control.onStop = {
+                var concurrent = try model.store.load()
+                try #require(concurrent.pending?.phase == .cancelling)
+                concurrent.current = other
+                if replaced { concurrent.pending = replacement }
+                _ = try model.store.save(concurrent)
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            model.start()
+            await model.operation?.value
+            try #require(model.snapshot.state == .absent && model.recovery == .cancelledStart && model.needsReload)
+            #expect(model.feedbackMessage.contains("重新载入") && model.feedbackMessage.contains(failure.message))
+            let beforeReload = try model.store.load()
+            #expect(beforeReload.current == other && beforeReload.pending?.phase == (replaced ? .starting : .cancelling))
+
+            if path == "failedReload" {
+                let file = model.store.directory.appending(path: "config.json")
+                let saved = try Data(contentsOf: file)
+                try Data("{".utf8).write(to: file)
+                model.reload()
+                #expect(model.loadFailed && model.feedbackMessage.contains(failure.message))
+                try saved.write(to: file)
+            }
+            model.reload()
+            while model.snapshot.state == .loading || model.isRefreshing { await Task.yield() }
+            #expect(!model.needsReload && !model.saveFailed && !model.loadFailed && model.snapshot.state == .absent)
+            #expect(model.feedbackMessage.contains(failure.message) && !model.feedbackMessage.contains("重新载入"))
+            let saved = try model.store.load()
+            #expect(saved.current == other && saved.pending == (replaced ? replacement : nil))
+            if replaced { #expect(saved == beforeReload) }
+            #expect(control.actions.filter { $0 == .start }.count == 1)
+            #expect(control.actions.filter { $0 == .stop }.count == 1)
+        }
+    }
+
     @Test func unknownCancellationIsNotReplayedOrCommittedOnReopen() async throws {
         try await withFixture { model, control in
             let saved = model.config

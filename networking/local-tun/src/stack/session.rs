@@ -57,15 +57,44 @@ impl Lease {
     }
 }
 
-pub async fn expired(owner: Option<Pid>, path: Option<PathBuf>) -> io::Result<()> {
-    let mut lease = path.map(Lease::open).transpose()?;
-    while owner == getppid() {
-        sleep(Duration::from_millis(300)).await;
-        if let Some(lease) = &mut lease {
+pub struct Session {
+    owner: Pid,
+    lease: Option<Lease>,
+}
+
+impl Session {
+    pub fn open(owner: Pid, path: Option<PathBuf>) -> io::Result<Self> {
+        Ok(Self { owner, lease: path.map(Lease::open).transpose()? })
+    }
+
+    fn check(&mut self) -> io::Result<()> {
+        if let Some(lease) = &mut self.lease {
             lease.check(Instant::now())?;
         }
+        if getppid() != Some(self.owner) {
+            return Err(invalid());
+        }
+        Ok(())
     }
-    Err(invalid())
+
+    /// 编译期间也要监视租约。上一次检查与编译完成之间可能已撤销，发布就绪前再核对一次。
+    pub async fn prepare<T>(&mut self, startup: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let ready = tokio::select! {
+            error = self.expired() => return Err(error),
+            result = startup => result?,
+        };
+        self.check()?;
+        Ok(ready)
+    }
+
+    pub async fn expired(&mut self) -> io::Error {
+        loop {
+            sleep(Duration::from_millis(300)).await;
+            if let Err(error) = self.check() {
+                return error;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +103,25 @@ mod tests {
     use std::fs::{DirBuilder, OpenOptions, remove_dir, remove_file, rename};
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_revoked_during_startup_prevents_readiness() {
+        let path = std::env::temp_dir().join(format!("tun-ready-{}", std::process::id()));
+        OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).unwrap().write_all(b"one").unwrap();
+        let mut session = Session::open(getppid().unwrap(), Some(path.clone())).unwrap();
+        let startup = async {
+            remove_file(path).unwrap();
+            Ok(())
+        };
+        let result = session.prepare(startup).await;
+        assert!(result.is_err(), "租约已撤回，协议栈仍可报告就绪");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_immediately_ready_engine_cannot_outlive_its_parent() {
+        let mut session = Session::open(rustix::process::getpid(), None).unwrap();
+        assert!(session.prepare(std::future::ready(Ok(()))).await.is_err());
+    }
 
     #[test]
     fn only_a_changed_heartbeat_renews_a_live_lease() {

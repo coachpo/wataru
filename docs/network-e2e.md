@@ -4,7 +4,7 @@
 
 只在原生 Linux 一次性容器中运行。[网络工作流](../.github/workflows/networking.yml)先从 [CI Dockerfile](../.github/scripts/ci.Dockerfile) 的 `connector` 阶段准备 iproute2、nftables、libcap、[QUIC 依赖](../tests/network/quic-requirements.txt)和锁定的 cloudflared。联网准备与故障注入分开。
 
-在仓库根的干净源码副本中执行下例。内核与测试对端先在断网容器里编译一次，放入 `wataru-lab` 卷，供各项实验共用。专用网络空间初始只能有回环接口，不发布端口，不挂载实际配置。
+在仓库根的干净源码副本中执行下例。内核与测试对端先在断网容器里编译一次，放入 `wataru-lab` 卷，供各项实验共用。运行时从同一份源码的根目录读取公开 TLS 夹具、QUIC 对端和性能策略，挂载路径不必与构建时相同。专用网络空间初始只能有回环接口，不发布端口，不挂载实际配置。
 
 ```bash
 set -euo pipefail
@@ -20,6 +20,7 @@ tun=(--cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw
   cargo build --locked --release --manifest-path hosts/Cargo.toml -p wataru-app -p wataru-lab
   install /build/release/wataru-{core,lab} /out/'
 "${engine[@]}" run "${isolated[@]}" "${tun[@]}" -v wataru-lab:/bin-test:ro \
+  --add-host only-at-exit.test:127.0.0.1 \
   wataru-network bin/test-network --binaries /bin-test
 ```
 
@@ -27,7 +28,7 @@ tun=(--cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw
 
 ## 最终源码复验
 
-[完整入口](../bin/test-network)依次运行以下场景，也可只执行受影响的子命令。网络管理权限只用于模拟受损链路或真实 TUN。
+[完整入口](../bin/test-network)依次运行以下场景，也可只执行受影响的子命令。单独运行 `tcp`、`soak`、`performance` 或 `performance policy` 时同样需要上述 `--add-host`。除模拟受损链路或真实 TUN 外，`bridge` 也需要 `--cap-add NET_ADMIN`，以在隔离容器的回环接口上临时添加测试地址；单独运行它不需要 TUN 设备或转发。
 
 | 子命令 | 观察点 |
 |---|---|
@@ -36,7 +37,7 @@ tun=(--cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw
 | `packet` | [Linux TUN](linux-tun-e2e.md) 的双栈收发、设备权限、NAT 和退出回收。 |
 | `weak` | 双栈 UDP 序号和正文、QUIC、IP 内层 TCP 及 DNS。分别核对两个方向的载荷，排除本机短路。 |
 | `outage` | 持续全丢包后 TCP、UDP 和 IP 会话及 TUN 接口释放；网络恢复后仅用新会话，不重发已交付的请求。 |
-| `performance` | 建链与回显延迟、单连接及并发吞吐。另加 `policy` 比较分流开销，或加 `rules` 单测索引与路由投影。 |
+| `performance` | 建链与回显延迟、四条流的并发吞吐。核对每段转发的连接数和出口持有的目标套接字，排除本机直连。另加 `policy` 比较分流开销，或加 `rules` 单测索引与路由投影。 |
 
 持续采样分别用 `bin/test-network soak 1800`、`bin/test-network soak-udp 1800` 和 `bin/test-network packet 1800`；只有最后一项需要 TUN 权限。按相同工作集比较 CPU、RSS、FD 和排空结果，不用回环速率推断跨网质量。
 

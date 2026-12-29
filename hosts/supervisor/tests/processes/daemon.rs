@@ -292,6 +292,27 @@ pub async fn a_start_is_withdrawn_when_its_launcher_leaves() {
     fixture.finish().await;
 }
 
+pub async fn interrupted_detach_waits_for_the_supervisor_to_exit() {
+    for signal in [Signal::INT, Signal::TERM] {
+        let fixture = Fixture::new();
+        let args = fixture.detached("client", 0, json!({"mute": true}));
+        let mut launcher = fixture
+            .command(&borrowed(&args))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let worker = eventually("入口启动", async || fixture.workers().pop()).await;
+        signal_process(&launcher, signal);
+        assert_eq!(launcher.wait().await.unwrap().code(), Some(1));
+        assert!(!alive(worker["supervisor"].as_u64().unwrap() as u32));
+        assert!(!alive(worker["pid"].as_u64().unwrap() as u32));
+        assert_eq!(fixture.files(), ["client.log"]);
+        fixture.finish().await;
+    }
+}
+
 pub async fn a_start_that_never_listens_is_given_up() {
     let fixture = Fixture::new();
     let given_up = fixture.start_detached("client", 0, json!({"mute": true})).await;

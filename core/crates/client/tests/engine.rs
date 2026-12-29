@@ -10,8 +10,10 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
+    future::poll_fn,
     net::SocketAddr,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -20,11 +22,11 @@ use tokio::{
     runtime::Handle,
 };
 use wataru_base::{Abort, Fault, config::Token, events::Notice, resolve::Resolver};
-use wataru_client::{Engine, Host, Settings, Standalone, probe::Plan as Checklist};
+use wataru_client::{Bridge, Engine, Host, Settings, Standalone, probe::Plan as Checklist};
 use wataru_config::{Change, Configuration, RoutePolicy, Selection};
 use wataru_policy::{Action, Request};
 use wataru_routing::{LineID, Preview};
-use wataru_tls::{ClientTls, ServerTls, Trust};
+use wataru_tls::{BridgeIdentity, ClientTls, ServerTls, Trust};
 use wataru_tunnel::open::Identity;
 
 /// 一个出口和它专属的凭据。凭据不同，业务不可能误入别的出口而不被发现。
@@ -603,6 +605,29 @@ async fn a_failed_start_releases_what_it_opened() {
 }
 
 /// 选择本机直连时，链路检查走的也是直连，不会去碰闲置的出口。
+/// 监管者离开或调用方设了期限时，启动会停在解析监听地址这一步，本机桥此时已经在监听。
+#[tokio::test]
+async fn an_abandoned_start_leaves_nothing_listening() {
+    let port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let mut configuration = Configuration::local();
+    (configuration.inbound.listen_host, configuration.inbound.listen_port) = ("localhost".into(), 0);
+    let bridge = Some(Bridge { identity: BridgeIdentity::create(), port });
+    let engine = Engine::new(Standalone, Settings { bridge, ..Settings::new(configuration) }).unwrap();
+    {
+        let mut starting = Box::pin(engine.start());
+        assert!(poll_fn(|cx| Poll::Ready(starting.as_mut().poll(cx).is_pending())).await);
+        assert!(TcpListener::bind(("127.0.0.1", port)).await.is_err(), "本机桥应当已经在监听");
+    }
+    soon(async {
+        while TcpListener::bind(("127.0.0.1", port)).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+    soon(engine.start()).await.unwrap();
+    engine.stop().await;
+}
+
 #[tokio::test]
 async fn checks_follow_a_local_selection() {
     let lab = Lab::start().await;

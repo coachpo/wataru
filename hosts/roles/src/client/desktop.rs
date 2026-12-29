@@ -9,13 +9,14 @@ use std::{
     net::IpAddr,
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use tokio::sync::broadcast;
+use tokio::sync::oneshot;
+use uuid::Uuid;
 use wataru_base::{Abort, Fault, Result, events::event};
 use wataru_client::{
-    Bridge, Engine, Host, Listening, Prepared, Settings,
+    Bridge, Engine, Host, IpSession, Listening, Prepared, Settings,
     metrics::target_error,
     probe::{Outcome, Plan, Report},
 };
@@ -23,6 +24,7 @@ use wataru_config::{Configuration, RouteStatus};
 use wataru_process::{
     Signals,
     ipc::{Receiver, Sender},
+    startup,
 };
 use wataru_routing::LineID;
 use wataru_tls::{BridgeIdentity, Trust};
@@ -53,6 +55,7 @@ enum Message {
     },
     /// 对 `refreshOutside` 的应答，没有 `states` 表示采样失败。
     Outside {
+        id: String,
         states: Option<Vec<RouteStatus>>,
     },
     Sample {
@@ -107,8 +110,43 @@ enum Message {
 /// 由监管者管理传输组件的宿主。
 struct Shell {
     sender: Sender,
-    /// `refreshOutside` 的结果，成功时选路已经采用新的状态。
-    outside: broadcast::Sender<bool>,
+    samples: Samples,
+}
+
+/// 等待监管者答复的外层采样，键为请求标识。
+#[derive(Clone, Default)]
+struct Samples(Arc<Mutex<HashMap<String, Sample>>>);
+
+struct Sample {
+    session: IpSession,
+    /// 采样的结果，成功时选路已经采用新的状态。
+    reply: oneshot::Sender<bool>,
+}
+
+/// 采样等不到应答时，撤销请求也必须释放会话引用。
+struct Registration<'a> {
+    samples: &'a Samples,
+    id: &'a str,
+}
+
+impl Samples {
+    fn pending(&self) -> MutexGuard<'_, HashMap<String, Sample>> {
+        self.0.lock().expect("采样登记锁")
+    }
+
+    /// 答复一次采样。会话可能已经结束，而装载路由的一方还没恢复轮询，不能只看应答是否有人等待。
+    fn answer(&self, id: &str, adopt: impl FnOnce() -> bool) {
+        let Some(Sample { session, reply }) = self.pending().remove(id) else { return };
+        if !reply.is_closed() && session.is_active() {
+            let _ = reply.send(adopt());
+        }
+    }
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.samples.pending().remove(self.id);
+    }
 }
 
 impl Host for Shell {
@@ -116,11 +154,16 @@ impl Host for Shell {
         system_resolvers()
     }
 
-    fn refresh_outside(&self) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
-        Box::pin(async {
-            let mut answers = self.outside.subscribe();
-            self.sender.send(&json!({"type": "refreshOutside"}));
-            if answers.recv().await.unwrap_or_default() {
+    fn refresh_outside(&self, session: IpSession) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let id = Uuid::new_v4().to_string();
+            let (reply, answer) = oneshot::channel();
+            // 监管者核对本次会话实际使用的拨号端点。
+            let request = json!({"type": "refreshOutside", "id": id, "peer": session.peer()});
+            self.samples.pending().insert(id.clone(), Sample { session, reply });
+            let _registration = Registration { samples: &self.samples, id: &id };
+            self.sender.send(&request);
+            if answer.await.unwrap_or_default() {
                 return Ok(());
             }
             Err(Fault::new("ERR_OUTSIDE", "无法确认传输线路的路由排除项"))
@@ -139,7 +182,7 @@ impl Host for Shell {
 struct Desktop {
     parent: Parent,
     engine: Engine,
-    outside: broadcast::Sender<bool>,
+    samples: Samples,
     /// 正在进行的检查和准备。
     running: Mutex<HashMap<String, Abort>>,
     /// 已经准备好、等待提交的配置。
@@ -150,7 +193,8 @@ pub async fn run(args: Vec<String>, parent: Parent, mut messages: Receiver) -> R
     shell::guard();
     parent.report_skipped_logs("client");
     match start(args, &parent, &mut messages).await {
-        Ok((desktop, signals)) => {
+        Ok(None) => Ok(()),
+        Ok(Some((desktop, signals))) => {
             let listening = desktop.clone().listen(messages);
             let disconnected = tokio::spawn(listening);
             let stop = desktop.engine.stop();
@@ -163,7 +207,8 @@ pub async fn run(args: Vec<String>, parent: Parent, mut messages: Receiver) -> R
     }
 }
 
-async fn start(args: Vec<String>, parent: &Parent, messages: &mut Receiver) -> Result<(Arc<Desktop>, Signals)> {
+/// 启动期间监管者断开时返回 `None`。
+async fn start(args: Vec<String>, parent: &Parent, messages: &mut Receiver) -> Result<Option<(Arc<Desktop>, Signals)>> {
     // 命令行只由旧版监管者给出，它随后发来的配置也是旧格式。
     if !args.is_empty() {
         return Err(mismatched());
@@ -180,11 +225,11 @@ async fn start(args: Vec<String>, parent: &Parent, messages: &mut Receiver) -> R
         sites: site_trust(),
         ..Settings::new(Configuration::parse(configuration)?)
     };
-    let outside = broadcast::channel(4).0;
-    let shell = Shell { sender: parent.sender.clone(), outside: outside.clone() };
-    let engine = Engine::new(shell, settings)?;
+    let samples = Samples::default();
+    let engine = Engine::new(Shell { sender: parent.sender.clone(), samples: samples.clone() }, settings)?;
     tokio::spawn(parent.clone().forward(engine.subscribe(), "client"));
-    let Listening { address, .. } = engine.start().await?;
+    let Some(started) = startup(parent.supervised, Some(messages), engine.start()).await else { return Ok(None) };
+    let Listening { address, .. } = started?;
     let signals = Signals::watch();
     let configuration = engine.configuration();
     let egress = if configuration.selection.direct { "本机直连" } else { "按配置选路" };
@@ -194,8 +239,8 @@ async fn start(args: Vec<String>, parent: &Parent, messages: &mut Receiver) -> R
     }
     parent.listening(&configuration.inbound.listen_host, &address);
     let desktop =
-        Desktop { parent: parent.clone(), engine, outside, running: Mutex::default(), prepared: Mutex::default() };
-    Ok((Arc::new(desktop), signals))
+        Desktop { parent: parent.clone(), engine, samples, running: Mutex::default(), prepared: Mutex::default() };
+    Ok(Some((Arc::new(desktop), signals)))
 }
 
 impl Desktop {
@@ -204,16 +249,16 @@ impl Desktop {
         while let Some(message) = messages.recv().await {
             self.receive(message);
         }
+        self.samples.pending().clear();
     }
 
     fn receive(self: &Arc<Self>, message: Message) {
         let answer = |id: &str, result: Result<Value>| self.parent.answer(id, result, "ERR_POLICY");
         match message {
             Message::Routes { states } => self.engine.update(states),
-            Message::Outside { states } => {
-                // 与 `Routes` 按到达的次序采用，旧的采样不能盖掉随后的状态。
-                let adopted = states.map(|states| self.engine.update(states));
-                let _ = self.outside.send(adopted.is_some());
+            // 与 `Routes` 按到达的次序采用，旧的采样不能盖掉随后的状态。
+            Message::Outside { id, states } => {
+                self.samples.answer(&id, || states.map(|states| self.engine.update(states)).is_some());
             }
             Message::Sample { id } => {
                 let metrics = self.engine.sample();
@@ -362,6 +407,7 @@ fn probe_event(report: &Report) -> Map<String, Value> {
     };
     event(json!({
         "source": "probe", "probeID": report.probe_id, "caseID": report.case_id, "protocol": report.protocol,
+        "routeID": report.route_id, "componentGeneration": report.component_generation,
         "stage": report.stage, "code": report.code, "resultByte": report.result_byte,
         "elapsedMs": report.elapsed_ms, "httpStatus": report.http_status,
         "level": level, "kind": kind, "message": message,
@@ -386,4 +432,86 @@ fn probe_summary(plan: &Plan, results: &[Report], cancelled: bool) -> Map<String
         "source": "probe", "kind": "probe.summary", "probeID": plan.id, "passedCount": passed, "totalCount": total,
         "level": level, "outcome": outcome, "message": format!("{title}{label} · {passed}/{total}"),
     }))
+}
+
+#[cfg(test)]
+#[path = "../../../../core/crates/tunnel/tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use support::{PATIENCE, against_raw, soon};
+    use tokio::io::AsyncWriteExt;
+    use wataru_process::ipc::{adopt, pair};
+    use wataru_tls::Protocol;
+    use wataru_tunnel::frame::END_FRAME;
+
+    fn shell() -> (Shell, Receiver) {
+        let ((sender, _), channel) = pair().unwrap();
+        (Shell { sender, samples: Samples::default() }, adopt(channel).unwrap().1)
+    }
+
+    #[tokio::test]
+    async fn a_late_outside_reply_cannot_confirm_the_next_ip_session() {
+        let (shell, mut requests) = shell();
+        let (tunnel, _peer) = against_raw(Protocol::Packet, PATIENCE).await;
+        let previous = tokio::select! {
+            _ = shell.refresh_outside(IpSession::from(&tunnel)) => panic!("尚未收到第一份应答"),
+            request = requests.recv::<Value>() => request.unwrap(),
+        };
+        assert_eq!((&previous["type"], &previous["peer"]), (&json!("refreshOutside"), &json!(tunnel.peer())));
+        assert!(shell.samples.pending().is_empty(), "放弃等待后仍保留采样登记");
+        let mut next = shell.refresh_outside(IpSession::from(&tunnel));
+        let current = tokio::select! {
+            _ = &mut next => panic!("尚未收到第二份应答"),
+            request = requests.recv::<Value>() => request.unwrap(),
+        };
+        assert_ne!(previous["id"], current["id"]);
+        shell.samples.answer(previous["id"].as_str().unwrap(), || panic!("错误采用了第一份应答"));
+        shell.samples.answer(current["id"].as_str().unwrap(), || false);
+        assert_eq!(soon(next).await.unwrap_err().code(), "ERR_OUTSIDE");
+        assert!(shell.samples.pending().is_empty());
+    }
+
+    /// 驱动可能已经公布 END，而装载路由的任务还没恢复轮询。这时采到的地址不能盖掉之后更新的状态。
+    #[tokio::test]
+    async fn an_ended_ip_session_never_adopts_its_sample() {
+        let (shell, mut requests) = shell();
+        let (tunnel, mut peer) = against_raw(Protocol::Packet, PATIENCE).await;
+        let mut pending = shell.refresh_outside(IpSession::from(&tunnel));
+        let request = tokio::select! {
+            _ = &mut pending => panic!("尚未收到应答"),
+            request = requests.recv::<Value>() => request.unwrap(),
+        };
+        peer.write_all(&END_FRAME).await.unwrap();
+        peer.flush().await.unwrap();
+        soon(tunnel.ended()).await;
+        shell.samples.answer(request["id"].as_str().unwrap(), || panic!("已结束会话的采样仍被采用"));
+        assert_eq!(soon(pending).await.unwrap_err().code(), "ERR_OUTSIDE");
+    }
+
+    /// 分项用的是哪条线路、哪一代组件，进度和日志里都要写明。
+    #[test]
+    fn check_events_name_the_line_they_used() {
+        let report = |route: Option<&str>, generation| Report {
+            probe_id: "p".into(),
+            case_id: "c".into(),
+            protocol: wataru_client::probe::Kind::Tcp,
+            stage: "TCP/TLS".into(),
+            route_id: route.map(str::to_owned),
+            component_generation: generation,
+            code: None,
+            http_status: None,
+            result_byte: None,
+            outcome: None,
+            elapsed_ms: None,
+            finished_at: None,
+            retryable: None,
+        };
+        let event = probe_event(&report(Some("line"), Some(7)));
+        assert_eq!((&event["routeID"], &event["componentGeneration"]), (&json!("line"), &json!(7)));
+        let event = probe_event(&report(None, None));
+        assert!(!event.contains_key("routeID") && !event.contains_key("componentGeneration"));
+    }
 }

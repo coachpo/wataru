@@ -61,7 +61,7 @@ async fn unchanged_lines_keep_their_component_and_dropped_ones_are_reclaimed() {
     let states = run.until(|states| states[2].state == RouteState::Ready).await;
     assert_eq!((states[2].component_generation, states[2].dial_port), (2, Some(fresh)));
     assert_ne!(fresh, port);
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 }
 
 /// 同名线路换了参数，新旧两个组件在旧连接结束之前并存。
@@ -97,7 +97,7 @@ async fn two_versions_of_a_line_are_told_apart() {
     assert_eq!(run.pool.snapshot()[1].code.as_deref(), Some("ERR_CLOUDFLARE_DENIED"));
     run.pool.connected("cf", Some(new_port));
     assert_eq!(run.pool.snapshot()[1].code, None);
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -132,7 +132,7 @@ async fn a_uu_login_in_use_is_never_taken_over() {
     assert!(second.args().contains(&"far"));
     let states = run.until(|states| states.len() == 2 && states[1].state == RouteState::Ready).await;
     assert_eq!(numbers(&states), [3, 4]);
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -152,7 +152,7 @@ async fn a_line_dropped_while_waiting_never_starts_again() {
     // 没有组件的线路立即移除；停止之后不再接受新的线路。
     run.pool.retain(|_| false);
     assert!(run.pool.snapshot().is_empty());
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert!(run.pool.prepare(vec![uu_route("uu", &uu.path, &stage.path("UU"))], true).is_ok());
     assert_eq!(run.pool.snapshot()[0].state, RouteState::Stopped);
     assert!(uu.is_idle());
@@ -180,5 +180,5 @@ async fn registered_lines_wait_for_an_explicit_start() {
     })
     .await;
     assert_eq!(pool.snapshot()[1].outside, ["127.0.0.1"]);
-    pool.stop().await;
+    pool.stop().await.unwrap();
 }

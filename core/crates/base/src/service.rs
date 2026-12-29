@@ -32,7 +32,7 @@ pub async fn listen(host: &str, port: u16) -> Result<Listening> {
     let mut address = match literal(host) {
         Some(address) => address,
         None => {
-            let found = Resolver::new(Duration::ZERO).lookup(host, false, &Abort::new()).await?;
+            let found = Resolver::new(Duration::ZERO).lookup(host, false, &Abort::new(), None).await?;
             let usable = found.iter().find(|address| match address {
                 SocketAddr::V4(_) => true,
                 SocketAddr::V6(address) => !address.ip().is_unicast_link_local(),
@@ -126,8 +126,8 @@ pub async fn serve(
                 Ok((stream, peer)) => match slots.take() {
                     Some(slot) => accept(stream, peer, slot),
                     None => {
-                        let slot = slots.clone().wait();
-                        waiting.spawn(async move { (within(HANDBACK, slot).await, stream, peer) });
+                        let slot = within(HANDBACK, slots.clone().wait());
+                        waiting.spawn(async move { (slot.await, stream, peer) });
                     }
                 },
                 // 单次 accept 失败不能中断其他会话。
@@ -157,7 +157,7 @@ fn code_of(error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
+    use tokio::{io::AsyncReadExt, time::timeout};
 
     #[tokio::test]
     async fn reports_the_port_that_is_taken() {
@@ -166,6 +166,43 @@ mod tests {
         let fault = listen("127.0.0.1", port).await.err().unwrap();
         assert_eq!(fault.code(), "EADDRINUSE");
         assert_eq!(fault.to_string(), format!("端口 {port} 已被占用"));
+    }
+
+    #[tokio::test]
+    async fn scheduling_a_waiter_cannot_extend_the_acceptance_window() {
+        let listening = listen("127.0.0.1", 0).await.unwrap();
+        let slots = Slots::new(1);
+        let held = slots.take().unwrap();
+        let mut client = TcpStream::connect(listening.address).await.unwrap();
+        let run = serve(&listening, &slots, |_| {}, |_, _, _| panic!("超过归还期限仍接入"));
+        tokio::pin!(run);
+
+        // 单线程运行时里唯一的后台任务是等待空位的连接。accept 已完成，还没有调度它。
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let accepted = async {
+            while metrics.num_alive_tasks() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut run => unreachable!(),
+            result = timeout(Duration::from_secs(5), accepted) => result.unwrap(),
+        }
+        tokio::time::pause();
+        tokio::time::advance(HANDBACK * 4 / 5).await;
+        // 第 80 毫秒才得以运行，原期限过后再归还名额。
+        sleep(HANDBACK / 2).await;
+        tokio::time::resume();
+        drop(held);
+        tokio::select! {
+            biased;
+            _ = run => unreachable!(),
+            read = timeout(Duration::from_secs(5), client.read_u8()) => {
+                assert_eq!(read.unwrap().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
+        assert_eq!(slots.used(), 0);
     }
 
     #[tokio::test]

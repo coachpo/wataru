@@ -235,9 +235,17 @@ fn reencoded_responses_carry_the_same_message_to_every_client() {
 
         let old = random.below(3) == 0;
         let connection = random.pick(&["", "Connection: close\r\n", "Connection: keep-alive\r\n"]);
-        let request = client(method, old, connection);
+        let mut request = client(method, old, connection);
         let mut out = BytesMut::new();
-        let (writer, keep) = response_out(&head, &request, &mut out);
+        let gzip = !bodiless && head.headers.has_token("transfer-encoding", "gzip");
+        if old && gzip {
+            assert!(response_out(&head, &request, &mut out).is_err());
+            assert!(out.is_empty(), "拒绝转发时不能写出源站状态行");
+            // 同一份样本给 HTTP/1.1 客户端，仍须逐字节核对正文与尾部。
+            request = client(method, false, connection);
+        }
+        let old = request.version == Version::Http10;
+        let (writer, keep) = response_out(&head, &request, &mut out).unwrap();
         copy(head.framing, writer, &mut input, &mut out);
         assert!(input.is_empty());
         assert!(request.keep_alive || !keep);
@@ -254,6 +262,9 @@ fn reencoded_responses_carry_the_same_message_to_every_client() {
         assert_eq!(received.headers.has_token("connection", "close"), !keep);
         assert_eq!(received.headers.all("date").count(), 1);
         assert!(!old || received.headers.get("transfer-encoding").is_none(), "{wire:?}");
+        if gzip {
+            assert_eq!(received.headers.get("transfer-encoding"), Some(&b"gzip, chunked"[..]));
+        }
         assert_eq!(forwarded(&received.headers), pairs(&sample.kept), "{wire:?}");
         let (body, trailers) = drain(received.framing, &mut out, !keep);
         let expected = if received.framing == Framing::Chunked { pairs(&sample.trailers) } else { json!([]) };

@@ -17,14 +17,16 @@ jobs:
       - name: Build the kernel and the measuring peers once
         run: |
           mkdir "$RUNNER_TEMP/lab"
+          # Keep the build path out of the test containers to catch non-relocatable peers.
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/out" wataru-network bash -ec '
+            -v "$PWD:/checkout:ro" -w /checkout -v "$RUNNER_TEMP/lab:/out" wataru-network bash -ec '
               cargo build --locked --release --manifest-path hosts/Cargo.toml -p wataru-app -p wataru-lab
               install /build/release/wataru-{core,lab} /out/
             '
       - name: Run real packet and traffic-control tests in a private namespace
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+            --add-host only-at-exit.test:127.0.0.1 \
             --cap-add NET_ADMIN --device /dev/net/tun:/dev/net/tun:rw \
             --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
@@ -32,6 +34,7 @@ jobs:
       - name: Compare proxy throughput and latency with policy enabled
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+            --add-host only-at-exit.test:127.0.0.1 \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" wataru-network bash -ec '
               bin/test-network --binaries /bin-test performance policy
               bin/test-network --binaries /bin-test performance rules
@@ -55,6 +58,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+            --add-host only-at-exit.test:127.0.0.1 \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
             wataru-network bin/test-network --binaries /bin-test soak 1800
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \

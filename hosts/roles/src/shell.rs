@@ -13,7 +13,7 @@ use wataru_process::{
     Signals,
     ipc::{self, Receiver, Sender},
     log::{exit, fail, guard_panics, on_skipped},
-    raise_file_limit,
+    raise_file_limit, startup,
 };
 
 /// 停机时留给会话收尾的时间。监管者在 5 秒后强制结束进程。
@@ -41,8 +41,8 @@ pub struct Parent {
 
 impl Parent {
     /// 取得父进程传入的通道。须在派生任何子进程之前调用。
-    pub fn inherited(env: &crate::config::Env) -> Option<(Self, Receiver)> {
-        let enabled = |name| env.get(name) == Some("1");
+    pub fn inherited() -> Option<(Self, Receiver)> {
+        let enabled = |name| std::env::var_os(name).is_some_and(|value| value == "1");
         let (sender, receiver) = ipc::inherited()?.ok()?;
         let supervised = enabled("WATARU_SUPERVISED");
         let desktop = supervised && enabled("WATARU_DESKTOP");
@@ -113,6 +113,14 @@ impl Parent {
     }
 }
 
+/// 启动期间监管者断开时放弃启动，返回 `None`。`parent` 为空表示直接在终端运行。
+pub async fn started<T>(parent: Option<&mut (Parent, Receiver)>, start: impl Future<Output = T>) -> Option<T> {
+    match parent {
+        Some((parent, messages)) => startup(parent.supervised, Some(messages), start).await,
+        None => Some(start.await),
+    }
+}
+
 /// 等到需要停机，再用 `stop` 收尾。`parent` 在父进程断开时完成。
 pub async fn until_stopped(
     signals: Signals,
@@ -139,7 +147,7 @@ mod tests {
     };
     use wataru_base::events::Publisher;
 
-    /// 监管者停止读取期间事件只会丢失，不会无限积压；恢复后补记丢失的条数。
+    /// 监管者停止读取期间事件只会丢失，不会无限积压。每次拥塞各自补记丢失的条数，写在之后的事件之前。
     #[tokio::test]
     async fn a_congested_channel_loses_events_but_never_the_count() {
         const TOTAL: u64 = 20_000;
@@ -148,7 +156,7 @@ mod tests {
         let parent = Parent { sender, supervised: true, desktop: true };
         tokio::spawn(parent.forward(publisher.subscribe(), "client"));
         for index in 0..TOTAL {
-            publisher.publish(event(json!({"kind": "test", "message": "x".repeat(200)})));
+            publisher.publish(event(json!({"kind": "test", "index": index, "message": "x".repeat(200)})));
             if index % 100 == 0 {
                 tokio::task::yield_now().await;
             }
@@ -160,7 +168,10 @@ mod tests {
                 let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 match message["event"]["kind"].as_str() {
                     Some("event.gap") => lost += message["event"]["count"].as_u64().unwrap(),
-                    _ => delivered += 1,
+                    _ => {
+                        assert_eq!(message["event"]["index"], delivered + lost);
+                        delivered += 1;
+                    }
                 }
             }
             (delivered, lost)

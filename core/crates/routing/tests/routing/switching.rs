@@ -73,7 +73,7 @@ async fn only_new_business_moves_and_open_streams_finish_where_they_are() {
     let pair = Pair::start().await;
     let router = pair.router(json!({}));
     let watch = Recorder::default();
-    let long = open(&router, &target("long.test", 443), Purpose::Business, &watch).await.unwrap();
+    let long = open(&router, &target("long.test", 443), Purpose::Business, &watch).await.unwrap().hand_over().unwrap();
     assert_eq!(router.generation(), 1);
     switch(&router, &[pair.far()], json!({})).await;
     assert_eq!((router.generation(), &router.sample()["generation"]), (2, &json!(2)));
@@ -82,7 +82,7 @@ async fn only_new_business_moves_and_open_streams_finish_where_they_are() {
     assert_eq!((reply.unwrap().as_str(), &watch.path()["endpointID"]), ("far", &json!("other")));
     // 旧连接占着旧线路，宿主还不能停止它的组件。
     assert_eq!(pair.released(), []);
-    assert_eq!(exchange(&long.channel, "still here").await.unwrap(), "near");
+    assert_eq!(exchange(&long, "still here").await.unwrap(), "near");
     drop(long);
     eventually(|| pair.released() == [line_id(&pair.near())]).await;
     assert_eq!(pair.near.opened(), ["long.test:443"]);

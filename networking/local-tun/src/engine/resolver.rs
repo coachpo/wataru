@@ -2,7 +2,7 @@
 //!
 //! 绝不交给系统解析器：它可能正由同一组分域 DNS 接管，会把虚拟地址当成结果返回。
 
-use super::{Family, random};
+use super::{Family, handle::DEADLINE, random};
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
@@ -11,11 +11,12 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
 };
-use wataru_base::clock::within;
+use wataru_base::clock::{Tick, within};
 use wataru_dns::{Transport, wire};
 
-/// 等待一个服务器的时间，UDP 与 TCP 分别计算。
+/// 单次询问的上限。整轮还要给规则复核和应答交付留出时间。
 const TIMEOUT: Duration = Duration::from_secs(2);
+const LOOKUP: Duration = DEADLINE.saturating_sub(Duration::from_secs(1));
 
 const A: u16 = 1;
 const AAAA: u16 = 28;
@@ -27,12 +28,15 @@ const HEADER: usize = 12;
 /// 依次询问各服务器，每个只问一次。只有没得到有效应答时才换下一个：名称不存在和服务器报告的错误都是结论。
 /// 应答在 UDP 上放不下时改用 TCP 重问，之后的服务器也用 TCP。
 pub async fn lookup(host: &str, family: Family, servers: &[SocketAddr]) -> Option<Vec<IpAddr>> {
+    let deadline = Tick::now() + LOOKUP;
     let packet = question(host, if family == Family::V4 { A } else { AAAA });
     let query = wire::parse_query(&packet).expect("自己写出的查询有效");
     let mut use_tcp = false;
-    for server in servers {
+    for (index, server) in servers.iter().enumerate() {
+        let remaining = servers.len() - index;
         if !use_tcp {
-            match within(TIMEOUT, ask_udp(*server, &packet)).await.flatten() {
+            // UDP 截断时会在同一台服务器上多问一次，之后只用 TCP。
+            match within(budget(deadline, remaining + 1)?, ask_udp(*server, &packet)).await.flatten() {
                 None => continue,
                 Some(reply) if is_truncated(&reply) => use_tcp = true,
                 Some(reply) => match validated(reply, &query) {
@@ -41,12 +45,22 @@ pub async fn lookup(host: &str, family: Family, servers: &[SocketAddr]) -> Optio
                 },
             }
         }
-        let reply = within(TIMEOUT, ask_tcp(*server, &packet)).await.flatten();
+        let reply = within(budget(deadline, remaining)?, ask_tcp(*server, &packet)).await.flatten();
         if let Some(reply) = reply.and_then(|reply| validated(reply, &query)) {
             return wire::addresses(&reply, &query);
         }
     }
     None
+}
+
+/// 尽量给后续每次询问保留 1.5 秒，余量充足时仍能等满 2 秒。时间不足就均分剩余期限。
+fn budget(deadline: Tick, attempts: usize) -> Option<Duration> {
+    let left = deadline.saturating_since(Tick::now());
+    let attempts = u32::try_from(attempts).expect("解析器数量有限");
+    let reserved = Duration::from_millis(1500) * (attempts - 1);
+    let limit = left.saturating_sub(reserved).max(left / attempts).min(TIMEOUT);
+    // within 即使在零期限也会先轮询工作，TCP 可能已经开始连接。
+    (!limit.is_zero()).then_some(limit)
 }
 
 /// 要求递归的查询，不带 EDNS。事务号随机，其他主机难以伪造应答。

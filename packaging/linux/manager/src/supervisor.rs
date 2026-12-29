@@ -6,7 +6,7 @@
 use crate::{
     control::{Action, Request, request},
     package::{Package, Role},
-    service::{Component, Service},
+    service::{Component, Observation, Service},
     settings::Settings,
 };
 use serde::Serialize;
@@ -104,12 +104,15 @@ pub async fn serve(package: Package, role: Option<Role>, report: impl AsyncFnOnc
                 }
             }
         };
-        let (reply, last) = select! {
+        let (reply, mut last) = select! {
             last = operate(&services, &mut queue) => last,
             never = listen => never,
         };
         // 应答之前就撤下实例：命令返回后立即再次启动，不能遇到即将退出的监管者。
         let closed = channel.close();
+        if let Err(fault) = &closed {
+            last.errors.push(fault.to_string());
+        }
         let _ = reply.send(Ok(last));
         // 已接入的调用方都会得到答复，之后才能退出。
         drop(queue);
@@ -167,13 +170,14 @@ async fn apply(services: &[Service; 3], action: Action, role: Option<Role>) -> R
 }
 
 async fn snapshot(services: &[Service; 3], role: Option<Role>) -> BTreeMap<Role, Component> {
-    let view = async |service: &Service| {
+    async fn inspect(service: &Service, role: Option<Role>) -> Option<Observation<'_>> {
         let selected = role.is_none_or(|role| service.role == role);
-        if selected { Some((service.role, service.snapshot().await)) } else { None }
-    };
+        if selected { Some(service.inspect().await) } else { None }
+    }
     let [server, uu, cloudflare] = services;
-    let (server, uu, cloudflare) = tokio::join!(view(server), view(uu), view(cloudflare));
-    [server, uu, cloudflare].into_iter().flatten().collect()
+    let (server, uu, cloudflare) = tokio::join!(inspect(server, role), inspect(uu, role), inspect(cloudflare, role));
+    // 监管者只有一个线程。此后不再让出执行权，自动重启就不会插入各组件的取样之间。
+    [server, uu, cloudflare].into_iter().flatten().map(Observation::snapshot).collect()
 }
 
 /// 应答一个管理命令。请求与应答都以关闭写方向结束。

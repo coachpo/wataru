@@ -122,7 +122,7 @@ impl Lab {
     async fn open_port(&self, id: u64, address: &str, port: u16) -> Action {
         let source = SocketAddr::from(([192, 0, 2, 1], 52000));
         let target = SocketAddr::new(address.parse().unwrap(), port);
-        self.decider.tcp(Connection { id, source, target }).await
+        self.decider.tcp(Connection { id, source, target }, &|| true).await
     }
 
     async fn open(&self, id: u64, address: &str) -> Action {
@@ -132,7 +132,7 @@ impl Lab {
     /// 向虚拟解析器查询，得到完整的应答报文。报文必须合法，并且与问题相符。
     async fn exchange(&self, host: &str, kind: u16, id: u64) -> Option<Vec<u8>> {
         let question = query(host, kind, id as u16);
-        let reply = self.decider.dns(id, &question).await?;
+        let reply = self.decider.dns(id, &question, &|| true).await?;
         let parsed = wire::parse_query(&question).unwrap();
         let checked = wire::inspect_response(reply.clone().into(), &parsed, Transport::Udp).unwrap();
         assert_eq!(checked.packet, reply);

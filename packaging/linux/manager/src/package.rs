@@ -58,17 +58,22 @@ pub struct Environment {
 }
 
 impl Environment {
-    /// 空值与未设置相同。
+    /// 空值与未设置相同。无法表示的目录不能回退到另一份配置或另一实例。
     pub fn inherited() -> Result<Self> {
         let home = env::var("HOME").map_err(|_| Fault::plain("需要设置 HOME"))?;
+        let xdg = |name: &str, default: &str| match env::var(name) {
+            Ok(path) if !path.is_empty() => Ok(path),
+            Ok(_) | Err(env::VarError::NotPresent) => Ok(format!("{home}/{default}")),
+            Err(env::VarError::NotUnicode(_)) => Err(Fault::plain(format!("{name} 必须是 UTF-8 路径"))),
+        };
         let pick = |name: &str, default: &str| {
             env::var(name).ok().filter(|value| !value.is_empty()).unwrap_or_else(|| default.to_owned())
         };
         Ok(Self {
             lang: pick("LANG", "C.UTF-8"),
             term: pick("TERM", "dumb"),
-            config_home: pick("XDG_CONFIG_HOME", &format!("{home}/.config")),
-            state_home: pick("XDG_STATE_HOME", &format!("{home}/.local/state")),
+            config_home: xdg("XDG_CONFIG_HOME", ".config")?,
+            state_home: xdg("XDG_STATE_HOME", ".local/state")?,
             home,
         })
     }

@@ -462,8 +462,9 @@ final class EntryCollection {
         }
         model.guardChanges {
             if model.showWizard && !model.persistWizard() { return }
-            guard self.entries.allSatisfy({ $0.model.saveCancellationIfNeeded() }) else {
-                model.issue = "请先处理未保存的取消请求。"
+            if let failed = self.entries.first(where: { !$0.model.saveCancellationIfNeeded() }) {
+                self.selected = failed
+                if keepRunning == true { self.openConsole() }
                 return
             }
             let active = self.entries.filter { $0.model.snapshot.state != .absent }
@@ -544,14 +545,25 @@ final class EntryCollection {
             defer { stoppingAll = false }
             for (entry, expected) in owners {
                 let model = entry.model
+                var confirmed = false
                 model.serial(.stopping) { _ in
                     try await model.stop(expected)
                     model.reconcile()
+                } success: {
+                    confirmed = true
                 }
                 await model.operation?.value
-                if model.snapshot.state != .absent {
-                    selected = entry
-                    model.issue = model.issue ?? DesktopError.conflict.message
+                // 失败后的核对也可能得到 absent，只有本次停止的成功回执才允许继续。
+                guard confirmed, model.snapshot.state == .absent else {
+                    let message = model.issue ?? DesktopError.conflict.message
+                    model.issue = message
+                    // 全停确认不包含丢弃另一入口的表单。切换窗口会销毁视图中的未保存输入。
+                    let current = selected.model
+                    if current !== model && (current.dirty || current.showWizard) {
+                        current.issue = "未确认“\(entry.name)”停止：\(message)"
+                    } else {
+                        selected = entry
+                    }
                     return
                 }
             }

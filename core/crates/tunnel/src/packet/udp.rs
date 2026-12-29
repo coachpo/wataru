@@ -12,10 +12,10 @@ use std::{
 use tokio::{io::Interest, net::UdpSocket};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    clock::{sleep, within},
+    clock::{Tick, sleep, within},
     fault::TIMED_OUT,
     log::log,
-    resolve::{Lookup, literal},
+    resolve::{UdpLookup, literal},
 };
 
 const MAX_IPV4: usize = 65507;
@@ -30,28 +30,42 @@ thread_local! {
     static DATAGRAM: RefCell<Vec<u8>> = RefCell::new(vec![0; LARGEST]);
 }
 
-/// 解析目标并绑定对端。成功只说明本地已就绪，不代表目标可达。
-pub async fn connect(target: &Target, lookup: &impl Lookup, signal: &Abort) -> Result<UdpSocket> {
+/// 在调用方的建链期限内解析目标并绑定对端。成功只说明本地已就绪，不代表目标可达。
+pub async fn connect(target: &Target, lookup: &impl UdpLookup, signal: &Abort, deadline: Tick) -> Result<UdpSocket> {
+    let check = || {
+        signal.check()?;
+        if Tick::now() >= deadline {
+            return Err(Fault::timed_out("UDP 建链超时"));
+        }
+        Ok(())
+    };
     let mut address = match literal(&target.host) {
         Some(address) => address,
         None => {
-            let found = lookup.resolve(&target.host, signal).await;
+            check()?;
+            let found = lookup.resolve_udp(&target.host, signal, deadline).await;
             let found = found.map_err(|fault| match signal.reason() {
                 Some(reason) if reason.is(TIMED_OUT) => Fault::new(TARGET_DNS, "UDP 目标解析超时"),
                 Some(reason) => reason,
+                None if fault.is(TIMED_OUT) => Fault::new(TARGET_DNS, "UDP 目标解析超时"),
                 None => Fault::new(TARGET_DNS, fault.to_string()),
             })?;
+            signal.check()?;
+            if Tick::now() >= deadline {
+                return Err(Fault::new(TARGET_DNS, "UDP 目标解析超时"));
+            }
             *found.first().ok_or_else(|| Fault::new(TARGET_DNS, "UDP 目标没有地址"))?
         }
     };
-    signal.check()?;
     address.set_port(target.port);
     let local: SocketAddr =
         if address.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    check()?;
     let socket = UdpSocket::bind(local).await?;
     // macOS 以发送缓冲的大小限制单个数据报，默认只有 9216 字节。
     #[cfg(target_os = "macos")]
     socket2::SockRef::from(&socket).set_send_buffer_size(LARGEST)?;
+    check()?;
     socket.connect(address).await?;
     Ok(socket)
 }
@@ -63,14 +77,14 @@ pub async fn relay(wire: Tunnel, socket: UdpSocket, stall: Duration, meter: &Met
         let result = tokio::select! {
             biased;
             result = send(&wire, &socket, stall, meter) => result,
-            fault = receive(&wire, &socket, stall, meter) => Err(fault),
+            fault = receive(&wire, &socket, meter) => Err(fault),
         };
         drop(socket);
         meter.end_read();
         meter.end_write();
         result
     };
-    let result = relay_device(&wire, stall, forwarding).await;
+    let result = relay_device(&wire, stall, "UDP 回包排空超时", forwarding).await;
     meter.close();
     result
 }
@@ -116,7 +130,7 @@ async fn persist<F: Future<Output = io::Result<usize>>>(
     }
 }
 
-async fn receive(wire: &Tunnel, socket: &UdpSocket, stall: Duration, meter: &Meter) -> Fault {
+async fn receive(wire: &Tunnel, socket: &UdpSocket, meter: &Meter) -> Fault {
     loop {
         let datagram = match next(socket).await {
             Ok(datagram) => datagram,
@@ -128,7 +142,7 @@ async fn receive(wire: &Tunnel, socket: &UdpSocket, stall: Duration, meter: &Met
         }
         meter.add_down(size);
         if wire.congested()
-            && let Err(fault) = relieved(wire, socket, stall).await
+            && let Err(fault) = relieved(wire, socket).await
         {
             return fault;
         }
@@ -139,7 +153,7 @@ async fn receive(wire: &Tunnel, socket: &UdpSocket, stall: Duration, meter: &Met
 ///
 /// UDP 无法反压远端：下行阻塞时只能整包丢弃，不能无限累积，也不能切开数据报。突发的回包也会占满队列，
 /// 但那只是发送任务还没轮到，此时停读即可，后面的回包留在系统的接收缓冲里。
-async fn relieved(wire: &Tunnel, socket: &UdpSocket, stall: Duration) -> Result<()> {
+async fn relieved(wire: &Tunnel, socket: &UdpSocket) -> Result<()> {
     if let Some(ready) = within(BRIEF, wire.writable()).await {
         return ready;
     }
@@ -154,11 +168,11 @@ async fn relieved(wire: &Tunnel, socket: &UdpSocket, stall: Duration) -> Result<
             dropped += 1;
         }
     };
-    let ready = within(stall, waiting).await;
+    let ready = waiting.await;
     if dropped > 0 {
         log(format_args!("UDP 下行阻塞，丢弃 {dropped} 个回包"));
     }
-    ready.unwrap_or_else(|| Err(Fault::timed_out("UDP 回包排空超时")))
+    ready
 }
 
 /// 下一个回包，附长度前缀。目标不可达等异步错误同样在这里返回。

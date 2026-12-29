@@ -48,6 +48,19 @@ pub async fn channel(protocol: Protocol) -> (TlsStream, TlsStream) {
     channel_over(client, server, protocol).await
 }
 
+/// 在建立连接之前限制接收窗口，保证对端停读时最后一批记录仍滞留在发送侧。
+#[cfg(target_os = "linux")]
+pub async fn narrow(protocol: Protocol) -> (TlsStream, TlsStream) {
+    let listener = tokio::net::TcpSocket::new_v4().unwrap();
+    listener.set_recv_buffer_size(4096).unwrap();
+    listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = listener.listen(1).unwrap();
+    let client = tokio::net::TcpSocket::new_v4().unwrap();
+    client.set_send_buffer_size(4096).unwrap();
+    let (client, server) = tokio::join!(client.connect(listener.local_addr().unwrap()), listener.accept());
+    channel_over(client.unwrap(), server.unwrap().0, protocol).await
+}
+
 pub async fn channel_over(client: TcpStream, server: TcpStream, protocol: Protocol) -> (TlsStream, TlsStream) {
     let provider = Arc::new(default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap();
@@ -63,8 +76,8 @@ pub async fn channel_over(client: TcpStream, server: TcpStream, protocol: Protoc
     accept.send_tls13_tickets = 0;
     let name = ServerName::try_from("localhost").unwrap();
     let (client, server) = tokio::join!(
-        TlsConnector::from(Arc::new(dial)).connect(name, client),
-        TlsAcceptor::from(Arc::new(accept)).accept(server)
+        TlsConnector::from(Arc::new(dial)).connect(name, wataru_tls::Transport::from(client)),
+        TlsAcceptor::from(Arc::new(accept)).accept(wataru_tls::Transport::from(server))
     );
     let (mut client, mut server) = (client.unwrap(), server.unwrap());
     client.get_mut().1.set_buffer_limit(None);

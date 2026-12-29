@@ -10,12 +10,12 @@ use rustls::{
     },
     version::{TLS12, TLS13},
 };
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use wataru_base::{
     Fault, Result,
-    clock::within,
+    clock::{Tick, with_deadline},
     dial::Dial,
     resolve::{Lookup, Resolver},
 };
@@ -65,17 +65,25 @@ pub struct TlsDial<'a, L = Resolver> {
 impl<L: Lookup> TlsDial<'_, L> {
     /// 只尝试一次。返回错误时没有向对端发送过任何应用字节。
     pub async fn connect(&self) -> Result<TlsStream> {
-        let timeout = self.dial.timeout;
-        let connected = self.dial.signal.run(within(timeout, self.establish())).await?;
-        connected.unwrap_or_else(|| Err(Fault::timed_out(format!("TLS 建连超时（{}ms）", timeout.as_millis()))))
+        let work = with_deadline(self.dial.timeout, |deadline| self.open(deadline));
+        self.dial.signal.run(work).await?.ok_or_else(|| self.timed_out())?
     }
 
-    async fn establish(&self) -> Result<TlsStream> {
+    fn timed_out(&self) -> Fault {
+        Fault::timed_out(format!("TLS 建连超时（{}ms）", self.dial.timeout.as_millis()))
+    }
+
+    /// 与后续认证共用调用方的总期限和取消监听，不另行计时。
+    pub async fn open(&self, deadline: Tick) -> Result<TlsStream> {
         let name = server_name(self.name)?;
-        let stream = self.dial.open(&AtomicBool::new(false)).await?;
+        let stream = self.dial.open(deadline).await?.ok_or_else(|| self.timed_out())?;
+        if Tick::now() >= deadline {
+            return Err(self.timed_out());
+        }
         let (connector, wanted) =
             if self.packet { (&self.tls.packet, Protocol::Packet) } else { (&self.tls.tcp, Protocol::Tcp) };
-        let connecting = connector.connect_with(name, stream, |connection| connection.set_buffer_limit(None));
+        let connecting = connector
+            .connect_with(name, crate::Transport::from(stream), |connection| connection.set_buffer_limit(None));
         let stream = TlsStream::from(connecting.await.map_err(fault::handshake)?);
         match stream.get_ref().1.alpn_protocol().and_then(Protocol::from_alpn) {
             Some(protocol) if protocol == wanted => Ok(stream),

@@ -31,13 +31,14 @@ jobs:
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             --add-host only-at-exit.test:127.0.0.1 \
-            -v "$PWD:/src:ro" -v "$RUNNER_TEMP/lab:/bin-test:ro" \
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
             -e WATARU_CORE=/bin-test/wataru-core wataru-network /bin-test/wataru-lab transport
       - name: Test login, transport faults and both tunnel protocols
         run: |
           # The frozen TURN/TCP case needs a small send buffer; IP forwarding is
           # restricted to the disposable container's private network namespace.
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+            --add-host only-at-exit.test:127.0.0.1 \
             --sysctl net.ipv4.tcp_wmem="4096 16384 65536" --cap-add NET_ADMIN \
             --device /dev/net/tun:/dev/net/tun:rw --sysctl net.ipv4.ip_forward=1 \
             --sysctl net.ipv6.conf.all.forwarding=1 \

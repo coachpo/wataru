@@ -6,10 +6,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
-use tokio::{
-    select,
-    sync::{mpsc, watch},
-};
+use tokio::{select, sync::mpsc};
 use wataru_base::Abort;
 use wataru_process::ipc;
 use wataru_transports::Pool;
@@ -29,16 +26,14 @@ pub async fn relay(mut messages: ipc::Receiver, mut attribution: Option<Attribut
 /// 一代入口的归因状态。
 pub struct Attribution {
     pool: Pool,
-    /// 链路检查始终经过的所选线路，随切换更新。
-    selected: watch::Receiver<String>,
     /// 进行中的检查里已经结束的分项。每个分项只在结束时归因一次，线路此后的变化不能改写它的结论。
     finished: HashMap<String, Vec<Value>>,
     exited: Abort,
 }
 
 impl Attribution {
-    pub fn new(pool: Pool, selected: watch::Receiver<String>, exited: Abort) -> Self {
-        Self { pool, selected, finished: HashMap::new(), exited }
+    pub fn new(pool: Pool, exited: Abort) -> Self {
+        Self { pool, finished: HashMap::new(), exited }
     }
 
     async fn apply(&mut self, message: FromWorker) -> FromWorker {
@@ -48,8 +43,10 @@ impl Attribution {
                 FromWorker::Event { event: self.explain(route.as_deref(), event).await }
             }
             FromWorker::ProbeProgress { id, data, event } => {
-                let route_id = self.selected.borrow().clone();
-                let data = self.explain(Some(&route_id), data).await;
+                // 所选线路不能证明这一步已经经过当前组件。没有写明线路和代次时保留入口自己的报告。
+                let route = data.get("routeID").and_then(Value::as_str).map(str::to_owned);
+                let traced = data.get("componentGeneration").is_some_and(Value::is_u64);
+                let data = if traced { self.explain(route.as_deref(), data).await } else { data };
                 if data.contains_key("outcome") {
                     self.finished.entry(id.clone()).or_default().push(Value::Object(data.clone()));
                 }

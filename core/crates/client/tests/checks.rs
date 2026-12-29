@@ -21,10 +21,11 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
     task::JoinHandle,
 };
 use tokio_rustls::TlsAcceptor;
-use wataru_base::{Abort, Fault, Target, clock::Tick, service::listen};
+use wataru_base::{Abort, Fault, Target, clock::Tick, service::listen, sock::reset};
 use wataru_client::{
     checks::Checks,
     connection::Local,
@@ -33,6 +34,7 @@ use wataru_client::{
     probe::{Outcome, Plan, Report, Runner},
     socks5,
 };
+use wataru_routing::Options;
 use wataru_tls::{Trust, WebTls};
 use wataru_tunnel::Tcp;
 
@@ -73,6 +75,58 @@ fn runner(lab: &TestEntry, entry: SocketAddr) -> Runner {
 
 fn fixed_plan() -> Value {
     json!({"probeID": "p", "mode": "fixed", "cases": [{"caseID": "c", "protocol": "TCP"}]})
+}
+
+/// 等待组件、实际拨号、收到复位时分别是三代组件。每一步和结论都必须保留拨号的那一代。
+#[tokio::test]
+async fn checks_keep_the_component_used_to_dial() {
+    let helper = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = helper.local_addr().unwrap();
+    let uu = json!({"deviceID": "device", "exitHost": "127.0.0.1", "exitPort": 57723});
+    let plan = plan(
+        address,
+        json!({
+            "routes": [{"id": "line", "endpointID": "exit", "kind": "uu", "uu": uu}],
+            "selection": {"routeID": "line", "policy": "locked"},
+        }),
+    );
+    let states = |generation, session| {
+        serde_json::from_value(json!([{
+            "id": "line", "kind": "uu", "endpointID": "exit", "state": "ready", "componentGeneration": generation,
+            "dialHost": address.ip(), "dialPort": address.port(), "identity": "authorized", "session": session,
+            "generation": 1, "route": "p2p", "connections": 0,
+        }]))
+        .unwrap()
+    };
+    let router = router_with(plan, TOKEN, Options { monitor: false, ..Options::default() });
+    router.update(states(6, "connecting"));
+    let lab = TestEntry::over(router.clone(), Some(Target::new("target.test", 443)), false);
+    let (entry, _task) = serve_entry(&lab).await;
+    let (sender, mut reports) = mpsc::unbounded_channel();
+    let (runner, plan) = (runner(&lab, entry), Plan::parse(&fixed_plan(), true).unwrap());
+    let checking = tokio::spawn(async move {
+        runner.run(&plan, &Abort::new(), move |report| sender.send(json!(report)).unwrap()).await
+    });
+    let mut next = async || soon(reports.recv()).await.unwrap();
+    let local = next().await;
+    assert_eq!(local["stage"], "LOCAL");
+    assert!(local.get("routeID").is_none() && local.get("componentGeneration").is_none());
+    let waiting = next().await;
+    router.update(states(7, "connected"));
+    let dialing = next().await;
+    let mut stream = soon(helper.accept()).await.unwrap().0;
+    soon(stream.read_u8()).await.unwrap();
+    router.update(states(8, "reconnecting"));
+    reset(stream, false);
+    let failed = next().await;
+    for (report, stage, generation) in [(&waiting, "UU", 6), (&dialing, "TCP/TLS", 7), (&failed, "TCP/TLS", 7)] {
+        assert_eq!(
+            json!([report["stage"], report["routeID"], report["componentGeneration"]]),
+            json!([stage, "line", generation])
+        );
+    }
+    assert_eq!(failed["code"], "ECONNRESET");
+    assert_eq!(json!(soon(checking).await.unwrap()), json!([failed]));
 }
 
 async fn run(runner: &Runner, plan: &Plan, signal: &Abort) -> (Vec<Report>, Vec<String>) {
@@ -136,6 +190,30 @@ async fn a_silent_target_holds_neither_the_verdict_nor_the_slot() {
     assert_eq!(lab.entry.metrics.sample()["activeCount"], 0);
 }
 
+/// 在固定检查给出结论后、排空任务首次被调度之前越过原期限，不能重新起表。
+#[tokio::test]
+async fn scheduling_delay_does_not_extend_the_fixed_check_budget() {
+    let exit = TestExit::start(|_| {}).await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", site.local_addr().unwrap().port());
+    let (long, limit) = (Duration::from_secs(60), Duration::from_secs(3));
+    let lab = TestEntry::with(exit.address, TOKEN, Some(target), long, long);
+    let (entry, _task) = serve_entry(&lab).await;
+    let mut request = fixed_plan();
+    request["deadlineMs"] = json!(limit.as_millis() as u64);
+    let plan = Plan::parse(&request, true).unwrap();
+    let (results, _) = run(&runner(&lab, entry), &plan, &Abort::new()).await;
+    assert_eq!(results[0].outcome, Some(Outcome::Succeeded));
+    assert_eq!(exit.slots.used(), 1);
+    tokio::time::pause();
+    tokio::time::advance(limit).await;
+    tokio::time::resume();
+    tokio::time::timeout(limit / 2, exit.drained()).await.expect("排空又获得了一份检查期限");
+    let total = lab.entry.metrics.sample();
+    assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
+    assert_eq!(total["recentClosed"], json!([]));
+}
+
 #[tokio::test]
 async fn failures_are_attributed_to_the_entrys_own_report() {
     let exit = TestExit::start(|_| {}).await;
@@ -179,6 +257,32 @@ async fn an_immediate_failure_is_still_attributed_to_the_entry() {
     let report = soon(running).await.remove(0);
     assert_eq!((report.stage.as_ref(), report.code.as_deref()), ("TCP/TLS", Some("ECONNREFUSED")));
     assert_eq!((report.outcome, report.retryable), (Some(Outcome::Failed), Some(true)));
+}
+
+/// 分项已到期，计时任务还没恢复轮询。接入侧不能重新获得一次完整的建链期限。
+#[tokio::test]
+async fn a_late_check_never_opens_the_fixed_target() {
+    let exit = TestExit::start(|_| {}).await;
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", site.local_addr().unwrap().port());
+    let long = Duration::from_secs(30);
+    let lab = TestEntry::with(exit.address, TOKEN, Some(target), long, long);
+    let listening = listen("127.0.0.1", 0).await.unwrap();
+    let mut request = fixed_plan();
+    request["deadlineMs"] = 1_000.into();
+    let plan = Plan::parse(&request, true).unwrap();
+    let (runner, signal) = (runner(&lab, listening.address), Abort::new());
+    let mut running = pin!(runner.run(&plan, &signal, |_| {}));
+    assert!(poll_fn(|cx| Poll::Ready(running.as_mut().poll(cx).is_pending())).await);
+    let accepted = soon(listening.socket.accept()).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    tokio::select! {
+        () = soon(admit(lab.entry.clone(), lab.checks.clone(), accepted)) => {}
+        _ = site.accept() => panic!("到期的检查仍然提交了 OPEN"),
+    }
+    assert_eq!(soon(running).await[0].code.as_deref(), Some("ETIMEDOUT"));
 }
 
 /// 报告第一步时就被撤销的检查不能再连接本地入口。

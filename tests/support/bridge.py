@@ -40,7 +40,10 @@ def authenticate(settings, timeout=10):
     """令牌得到接受之后才返回。"""
     channel = connect(settings, timeout)
     channel.sendall(base64.b64decode(settings["token"]))
-    assert exactly(channel, 1) == b"\0", "令牌被拒绝"
+    # 确认必须单独到达，不能截下首字节再把同批内容当作请求的应答。
+    if channel.recv(65536) != b"\0":
+        channel.close()
+        raise AssertionError("令牌被拒绝或确认夹带数据")
     return channel
 
 

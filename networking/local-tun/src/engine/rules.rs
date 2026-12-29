@@ -145,7 +145,7 @@ impl Test {
             Self::Bundle(bundle) => known(&subject.owner().await.bundle)? == *bundle,
             Self::Port(ports) => ports.contains(&subject.port),
             Self::Keyword(word) => subject.address.is_none() && subject.host.contains(word),
-            // 只为这一条取地址：后面的规则仍按原域名判定，代理也不会拿到解析结果。
+            // 地址条件共用查询结果，不替换后续域名规则和代理看到的原名。
             Self::Address(policy) if match_addresses && subject.address.is_none() => {
                 is_hit(policy, &format_ip(subject.resolve().await?))?
             }

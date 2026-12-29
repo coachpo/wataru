@@ -125,8 +125,11 @@ pub fn plan(server: SocketAddr, options: Value) -> Plan {
 }
 
 pub fn router(plan: Plan, token: &str, resolver: Resolver) -> Arc<Router> {
-    let identities = [("exit".to_owned(), identity(token))].into();
-    let options = Options { identities, resolver, ..Options::default() };
+    router_with(plan, token, Options { resolver, ..Options::default() })
+}
+
+pub fn router_with(plan: Plan, token: &str, options: Options) -> Arc<Router> {
+    let options = Options { identities: [("exit".to_owned(), identity(token))].into(), ..options };
     Router::new(plan, Vec::new(), options, Arc::new(|_| {})).unwrap()
 }
 

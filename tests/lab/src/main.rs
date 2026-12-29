@@ -14,7 +14,8 @@ mod tun;
 mod weak;
 
 use desktop::{cloudflared, echo, extension, native, updated, uu_client};
-use std::{env, path::Path};
+use std::{env, path::Path, time::Duration};
+use tokio::time::timeout;
 use wataru_lab::route::Model;
 
 const USAGE: &str = "\
@@ -61,14 +62,20 @@ async fn main() {
     let seconds = |text: &str| text.parse().ok().filter(|seconds| *seconds > 0).unwrap_or_else(|| usage());
     match *args {
         ["transport"] => transport::run().await,
-        ["tcp", name] => tcp::run(model(name)).await,
+        ["tcp", name] => experiment("tcp", 180, tcp::run(model(name))).await,
         ["weak", helper] => weak::run(helper).await,
-        ["outage", helper] => outage::run(helper).await,
+        ["outage", helper] => experiment("outage", 210, outage::run(helper)).await,
         ["performance"] => performance::run(false).await,
         ["performance", "policy"] => performance::run(true).await,
         ["rules"] => rules::run(),
-        ["soak", name, limit] => soak::run(model(name), seconds(limit)).await,
-        ["soak-udp", limit] => soak_udp::run(seconds(limit)).await,
+        ["soak", name, limit] => {
+            let duration = seconds(limit);
+            experiment("soak", duration + 60, soak::run(model(name), duration)).await;
+        }
+        ["soak-udp", limit] => {
+            let duration = seconds(limit);
+            experiment("soak-udp", duration + 30, soak_udp::run(duration)).await;
+        }
         ["quic", port, token] => quic::through(port, token, false).await,
         ["quic", port, token, "ip"] => quic::through(port, token, true).await,
         ["tun", helper] => tun::run(helper, "cancel").await,
@@ -85,7 +92,28 @@ async fn main() {
     }
 }
 
+/// 独立于被测端的心跳和连接期限。超时丢弃整个实验，让队列和子进程随之回收。
+async fn experiment(name: &str, seconds: u64, work: impl Future<Output = ()>) {
+    timeout(Duration::from_secs(seconds), work).await.unwrap_or_else(|_| panic!("实验 {name} 超时（{seconds} 秒）"));
+}
+
 fn usage() -> ! {
     eprint!("{USAGE}");
     std::process::exit(2);
+}
+
+#[tokio::test]
+async fn stalled_experiment_fails_and_releases_the_connection() {
+    use tokio::io::{AsyncReadExt, duplex};
+
+    let (mut app, mut peer) = duplex(1);
+    let run = tokio::spawn(experiment("stalled", 0, async move {
+        let _ = app.read_u8().await;
+    }));
+    timeout(Duration::from_secs(3), async {
+        assert!(run.await.expect_err("实验超时应失败").is_panic());
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .expect("不能依赖被测连接自行关闭");
 }

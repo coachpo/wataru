@@ -76,7 +76,7 @@ struct LocalTunHealthView: View {
             Text(member.name).lineLimit(1)
             Spacer()
             if health.workspace == collection.primary.store.directory, let sample = health.samples[member.localTunID],
-               sample.belongs(to: member.model.snapshot.instance) {
+               sample.belongs(to: member.model.snapshot) {
                 Text(sample.title)
                     .foregroundStyle(sample.ok ? Palette.positive : Palette.secondary)
                 if let latency = sample.latencyMs {

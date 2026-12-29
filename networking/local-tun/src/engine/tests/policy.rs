@@ -89,7 +89,7 @@ async fn expired_unallocated_and_unselected_addresses_are_never_ordinary_targets
     assert_eq!(lab.resolve("app.test", A).await.unwrap(), known);
     let trailing = [query("app.test", A, 8), vec![0]].concat();
     for packet in [&[1][..], &[], &trailing] {
-        assert_eq!(lab.decider.dns(8, packet).await, None);
+        assert_eq!(lab.decider.dns(8, packet, &|| true).await, None);
     }
 
     let plain = Lab::new(plan(json!({ "fakeIP": false })));
@@ -682,7 +682,7 @@ async fn the_time_of_a_connection_is_taken_before_new_rules_are_compiled() {
     let decider = Decider::new(&config, host, Rc::new(compiled)).unwrap();
     folder.publish("profile", rules(json!([rule("process", "Demo", "b")])).to_string());
     let (source, target) = ("192.0.2.1:52000".parse().unwrap(), "192.0.2.2:443".parse().unwrap());
-    assert_eq!(port(&decider.tcp(Connection { id: 1, source, target }).await), Some(12002));
+    assert_eq!(port(&decider.tcp(Connection { id: 1, source, target }, &|| true).await), Some(12002));
     assert_eq!(asked.get(), 1000);
 }
 
@@ -759,6 +759,31 @@ async fn subscriptions_resolve_only_with_consent_and_direct_uses_the_same_answer
     let address = lab.resolve("app.test", A).await.unwrap();
     assert_eq!(lab.open(2, &address).await, Action::Direct { target: "203.0.113.9".parse().unwrap() });
     assert_eq!(calls.borrow().len(), 1);
+}
+
+#[tokio::test(flavor = "local")]
+async fn no_resolve_subscriptions_use_the_address_learned_by_a_missed_local_rule() {
+    let folder = Folder::new();
+    let rows = [
+        ("IP-CIDR", "203.0.113.0/24", "REJECT", true),
+        ("IP-CIDR6", "2001:db9::/32", "Service", true),
+        ("MATCH", "", "DIRECT", false),
+    ];
+    let mapping = json!({ "REJECT": "reject", "Service": "b", "DIRECT": "direct" });
+    let config = plan(json!({
+        "subscriptionsPath": subscribe(&folder, &rows, mapping, false),
+        "profile": rules(json!([rule("cidr", "198.51.100.0/24", "a")])),
+        "dns": { "matchAddresses": true },
+    }));
+    let mut calls = Lookups::default();
+    let lab = Lab::with(config, |host| calls = resolved(host, &["203.0.113.9", "2001:db9::9"]));
+    for (id, kind, expected) in [(1, A, Action::Reject), (2, AAAA, proxied(12002, "app.test"))] {
+        let address = lab.resolve("app.test", kind).await.unwrap();
+        assert_eq!(lab.open(id, &address).await, expected);
+        assert_eq!(lab.last()["sourceID"], SOURCE);
+        assert_eq!(lab.last()["ruleID"], id.to_string());
+        assert_eq!(calls.borrow().len(), id as usize);
+    }
 }
 
 #[tokio::test(flavor = "local")]

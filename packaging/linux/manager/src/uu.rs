@@ -6,13 +6,15 @@ use crate::{
     command::{query, spawn_failed},
     package::{Package, Role},
     settings::Settings,
+    worker::die_with,
 };
+use rustix::process::{Signal, getpid};
 use serde_json::Value;
 use std::time::Duration;
 use tokio::process::Command;
 use wataru_base::{Fault, Result, clock::within};
 
-const STATUS_LIMIT: Duration = Duration::from_secs(5);
+const QUERY_LIMIT: Duration = Duration::from_secs(5);
 const NAME: &str = "uu-host";
 
 pub fn command(package: &Package, settings: &Settings, action: &str) -> Command {
@@ -25,17 +27,23 @@ pub fn command(package: &Package, settings: &Settings, action: &str) -> Command 
     command
 }
 
+/// 启动和停止按序执行，预检不能无限期挡住后面的操作。查询没有需要保留的会话，
+/// 到期由命令的 kill_on_drop 回收，监管者被强制结束时则由内核终止。
+async fn inspect(package: &Package, settings: &Settings, action: &str, task: &str) -> Result<Value> {
+    let mut command = command(package, settings, action);
+    die_with(getpid(), &mut command, Signal::KILL);
+    within(QUERY_LIMIT, query(&mut command))
+        .await
+        .unwrap_or_else(|| Err(Fault::timed_out(format!("{task}超时（{}ms）", QUERY_LIMIT.as_millis()))))
+}
+
 pub async fn check_config(package: &Package, settings: &Settings) -> Result<Value> {
-    query(&mut command(package, settings, "check-config")).await
+    inspect(package, settings, "check-config", "检查 uu-host 配置").await
 }
 
 /// 账号的本机状态。没有任何实例时 `session` 为 `stopped`。
 pub async fn status(package: &Package, settings: &Settings) -> Result<Value> {
-    let mut command = command(package, settings, "status");
-    let limit = STATUS_LIMIT.as_millis();
-    within(STATUS_LIMIT, query(&mut command))
-        .await
-        .unwrap_or_else(|| Err(Fault::timed_out(format!("查询 {NAME} 状态超时（{limit}ms）"))))
+    inspect(package, settings, "status", "查询 uu-host 状态").await
 }
 
 /// 账号是否已有实例，无论由谁启动。

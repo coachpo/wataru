@@ -77,6 +77,9 @@ impl Site {
                         if index == 0 && path == "/stalled" {
                             return leaving.notified().await;
                         }
+                        if path == "/delayed" {
+                            leaving.notified().await;
+                        }
                         let answer = &answers[path.as_str()];
                         stream.write_all(answer.as_bytes()).await.unwrap();
                         stream.flush().await.unwrap();
@@ -113,7 +116,8 @@ fn client() -> Https {
 async fn get<R: Route>(client: &Https<R>, url: &str) -> Result<Reply> {
     let signal = Abort::new();
     let headers = [("Accept", "application/octet-stream"), ("Range", "bytes=0-3")];
-    tokio::time::timeout(Duration::from_secs(10), client.get(url, &headers, &signal)).await.expect("等待超时")
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, client.get(url, &headers, &signal, Tick::now() + limit)).await.expect("等待超时")
 }
 
 #[tokio::test]
@@ -167,6 +171,20 @@ async fn truncated_bodies_are_connection_failures() {
 }
 
 #[tokio::test]
+async fn a_malformed_response_on_a_reused_connection_is_not_retried() {
+    let site = Site::start(&[
+        ("/first", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1".into()),
+        ("/invalid", "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n2".into()),
+    ])
+    .await;
+    let client = client();
+    assert_eq!(get(&client, &site.url("/first")).await.unwrap().body, b"1");
+    let fault = get(&client, &site.url("/invalid")).await.err().unwrap();
+    assert_eq!(fault.code(), "HPE_UNEXPECTED_CONTENT_LENGTH");
+    assert_eq!(site.paths(), [["/first", "/invalid"]]);
+}
+
+#[tokio::test]
 async fn a_stale_idle_connection_is_replaced() {
     let site = Site::start(&[
         ("/kept", "HTTP/1.1 200 OK\r\nX-Then: close\r\nContent-Length: 1\r\n\r\n1".into()),
@@ -190,7 +208,8 @@ async fn a_stalled_idle_connection_leaves_the_next_its_full_limit() {
     let client = Https::via(route.clone(), &trust());
     assert_eq!(get(&client, "https://localhost/first").await.unwrap().body, b"1");
     let signal = Abort::new();
-    let requesting = client.get("https://localhost/stalled", &[], &signal);
+    let deadline = Tick::now() + Duration::from_secs(150);
+    let requesting = client.get("https://localhost/stalled", &[], &signal, deadline);
     let delaying = async {
         until(|| site.paths()[0].len() == 2).await;
         skip(Duration::from_secs(7)).await;
@@ -202,6 +221,38 @@ async fn a_stalled_idle_connection_leaves_the_next_its_full_limit() {
     let (reply, ()) = tokio::join!(requesting, delaying);
     assert_eq!(reply.unwrap().body, b"2");
     assert_eq!(site.paths(), [vec!["/first", "/stalled"], vec!["/stalled"]]);
+}
+
+async fn no_fresh_connection_after_expiry(path: &str) {
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1";
+    let redirect = "HTTP/1.1 302 Found\r\nLocation: /first\r\nContent-Length: 0\r\n\r\n";
+    let limit = Duration::from_secs(5);
+    let site = Site::start(&[("/first", ok.into()), ("/stalled", ok.into()), ("/delayed", redirect.into())]).await;
+    let route = Detour::with_permits(Some(site.port), 2);
+    let client = Https::via(route.clone(), &trust());
+    assert_eq!(get(&client, "https://localhost/first").await.unwrap().body, b"1");
+    let signal = Abort::new();
+    let url = format!("https://localhost{path}");
+    let request = client.get(&url, &[], &signal, Tick::now() + limit);
+    let delay = async {
+        until(|| site.paths()[0].len() == 2).await;
+        skip(limit).await;
+        site.leave.notify_one();
+    };
+    let (reply, ()) = tokio::join!(request, delay);
+    assert_eq!(route.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(reply.err().unwrap().code(), "ETIMEDOUT");
+    assert_eq!(site.paths(), [vec!["/first", path]]);
+}
+
+#[tokio::test]
+async fn the_update_deadline_prevents_a_fresh_connection_after_failed_reuse() {
+    no_fresh_connection_after_expiry("/stalled").await;
+}
+
+#[tokio::test]
+async fn the_update_deadline_prevents_a_fresh_connection_after_a_redirect() {
+    no_fresh_connection_after_expiry("/delayed").await;
 }
 
 async fn until(condition: impl Fn() -> bool) {
@@ -266,9 +317,12 @@ impl Route for Detour {
         if allowed { Ok(()) } else { Err(Fault::plain("不允许的地址")) }
     }
 
-    async fn open(&self, _: &Target, _: &Abort) -> Result<TcpStream> {
+    async fn open(&self, _: &Target, _: &Abort, deadline: Tick) -> Result<TcpStream> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         self.permits.acquire().await.unwrap().forget();
+        if Tick::now() >= deadline {
+            return Err(self.timed_out());
+        }
         match self.port {
             Some(port) => Ok(TcpStream::connect(("127.0.0.1", port)).await?),
             None => pending().await,
@@ -304,7 +358,8 @@ async fn a_route_approves_every_hop_and_connects_it() {
 async fn a_route_names_the_failure_when_it_never_connects() {
     let client = Detour::new(None);
     let started = Tick::now();
-    let fault = client.get("https://localhost/", &[], &Abort::new()).await.err().unwrap();
+    let deadline = started + Duration::from_secs(150);
+    let fault = client.get("https://localhost/", &[], &Abort::new(), deadline).await.err().unwrap();
     assert_eq!((fault, started.elapsed()), (Fault::plain("线路没有接通"), Duration::from_secs(10)));
 }
 
@@ -319,7 +374,8 @@ async fn the_caller_can_stop_a_download_by_its_size() {
             size += part;
             if size > limit { Err(Fault::plain("过大")) } else { Ok(()) }
         };
-        let reply = client.get_admitted(&site.url("/"), &[], &Abort::new(), admit).await;
+        let deadline = Tick::now() + Duration::from_secs(150);
+        let reply = client.get_admitted(&site.url("/"), &[], &Abort::new(), deadline, admit).await;
         assert_eq!(reply.map(|reply| reply.body), expected);
     }
 }

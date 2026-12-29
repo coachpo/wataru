@@ -7,6 +7,7 @@
 use crate::{
     abort::Abort,
     addr::{ascii_name, is_ip},
+    clock::Tick,
     fault::{Fault, Result, errno_name},
 };
 use std::{
@@ -105,14 +106,27 @@ pub fn literal(host: &str) -> Option<SocketAddr> {
     })
 }
 
-/// 拨号使用的解析方式。
+/// TCP 拨号使用的解析方式。系统解析只返回本机已配置的地址族。
+/// 调用方负责等待期限；解析器不得在该期限之后才向系统提交排队中的查询。
 pub trait Lookup: Send + Sync {
-    fn resolve(&self, host: &str, signal: &Abort) -> impl Future<Output = Result<Addresses>> + Send;
+    fn resolve(&self, host: &str, signal: &Abort, deadline: Tick) -> impl Future<Output = Result<Addresses>> + Send;
+}
+
+/// UDP 使用系统返回的首个地址，不按本机配置筛选。仅回环上可用的 IPv6 地址也能作为对端。
+pub trait UdpLookup: Send + Sync {
+    fn resolve_udp(&self, host: &str, signal: &Abort, deadline: Tick)
+    -> impl Future<Output = Result<Addresses>> + Send;
 }
 
 impl Lookup for Resolver {
-    async fn resolve(&self, host: &str, signal: &Abort) -> Result<Addresses> {
-        self.lookup(host, true, signal).await
+    async fn resolve(&self, host: &str, signal: &Abort, deadline: Tick) -> Result<Addresses> {
+        self.lookup(host, true, signal, Some(deadline)).await
+    }
+}
+
+impl UdpLookup for Resolver {
+    async fn resolve_udp(&self, host: &str, signal: &Abort, deadline: Tick) -> Result<Addresses> {
+        self.lookup(host, false, signal, Some(deadline)).await
     }
 }
 
@@ -141,7 +155,14 @@ struct State {
 struct Job {
     key: Key,
     started: bool,
-    waiters: Vec<(u64, oneshot::Sender<Result<Addresses>>)>,
+    waiters: Vec<Waiter>,
+}
+
+struct Waiter {
+    id: u64,
+    signal: Abort,
+    deadline: Option<Tick>,
+    done: oneshot::Sender<Result<Addresses>>,
 }
 
 impl Resolver {
@@ -158,16 +179,23 @@ impl Resolver {
     }
 
     /// 取消只移除本次等待。最后一人离开即放弃该批次：尚未提交的不再提交，已提交的结果不写缓存。
-    pub async fn lookup(&self, host: &str, configured: bool, signal: &Abort) -> Result<Addresses> {
-        signal.check()?;
+    /// `deadline` 限制向系统提交查询的时间；已在执行的工作仍由调用方的定时器决定何时放弃。
+    pub async fn lookup(
+        &self,
+        host: &str,
+        configured: bool,
+        signal: &Abort,
+        deadline: Option<Tick>,
+    ) -> Result<Addresses> {
         let key = (host.to_owned(), configured);
         let (wait, _ticket) = {
             let mut state = self.state.lock().expect("解析队列锁");
+            signal.check()?;
             if let Some(hit) = state.cached(&key) {
                 return hit;
             }
             let caching = !self.ttl.is_zero();
-            let merged = if caching { state.merged.get(&key).copied() } else { None };
+            let merged = state.merged.get(&key).copied().filter(|&id| state.retain_job(id, None));
             let job = merged.unwrap_or_else(|| {
                 state.next += 1;
                 let id = state.next;
@@ -180,17 +208,23 @@ impl Resolver {
             state.next += 1;
             let waiter = state.next;
             let (done, wait) = oneshot::channel();
-            state.jobs.get_mut(&job).expect("刚登记的查询").waiters.push((waiter, done));
+            let waiters = &mut state.jobs.get_mut(&job).expect("刚登记的查询").waiters;
+            waiters.push(Waiter { id: waiter, signal: signal.clone(), deadline, done });
             (wait, Ticket { resolver: self.clone(), job, waiter })
         };
         self.pump();
-        signal.run(wait).await?.unwrap_or_else(|_| Err(Fault::plain("解析线程意外退出")))
+        let reply = signal.run(wait).await?;
+        reply.unwrap_or_else(|_| Err(Fault::plain("解析线程意外退出")))
     }
 
     fn pump(&self) {
         let mut state = self.state.lock().expect("解析队列锁");
         while state.active < CONCURRENCY {
-            let Some((&id, job)) = state.jobs.iter_mut().find(|(_, job)| !job.started) else { return };
+            let Some((&id, _)) = state.jobs.iter().find(|(_, job)| !job.started) else { return };
+            if !state.retain_job(id, None) {
+                continue;
+            }
+            let job = state.jobs.get_mut(&id).expect("待提交的查询");
             job.started = true;
             let (host, configured) = job.key.clone();
             state.active += 1;
@@ -227,12 +261,39 @@ impl State {
         None
     }
 
-    fn finish(&mut self, id: u64, result: &Result<Addresses>, ttl: Duration) {
-        // 已放弃的批次没有登记，迟到的结果不得覆盖同名新查询或恢复后的地址。
-        let Some(job) = self.jobs.remove(&id) else { return };
+    // 取消后调用方可能尚未恢复，不能仅凭 Ticket 还在就合并、提交或缓存。
+    fn retain_job(&mut self, id: u64, departing: Option<u64>) -> bool {
+        let Some(job) = self.jobs.get_mut(&id) else { return false };
+        job.waiters.retain(|waiter| Some(waiter.id) != departing && !waiter.signal.is_aborted());
+        // 系统线程可能在调用方恢复轮询之前补位。合并查询的各个等待者有各自的期限，
+        // 不能因第一个人已超时而跳过仍有人需要的查询，也不能丢弃已完成的结果。
+        if !job.started {
+            let now = Tick::now();
+            for waiter in job.waiters.extract_if(.., |w| w.deadline.is_some_and(|deadline| deadline <= now)) {
+                let _ = waiter.done.send(Err(Fault::timed_out("DNS 解析超时")));
+            }
+        }
+        if !job.waiters.is_empty() {
+            return true;
+        }
+        self.remove_job(id);
+        false
+    }
+
+    // 移除登记不归还已提交的名额，必须等系统查询返回。
+    fn remove_job(&mut self, id: u64) -> Job {
+        let job = self.jobs.remove(&id).expect("已登记的查询");
         if self.merged.get(&job.key) == Some(&id) {
             self.merged.remove(&job.key);
         }
+        job
+    }
+
+    fn finish(&mut self, id: u64, result: &Result<Addresses>, ttl: Duration) {
+        if !self.retain_job(id, None) {
+            return;
+        }
+        let job = self.remove_job(id);
         let keep = match result {
             Ok(_) => ttl,
             Err(fault) if fault.is("ENOTFOUND") && !ttl.is_zero() => NEGATIVE_TTL,
@@ -249,8 +310,8 @@ impl State {
             }
             self.cache.insert(job.key, (result.clone(), SystemTime::now() + keep));
         }
-        for (_, waiter) in job.waiters {
-            let _ = waiter.send(result.clone());
+        for waiter in job.waiters {
+            let _ = waiter.done.send(result.clone());
         }
     }
 }
@@ -264,24 +325,31 @@ struct Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         let mut state = self.resolver.state.lock().expect("解析队列锁");
-        let Some(job) = state.jobs.get_mut(&self.job) else { return };
-        job.waiters.retain(|(id, _)| *id != self.waiter);
-        if job.waiters.is_empty() {
-            let job = state.jobs.remove(&self.job).expect("刚找到的查询");
-            if state.merged.get(&job.key) == Some(&self.job) {
-                state.merged.remove(&job.key);
-            }
-        }
+        state.retain_job(self.job, Some(self.waiter));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Condvar, mpsc};
+    use std::{
+        sync::{Condvar, mpsc},
+        task::{Context, Poll, Waker},
+    };
 
     fn address(last: u8) -> Addresses {
         vec![SocketAddr::from(([127, 0, 0, last], 0))]
+    }
+
+    /// 只推进到登记，模拟取消后尚未被重新调度的调用方。
+    fn register<'a>(
+        resolver: &'a Resolver,
+        host: &'a str,
+        signal: &'a Abort,
+    ) -> impl Future<Output = Result<Addresses>> + 'a {
+        let mut query = Box::pin(resolver.lookup(host, true, signal, None));
+        assert_eq!(query.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Pending, "{host}");
+        query
     }
 
     /// 由测试逐个放行的查询，并记录实际提交的名称。
@@ -315,16 +383,19 @@ mod tests {
         ] {
             let host = format!("h{repeats}{}", result.is_ok());
             // 三者按书写次序首次推进，放行时两个查询都已登记。
-            let (first, second, ()) =
-                tokio::join!(resolver.lookup(&host, true, &signal), resolver.lookup(&host, true, &signal), async {
+            let (first, second, ()) = tokio::join!(
+                resolver.lookup(&host, true, &signal, None),
+                resolver.lookup(&host, true, &signal, None),
+                async {
                     release.send(result.clone()).unwrap();
-                });
+                }
+            );
             assert_eq!((&first, &second), (&result, &result));
             assert_eq!(seen.recv().unwrap(), host);
             if repeats {
                 release.send(result.clone()).unwrap();
             }
-            assert_eq!(resolver.lookup(&host, true, &signal).await, result);
+            assert_eq!(resolver.lookup(&host, true, &signal, None).await, result);
             assert_eq!(seen.try_recv().is_ok(), repeats);
         }
     }
@@ -344,10 +415,10 @@ mod tests {
             [(missing, NEGATIVE_TTL), (Ok(address(1)), Duration::from_secs(60)), (Ok(address(2)), Duration::ZERO)]
         {
             release.send(result.clone()).unwrap();
-            assert_eq!(resolver.lookup("origin.test", true, &signal).await, result);
+            assert_eq!(resolver.lookup("origin.test", true, &signal, None).await, result);
             assert_eq!(seen.recv().unwrap(), "origin.test");
             pass(keep.saturating_sub(Duration::from_secs(2)));
-            assert_eq!(resolver.lookup("origin.test", true, &signal).await, result);
+            assert_eq!(resolver.lookup("origin.test", true, &signal, None).await, result);
             assert!(seen.try_recv().is_err(), "有效期内不再提交");
             pass(Duration::from_secs(2));
         }
@@ -358,7 +429,7 @@ mod tests {
         let (resolver, seen, release) = gated(Duration::ZERO);
         let signal = Abort::new();
         for result in [Ok(address(1)), Err(Fault::new("ENOTFOUND", "x"))] {
-            let lookup = || resolver.lookup("origin.test", true, &signal);
+            let lookup = || resolver.lookup("origin.test", true, &signal, None);
             let (first, second, ()) = tokio::join!(lookup(), lookup(), async {
                 for _ in 0..2 {
                     release.send(result.clone()).unwrap();
@@ -370,25 +441,127 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leaving_a_merged_query_keeps_it_for_the_others_and_queued_names_start_in_order() {
+    async fn a_new_caller_cannot_join_a_cancelled_batch_before_its_waiter_resumes() {
         let (resolver, seen, release) = gated(Duration::from_secs(60));
-        let start = |host: &str| {
-            let (resolver, signal, host) = (resolver.clone(), Abort::new(), host.to_owned());
-            let own = signal.clone();
-            (signal, tokio::spawn(async move { resolver.lookup(&host, true, &own).await }))
-        };
-        let mut busy = Vec::new();
-        for index in 0..CONCURRENCY {
-            busy.push(start(&format!("busy{index}")));
-            tokio::task::yield_now().await;
+        let (left, live) = (Abort::new(), Abort::new());
+        let first = register(&resolver, "origin.test", &left);
+        assert_eq!(seen.recv().unwrap(), "origin.test");
+        left.abort(Fault::aborted("离开"));
+        let second = register(&resolver, "origin.test", &live);
+        for _ in 0..2 {
+            release.send(Ok(address(1))).unwrap();
+        }
+        assert_eq!(second.await, Ok(address(1)));
+        assert_eq!(seen.try_recv().as_deref(), Ok("origin.test"));
+        assert_eq!(first.await, Err(Fault::aborted("离开")));
+    }
+
+    #[tokio::test]
+    async fn a_late_result_is_not_cached_before_cancelled_waiters_resume() {
+        let (resolver, seen, release) = gated(Duration::from_secs(60));
+        let (left, live) = (Abort::new(), Abort::new());
+        let hosts: Vec<_> = (0..CONCURRENCY).map(|index| format!("busy{index}")).collect();
+        let running: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &left)).collect();
+        for _ in 0..CONCURRENCY {
             seen.recv().unwrap();
         }
-        let (leave, leaving) = start("first");
-        let staying = start("first");
-        let second = start("second");
-        tokio::task::yield_now().await;
+        left.abort(Fault::aborted("离开"));
+        let next = register(&resolver, "next", &live);
+        assert!(seen.try_recv().is_err(), "已提交的查询仍占用名额");
+        // 下一批开始意味着恰好一个迟到结果已处理，不依赖系统查询的返回顺序。
+        release.send(Ok(address(1))).unwrap();
+        assert_eq!(seen.recv().unwrap(), "next");
+        let fresh: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &live)).collect();
+        for _ in 0..2 * CONCURRENCY {
+            release.send(Ok(address(2))).unwrap();
+        }
+        assert_eq!(next.await, Ok(address(2)));
+        for lookup in fresh {
+            assert_eq!(lookup.await, Ok(address(2)));
+        }
+        for lookup in running {
+            assert_eq!(lookup.await, Err(Fault::aborted("离开")));
+        }
+    }
+
+    /// 系统线程会自行补充空出的名额，不应等到任务再次轮询、丢弃 Ticket 才发现拨号已过期。
+    #[tokio::test]
+    async fn queued_dials_cannot_start_a_system_query_after_the_deadline() {
+        use crate::{Target, clock::Timer, dial::Dial};
+
+        let (resolver, seen, release) = gated(Duration::ZERO);
+        let signal = Abort::new();
+        let hosts: Vec<_> = (0..CONCURRENCY).map(|index| format!("busy{index}")).collect();
+        let busy: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &signal)).collect();
+        for _ in 0..CONCURRENCY {
+            seen.recv().unwrap();
+        }
+        let target = Target::new("expired.test", 443);
+        let timeout = Duration::from_millis(50);
+        let dial = Dial { target: &target, timeout, resolver: &resolver, avoid: None, signal: &signal };
+        let mut expired = std::pin::pin!(dial.connect());
+        assert!(expired.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        let live = register(&resolver, "live.test", &signal);
+        Timer::after(timeout).expired().await;
+        release.send(Ok(address(1))).unwrap();
+        let first = seen.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0..CONCURRENCY {
+            release.send(Ok(address(1))).unwrap();
+        }
+        assert_eq!(first, "live.test", "不应提交过期的查询");
+        let fault = expired.await.unwrap_err();
+        assert_eq!((fault.code(), fault.stage.as_deref()), ("ETIMEDOUT", Some("DNS")));
+        assert_eq!(live.await, Ok(address(1)));
+        for lookup in busy {
+            assert_eq!(lookup.await, Ok(address(1)));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_waiter_does_not_cancel_a_shared_lookup_with_time_left() {
+        let (resolver, seen, release) = gated(Duration::from_secs(60));
+        let signal = Abort::new();
+        let hosts: Vec<_> = (0..CONCURRENCY).map(|index| format!("busy{index}")).collect();
+        let busy: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &signal)).collect();
+        for _ in 0..CONCURRENCY {
+            seen.recv().unwrap();
+        }
+        let mut limit = crate::clock::Timer::after(Duration::from_millis(50));
+        let mut first = std::pin::pin!(resolver.resolve("shared", &signal, limit.deadline()));
+        assert!(first.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        let second = register(&resolver, "shared", &signal);
+        limit.expired().await;
+        release.send(Ok(address(1))).unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(3)).unwrap(), "shared");
+        for _ in 0..CONCURRENCY {
+            release.send(Ok(address(1))).unwrap();
+        }
+        assert_eq!(first.await.unwrap_err().code(), "ETIMEDOUT");
+        assert_eq!(second.await, Ok(address(1)));
+        for lookup in busy {
+            assert_eq!(lookup.await, Ok(address(1)));
+        }
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn leaving_a_merged_query_keeps_it_for_the_others_and_queued_names_start_in_order() {
+        let (resolver, seen, release) = gated(Duration::from_secs(60));
+        let live = Abort::new();
+        let hosts: Vec<_> = (0..CONCURRENCY).map(|index| format!("busy{index}")).collect();
+        let busy: Vec<_> = hosts.iter().map(|host| register(&resolver, host, &live)).collect();
+        for _ in 0..CONCURRENCY {
+            seen.recv().unwrap();
+        }
+        let (cancelled, leave) = (Abort::new(), Abort::new());
+        let skipped = register(&resolver, "skipped", &cancelled);
+        let merged = register(&resolver, "first", &cancelled);
+        let leaving = register(&resolver, "first", &leave);
+        let staying = register(&resolver, "first", &live);
+        let second = register(&resolver, "second", &live);
         leave.abort(Fault::aborted("离开"));
-        assert_eq!(leaving.await.unwrap().unwrap_err().code(), "ABORT_ERR");
+        assert_eq!(leaving.await, Err(Fault::aborted("离开")));
+        cancelled.abort(Fault::aborted("离开"));
         assert!(seen.try_recv().is_err(), "名额占满时不提交");
         for expected in ["first", "second"] {
             release.send(Ok(address(1))).unwrap();
@@ -397,9 +570,11 @@ mod tests {
         for _ in 0..CONCURRENCY {
             release.send(Ok(address(1))).unwrap();
         }
-        for (_signal, task) in busy.into_iter().chain([staying, second]) {
-            assert_eq!(task.await.unwrap(), Ok(address(1)));
+        for lookup in busy.into_iter().chain([staying, second]) {
+            assert_eq!(lookup.await, Ok(address(1)));
         }
+        assert_eq!(skipped.await, Err(Fault::aborted("离开")));
+        assert_eq!(merged.await, Err(Fault::aborted("离开")));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -422,7 +597,7 @@ mod tests {
         let start = |host: String| {
             let (resolver, signal) = (resolver.clone(), Abort::new());
             let own = signal.clone();
-            (signal, tokio::spawn(async move { resolver.lookup(&host, true, &own).await }))
+            (signal, tokio::spawn(async move { resolver.lookup(&host, true, &own, None).await }))
         };
         let running: Vec<_> = (0..CONCURRENCY).map(|index| start(format!("busy{index}"))).collect();
         while submitted.lock().unwrap().len() < CONCURRENCY {

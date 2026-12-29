@@ -60,6 +60,15 @@ fn logging(rest: &str) -> String {
 }
 
 #[tokio::test(flavor = "local")]
+async fn a_cancelled_verification_in_the_queue_never_reaches_the_helper() {
+    let folder = Folder::new();
+    let desk = Desk::new(folder.helper(&logging(r#"echo '{"verified":true}'"#)));
+    assert!(desk.verify(52000).now_or_never().is_none());
+    assert!(desk.verify(52001).await);
+    assert_eq!(lines(folder.file("helper.log")), ["52001"]);
+}
+
+#[tokio::test(flavor = "local")]
 async fn a_late_answer_voids_everything_in_flight_and_nothing_is_sent_twice() {
     let folder = Folder::new();
     let helper = folder.helper(&logging(r#"[ "$p" = 52002 ] && echo '{"verified":true}'"#));

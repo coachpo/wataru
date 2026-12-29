@@ -46,9 +46,9 @@ pub async fn released(role: &Role, baseline: &Resources) {
 }
 
 pub async fn run(helper: &str) {
-    concurrent_sessions().await;
-    head_of_line().await;
-    quic(helper).await;
+    crate::experiment("weak UDP", 120, concurrent_sessions()).await;
+    crate::experiment("weak 队头阻塞", 15, head_of_line()).await;
+    crate::experiment("weak QUIC", 420, quic(helper)).await;
 }
 
 async fn concurrent_sessions() {

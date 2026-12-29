@@ -3,14 +3,13 @@
 use crate::{
     Kernel, Role,
     cli::STARTUP_LIMIT,
-    instance::{Identity, Instance, resolve},
-    messages::{Accept, Claim, LaunchReply},
+    instance::{Identity, resolve},
+    messages::{Claim, LaunchCommand, LaunchError, LaunchReply},
     session::Owner,
     supervisor::{Config, Desktop, Parent, supervise},
     work::Work,
-    worker::send_signal,
 };
-use rustix::process::{Signal, setsid};
+use rustix::process::setsid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -28,8 +27,16 @@ use tokio::{
     select,
 };
 use uuid::Uuid;
-use wataru_base::{Abort, Fault, Result, clock::Timer, config::file_fault};
+use wataru_base::{
+    Abort, Fault, Result,
+    clock::{Timer, within},
+    config::file_fault,
+};
 use wataru_process::ipc;
+
+/// 入口与线路并行停止，最长为组件宽限 4.5 秒加失联回收 10 秒，之后还有控制通道 8 秒和日志收尾。
+const STOP_GRACE: Duration = Duration::from_secs(24);
+const REAP_LIMIT: Duration = Duration::from_secs(1);
 
 /// 一次桌面启动。三个标识随实例一起报告，供控制台核对归属。
 pub struct Launch {
@@ -60,9 +67,9 @@ pub fn cancelled() -> Fault {
 
 /// 创建本次独占的监管进程，返回已监听实例的快照。
 ///
-/// 只有监管进程确认交接后才算成功，此后它独立运行。取消、超时或任何一步核对不符，都只终止自己启动的
-/// 这个进程，并在它退出之后才返回，因此失败时不会留下实例。实例继承调用方的环境变量，其中的 `TUNNEL_*`
-/// 会成为出口参数的默认值，不应生效的须由调用方事先清除。
+/// 只有监管进程确认交接后才算成功，此后它独立运行。取消、超时或核对不符时只收回本次派生的进程；
+/// 无法确认清理完成时返回结果未知的错误。实例继承调用方的环境变量，其中的 `TUNNEL_*` 会成为出口
+/// 参数的默认值，不应生效的须由调用方事先清除。
 pub async fn launch(kernel: &Kernel, launch: Launch, signal: &Abort) -> Result<Value> {
     if signal.is_aborted() {
         return Err(cancelled());
@@ -84,45 +91,71 @@ pub async fn launch(kernel: &Kernel, launch: Launch, signal: &Abort) -> Result<V
 
     let mut limit = Timer::after(STARTUP_LIMIT);
     let mut offer: Option<Claim> = None;
-    // 第一个失败原因。之后只等进程退出。
-    let mut cause: Option<Fault> = None;
-    loop {
-        let failure = select! {
+    let cause = loop {
+        let reply = select! {
             biased;
-            message = receiver.recv::<LaunchReply>() => match message {
-                None => break,
-                Some(_) if cause.is_some() => continue,
-                Some(LaunchReply::Error { code, unknown }) => {
-                    cause = Some(refusal(code, unknown));
-                    continue;
-                }
-                Some(LaunchReply::Offer(claim)) if offer.is_none() && claim.request_id == start.request_id => {
-                    sender.send(&Accept { accept: claim.clone() });
-                    offer = Some(claim);
-                    continue;
-                }
-                Some(LaunchReply::Data(data)) if offer.as_ref().is_some_and(|offer| start.matches(offer, &data)) => {
-                    return Ok(data);
-                }
-                Some(_) => unconfirmed(),
-            },
-            _ = signal.aborted(), if cause.is_none() => cancelled(),
-            () = limit.expired(), if cause.is_none() => {
+            // 即使最终应答已经缓冲，撤销也必须先收回本次监管者，不能按可能过期的快照停止。
+            _ = signal.aborted() => break Failure::Withdraw(cancelled()),
+            reply = receiver.recv() => reply,
+            () = limit.expired() => {
                 let late = Fault::timed_out("等待后台启动超时");
-                if offer.is_some() { late.unknown() } else { late }
+                break Failure::Withdraw(if offer.is_some() { late.unknown() } else { late });
             }
         };
-        // 只终止尚未交接的自有进程。
-        send_signal(&child, Signal::TERM);
-        cause = Some(failure);
+        match reply {
+            Some(LaunchReply::Offer(claim)) if offer.is_none() && claim.request_id == start.request_id => {
+                sender.send(&LaunchCommand::Accept(claim.clone()));
+                offer = Some(claim);
+            }
+            Some(LaunchReply::Data(data))
+                if offer.as_ref().is_some_and(|offer| start.matches(offer, &data))
+                    && matches!(child.try_wait(), Ok(None)) =>
+            {
+                return Ok(data);
+            }
+            Some(LaunchReply::Error(error)) => break Failure::Reported(error),
+            _ => break Failure::Withdraw(unconfirmed()),
+        }
+    };
+    Err(reclaim(child, sender, receiver, cause).await)
+}
+
+pub enum Failure {
+    /// 尚未收到失败回执，主动撤销本次启动。
+    Withdraw(Fault),
+    /// 监管者已经报告了失败原因，正常会以 1 退出。
+    Reported(LaunchError),
+}
+
+/// 失败和撤销都要等本次监管者退出。通道和进程可以先后关闭，两者共用一个期限。
+pub async fn reclaim(mut child: Child, sender: ipc::Sender, mut receiver: ipc::Receiver, mut cause: Failure) -> Fault {
+    if matches!(cause, Failure::Withdraw(_)) {
+        sender.send(&LaunchCommand::Withdraw);
     }
-    // 通道随监管进程退出而关闭。读尽之后才等待退出，不会漏掉它最后报告的原因。
-    let cause = cause.unwrap_or_else(|| {
-        send_signal(&child, Signal::TERM);
-        unconfirmed()
-    });
-    let _ = child.wait().await;
-    Err(cause)
+    let cleanup = async {
+        // 迟到的成功不能抵消撤销，但清理失败要覆盖取消和超时。
+        while let Some(reply) = receiver.recv().await {
+            if let LaunchReply::Error(error) = reply {
+                cause = Failure::Reported(error);
+            }
+        }
+        child.wait().await
+    };
+    let status = match within(STOP_GRACE, cleanup).await {
+        Some(result) => result.ok(),
+        None => {
+            // 只用本次派生的进程句柄。强制回收不能证明线路组件和归属记录都已清理。
+            let _ = child.start_kill();
+            let _ = within(REAP_LIMIT, child.wait()).await;
+            None
+        }
+    };
+    match (cause, status) {
+        (Failure::Withdraw(fault), Some(status)) if status.success() => fault,
+        (Failure::Reported(error), Some(status)) if status.code() == Some(1) => error.into_fault(),
+        (Failure::Reported(error), _) => error.into_fault().unknown(),
+        _ => unconfirmed(),
+    }
 }
 
 /// 状态目录和日志只对当前用户可见。
@@ -152,13 +185,6 @@ fn startup(message: &'static str) -> Fault {
 
 fn unconfirmed() -> Fault {
     startup("无法确认监听结果")
-}
-
-fn refusal(code: String, unknown: bool) -> Fault {
-    let message =
-        if code == "EADDRINUSE" { "本地监听端口已被占用" } else { "后台启动失败，请查看日志" };
-    let fault = Fault::new(code, message);
-    if unknown { fault.unknown() } else { fault }
 }
 
 impl Start {
@@ -192,16 +218,17 @@ pub async fn hosted(kernel: Kernel) -> Result<i32> {
         restart_delay: Duration::from_secs(1),
         max_delay: Duration::from_secs(30),
     };
-    match parent.attempt(Instance::acquire(&config.identity)).await {
-        Ok(instance) => {
+    match parent.acquire(&config.identity).await {
+        Ok(None) => Ok(0),
+        Ok(Some(instance)) => {
             let supervisor_id = Uuid::new_v4().to_string();
             let owner = Owner { request_id, route_id, config_revision, supervisor_id };
             Ok(supervise(kernel, config, instance, Some(Desktop { owner, work }), Some(parent)).await)
         }
         Err(fault) => {
             // 可能已有实例在运行，启动方要先核对，不能当作什么都没有发生。
-            let code = fault.code.as_deref().unwrap_or("ERR_STARTUP").to_owned();
-            parent.sender.send(&LaunchReply::Error { code, unknown: true });
+            let code = fault.code.as_deref().unwrap_or("ERR_STARTUP");
+            parent.sender.send(&LaunchReply::Error(LaunchError::startup(code, true)));
             parent.sender.flushed().await;
             Err(fault)
         }

@@ -31,6 +31,15 @@ pub fn tune(stream: &TcpStream) {
     let _ = socket.set_out_of_band_inline(true);
 }
 
+/// 拨号成功后、交接前核实套接字没有待决错误。不读取早到数据，也不把 FIN 当作失败。
+/// 系统错误只能取一次，失败时调用方必须放弃这条连接。
+pub fn check_connected(stream: &TcpStream) -> Result<()> {
+    match stream.take_error()? {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
 /// 以 RST 关闭，让对端知道数据不完整。写侧已经请求关闭时只能普通关闭。
 pub fn reset(stream: TcpStream, write_closed: bool) {
     if !write_closed {

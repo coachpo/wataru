@@ -377,8 +377,11 @@ final class LocalTunRuntime {
         guard config.health != nil, let recommendation else { return }
         let settings = recommendation.healthSettings(additionalTargets: collection.subscriptions.activeTargets)
         let ids = Set(settings.groups.filter(\.enabled).map(\.target))
-        guard ids != healthGroups else { return }
-        try health.activate(settings: settings, in: collection, file: file, entries: config.entries)
+        guard ids != healthGroups else {
+            try health.checkBindings(in: collection)
+            return
+        }
+        try health.activate(settings: settings, in: collection, file: file, entries: config.entries, owners: instances)
         healthGroups = ids
     }
 

@@ -1,5 +1,6 @@
 """用合成的 Cargo 工作区和程序检查第三方许可证声明的生成与核对。需要锁定的 Rust 工具链，不联网。"""
 
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -188,11 +189,87 @@ class NoticeTests(unittest.TestCase):
                 self.crate("linked", **case)
                 self.rejects(notices.write, "linked 1.0.0")
 
+    def test_standalone_source_terms_cannot_be_filtered_out(self):
+        for clause in ("Subject to the Commons Clause.", "The Software shall be used for Good, not Evil.",
+                       "NONCOMMERCIAL", "All advertising materials"):
+            for prefix in ("", "// Copyright 2020 Example\nfn example() {}\n"):
+                with self.subTest(clause=clause, prefix=prefix):
+                    self.crate("linked", source=f"{prefix}// {clause}\n")
+                    self.rejects(notices.write, "linked 1.0.0: 原文提到")
+
+    def test_trailing_comments_are_checked_including_continuations(self):
+        for source in ("pub fn borrowed() {} // Subject to the Commons Clause.",
+                       "pub fn example() {} /* definitions /* generated */ Subject to the Commons Clause. */",
+                       'const URL: &str = "https://example.org"; // Subject to the Commons\n    // Clause.\n'):
+            with self.subTest(source):
+                self.crate("linked", source=source)
+                self.rejects(notices.write, "linked 1.0.0: 原文提到 commons clause")
+
+    def test_only_real_comments_contribute_source_notices(self):
+        for suffix, code, mark in (
+            ("rs", "pub fn borrowed() {}", "//"),
+            ("rs", '/* /* /* omitted */ */ */ const SAMPLE: &str = "// Subject to the Commons Clause.";', "//"),
+            ("rs", r'''const QUOTE: char = '"'; const SAMPLE: &str = "\" // Subject to the Commons Clause.";''', "//"),
+            ("rs", 'const SAMPLE: &str = r#"\n" // Copyright 2010 Example\n/* Subject to the Commons Clause. */\n"#;', "//"),
+            ("cpp", 'auto sample = R"tag(" // Subject to the Commons Clause.)tag";', "//"),
+            ("go", 'var sample = `// Subject to the Commons Clause.`', "//"),
+            ("S", '.ascii "# Subject to the Commons Clause."', "#"),
+            ("asm", "db '; Subject to the Commons Clause.'", ";"),
+        ):
+            with self.subTest(suffix=suffix, code=code):
+                self.crate("linked")
+                (self.root / f"linked/example.{suffix}").write_text(f"{code} {mark} Copyright 2011 Example\n")
+                _, content = self.declaration()
+                inline = content.partition(">>> linked 1.0.0 | 源码注释\n\n")[2].partition("\n\n")[0]
+                self.assertEqual(inline, "Copyright 2011 Example")
+
+    def test_abbreviated_terms_in_text_and_comments_are_checked(self):
+        for term in ("GPL", "GPL-2.0-only", "GPLv2", "GPLv3", "LGPL-2.1", "AGPLv3", "MPL", "MPL-2.0"):
+            statement = f"Licensed under {term}.\n"
+            for case in ({"source": "// " + statement}, {"text": MIT + statement}):
+                with self.subTest(term=term, source="source" in case):
+                    self.crate("linked", **case)
+                    self.rejects(notices.write, "linked 1.0.0: 原文提到")
+
+    def test_known_references_do_not_hide_an_additional_term(self):
+        _, _, rust = notices.registered("rust.txt")
+        llvm = next(text for files in rust.values() for text in files.values()
+                    if "LLVM Exceptions to the Apache 2.0 License" in text)
+        self.crate("linked", text=MIT + llvm + "\nLicensed under GPLv2.\n")
+        self.rejects(notices.write, "linked 1.0.0: 原文提到 gplv2")
+
     def test_one_usable_alternative_is_enough(self):
         for license in ("MIT OR MPL-2.0", "MPL-2.0/MIT", "(MPL-2.0 AND ISC) OR MIT"):
             with self.subTest(license):
                 self.crate("linked", license=f'license = "{license}"')
                 notices.write(self.package)
+
+    def test_title_and_link_do_not_replace_the_license_text(self):
+        _, _, rust = notices.registered("rust.txt")
+        apache = next(files["LICENSE-APACHE"] for files in rust.values() if "LICENSE-APACHE" in files)
+        for license, title in (
+            ("BSL-1.0", "Boost Software License - Version 1.0"),
+            ("CDLA-Permissive-2.0", "# Community Data License Agreement - Permissive - Version 2.0"),
+            ("Apache-2.0 WITH LLVM-exception", f"{apache}\n\nLLVM Exceptions to the Apache 2.0 License"),
+            ("Unicode-3.0", "UNICODE LICENSE V3"),
+            ("Unlicense", "This is free and unencumbered software released into the public domain."),
+        ):
+            with self.subTest(license):
+                self.crate("linked", license=f'license = "{license}"', text=f"{title}\nhttps://example.org/LICENSE\n")
+                self.rejects(notices.write, f"linked 1.0.0: 缺少 {license} 的原文")
+
+    def test_rule_data_also_requires_more_than_a_title_and_link(self):
+        for license, title in (
+            ("CC-BY-SA-4.0", "Attribution-ShareAlike 4.0 International"),
+            ("GPL-3.0", "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007"),
+            ("LGPL-2.1", "GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999"),
+            ("WTFPL", "DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE"),
+        ):
+            with self.subTest(license):
+                rules = notices.render({"规则库": {"example/list": license}},
+                                       {"example/list": {"LICENSE": f"{title}\nhttps://example.org/LICENSE\n"}})
+                (notices.HERE / "rules.txt").write_text(rules, encoding="utf-8")
+                self.rejects(notices.write, f"rules.txt: example/list 缺少 {license} 的原文")
 
     def test_reviewed_text_applies_to_one_version_only(self):
         self.crate("linked", text=None)
@@ -215,6 +292,13 @@ class NoticeTests(unittest.TestCase):
         _, content = self.declaration()
         notices.document(self.package).write_text(content.replace(MIT, ""), encoding="utf-8")
         self.rejects(notices.check, "不完整")
+
+    def test_published_body_digest_matches_the_packaged_bytes(self):
+        notices.write(self.package)
+        document = notices.document(self.package).read_bytes()
+        header, body = document.split(b"\n\n[", 1)
+        expected = hashlib.sha256(b"[" + body).hexdigest()
+        self.assertEqual(header.decode().splitlines()[-1], f"以下内容 sha256:{expected}")
 
     def test_edited_header_is_rejected_even_with_both_digests_intact(self):
         _, content = self.declaration()

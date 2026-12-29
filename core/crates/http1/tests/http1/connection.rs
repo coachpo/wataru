@@ -51,7 +51,7 @@ fn an_upload_can_be_drained_after_an_early_response() {
     let mut body = BodyReader::new(request.framing, LIMIT);
     let mut early = BytesMut::from(&b"HTTP/1.1 413 Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"[..]);
     let response = HeadReader::new(None).response(&mut early, "POST").unwrap().unwrap();
-    let (_, keep) = response_out(&response, &request, &mut BytesMut::new());
+    let (_, keep) = response_out(&response, &request, &mut BytesMut::new()).unwrap();
     assert!(keep, "剩余上传仍有边界，连接可以继续使用");
 
     let mut left = 524_288;
@@ -120,7 +120,7 @@ fn thousands_of_fields_and_large_cookies_survive_forwarding() {
     );
     let response = HeadReader::new(None).response(&mut input, "GET").unwrap().unwrap();
     let mut received = BytesMut::new();
-    let _ = response_out(&response, &request, &mut received);
+    let _ = response_out(&response, &request, &mut received).unwrap();
     let received = text(&received);
     assert!(received.contains(&many) && received.contains(&format!("\r\nSet-Cookie: {cookie}\r\n")));
     assert!(received.contains("\r\nX-Response-Tail: preserved\r\n"));
@@ -190,7 +190,7 @@ fn an_old_client_must_be_closed_after_a_body_without_length() {
     let response = HeadReader::new(None).response(&mut input, "GET").unwrap().unwrap();
     assert_eq!(response.framing, Framing::Close);
     let mut out = BytesMut::new();
-    let (writer, keep) = response_out(&response, &request, &mut out);
+    let (writer, keep) = response_out(&response, &request, &mut out).unwrap();
     assert!(!keep, "只有关闭才能表示结束，截断时调用方必须复位");
     let head = out.len();
     writer.data(&input, &mut out);
@@ -199,12 +199,60 @@ fn an_old_client_must_be_closed_after_a_body_without_length() {
 }
 
 #[test]
+fn quoted_transfer_parameters_are_not_separate_codings() {
+    let coding = r#"example; key="a\",chunked,b\\", other; note="x,,y""#;
+    let wire = format!("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: {coding}, Chunked\r\n\r\n");
+    let request = head(&mut HeadReader::new(LIMIT), &mut BytesMut::from(wire.as_bytes()));
+    assert_eq!(request.framing, Framing::Chunked);
+    let mut out = BytesMut::new();
+    let _ = request_out(&request, "h", &mut out);
+    let expected = format!("Transfer-Encoding: {coding}, chunked\r\n");
+    assert_eq!(text(&out), format!("POST / HTTP/1.1\r\nHost: h\r\n{expected}Connection: close\r\n\r\n"));
+
+    let wire = format!("HTTP/1.1 200 OK\r\nDate: now\r\nTransfer-Encoding: {coding}\r\n\r\n");
+    let mut input = BytesMut::from(wire.as_bytes());
+    let response = HeadReader::new(None).response(&mut input, "POST").unwrap().unwrap();
+    assert_eq!(response.framing, Framing::Close);
+    assert!(!response.headers.has_token("transfer-encoding", "chunked"));
+    out.clear();
+    let _ = response_out(&response, &request, &mut out).unwrap();
+    assert_eq!(text(&out), format!("HTTP/1.1 200 OK\r\nDate: now\r\n{expected}Connection: keep-alive\r\n\r\n"));
+}
+
+#[test]
+fn rebuilding_transfer_codings_preserves_quoted_bytes() {
+    let coding = r#"example; key="a,b,,c\,d\"e""#;
+    let fields = format!("Transfer-Encoding: {coding}\r\nTransfer-Encoding: Chunked\r\n");
+    let wire = format!("HTTP/1.1 200 OK\r\nDate: now\r\n{fields}\r\n");
+    let mut input = BytesMut::from(wire.as_bytes());
+    let response = HeadReader::new(None).response(&mut input, "GET").unwrap().unwrap();
+    assert_eq!(response.framing, Framing::Chunked);
+    let request = head(&mut HeadReader::new(LIMIT), &mut BytesMut::from(GET));
+    let mut out = BytesMut::new();
+    let _ = response_out(&response, &request, &mut out).unwrap();
+    let received = HeadReader::new(None).response(&mut out, "GET").unwrap().unwrap();
+    assert_eq!(received.headers.get("transfer-encoding"), Some(format!("{coding}, chunked").as_bytes()));
+}
+
+#[test]
+fn unterminated_transfer_parameters_cannot_hide_a_message_boundary() {
+    for coding in [r#"example; p="a, chunked"#, r#"example; p="a\", chunked"#, r#"example; p="a\"#] {
+        let fields = format!("Transfer-Encoding: {coding}\r\n\r\n");
+        let request = format!("POST / HTTP/1.1\r\nHost: h\r\n{fields}");
+        let response = format!("HTTP/1.1 200 OK\r\n{fields}");
+        let error = "HPE_INVALID_TRANSFER_ENCODING";
+        assert_eq!(every_split(request.as_bytes(), read_requests)["error"], error, "{coding}");
+        assert_eq!(every_split(response.as_bytes(), |s| read_response(s, "GET", None))["error"], error, "{coding}");
+    }
+}
+
+#[test]
 fn an_empty_write_does_not_end_a_chunked_body() {
     let mut input = BytesMut::from(&b"HTTP/1.1 200 OK\r\n\r\n"[..]);
     let response = HeadReader::new(None).response(&mut input, "GET").unwrap().unwrap();
     let request = head(&mut HeadReader::new(LIMIT), &mut BytesMut::from(GET));
     let mut out = BytesMut::new();
-    let (writer, keep) = response_out(&response, &request, &mut out);
+    let (writer, keep) = response_out(&response, &request, &mut out).unwrap();
     assert!(keep, "HTTP/1.1 客户端改用分块，不必关闭");
     let head = out.len();
     writer.data(b"", &mut out);

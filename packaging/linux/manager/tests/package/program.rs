@@ -7,7 +7,7 @@ fn main() {
     let mut args = env::args();
     let program = args.next().unwrap_or_default();
     match Path::new(&program).file_name().and_then(|name| name.to_str()) {
-        Some("wataru-server") => wataru_roles::server::main(args),
+        Some("wataru-server") => wataru_roles::server::main("wataru-server", args),
         _ => wataru_manager::main(args.collect()),
     }
 }

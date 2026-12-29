@@ -49,15 +49,12 @@ fn fail() -> ! {
 }
 
 async fn run() -> io::Result<()> {
-    let owner = getppid();
-    if owner.is_none_or(|pid| pid == Pid::INIT) {
-        return Err(invalid());
-    }
+    let owner = getppid().filter(|pid| *pid != Pid::INIT).ok_or_else(invalid)?;
     let mut stop = signal(SignalKind::terminate())?;
     let path = std::env::var_os("WATARU_LOCAL_TUN_CONFIG_PATH").ok_or_else(invalid)?;
     let file = session::private_file(&PathBuf::from(path))?;
     let mut config: Config = serde_json::from_reader(BufReader::new(file))?;
-    let lease = config.lease_path.take();
+    let mut session = session::Session::open(owner, config.lease_path.take())?;
     let interfaces = Interfaces::new(&config);
     let device = packet::Device::new(io::stdin().as_fd().try_clone_to_owned()?)?;
     let (events, writer) = events::Events::open(config.activity)?;
@@ -66,15 +63,18 @@ async fn run() -> io::Result<()> {
     let mut writing = None;
     let result = tokio::select! {
         _ = stop.recv() => Ok(()),
-        result = session::expired(owner, lease) => result,
         r = async {
-            timeout(Duration::from_secs(10), thread.ready).await.map_err(|_| invalid())?.map_err(|_| invalid())?;
             let policy = Policy::new(engine, interfaces, events);
-            let (stack, runner, dns, tcp) = packet::build()?;
+            let startup = async {
+                timeout(Duration::from_secs(10), thread.ready).await.map_err(|_| invalid())?.map_err(|_| invalid())?;
+                packet::build()
+            };
+            let (stack, runner, dns, tcp) = session.prepare(startup).await?;
             io::stdout().write_all(b"{\"ready\":true}\n")?;
             // 就绪标志必须是第一行，此后才开始输出事件。
             writing = Some(tokio::spawn(writer));
             tokio::select! {
+                error = session.expired() => Err(error),
                 r = runner => r,
                 r = device.serve(stack, tcp, dns, policy) => r,
             }

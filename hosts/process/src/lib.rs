@@ -8,4 +8,4 @@ pub mod ipc;
 pub mod log;
 mod startup;
 
-pub use startup::{Signals, enter, raise_file_limit, signal_name};
+pub use startup::{Signals, enter, raise_file_limit, signal_name, startup};

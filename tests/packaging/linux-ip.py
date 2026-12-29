@@ -43,8 +43,13 @@ def check(bundle, work):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         profile = run("setup", "--port", str(reservation.getsockname()[1]), "--tun", "--mtu", "1350")
-    not_ready = run("doctor", expected=1)["checks"]["ip"]
-    assert not not_ready["helperReady"] and "CAP_NET_ADMIN" in not_ready["helperError"]
+    # 切换软件包前，新目录的 helper 还没有权限，但仍能独立核对已有出口身份。
+    preflight = run("doctor", expected=1)["checks"]
+    for field in ("serverName", "fingerprint"):
+        assert preflight["server"][field] == profile[field]
+    assert "authenticated" not in preflight["server"]
+    not_ready = preflight["ip"]
+    assert not_ready["helperReady"] is False and "CAP_NET_ADMIN" in not_ready["helperError"]
     subprocess.run(["setcap", "cap_net_admin=ep", helper], check=True)
     try:
         state = run("start")

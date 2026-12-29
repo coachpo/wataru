@@ -15,8 +15,10 @@ use tokio::{
 use uuid::Uuid;
 use wataru_base::{Fault, clock::within};
 
-/// 控制通信的空闲期限。停止请求要等入口退出才有应答，因此必须长于强制结束入口的期限。
+/// 控制通信的普通空闲期限。
 pub const LIMIT: Duration = Duration::from_secs(8);
+/// 停止的应答还要等线路组件的 4.5 秒宽限、守卫失联后的 10 秒进程组回收和实例清理。
+pub const STOP_LIMIT: Duration = Duration::from_secs(20);
 
 /// 等待应答的调用方。丢弃即断开，不再应答。
 pub struct Caller {
@@ -87,6 +89,9 @@ impl Caller {
         let mut error = json!({"code": fault.code(), "message": fault.message});
         if fault.unknown {
             error["unknown"] = true.into();
+        }
+        if let Some(id) = &fault.route_id {
+            error["routeID"] = json!(id);
         }
         self.reject(error);
     }

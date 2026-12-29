@@ -179,13 +179,14 @@ impl Engine {
         self.running.lock().expect("入口状态锁").clone()
     }
 
-    /// 开始监听，返回实际绑定的地址。已经在运行时返回 `ERR_STATE`。
+    /// 开始监听，返回实际绑定的地址。已经在运行时返回 `ERR_STATE`。中途放弃等待不会留下监听。
     pub async fn start(&self) -> Result<Listening> {
         let _turn = self.turn.lock().await;
         if self.running().is_some() {
             return Err(Fault::new("ERR_STATE", "入口已在运行"));
         }
         let tasks = Tasks::new();
+        let abandoned = tasks.cancel_on_drop(Fault::aborted("入口启动已放弃"));
         let started = self.launch(&tasks).await;
         let running = match started {
             Ok(running) => Arc::new(running),
@@ -197,6 +198,7 @@ impl Engine {
         };
         let listening = running.listening();
         *self.running.lock().expect("入口状态锁") = Some(running);
+        abandoned.release();
         Ok(listening)
     }
 
@@ -265,11 +267,13 @@ impl Engine {
         })
     }
 
-    /// 停止监听并断开全部会话，返回时端口和连接都已释放。没有运行时直接返回。
+    /// 停止监听并断开全部会话，返回时端口和连接都已释放。没有运行时直接返回。中途放弃等待时，剩下的会话
+    /// 立即断开。
     pub async fn stop(&self) {
         let _turn = self.turn.lock().await;
         let running = self.running.lock().expect("入口状态锁").take();
         if let Some(running) = running {
+            let _abandoned = running.tasks.cancel_on_drop(Fault::aborted("入口已停止"));
             running.stopping.abort(stopped());
             // 对端可能停止读取，中断和礼貌关闭都有期限，不能因此停不下来。
             within(LINGER, running.entry.metrics.interrupt(Fault::aborted("入口已停止"))).await;

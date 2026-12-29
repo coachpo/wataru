@@ -8,7 +8,7 @@ use std::{
 use wataru_base::{
     Fault, Result, Target,
     addr::{ipv6_text, is_ipv6},
-    clock::within,
+    clock::{Tick, within},
 };
 
 /// 目标不可达时携带 RESULT 状态的错误码。
@@ -59,9 +59,14 @@ const IPV4: u8 = 1;
 const DOMAIN: u8 = 3;
 const IPV6: u8 = 4;
 
-/// OPEN 的地址部分，沿用 SOCKS5 编码。
+fn target_port(port: u16) -> Result<u16> {
+    if port == 0 { Err(Fault::plain("目标端口为 0")) } else { Ok(port) }
+}
+
+/// OPEN 的地址部分，沿用 SOCKS5 编码，端口必须非零。
 pub fn encode_target(target: &Target) -> Result<Vec<u8>> {
     let Target { host, port } = target;
+    let port = target_port(*port)?;
     let mut bytes = Vec::with_capacity(host.len() + 4);
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
         bytes.push(IPV4);
@@ -86,6 +91,11 @@ pub trait Exact: Sync {
     /// 读取下一段，至少一个、至多 `limit` 个字节。对端已经结束时为错误。
     fn read_some(&self, limit: usize) -> impl Future<Output = Result<Bytes>> + Send;
 
+    /// 分帧通道中尚不能交付的最后一段到达时间。未分帧的通道每次收到数据即可交付。
+    fn last_fragment(&self) -> Option<Tick> {
+        None
+    }
+
     fn read_exact(&self, count: usize) -> impl Future<Output = Result<Bytes>> + Send {
         async move {
             let first = self.read_some(count).await?;
@@ -109,7 +119,18 @@ pub struct Patient<'a, S> {
 
 impl<S: Exact> Exact for Patient<'_, S> {
     async fn read_some(&self, limit: usize) -> Result<Bytes> {
-        within(self.idle, self.source.read_some(limit)).await.unwrap_or_else(|| Err(idle_fault(self.idle)))
+        let mut reading = std::pin::pin!(self.source.read_some(limit));
+        let mut left = self.idle;
+        loop {
+            if let Some(result) = within(left, reading.as_mut()).await {
+                return result;
+            }
+            let Some(progress) = self.source.last_fragment() else { return Err(idle_fault(self.idle)) };
+            left = self.idle.saturating_sub(progress.elapsed());
+            if left.is_zero() {
+                return Err(idle_fault(self.idle));
+            }
+        }
     }
 }
 
@@ -149,10 +170,8 @@ pub async fn read_target(source: &impl Exact) -> Result<Target> {
     if host.is_empty() {
         return Err(Fault::plain("目标域名为空"));
     }
-    match read_port(source).await? {
-        0 => Err(Fault::plain("目标端口为 0")),
-        port => Ok(Target { host, port }),
-    }
+    let port = target_port(read_port(source).await?)?;
+    Ok(Target { host, port })
 }
 
 #[cfg(test)]
@@ -187,10 +206,11 @@ mod tests {
     }
 
     #[test]
-    fn refuses_hosts_the_exit_cannot_interpret() {
+    fn refuses_targets_the_exit_cannot_interpret() {
         for host in ["", "fe80::1%en0", "::ffff:192.0.2.1", &"a".repeat(256)] {
             assert!(encode_target(&Target::new(host, 80)).is_err(), "{host}");
         }
+        assert!(encode_target(&Target::new("127.0.0.1", 0)).is_err());
     }
 
     /// 逐字节到达的慢速对端可以用完任意长的总时间，沉默则不能超过期限。

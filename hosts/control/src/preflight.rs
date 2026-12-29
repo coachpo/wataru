@@ -6,12 +6,12 @@ use serde::Deserialize;
 use std::path::Path;
 use wataru_base::{
     Fault, Result,
-    config::{Token, check_identity, read_file},
+    config::{Token, read_file},
 };
 use wataru_config::{Endpoint, Plan};
 use wataru_policy::database::read_database;
 use wataru_supervisor::Setup;
-use wataru_tls::check_pem;
+use wataru_tls::{check_identity, check_pem};
 use wataru_transports::Line;
 
 pub fn field(name: &'static str, message: impl Into<wataru_base::fault::Text>) -> Fault {

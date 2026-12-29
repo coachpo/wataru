@@ -76,18 +76,16 @@ pub fn load(args: impl IntoIterator<Item = String>, env: &Env) -> Result<Option<
     if options.has("help") {
         return Ok(None);
     }
-    let pick = |key: &str, name: &str| options.get(key).or_else(|| env.get(name));
-    let text = pick("server", "TUNNEL_SERVER").unwrap_or_default().to_owned();
-    if text.is_empty() {
-        return Err(Fault::plain("缺少服务器地址：--server <主机[:端口]>"));
-    }
-    let server = parse_authority(&text, Some(DEFAULT_SERVER_PORT));
+    let pick = |key, name| env.pick(options.get(key), name);
+    let text = pick("server", "TUNNEL_SERVER")?.filter(|text| !text.is_empty());
+    let text = text.ok_or_else(|| Fault::plain("缺少服务器地址：--server <主机[:端口]>"))?;
+    let server = parse_authority(text, Some(DEFAULT_SERVER_PORT));
     let server = server.ok_or_else(|| Fault::plain(format!("服务器地址不合法: {text}")))?;
-    let target = pick("target", "TUNNEL_TARGET").map(|text| parse_fixed_target(text, "--target")).transpose()?;
+    let target = pick("target", "TUNNEL_TARGET")?.map(|text| parse_fixed_target(text, "--target")).transpose()?;
     let common = load_common(&options, env, DEFAULT_PORT, "本地监听端口")?;
     let token = load_token(options.get("tokenFile"), env)?;
-    let name = pick("servername", "TUNNEL_TLS_SERVER_NAME").unwrap_or(&server.host);
-    let ca_file = pick("caFile", "TUNNEL_TLS_CA_FILE").filter(|path| !path.is_empty());
+    let name = pick("servername", "TUNNEL_TLS_SERVER_NAME")?.unwrap_or(&server.host);
+    let ca_file = pick("caFile", "TUNNEL_TLS_CA_FILE")?.filter(|path| !path.is_empty());
     let identity = Identity::load(name, ca_file, token)?;
     let policy = match options.get("policyFile") {
         Some(file) => {
@@ -105,7 +103,7 @@ pub fn load(args: impl IntoIterator<Item = String>, env: &Env) -> Result<Option<
         monitor: filtered,
         ..Settings::new(configuration(&common, server, target, policy))
     };
-    Ok(Some(CommandLine { settings, server: text }))
+    Ok(Some(CommandLine { settings, server: text.to_owned() }))
 }
 
 const EXIT: &str = "exit";

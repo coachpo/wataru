@@ -16,12 +16,8 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     process::Command,
-    select,
 };
-use wataru_base::{
-    Fault, Result,
-    clock::{Timer, within},
-};
+use wataru_base::{Fault, Result, clock::within};
 use wataru_process::{
     files::{create_dir, open_log},
     instance::{connect, is_absent, read_pid},
@@ -32,6 +28,9 @@ use wataru_process::{
 const ANSWER_LIMIT: Duration = Duration::from_secs(35);
 /// 等待后台监管者完成初次启动的期限。
 const STARTUP_LIMIT: Duration = Duration::from_secs(30);
+/// 比组件的停止宽限期长，给监管者留出撤下实例的时间。
+const WITHDRAW_LIMIT: Duration = Duration::from_secs(10);
+const REAP_LIMIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -68,8 +67,13 @@ pub struct Request {
     pid_file: String,
     action: String,
     /// 省略时为全部组件。
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "requested_role")]
     role: Option<String>,
+}
+
+// 缺省值由 Request 的 default 提供。显式 null 不能把单组件操作变成全部组件操作。
+fn requested_role<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 impl Request {
@@ -165,25 +169,19 @@ async fn detach(package: &Package, role: Option<Role>) -> Result<Value> {
         command.stdin(channel).stdout(log.try_clone()?).stderr(log).spawn().map_err(spawn_failed(&command))?;
     // 只留下子进程那一份描述符，它退出时这里才能读到结束。
     drop(command);
-    let mut limit = Timer::after(STARTUP_LIMIT);
-    let late = select! {
-        biased;
-        message = receiver.recv() => match message {
-            Some(answer) => return checked(answer),
-            None => false,
-        },
-        () = limit.expired() => true,
+    let fault = match within(STARTUP_LIMIT, receiver.recv()).await {
+        Some(Some(answer)) => return checked(answer),
+        Some(None) => Fault::plain(format!("监管启动失败，详见 {}", log_file.display())),
+        None => Fault::plain("监管启动超时"),
     };
-    if late && let Some(pid) = child.id().and_then(|pid| Pid::from_raw(pid.cast_signed())) {
+    // 只撤回本次派生且尚未回收的子进程。监管者将 SIGTERM 排在启动之后，启动卡住时也必须能收尾。
+    if let Some(pid) = child.id().and_then(|pid| Pid::from_raw(pid.cast_signed())) {
         let _ = kill_process(pid, Signal::TERM);
     }
-    // 退出后才返回，失败的启动不留下仍在收尾的实例。
-    let _ = child.wait().await;
-    Err(if late {
-        Fault::plain("监管启动超时")
-    } else {
-        Fault::plain(format!("监管启动失败，详见 {}", log_file.display()))
-    })
+    if within(WITHDRAW_LIMIT, child.wait()).await.is_none() {
+        within(REAP_LIMIT, child.kill()).await.ok_or_else(|| Fault::timed_out("无法确认监管者退出，请查询状态"))??;
+    }
+    Err(fault)
 }
 
 /// 后台监管进程的主体，经父子通道向启动命令报告一次结果。
@@ -213,6 +211,7 @@ mod tests {
     use super::*;
     use crate::testing::Sandbox;
     use std::{fs, future::pending};
+    use tokio::select;
     use wataru_process::instance::Channel;
 
     /// 由用例扮演监管者。没有应答时一直保持连接。
@@ -280,6 +279,19 @@ mod tests {
         assert_eq!(fs::read_to_string(log).unwrap(), "说明\n");
     }
 
+    /// 只快进正在测试的期限，给真正的子进程留出处理信号的时间。
+    async fn expire_after(mark: &Path, delay: Duration) {
+        let marked = async {
+            while !mark.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        within(Duration::from_secs(5), marked).await.expect("未收到监管者的标记");
+        tokio::time::pause();
+        tokio::time::advance(delay).await;
+        tokio::time::resume();
+    }
+
     #[tokio::test]
     async fn a_background_start_that_never_reports_is_withdrawn() {
         let sandbox = Sandbox::new();
@@ -289,10 +301,7 @@ mod tests {
         let mark = sandbox.package.bin("wataru.mark");
         let began = tokio::time::Instant::now();
         let expire = async {
-            while !mark.exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            tokio::time::pause();
+            expire_after(&mark, STARTUP_LIMIT).await;
             pending::<()>().await;
         };
         let result = select! {
@@ -303,6 +312,36 @@ mod tests {
         assert_eq!(began.elapsed().as_secs(), STARTUP_LIMIT.as_secs());
         // 返回时进程已经收尾完毕，不会稍后才出现一个实例。
         assert_eq!(fs::read_to_string(mark).unwrap(), "已退出\n");
+    }
+
+    #[tokio::test]
+    async fn a_stuck_manager_is_reaped_even_if_it_ignores_termination() {
+        for (close, reason) in [("", "监管启动超时"), ("exec 0<&-", "监管启动失败")] {
+            let sandbox = Sandbox::new();
+            let script = format!(
+                r#"
+trap 'trap "" TERM; echo $$ > "$0.terminating"; exec sleep 60' TERM
+: > "$0.started"
+{close}
+while :; do sleep 0.02; done"#
+            );
+            sandbox.component("wataru", &script);
+            let terminating = sandbox.package.bin("wataru.terminating");
+            let expire = async {
+                if close.is_empty() {
+                    expire_after(&sandbox.package.bin("wataru.started"), STARTUP_LIMIT).await;
+                }
+                expire_after(&terminating, WITHDRAW_LIMIT).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
+            let fault = select! {
+                result = detach(&sandbox.package, None) => result.unwrap_err(),
+                () = expire => panic!("监管者收到 SIGTERM 后启动命令仍未返回"),
+            };
+            assert!(fault.to_string().starts_with(reason), "{fault}");
+            let pid = fs::read_to_string(terminating).unwrap();
+            assert!(!Path::new("/proc").join(pid.trim()).exists());
+        }
     }
 
     #[test]

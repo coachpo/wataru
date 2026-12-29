@@ -9,6 +9,11 @@ use lab::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 use support::*;
+use tokio::{
+    io::{copy, copy_bidirectional},
+    net::{TcpListener, TcpStream},
+    time::{advance, pause, resume, timeout},
+};
 
 fn request(method: &str, extra: &str) -> String {
     format!("{method} http://h.test:8080/ HTTP/1.1\r\nHost: h\r\n{extra}\r\n")
@@ -116,6 +121,187 @@ async fn leaving_an_idle_connection_is_not_a_rejection() {
     assert_eq!(kinds(&lab.events_until("tunnel.closed").await), ["tunnel.opened", "tunnel.closed"]);
     app.leave().await;
     no_more_events(&mut lab).await;
+}
+
+/// 扣住入口发出的 END，直到调用方决定恢复上行或断开映射。
+async fn delayed_close(hop: &TcpListener, gateway: &mut Gateway, path: &str, resume: impl Future<Output = bool>) {
+    let (mut client, _) = soon(hop.accept()).await.unwrap();
+    let mut exit = TcpStream::connect(gateway.address).await.unwrap();
+    let (mut request_bytes, mut to_client) = client.split();
+    let (mut response_bytes, mut to_exit) = exit.split();
+    let through = async {
+        let mut upload = std::pin::pin!(copy(&mut request_bytes, &mut to_exit));
+        let (session, _) = tokio::select! {
+            connected = granted(gateway, path) => connected,
+            result = &mut upload => panic!("请求未发完就结束：{result:?}"),
+        };
+        // 暂停上行，确保入口收到完整正文与 END，但出口尚未收到对向 END。
+        session.send(answer("ok"));
+        session.tunnel.finish();
+        if !resume.await {
+            return false;
+        }
+        let (copied, ()) = tokio::join!(&mut upload, async {
+            assert_eq!(soon(session.tunnel.read()).await, Ok(None));
+            soon(session.tunnel.closed()).await.unwrap();
+        });
+        copied.unwrap();
+        true
+    };
+    let (resumed, copied) = soon(async { tokio::join!(through, copy(&mut response_bytes, &mut to_client)) }).await;
+    if resumed {
+        copied.unwrap();
+    }
+}
+
+/// 出口随响应立即结束，回程的 TLS 关闭仍须等入口的 END 走完一轮。
+#[tokio::test]
+async fn a_delayed_tls_close_after_the_response_is_not_an_interruption() {
+    let mut gateway = Gateway::start(LONG).await;
+    let hop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut lab = patient(hop.local_addr().unwrap());
+    let mut app = App::open(&lab).await;
+    app.send(request("GET", "")).await;
+    delayed_close(&hop, &mut gateway, "/", async {
+        app.expect(&answered("ok")).await;
+        pause();
+        advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+        resume();
+        true
+    })
+    .await;
+    let events = [lab.event().await, lab.event().await];
+    assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.closed"], "{events:?}");
+    assert_eq!(sample(&lab)["activeCount"], 0);
+    app.leave().await;
+}
+
+/// 后序响应已经收全但还没有写给应用。应用离开时不能等失联的出口完成 TLS 关闭。
+#[tokio::test]
+async fn leaving_with_an_undelivered_response_cancels_pending_tls_shutdown() {
+    let mut gateway = Gateway::start(LONG).await;
+    let hop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut lab = patient(hop.local_addr().unwrap());
+    let mut app = App::open(&lab).await;
+    app.send(request("GET", "")).await;
+    let (mut client, _) = soon(hop.accept()).await.unwrap();
+    let mut exit = TcpStream::connect(gateway.address).await.unwrap();
+    let forwarding = tokio::spawn(async move { copy_bidirectional(&mut client, &mut exit).await });
+    let (first, _) = granted(&mut gateway, "/").await;
+    app.send(request("GET", "").replace("h.test", &host("/queued"))).await;
+    delayed_close(&hop, &mut gateway, "/queued", async {
+        soon(async {
+            while sample(&lab)["tunnels"][1]["phase"] != "draining" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        app.quiet().await;
+        timeout(Duration::from_secs(2), app.leave()).await.expect("未交付的响应仍在等待 TLS 关闭");
+        assert_eq!(sample(&lab)["activeCount"], 0);
+        false
+    })
+    .await;
+    first.cancelled().await;
+    let _ = soon(forwarding).await.unwrap();
+    let events = [lab.event().await, lab.event().await, lab.event().await, lab.event().await];
+    assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.opened", "tunnel.interrupted", "tunnel.interrupted"]);
+    assert!(events[2..].iter().all(|event| event["code"] == "ABORT_ERR"));
+}
+
+/// 响应定界独立于隧道收尾。出口没有发 END 就中断时，应用仍得到完整响应，下一条请求照常处理。
+#[tokio::test]
+async fn a_failed_close_after_a_complete_response_is_a_tunnel_interruption() {
+    let mut gateway = Gateway::start(LONG).await;
+    let mut lab = patient(gateway.address);
+    let mut app = App::open(&lab).await;
+    app.send(request("GET", "")).await;
+    let (session, _) = granted(&mut gateway, "/").await;
+    session.send(answer("ok"));
+    assert_eq!(soon(session.tunnel.read()).await, Ok(None));
+    drop(session);
+    app.expect(&answered("ok")).await;
+    let events = [lab.event().await, lab.event().await];
+    assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.interrupted"]);
+    assert_eq!(events[0]["tunnelID"], events[1]["tunnelID"]);
+    assert_eq!((&events[1]["level"], &events[1]["message"]), (&"ERROR".into(), &"隧道中断".into()));
+    assert_eq!(sample(&lab)["activeCount"], 0);
+    app.send(request("GET", "")).await;
+    granted(&mut gateway, "/").await.0.reply(answer("next")).await;
+    app.expect(&answered("next")).await;
+    app.leave().await;
+    assert_eq!(gateway.connections(), 2);
+}
+
+#[tokio::test]
+async fn a_reset_after_a_complete_direct_response_keeps_its_cause() {
+    let mut lab = direct();
+    let origin = Origin::start().await;
+    let mut app = App::open(&lab).await;
+    app.send(origin.get("/")).await;
+    let (mut site, _) = origin.request().await;
+    site.send(answer("ok")).await;
+    site.ends(Ended::Fin).await;
+    site.reset();
+    app.expect(&answered("ok")).await;
+    let events = [lab.event().await, lab.event().await];
+    assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.interrupted"]);
+    assert_eq!(events[1]["code"], "ECONNRESET");
+    app.leave().await;
+}
+
+/// 源站不给 FIN，宽限结束后已释放直连，但应用还没发完请求体。
+#[tokio::test]
+async fn a_released_direct_connection_drains_until_the_upload_finishes() {
+    let mut lab = direct();
+    let origin = Origin::start().await;
+    let mut app = App::open(&lab).await;
+    app.send(format!("POST {} HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nA", origin.url("/"))).await;
+    let (mut site, head) = origin.request().await;
+    site.expect("A").await;
+    let response = "HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\n\r\n";
+    site.send(response).await;
+    site.ends(Ended::Fin).await;
+    app.expect("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n").await;
+    pause();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    resume();
+    let held = sample(&lab);
+    assert_eq!(held["activeCount"], 1);
+    assert_eq!(held["tunnels"][0]["phase"], "draining");
+    app.send("B").await;
+    assert_eq!(kinds(&lab.events_until("tunnel.closed").await), ["tunnel.opened", "tunnel.closed"]);
+    let total = sample(&lab);
+    assert_eq!(total["activeCount"], 0);
+    assert_eq!(total["directUpBytes"], head.len() + 1);
+    assert_eq!(total["directDownBytes"], response.len());
+    app.leave().await;
+}
+
+/// 直连已经因无效响应复位，仍在排队的 502 不表示上游还能转发。
+#[tokio::test]
+async fn a_released_direct_connection_drains_while_the_gateway_error_is_queued() {
+    let lab = direct();
+    let origin = Origin::start().await;
+    let mut app = App::open(&lab).await;
+    app.send(origin.get("/first")).await;
+    let (mut first, _) = origin.request().await;
+    app.send(origin.get("/second")).await;
+    let (mut second, _) = origin.request().await;
+    second.send("NOT HTTP\r\n\r\n").await;
+    second.ends(Ended::Reset).await;
+    let held = sample(&lab);
+    assert_eq!(held["activeCount"], 2);
+    assert_eq!(held["tunnels"][0]["phase"], "forwarding");
+    assert_eq!(held["tunnels"][1]["phase"], "draining");
+    first.send(answer("ok")).await;
+    first.finish().await;
+    app.expect(&answered("ok")).await;
+    app.expect(&refusal("502 Bad Gateway")).await;
+    app.ends(Ended::Fin).await;
+    app.released().await;
+    assert_eq!(sample(&lab)["activeCount"], 0);
 }
 
 /// 每种结束方式只留下一个结果，最初的原因不会被随后的关闭覆盖。

@@ -7,17 +7,16 @@ mod connection;
 
 pub use connection::Connection;
 
-use std::{
-    future::Future,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::net::TcpStream;
+use std::{future::Future, sync::Mutex, time::Duration};
+use tokio::{net::TcpStream, sync::Semaphore};
 use url::Url;
-use wataru_base::{Abort, Fault, Result, Target, clock::within, dial::Dial, resolve::Resolver};
+use wataru_base::{
+    Abort, Fault, Result, Target,
+    clock::{Tick, with_deadline, within},
+    dial::Dial,
+    fault::{RESET, TIMED_OUT},
+    resolve::Resolver,
+};
 use wataru_http1::ResponseHead;
 use wataru_policy::{Fetch, Reply};
 use wataru_tls::{Trust, WebTls};
@@ -29,10 +28,13 @@ const MAX_REDIRECTS: usize = 5;
 
 /// 下载经过的线路，以及允许访问的地址。
 pub trait Route: Send + Sync {
+    /// 一个下载器在所有站点的连接总上限，包括空闲连接。0 表示不限制。
+    const CONNECTION_LIMIT: usize = 0;
+
     /// 在发出每个请求之前核对地址，重定向得到的也不例外。
     fn check(&self, url: &Url) -> Result<()>;
-    /// 接通目标，不含 TLS。等待响应头的期限从这里算起。
-    fn open(&self, target: &Target, signal: &Abort) -> impl Future<Output = Result<TcpStream>> + Send;
+    /// 接通目标，不含 TLS。与等待响应头共用 `deadline`，到期不能再发起连接。
+    fn open(&self, target: &Target, signal: &Abort, deadline: Tick) -> impl Future<Output = Result<TcpStream>> + Send;
     /// 期限已到仍未接通时的错误。
     fn timed_out(&self) -> Fault;
 }
@@ -45,9 +47,9 @@ impl Route for Direct {
         Ok(())
     }
 
-    async fn open(&self, target: &Target, signal: &Abort) -> Result<TcpStream> {
+    async fn open(&self, target: &Target, signal: &Abort, deadline: Tick) -> Result<TcpStream> {
         let dial = Dial { target, timeout: HEAD_LIMIT, resolver: &self.0, avoid: None, signal };
-        dial.open(&AtomicBool::new(false)).await
+        dial.open(deadline).await?.ok_or_else(|| self.timed_out())
     }
 
     fn timed_out(&self) -> Fault {
@@ -59,6 +61,7 @@ impl Route for Direct {
 pub struct Https<R = Direct> {
     web: WebTls,
     route: R,
+    slots: Semaphore,
     idle: Mutex<Vec<(Target, Connection)>>,
 }
 
@@ -75,14 +78,15 @@ impl Https {
 }
 
 impl<R: Route> Fetch for Https<R> {
-    async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort) -> Result<Reply> {
-        self.get_admitted(url, headers, signal, |_| Ok(())).await
+    async fn get(&self, url: &str, headers: &[(&str, &str)], signal: &Abort, deadline: Tick) -> Result<Reply> {
+        self.get_admitted(url, headers, signal, deadline, |_| Ok(())).await
     }
 }
 
 impl<R: Route> Https<R> {
     pub fn via(route: R, trust: &Trust) -> Self {
-        Self { web: WebTls::new(trust), route, idle: Mutex::default() }
+        let limit = if R::CONNECTION_LIMIT == 0 { Semaphore::MAX_PERMITS } else { R::CONNECTION_LIMIT };
+        Self { web: WebTls::new(trust), route, slots: Semaphore::new(limit), idle: Mutex::default() }
     }
 
     /// 同 [`Fetch::get`]。每收到一段正文，先把长度交给 `admit`，它返回错误时放弃下载。
@@ -91,9 +95,10 @@ impl<R: Route> Https<R> {
         url: &str,
         headers: &[(&str, &str)],
         signal: &Abort,
+        deadline: Tick,
         admit: impl FnMut(usize) -> Result<()> + Send,
     ) -> Result<Reply> {
-        signal.attempt(Box::pin(self.follow(url, headers, signal, admit))).await
+        signal.attempt(Box::pin(self.follow(url, headers, signal, deadline, admit))).await
     }
 
     async fn follow(
@@ -101,13 +106,16 @@ impl<R: Route> Https<R> {
         url: &str,
         headers: &[(&str, &str)],
         signal: &Abort,
+        deadline: Tick,
         admit: impl FnMut(usize) -> Result<()> + Send,
     ) -> Result<Reply> {
         let refused = || Fault::plain("规则下载重定向无效");
         let mut url = Url::parse(url).map_err(|_| refused())?;
+        // 排队不计入等待响应头的期限。各跳依次使用同一名额，丢弃请求时一并归还。
+        let _slot = self.slots.acquire().await.expect("信号量不会关闭");
         for _ in 0..=MAX_REDIRECTS {
             self.route.check(&url)?;
-            let (head, mut connection, target) = self.request(&url, headers, signal).await?;
+            let (head, mut connection, target) = self.request(&url, headers, signal, deadline).await?;
             let location = head.headers.get("location").filter(|_| matches!(head.status, 301 | 302 | 303 | 307 | 308));
             if let Some(location) = location {
                 let next = std::str::from_utf8(location).ok().and_then(|location| url.join(location).ok());
@@ -136,34 +144,98 @@ impl<R: Route> Https<R> {
         url: &Url,
         headers: &[(&str, &str)],
         signal: &Abort,
+        deadline: Tick,
     ) -> Result<(ResponseHead, Connection, Target)> {
         let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
         let target = Target::new(host, url.port_or_known_default().unwrap_or(443));
         let fields = [&[("User-Agent", "Wataru")], headers].concat();
-        // 空闲连接可能已经失效。GET 可以安全重发，换新连接再试一次，并重新计时。
+        // 排队和重定向可能耗尽整次更新的期限。空闲连接失效后只重置响应头期限。
+        check_deadline(deadline)?;
         if let Some(idle) = self.reuse(&target)
-            && let Some(Ok((head, connection))) = within(HEAD_LIMIT, idle.get(url, &fields, MAX_HEAD)).await
+            && let Some(response) = within(HEAD_LIMIT, idle.get(url, &fields, MAX_HEAD)).await
         {
-            return Ok((head, connection, target));
+            match response {
+                Ok((head, connection)) => return Ok((head, connection, target)),
+                // 复用时读写都可能先发现连接已断。TLS 或 HTTP 协议错误不能重试。
+                Err(fault) if matches!(fault.code(), RESET | TIMED_OUT | "EPIPE" | "ENOTCONN" | "ECONNABORTED") => {}
+                Err(fault) => return Err(fault),
+            }
         }
-        let connected = AtomicBool::new(false);
-        let fresh = async {
-            let stream = self.route.open(&target, signal).await?;
-            connected.store(true, Ordering::Relaxed);
-            Connection::open(&self.web, stream, host).await?.get(url, &fields, MAX_HEAD).await
+        let mut connected = false;
+        let fresh = async |head_deadline: Tick| {
+            let deadline = head_deadline.min(deadline);
+            check_deadline(deadline)?;
+            let stream = self.route.open(&target, signal, deadline).await?;
+            connected = true;
+            check_deadline(deadline)?;
+            let connection = Connection::open(&self.web, stream, host).await?;
+            check_deadline(deadline)?;
+            connection.get(url, &fields, MAX_HEAD).await
         };
-        let expired = || if connected.load(Ordering::Relaxed) { no_response() } else { self.route.timed_out() };
-        let (head, connection) = within(HEAD_LIMIT, fresh).await.unwrap_or_else(|| Err(expired()))?;
+        let response = with_deadline(HEAD_LIMIT, fresh).await;
+        let (head, connection) =
+            response.ok_or_else(|| if connected { no_response() } else { self.route.timed_out() })??;
         Ok((head, connection, target))
     }
 
     fn reuse(&self, target: &Target) -> Option<Connection> {
         let mut idle = self.idle.lock().expect("空闲连接锁");
-        let index = idle.iter().position(|(known, _)| known == target)?;
-        Some(idle.swap_remove(index).1)
+        if let Some(index) = idle.iter().position(|(known, _)| known == target) {
+            return Some(idle.swap_remove(index).1);
+        }
+        // 空闲连接借用未分配的名额，不持有许可。当前请求拿到的名额若已被借用，先断开一条再拨号。
+        if idle.len() > self.slots.available_permits() {
+            idle.pop();
+        }
+        None
     }
 }
 
 fn no_response() -> Fault {
     Fault::timed_out("等待规则响应超时")
+}
+
+fn check_deadline(deadline: Tick) -> Result<()> {
+    if Tick::now() >= deadline { Err(no_response()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::mpsc,
+        task::{Context, Waker},
+    };
+
+    async fn a_ready_lookup_cannot_start_tcp_after(limit: Duration) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://late.test:{}/", listener.local_addr().unwrap().port());
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let resolver = Resolver::with_lookup(HEAD_LIMIT, move |_, _| {
+            gate.lock().unwrap().recv().unwrap();
+            Ok(vec!["127.0.0.1:0".parse().unwrap()])
+        });
+        let client = Https::via(Direct(resolver.clone()), &Trust::bundled());
+        let signal = Abort::new();
+        let mut request = Box::pin(client.get(&url, &[], &signal, Tick::now() + limit));
+        assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        // 等同一次查询完成，但直到期限过去才恢复下载任务。
+        release.send(()).unwrap();
+        resolver.lookup("late.test", true, &signal, None).await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(HEAD_LIMIT.min(limit)).await;
+        assert_eq!(request.await.err(), Some(no_response()));
+        assert!(within(HEAD_LIMIT, listener.accept()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_ready_lookup_cannot_start_tcp_after_the_header_deadline() {
+        a_ready_lookup_cannot_start_tcp_after(HEAD_LIMIT * 2).await;
+    }
+
+    #[tokio::test]
+    async fn a_ready_lookup_cannot_start_tcp_after_the_update_deadline() {
+        a_ready_lookup_cannot_start_tcp_after(HEAD_LIMIT / 2).await;
+    }
 }

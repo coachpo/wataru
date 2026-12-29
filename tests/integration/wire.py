@@ -178,38 +178,39 @@ def client_speaks_packets(lab):
         return subprocess.run([lab.lab, "stream", str(port), CA, lab.token_file, json.dumps(request)], input=payload,
                               capture_output=True, timeout=30)
 
-    probes = 0
-
     async def script(session):
-        nonlocal probes
         assert session.alpn == PACKET_ALPN
         await session.greet(lab.token)
-        if await session.read(1) == b"\0":
-            assert await session.read(2) == b"\0\0"
+        kind = await session.read(1)
+        assert await session.read(2) == b"\0\0"
+        if kind == b"\0":
             await session.write(data(b"\0\x03\x05\0"))
             assert await session.rest() == b""
-            probes += 1
+            seen.append("probe")
             return await session.write(frame(END))
-        assert await session.read(2) == b"\0\0"
+        assert kind == b"\x01", kind
         opening = address("exit.test", 53)
         assert await session.read(len(opening)) == opening
+        seen.append("udp")
         await session.write(data(b"\0\x03\x05\0" + wire[:1]))
         if cancelled:
-            return await cancel(session)
+            assert await session.next() == (CANCEL, b"")
+            seen.append("cancel")
+            return
         await session.write(data(wire[1:16000]) + data(wire[16000:30000]) + data(wire[30000:]))
         assert await session.rest() == wire
         await session.write(frame(END))
         assert await session.reader.read() == b""
+        seen.append("end")
 
-    async def cancel(session):
-        assert await session.next() == (CANCEL, b"")
-
-    for cancelled in (False, True):
+    for cancelled in (None, "destroy", "abort"):
+        seen = []
         with Exit(CERTIFICATE, KEY, script) as exit:
-            result = run(exit.port, {**request, **({"cancel": "destroy"} if cancelled else {})}, wire)
+            result = run(exit.port, {**request, "cancel": cancelled}, wire)
             assert result.returncode == 0, result.stderr.decode()
-            assert cancelled or result.stdout == wire
-    assert probes == 2
+            assert result.stdout == (b"" if cancelled else wire)
+        assert seen == ["probe", "udp", "cancel" if cancelled else "end"], (cancelled, seen)
+        assert exit.sessions == 2, (cancelled, exit.sessions)
 
     async def closes(session):
         assert session.alpn is None and await session.reader.read() == b"", "没有协商出数据报协议时不得发送凭据"

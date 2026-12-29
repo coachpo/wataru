@@ -4,14 +4,14 @@ use crate::support::*;
 use bytes::Bytes;
 use serde_json::json;
 use tokio::net::UdpSocket;
-use wataru_base::{Abort, Result};
-use wataru_routing::{Datagrams, Destination, Purpose, Router};
+use wataru_base::{Abort, Fault, Result};
+use wataru_routing::{Datagrams, Destination, Path, Purpose, Router, Watch};
 use wataru_tunnel::{
     Tunnel,
     packet::{Capabilities, Framer, Request, payloads},
 };
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 const IP: Request = Request::Ip { mtu: 1280 };
 
@@ -153,6 +153,33 @@ async fn lines_without_the_feature_give_way() {
     assert_eq!((fault.code(), fault.stage.as_deref()), ("ERR_TUNNEL_CAPABILITY", Some("OPEN/RESULT")));
 }
 
+/// 路径刚确定时切网，不能拿着旧决策在新网络上解析、拨号或交接。
+#[tokio::test]
+async fn a_network_change_at_path_selection_invalidates_direct_and_proxied_datagrams() {
+    struct Change<'a>(&'a Arc<Router>);
+    impl Watch for Change<'_> {
+        fn stage(&self, _: &'static str) {}
+
+        fn path(&self, path: Path) {
+            if path.route_id.is_none() {
+                self.0.network_changed(Some("wired/two".into()));
+            }
+        }
+    }
+
+    let (exit, names) = (Exit::start("exit").await, Names::default());
+    let destination = target("a.test", 53);
+    let udp = Request::Udp(destination.target.clone());
+    for (mode, request) in [("proxy", &udp), ("proxy", &IP), ("direct", &udp)] {
+        let network = network(&[line("plain", "tcp", exit.port)], &names, json!({"policy": {"mode": mode}}));
+        let signal = Abort::new();
+        let result = soon(network.datagrams(request, &destination, &signal, &Change(&network))).await;
+        assert_eq!(result.err().expect("切网后仍交接了会话").code(), "ERR_NETWORK_CHANGED");
+        assert!(!signal.is_aborted());
+        assert!(names.asked().is_empty() && exit.business().is_empty());
+    }
+}
+
 /// 会话还要承载之后的新报文。新网络锁定另一条线路时必须结束，仍然允许时保留。
 #[tokio::test]
 async fn sessions_follow_the_lock_of_the_new_network() {
@@ -163,19 +190,68 @@ async fn sessions_follow_the_lock_of_the_new_network() {
     let watch = Recorder::default();
     let datagram = session(udp(&network, &target("a.test", 7), &watch).await.unwrap());
     let packets = session(ip(&network).await.unwrap());
-    let stream = open(&network, &target("a.test", 80), Purpose::Business, &watch).await.unwrap();
+    let ready = open(&network, &target("a.test", 80), Purpose::Business, &watch).await.unwrap();
+    let stream = ready.hand_over().unwrap();
     network.network_changed(Some("wired/next".into()));
     network.update(vec![lines[1].status(json!({"outside": ["192.0.2.1"]}))]);
     assert!(echoes(&datagram, b"still here").await);
     network.network_changed(Some("metered/next".into()));
+    // 不让出线程。必须在切网返回前撤销，立即切回也不能再接收新报文。
+    for tunnel in [&datagram, &packets] {
+        assert_eq!(tunnel.failure().expect("切网未同步撤销会话").code(), "ERR_NETWORK_CHANGED");
+    }
+    network.network_changed(Some("wired/next".into()));
     for tunnel in [datagram, packets] {
-        let fault = soon(tunnel.failed()).await;
+        assert_eq!(tunnel.write(&b"\x00\x00"[..]).await.unwrap_err().code(), "ERR_NETWORK_CHANGED");
+        let fault = soon(tunnel.closed()).await.unwrap_err();
         assert_eq!((fault.code(), fault.to_string()), ("ERR_NETWORK_CHANGED", "网络环境已变更，请新建连接".into()));
     }
+    network.network_changed(Some("metered/next".into()));
     // 已交接的 TCP 不迁移也不中断。
-    assert_eq!(soon(exchange(&stream.channel, "tcp")).await.as_deref(), Ok("standby"));
+    assert_eq!(soon(exchange(&stream, "tcp")).await.as_deref(), Ok("standby"));
     assert_eq!(ip(&network).await.err().unwrap().code(), "ERR_ROUTE_UNAVAILABLE");
     standby.drained().await;
+}
+
+/// 刚交接、尚未从 datagrams 返回时，线路可用通知里就可能发生连续两次切网。
+#[tokio::test]
+async fn a_lock_during_handover_cannot_be_missed_even_if_it_is_lifted_immediately() {
+    let standby = Exit::start("standby").await;
+    let lines = [line("main", "uu", 1), line("standby", "tcp", standby.port)];
+    let owner = Arc::new(OnceLock::<Weak<Router>>::new());
+    let change = owner.clone();
+    let notify = Arc::new(move |_: &str, _: u16| {
+        let network = change.get().unwrap().upgrade().unwrap();
+        network.network_changed(Some("metered/locked".into()));
+        network.network_changed(Some("wifi/one".into()));
+    });
+    let options = json!({"routePolicies": {"metered": "locked"}});
+    let network = network_with(&lines, &Names::default(), options, Some(notify));
+    owner.set(Arc::downgrade(&network)).unwrap();
+    network.update(vec![lines[0].status(json!({"state": "failed"}))]);
+    let fault = ip(&network).await.err().expect("交接时遗漏了线路锁定");
+    assert_eq!(fault.code(), "ERR_NETWORK_CHANGED");
+    standby.drained().await;
+}
+
+/// 切网只撤销建链；仍然允许的会话继续听从原调用方，而不是旧网络的信号。
+#[tokio::test]
+async fn permitted_sessions_remain_cancellable_by_their_caller() {
+    let exit = Exit::start("selected").await;
+    let lines = [line("selected", "tcp", exit.port)];
+    let options = json!({"routePolicies": {"metered": "locked"}});
+    let network = network(&lines, &Names::default(), options);
+    let signal = Abort::new();
+    let destination = target("a.test", 7);
+    let request = Request::Udp(destination.target.clone());
+    let opened = soon(network.datagrams(&request, &destination, &signal, &Recorder::default())).await.unwrap();
+    let tunnel = session(opened);
+    network.network_changed(Some("metered/next".into()));
+    assert!(echoes(&tunnel, b"still here").await);
+    let reason = Fault::aborted("调用方已离开");
+    signal.abort(reason.clone());
+    assert_eq!(soon(tunnel.closed()).await, Err(reason));
+    exit.drained().await;
 }
 
 /// 建链途中离开，出口立即释放名额，不等建链超时。

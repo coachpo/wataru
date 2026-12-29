@@ -100,10 +100,10 @@ impl Worker {
                 tokio::spawn(listen(receiver, report.clone()));
                 channel = Some(sender);
             }
-            Role::Uu => die_with(getpid(), &mut command),
+            Role::Uu => die_with(getpid(), &mut command, Signal::TERM),
             Role::Cloudflare => {
                 create_dir(&package.connector_home())?;
-                die_with(getpid(), command.stderr(Stdio::piped()));
+                die_with(getpid(), command.stderr(Stdio::piped()), Signal::TERM);
             }
         }
         let mut child = command.spawn().map_err(spawn_failed(&command))?;
@@ -181,15 +181,15 @@ async fn listen(mut channel: ipc::Receiver, events: mpsc::UnboundedSender<Event>
     }
 }
 
-/// 监管者被强制结束时，让组件也收到 SIGTERM，释放 UU 账号和独占的连接器。
+/// 监管者被强制结束时，要求常驻组件释放账号和连接器，直接终止一次性查询。
 ///
 /// 内核按派生组件的线程而不是进程发出这个信号，因此只能从主线程派生。
-fn die_with(manager: Pid, command: &mut Command) {
+pub fn die_with(manager: Pid, command: &mut Command, signal: Signal) {
     let bind = move || {
         // 执行组件之前，子进程仍沿用监管者的信号处理函数，信号会被它吞掉。
         // SAFETY: 只恢复默认处置，不安装处理函数。
         unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
-        set_parent_process_death_signal(Some(Signal::TERM))?;
+        set_parent_process_death_signal(Some(signal))?;
         if getppid() != Some(manager) {
             // 监管者已经先一步结束，不会再有信号，也没有人接收这里的错误。返回错误会使标准库中止子进程，
             // 把监管者内存中的凭据转储到磁盘。
@@ -220,7 +220,7 @@ mod tests {
         let component = |manager| {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", "exit 7"]);
-            die_with(manager, &mut command);
+            die_with(manager, &mut command, Signal::TERM);
             command
         };
         assert_eq!(component(getpid()).status().await.unwrap().code(), Some(7));

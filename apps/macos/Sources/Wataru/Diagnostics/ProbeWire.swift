@@ -87,6 +87,8 @@ struct ProbeProgress: Codable, Equatable, Sendable {
     var elapsedMs: Int?
     var finishedAt: String?
     var retryable: Bool?
+    var routeID: String?
+    var componentGeneration: Int?
 }
 
 struct ProbeResponse: Codable, Sendable {

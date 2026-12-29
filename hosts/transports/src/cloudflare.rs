@@ -9,7 +9,7 @@ mod sockets;
 
 pub use guard::guard;
 
-use crate::{Event, Exit, Program, SHUTDOWN, expired, log_refusal};
+use crate::{Event, Exit, Program, Step, Watch, log_refusal};
 use guard::{Mode, Notice, Request};
 use rustix::fs::{Access as Permission, access};
 use rustix::{
@@ -30,12 +30,12 @@ use std::{
 };
 use tokio::{
     process::{Child, Command},
-    sync::{Mutex, mpsc, watch},
+    sync::watch,
 };
 use wataru_base::{
     Abort, Fault, Result,
     addr::is_ip,
-    clock::{Timer, sleep, within},
+    clock::{sleep, within},
 };
 use wataru_process::ipc::{self, Receiver, Sender};
 
@@ -52,11 +52,13 @@ const REFUSED: &str = "ERR_CLOUDFLARE_REFUSED";
 /// 连接器还没有到 Cloudflare 的连接。
 pub(crate) const EDGE: &str = "ERR_CLOUDFLARE_EDGE";
 /// 不能确认守卫创建的进程已经全部回收。
-const CLEANUP: &str = "ERR_CLOUDFLARE_CLEANUP";
+pub(crate) const CLEANUP: &str = "ERR_CLOUDFLARE_CLEANUP";
 
 const VERSION_LIMIT: Duration = Duration::from_secs(5);
 const LOGIN_LIMIT: Duration = Duration::from_secs(305);
 const SYNC_LIMIT: Duration = Duration::from_secs(1);
+/// 守卫内的 lsof 查询最多一秒，另给守卫通道留出调度时间。
+const SAMPLE_LIMIT: Duration = Duration::from_secs(2);
 /// 等系统回收整个进程组的期限。被 SIGKILL 的进程通常立即消失，只有系统极度繁忙时才需要这么久。
 const RECLAIM_LIMIT: Duration = Duration::from_secs(10);
 const RECLAIM_POLL: Duration = Duration::from_millis(20);
@@ -160,33 +162,31 @@ pub async fn login(guard: &Program, config: &Access, signal: &Abort) -> Result<(
     prepare(&config.state_dir)?;
     let start = Session::start(guard, &config.helper, &config.state_dir, &config.hostname, Mode::Login);
     let mut session = start.map_err(|_| unavailable())?;
-    let mut deadline = Some(Timer::after(LOGIN_LIMIT));
-    let (mut stopping, mut overdue) = (false, false);
+    let mut watch = Watch::new(LOGIN_LIMIT);
+    let mut overdue = false;
+    let mut forced = false;
     let code = loop {
-        let stop = tokio::select! {
-            event = session.next() => {
-                if let Event::Exited(exit) = event {
-                    break exit.code;
-                }
-                false
+        match watch.step(signal.aborted(), session.next(), |_| false).await {
+            Step::Progress => {}
+            Step::Stop { timed_out } => {
+                // Done 是 cloudflared 已回收后的最终结论，不能因守卫自身尚未退出就改报登录超时。
+                overdue = timed_out && session.exit.is_none();
+                session.stop();
             }
-            _ = signal.aborted(), if !stopping => true,
-            () = expired(&mut deadline) => {
-                deadline = None;
-                if stopping {
-                    session.kill();
-                } else {
-                    overdue = true;
-                }
-                !stopping
+            Step::Kill => {
+                // 守卫已失联时，正在进行的是补救回收，不能把它当成本次主动中止。
+                forced = session.replies.is_some();
+                session.kill();
             }
-        };
-        if stop {
-            stopping = true;
-            session.stop();
-            deadline = Some(Timer::after(SHUTDOWN));
+            Step::Exited(exit) => break exit.code,
         }
     };
+    if code.as_deref() == Some(CLEANUP) {
+        return Err(cleanup_fault());
+    }
+    if !forced && session.lost_reply {
+        return Err(Fault::new(HELPER, "守卫意外退出，无法确认 Cloudflare Access 登录结果。").unknown());
+    }
     if signal.is_aborted() {
         return Err(cancelled());
     }
@@ -204,6 +204,10 @@ fn unavailable() -> Fault {
     Fault::new(HELPER, "无法启动内置 cloudflared。")
 }
 
+pub(crate) fn cleanup_fault() -> Fault {
+    Fault::new(CLEANUP, "无法确认内置 cloudflared 已全部退出。").unknown()
+}
+
 fn prepare(state_dir: &str) -> Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(state_dir).map_err(|_| unavailable())
 }
@@ -213,8 +217,7 @@ pub(crate) struct Link {
     channel: Sender,
     syncs: AtomicU64,
     synced: watch::Receiver<u64>,
-    /// 同一时刻只有一次采样。切网时旧的查询可能尚未返回，新网络不能复用它的结果，也不并行启动多份探测。
-    samples: Mutex<mpsc::UnboundedReceiver<Option<Vec<String>>>>,
+    samples: watch::Receiver<(u64, Option<Vec<String>>)>,
 }
 
 impl Link {
@@ -229,18 +232,19 @@ impl Link {
 
     /// cloudflared 此刻的外层对端地址。`None` 表示采样失败或守卫已经退出，与没有连接不同。
     ///
-    /// 应答不带标识，中途放弃等待会使下一次取到这一次的结果，因此必须等到返回。
-    pub async fn outside(&self) -> Option<Vec<String>> {
-        let mut samples = self.samples.lock().await;
-        self.channel.send(&Request::Outside);
-        samples.recv().await.flatten()
+    /// 守卫失联时也要结束本轮。切网后的新批次可以抢先完成，但不能跨轮次交付结果。
+    pub async fn outside(&self, round: u64) -> Option<Vec<String>> {
+        let mut samples = self.samples.clone();
+        self.channel.send(&Request::Outside(round));
+        let sample = within(SAMPLE_LIMIT, samples.wait_for(|(number, _)| *number >= round)).await?.ok()?;
+        if sample.0 == round { sample.1.clone() } else { None }
     }
 }
 
 /// 把守卫的应答交给等待者。
 struct Replies {
     synced: watch::Sender<u64>,
-    samples: mpsc::UnboundedSender<Option<Vec<String>>>,
+    samples: watch::Sender<(u64, Option<Vec<String>>)>,
 }
 
 /// 一个守卫进程。丢弃它和它的句柄会断开通道，守卫随即回收 cloudflared。
@@ -254,6 +258,8 @@ pub(crate) struct Session {
     replies: Option<Replies>,
     /// 守卫确认 cloudflared 已回收后报告的结果，或者由本进程回收的结果。
     exit: Option<Exit>,
+    /// 自行回收能确认进程退出，不能推断登录是否成功。
+    lost_reply: bool,
 }
 
 impl Session {
@@ -295,10 +301,10 @@ impl Session {
             .spawn()?;
         let group = guard.id().and_then(|id| Pid::from_raw(id as i32)).expect("刚启动的守卫尚未回收");
         let (synced, seen) = watch::channel(0);
-        let (samples, received) = mpsc::unbounded_channel();
-        let link = Link { channel, syncs: AtomicU64::new(0), synced: seen, samples: Mutex::new(received) };
+        let (samples, received) = watch::channel((0, None));
+        let link = Link { channel, syncs: AtomicU64::new(0), synced: seen, samples: received };
         let replies = Some(Replies { synced, samples });
-        Ok(Self { guard, group, inbox, link: Arc::new(link), replies, exit: None })
+        Ok(Self { guard, group, inbox, link: Arc::new(link), replies, exit: None, lost_reply: false })
     }
 
     pub fn link(&self) -> Arc<Link> {
@@ -314,8 +320,14 @@ impl Session {
                 Some(Notice::Running) => return Event::Running,
                 Some(Notice::Edge(ready)) => return Event::Edge(ready),
                 Some(Notice::Sync(number)) => replies.synced.send_modify(|seen| *seen = number.max(*seen)),
-                Some(Notice::Outside(addresses)) => {
-                    let _ = replies.samples.send(addresses);
+                Some(Notice::Outside(number, addresses)) => {
+                    replies.samples.send_if_modified(|current| {
+                        if number <= current.0 {
+                            return false;
+                        }
+                        *current = (number, addresses);
+                        true
+                    });
                 }
                 Some(Notice::Done(code)) => {
                     let fatal = code.as_deref() == Some(TOKEN);
@@ -325,6 +337,7 @@ impl Session {
             }
         }
         if self.exit.is_none() {
+            self.lost_reply = true;
             let reclaimed = self.reclaim().await;
             self.exit = Some(if reclaimed { Exit::new(HELPER) } else { Exit::fatal(CLEANUP) });
         }

@@ -11,6 +11,7 @@ import socket
 import socketserver
 import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,7 +20,11 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import utun
 
-FIXTURES = Path(__file__).resolve().parents[3] / "core/test/fixtures"
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tests/support"))
+import tunnel
+
+FIXTURES = ROOT / "core/test/fixtures"
 MAGIC = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 HTTP = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
 RESPONSE = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
@@ -57,10 +62,13 @@ class Service(socketserver.BaseRequestHandler):
             # Withhold the SOCKS reply until reset by the app or timed out by the worker.
             started = time.monotonic()
             self.server.waiting[port].set()
-            if conn.recv(1) == b"":
+            try:
+                data = conn.recv(1)
+            except ConnectionResetError:
                 self.server.elapsed[port] = time.monotonic() - started
                 self.server.closed[port].set()
-            return
+                return
+            raise AssertionError(("expected RST during CONNECT", port, data))
         conn.sendall(b"\x05\x00\x00\x01\0\0\0\0\0\0")
         if port == 80:
             assert take(len(HTTP)) == HTTP
@@ -130,8 +138,8 @@ def endpoint(ip):
 
 class Stream(utun.Flow):
     """Test TCP sender for lossless frame pairs, driven by ACK and advertised window."""
-    def __init__(self, dev, channels, target, port):
-        super().__init__(30000 + len(channels), target.ip, port)
+    def __init__(self, dev, channels, ip, port):
+        super().__init__(30000 + len(channels), ip, port)
         self.dev, self.channels = dev, channels
         channels[self.src_port] = self
         self.eof, self.slow = False, False
@@ -190,7 +198,9 @@ class TLS:
     """A real certificate-checked TLS session over raw IP, not a local TCP shortcut."""
     def __init__(self, stream):
         self.stream = stream
-        context = ssl.create_default_context(cafile=str(FIXTURES / "tls-ca.pem"))
+        # 默认上下文从 Python 3.13 起还要求 AKI 等扩展，公开夹具没有。证书链和主机名照常校验。
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(FIXTURES / "tls-ca.pem")
         self.input, self.output = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.tls = context.wrap_bio(self.input, self.output, server_hostname="localhost")
         self.transfer(self.tls.do_handshake)
@@ -249,13 +259,78 @@ def compile_rules(count, profile, secure, connect):
     return frames, slowest, waited
 
 
+@contextlib.contextmanager
+def entry(args, upstream, token):
+    command = [args.core, "client", "--server", f"127.0.0.1:{upstream}", "--port", "0",
+               "--ca-file", FIXTURES / "tls-ca.pem", "--server-name", "localhost"]
+    env = {"TUNNEL_TOKEN": base64.urlsafe_b64encode(token).rstrip(b"=").decode()}
+    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True) as client:
+        try:
+            line = next(line for line in client.stdout if "已监听" in line)
+            port = int(line.split("已监听 ", 1)[1].split()[0].split("（")[0].rpartition(":")[2])
+            yield port
+        finally:
+            client.terminate()
+            client.communicate(timeout=10)
+    assert client.returncode == 0
+
+
+def pending_auth(args):
+    """真实入口已经收到 CONNECT，但出口还没有允许它提交 OPEN。"""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if not ssl.HAS_TLSv1_3 or not ssl.HAS_ALPN or not any(c["name"] == tunnel.CIPHER for c in context.get_ciphers()):
+        raise SystemExit(f"{sys.executable}: 验证内核需要支持 TLS 1.3、ALPN 和 {tunnel.CIPHER} 的 Python")
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_cert_chain(FIXTURES / "tls-server.pem", FIXTURES / "tls-server-key.pem")
+    context.set_alpn_protocols([tunnel.TCP_ALPN])
+    context.num_tickets = 0
+    token = os.urandom(32)
+    accepted = b"\0" + struct.pack("!I", 30000)
+    opening = tunnel.address("192.0.2.1", 443)
+    with socket.create_server(("127.0.0.1", 0)) as listener, entry(args, listener.getsockname()[1], token) as port:
+        listener.settimeout(6)
+        settings = dict(entries=[dict(id="entry", port=port)], defaultEntry="entry", networks=["192.0.2.0/24"])
+        with utun.worker(args, settings) as dev:
+            channels = {}
+            for reset in (True, False):
+                app = Stream(dev, channels, "192.0.2.1", 443)
+                raw, _ = listener.accept()
+                raw.settimeout(3)
+                with context.wrap_socket(raw, server_side=True, suppress_ragged_eofs=False) as session:
+                    assert session.selected_alpn_protocol() == tunnel.TCP_ALPN
+                    assert tunnel.exact(session, 37)[:33] == tunnel.AUTH_VERSION + token
+                    if reset:
+                        app.send(dev, 20)
+                        try:
+                            assert session.recv(1) == b"", "expected TLS close_notify before AUTH reply"
+                        except socket.timeout:
+                            session.sendall(accepted)
+                            raise AssertionError(("late OPEN after RST", tunnel.receive(session, len(opening))))
+                        continue
+
+                    app.write(b"request")
+                    app.send(dev, 17)
+                    while app.acked < app.seq:
+                        app.pump()
+                    session.sendall(accepted)
+                    assert tunnel.receive(session, len(opening)) == opening
+                    session.sendall(tunnel.data(b"\0"))
+                    assert tunnel.receive(session, 7) == b"request"
+                    assert tunnel.exact(session, 3) == tunnel.frame(tunnel.END)
+                    session.sendall(tunnel.data(b"reply") + tunnel.frame(tunnel.END))
+                    assert exact(app.read, 5) == b"reply" and app.read(1) == b""
+                    session.unwrap().close()
+    print("PASS real SOCKS entry during AUTH: RST cancels before OPEN, FIN preserves the reply")
+
+
 def verify(args):
+    pending_auth(args)
     with tempfile.TemporaryDirectory() as root, \
             endpoint("192.0.2.1") as first, endpoint("2001:db8::1") as second, \
             utun.worker(args, dict(utun.config(first.port, second.port), profilePath=root + "/profile")) as dev:
         channels = {}
         def connect(port, target=first):
-            return Stream(dev, channels, target, port)
+            return Stream(dev, channels, target.ip, port)
 
         http = connect(80)
         http.write(HTTP)

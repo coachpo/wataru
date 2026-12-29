@@ -4,8 +4,9 @@ use crate::support::{FIXTURES, User, mode};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs, io,
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -251,4 +252,40 @@ async fn relative_user_directories_are_refused() {
     assert_eq!(user.finish(command).await.reason(), "需要设置 HOME");
     let missing = fs::metadata(user.home.join("config")).unwrap_err();
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn non_utf8_config_home_cannot_overwrite_the_default_configuration() {
+    let user = User::new();
+    let mut setup = user.command(&["setup", "--name", "127.0.0.1"]);
+    setup.env_remove("XDG_CONFIG_HOME");
+    assert_eq!(user.finish(setup).await.code, 0);
+    let config = user.home.join(".config/wataru/config.json");
+    let before = fs::read_to_string(&config).unwrap();
+
+    let mut edit = user.command(&["setup", "--udp"]);
+    edit.env("XDG_CONFIG_HOME", user.home.join(OsStr::from_bytes(b"config-\xff")));
+    let rejected = user.finish(edit).await;
+    assert_eq!(fs::read_to_string(&config).unwrap(), before);
+    assert_eq!(rejected.reason(), "XDG_CONFIG_HOME 必须是 UTF-8 路径");
+}
+
+#[tokio::test]
+async fn non_utf8_state_home_cannot_stop_the_default_manager() {
+    let user = User::configured(&[]).await;
+    let default = |action: &str| {
+        let mut command = user.command(&[action]);
+        command.env_remove("XDG_STATE_HOME");
+        command
+    };
+    let started = user.finish(default("start")).await.json();
+    let mut stop = user.command(&["stop"]);
+    stop.env("XDG_STATE_HOME", user.home.join(OsStr::from_bytes(b"state-\xff")));
+    let rejected = user.finish(stop).await;
+    let status = user.finish(default("status")).await;
+    assert_eq!(user.finish(default("stop")).await.code, 0);
+    assert!(started["manager"].is_number());
+    assert_eq!(status.json()["manager"], started["manager"]);
+    assert_eq!(status.code, 0);
+    assert_eq!(rejected.reason(), "XDG_STATE_HOME 必须是 UTF-8 路径");
 }

@@ -4,7 +4,7 @@
 
 ## 常规成品
 
-以 arm64 为例。将包和同名 `.sha256` 只读挂载到 `/packages`，使用[Linux CI](../.github/workflows/linux.yml)的 `linux-verify` 环境和隔离变量，指定 `--rm --init --network none`。
+以 arm64 为例。将包和同名 `.sha256` 只读挂载到 `/packages`，使用[Linux CI](../.github/workflows/linux.yml)的 `linux-verify` 环境和隔离变量，指定 `--rm --init --network none --user 65534:65534`。从解包、安装到卸载均以普通用户执行，脚本拒绝 root。
 
 ```bash
 file="wataru-v$(cat VERSION)-linux-arm64.tar.gz"
@@ -16,7 +16,7 @@ python3 -IB tests/packaging/linux.py "/packages/$file"
 
 ## IP 出口
 
-另用专用容器，初始仅有回环接口，添加 `NET_ADMIN`、`/dev/net/tun` 和双栈转发，准确参数见 [Linux CI](../.github/workflows/linux.yml)。
+另用专用容器，以 root 执行测试脚本来设置 helper 的文件能力，管理命令仍以普通用户执行。初始仅有回环接口，添加 `NET_ADMIN`、`/dev/net/tun` 和双栈转发，准确参数见 [Linux CI](../.github/workflows/linux.yml)。
 
 ```bash
 python3 -IB tests/packaging/linux-ip.py "/packages/wataru-v$(cat VERSION)-linux-arm64.tar.gz"

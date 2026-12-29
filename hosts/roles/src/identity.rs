@@ -12,7 +12,7 @@ use std::{
 use tokio::{net::TcpListener, select};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    config::{HEARTBEAT, Token, read_file},
+    config::{HEARTBEAT, STALL, Token, read_file},
     dial::Dial,
     listener::local_host,
     resolve::Resolver,
@@ -111,6 +111,7 @@ pub async fn probe(files: &Files, name: &str, host: &str, port: u16) -> Result<(
         avoid: None,
         connect: HANDSHAKE_LIMIT,
         heartbeat: HEARTBEAT,
+        stall: STALL,
     };
     let (tunnel, grant) = open_packet(&exit, &Request::Probe, &Abort::new(), &|_| {}).await?;
     Ok((grant, tunnel.peer()))

@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::net::SocketAddr;
+use wataru_base::Fault;
 use wataru_config::{Configuration, RouteStatus};
 pub use wataru_transports::Report;
 
@@ -33,7 +35,10 @@ pub enum FromWorker {
         dial_port: Option<u16>,
     },
     /// 配置系统路由之前，请求重新采集外层地址。
-    RefreshOutside,
+    RefreshOutside {
+        id: String,
+        peer: SocketAddr,
+    },
     /// 没有连接再使用这条线路。
     Released {
         line: u64,
@@ -98,15 +103,17 @@ pub enum ToWorker<'a> {
         states: &'a [RouteStatus],
     },
     Outside {
-        states: &'a [RouteStatus],
+        id: &'a str,
+        /// 缺少本次 IP 会话必需的排除项时不提供状态，入口拒绝接管。
+        #[serde(skip_serializing_if = "Option::is_none")]
+        states: Option<&'a [RouteStatus]>,
     },
     Sample {
         id: &'a str,
     },
     Probe {
         id: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        probe: Option<&'a Value>,
+        probe: &'a Report,
     },
     /// 准备一份配置，不影响正在使用的。
     Prepare {
@@ -160,10 +167,12 @@ pub struct Claim {
     pub run_id: String,
 }
 
-/// 启动方对提议的答复。
+/// 启动方对提议的答复。撤销在准备期间、提议之后和最终应答未读时都有效。
 #[derive(Serialize, Deserialize)]
-pub struct Accept {
-    pub accept: Claim,
+#[serde(rename_all = "lowercase")]
+pub enum LaunchCommand {
+    Accept(Claim),
+    Withdraw,
 }
 
 /// 监管者在交接期间发给启动方的消息。
@@ -175,11 +184,45 @@ pub enum LaunchReply {
     Data(Value),
     /// 命令行后台启动的最终应答：状态文字。
     Status(String),
-    Error {
-        code: String,
-        /// 没有查明具体原因，调用方只能按结果未知处理。
-        unknown: bool,
-    },
+    Error(LaunchError),
+}
+
+/// 启动拒绝只传错误码。清理失败另带已脱敏的原因和实际失败的线路。
+#[derive(Serialize, Deserialize)]
+pub struct LaunchError {
+    code: String,
+    unknown: bool,
+    #[serde(rename = "routeID", skip_serializing_if = "Option::is_none")]
+    route_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl LaunchError {
+    pub fn startup(code: &str, unknown: bool) -> Self {
+        Self { code: code.to_owned(), unknown, route_id: None, message: None }
+    }
+
+    pub fn cleanup(fault: &Fault) -> Self {
+        Self {
+            code: fault.code().to_owned(),
+            unknown: true,
+            route_id: fault.route_id.clone(),
+            message: Some(fault.to_string()),
+        }
+    }
+
+    pub fn into_fault(self) -> Fault {
+        let message = self.message.unwrap_or_else(|| match self.code.as_str() {
+            "EADDRINUSE" => "本地监听端口已被占用".into(),
+            _ => "后台启动失败，请查看日志".into(),
+        });
+        let mut fault = Fault::new(self.code, message);
+        if let Some(id) = self.route_id {
+            fault = fault.with_route(id);
+        }
+        if self.unknown { fault.unknown() } else { fault }
+    }
 }
 
 #[cfg(test)]
@@ -199,7 +242,8 @@ mod tests {
         assert!(matches!(listening, FromWorker::Listening(l) if (l.host.as_str(), l.port) == ("::", 57724)));
         let connected = parse(json!({"type": "connected", "routeID": "cf", "dialPort": 4000}));
         assert!(matches!(connected, FromWorker::Connected { route_id, dial_port: Some(4000) } if route_id == "cf"));
-        assert!(matches!(parse(json!({"type": "refreshOutside"})), FromWorker::RefreshOutside));
+        let outside = parse(json!({"type": "refreshOutside", "id": "1", "peer": "127.0.0.1:4000"}));
+        assert!(matches!(outside, FromWorker::RefreshOutside { id, peer } if id == "1" && peer.port() == 4000));
         let failed = parse(json!({"type": "startupError", "code": "EADDRINUSE"}));
         assert!(matches!(failed, FromWorker::StartupError { code } if code == "EADDRINUSE"));
         let bridge = parse(json!({"type": "bridge", "bridge": {"bridgePort": 1}}));
@@ -226,9 +270,13 @@ mod tests {
         let probe = json!({"mode": "quick"});
         for (message, wire) in [
             (ToWorker::Routes { states: &[] }, json!({"type": "routes", "states": []})),
-            (ToWorker::Outside { states: &[] }, json!({"type": "outside", "states": []})),
+            (ToWorker::Outside { id: "1", states: Some(&[]) }, json!({"type": "outside", "id": "1", "states": []})),
+            (ToWorker::Outside { id: "2", states: None }, json!({"type": "outside", "id": "2"})),
             (ToWorker::Sample { id: "1" }, json!({"type": "sample", "id": "1"})),
-            (ToWorker::Probe { id: "1", probe: Some(&probe) }, json!({"type": "probe", "id": "1", "probe": probe})),
+            (
+                ToWorker::Probe { id: "1", probe: probe.as_object().unwrap() },
+                json!({"type": "probe", "id": "1", "probe": probe}),
+            ),
             (ToWorker::Commit { id: "1" }, json!({"type": "commit", "id": "1"})),
             (ToWorker::Cancel { id: "1" }, json!({"type": "cancel", "id": "1"})),
             (

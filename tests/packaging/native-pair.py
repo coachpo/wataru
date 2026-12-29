@@ -1,7 +1,7 @@
 """Mac ARM 临时 Loopback 应用与隔离的原生 Linux ARM 成品包互通。只在另行授权的 Mac 上运行。"""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -30,18 +30,34 @@ if Path("/Applications/OrbStack.app").is_dir() or shutil.which("orb"):
     DOCKER.extend(["--context", "orbstack"])
 
 
-# 在容器内把标准输入输出接到出口端口，两个方向各自结束。
+# docker exec -i 不能在进程仍接收上传时用退出表示下行 EOF。
+# 下行用四字节长度分帧，零长度表示 FIN；每个方向最多暂存一块。
 CONNECT = """
-import os, socket, sys, threading
+import os, select, signal, socket, sys
+signal.alarm(int(sys.argv[2]))
 link = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
-def upload():
-    while data := os.read(0, 65536):
-        link.sendall(data)
-    link.shutdown(socket.SHUT_WR)
-threading.Thread(target=upload, daemon=True).start()
-while data := link.recv(65536):
-    while data:
-        data = data[os.write(1, data):]
+link.setblocking(False)
+os.set_blocking(1, False)
+routes = {0: link.fileno(), link.fileno(): 1}
+pending = {}
+while routes or pending:
+    inputs = [src for src, dst in routes.items() if dst not in pending]
+    ready, writable, _ = select.select(inputs, list(pending), [])
+    for dst in writable:
+        data = pending.pop(dst)
+        if rest := data[os.write(dst, data):]:
+            pending[dst] = rest
+    for src in ready:
+        data = os.read(src, 65536)
+        dst = routes[src]
+        if not data:
+            del routes[src]
+        if dst == 1:
+            pending[dst] = len(data).to_bytes(4, "big") + data
+        elif data:
+            pending[dst] = data
+        else:
+            link.shutdown(socket.SHUT_WR)
 """
 
 
@@ -120,8 +136,6 @@ class Exit:
 
 @contextmanager
 def forward(linux, port):
-    # 只有回环监听；Docker stdio 透明转发 TLS 字节。允许一端先关闭读取方向，
-    # 否则出口先发 FIN 时，另一方向尚未交付的 TLS 关闭记录会写到已关闭的 socket。
     failures = []
 
     class Server(socketserver.ThreadingTCPServer):
@@ -130,8 +144,38 @@ def forward(linux, port):
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
-            subprocess.run([*linux.command, "python3", "-IBc", CONNECT, str(port)],
-                           stdin=self.request, stdout=self.request, check=True, timeout=120)
+            args = [*linux.command, "python3", "-IBc", CONNECT, str(port), "120"]
+            with subprocess.Popen(args, stdin=self.request, stdout=subprocess.PIPE) as child:
+                # 容器内的 alarm 管不到 Docker 客户端或宿主端阻塞的 sendall。
+                def expire():
+                    child.kill()
+                    with suppress(OSError):
+                        self.request.shutdown(socket.SHUT_RDWR)
+
+                limit = threading.Timer(125, expire)
+                limit.start()
+                try:
+                    complete = self.download(child.stdout)
+                    if code := child.wait():
+                        raise subprocess.CalledProcessError(code, args)
+                    if not complete:
+                        raise EOFError("中继下行在 FIN 前截断")
+                finally:
+                    limit.cancel()
+                    if child.poll() is None:
+                        child.kill()
+
+        def download(self, stream):
+            while len(header := stream.read(4)) == 4:
+                size = int.from_bytes(header, "big")
+                if not size:
+                    self.request.shutdown(socket.SHUT_WR)
+                    return True
+                data = stream.read(size)
+                if len(data) != size:
+                    break
+                self.request.sendall(data)
+            return False
 
     with Server(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)

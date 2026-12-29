@@ -120,6 +120,8 @@ final class AppModel {
     var switchTarget: Outbound?
     /// 切换途中又选的去向，只保留最后一次。
     @ObservationIgnored var queuedOutbound: Outbound?
+    // 取消操作的回执独立于保存故障和其他界面提示，直到这笔请求完成核对。
+    var cancellationIssue: String?
     var rejectedField: RejectedField?
     var failedRouteID: String? { rejectedField?.routeID }
     @ObservationIgnored private(set) var observedListenerID: String?
@@ -239,13 +241,19 @@ final class AppModel {
 
     func load() {
         recoveryLease = nil
+        let previous = record.pending
         do {
             record = try store.load()
             wizard = record.wizard ?? WizardDraft(configuration: record.current)
             loadFailed = false
             failedSave = nil
             needsReload = false
-            issue = nil
+            // 重载只解决配置冲突，不能证明这次取消的组件已经退出。
+            issue = cancellationIssue
+            if record.pending?.phase != .cancelling || record.pending?.requestID != previous?.requestID ||
+                record.pending?.configRevision != previous?.configRevision {
+                cancellationIssue = nil
+            }
             // 首次使用从引导开始。选过本机直连后，未完成的出口配置由用户自己继续。
             showWizard = record.current.routes.isEmpty && !record.current.usesLocal &&
                 (record.wizard != nil || record.version == nil)
@@ -303,6 +311,11 @@ final class AppModel {
         if (error as? ConfigStoreError) == .conflict {
             needsReload = true
             periodicProbe.reset()
+        }
+        // 取消记录未写回与组件清理未确认是两个结果。保留后者，反馈区另行提示保存失败。
+        if source == .record, let cancellationIssue {
+            issue = cancellationIssue
+            return
         }
         issue = needsReload ? ConfigStoreError.conflict.localizedDescription : error.localizedDescription
         showingSaveError = true

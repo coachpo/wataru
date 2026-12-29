@@ -14,7 +14,7 @@ use crate::{
     checks::Check,
     connection::{Ends, Local, ends},
     metrics::{Protocol, reject},
-    open::{Entry, Opened, Refused, open},
+    open::{Applicant, Entry, Opened, Refused, open},
 };
 use bytes::{Bytes, BytesMut};
 use exchange::Request;
@@ -23,11 +23,11 @@ use std::{
     convert::Infallible,
     future::{pending, poll_fn},
     pin::{Pin, pin},
-    sync::Arc,
+    sync::{Arc, Weak},
     task::Poll,
 };
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, watch},
+    sync::{Semaphore, mpsc, watch},
     task::coop::consume_budget,
 };
 use wataru_base::{
@@ -52,11 +52,13 @@ const BAD_TARGET: &str = "ERR_HTTP_TARGET";
 /// 接管一条已判定为 HTTP 的本地连接，返回时连接与全部上游都已释放。
 pub async fn serve(entry: Arc<Entry>, local: Local) {
     let Local { tcp, peer, check } = local;
-    let session = Session::new(&entry, &peer, ends(&tcp), check.as_ref());
+    let tcp = Arc::new(tcp);
+    let session = Session::new(&entry, &peer, &tcp, check.as_ref());
     let mut exchanges = Exchanges::default();
     let ending = session.converse(&tcp, &mut exchanges).await;
     // 普通请求到此为止，仍在途的全部取消。关闭连接不必等它们收尾。
     session.stop_after(0);
+    let tcp = Arc::into_inner(tcp).expect("请求只在同步核对复位时借用应用连接");
     let closing = async {
         match ending {
             Ending::Close(last) => close(tcp, last).await,
@@ -115,20 +117,31 @@ impl From<Fault> for Stop {
 struct Session<'a> {
     entry: &'a Entry,
     peer: &'a str,
+    /// 上游的收尾可能晚于本地关闭或 CONNECT 接管，不延长应用套接字的寿命。
+    client: Weak<Tcp>,
     ends: Option<Ends>,
     check: Option<&'a Arc<Check>>,
     /// 安全方法占一个名额，其他方法占全部名额。
     slots: Semaphore,
-    /// 最后一条还能得到应答的请求。后面的不再开始，已经开始的取消。
+    /// 最后一条还能得到应答的请求。后面的不再开始，已经开始的取消。收发中置零表示立即复位。
     last: watch::Sender<u64>,
-    /// 正在写出的响应无法继续，必须立即复位连接。
-    broken: Notify,
+}
+
+impl Applicant for Session<'_> {
+    fn connected(&self) -> bool {
+        if self.client.upgrade().is_some_and(|tcp| tcp.connected()) {
+            return true;
+        }
+        // 系统只报告一次复位。由某个请求先发现时，同步撤销其余请求。
+        self.stop_after(0);
+        false
+    }
 }
 
 impl<'a> Session<'a> {
-    fn new(entry: &'a Entry, peer: &'a str, ends: Option<Ends>, check: Option<&'a Arc<Check>>) -> Self {
+    fn new(entry: &'a Entry, peer: &'a str, tcp: &Arc<Tcp>, check: Option<&'a Arc<Check>>) -> Self {
         let (slots, last) = (Semaphore::new(MAX_ACTIVE as usize), watch::Sender::new(u64::MAX));
-        Self { entry, peer, ends, check, slots, last, broken: Notify::new() }
+        Self { entry, peer, client: Arc::downgrade(tcp), ends: ends(tcp), check, slots, last }
     }
 
     fn reject(&self, protocol: Option<Protocol>, code: &str) {
@@ -150,15 +163,11 @@ impl<'a> Session<'a> {
         Fault::aborted("应用已取消请求")
     }
 
-    /// 等到已经确定不再开始新请求。
-    async fn closing(&self) {
-        let _ = self.last.subscribe().wait_for(|last| *last < u64::MAX).await;
-    }
-
     /// 收发普通请求，直到连接应当关闭或改作隧道。返回时未完成的请求仍留在 `exchanges` 中。
     async fn converse<'s>(&'s self, tcp: &Tcp, exchanges: &mut Exchanges<'s>) -> Ending {
         let (start, mut started) = mpsc::unbounded_channel();
         let (line, replies) = mpsc::unbounded_channel();
+        let mut limit = self.last.subscribe();
         let mut intake = pin!(self.read_requests(tcp, start, line));
         let mut output = pin!(write_replies(tcp, replies));
         let mut leftover = pin!(discard(tcp));
@@ -170,17 +179,20 @@ impl<'a> Session<'a> {
             let stop = tokio::select! {
                 biased;
                 fault = &mut gone => Stop::Gone(fault),
-                () = self.broken.notified() => return Ending::Reset,
                 () = exchanges.finish(), if !exchanges.is_empty() => continue,
+                // 写出超时和归还名额可能发生在同一次轮询中。先判断连接能否继续，才能让出名额给 CONNECT。
+                Ok(last) = limit.wait_for(|&last| last == 0 || (reading && last < u64::MAX)) => {
+                    if *last == 0 {
+                        return Ending::Reset;
+                    }
+                    reading = false;
+                    continue;
+                }
                 Some(request) = started.recv() => {
                     greeted = true;
                     if request.sequence <= *self.last.borrow() {
                         exchanges.push(self.exchange(request));
                     }
-                    continue;
-                }
-                () = self.closing(), if reading => {
-                    reading = false;
                     continue;
                 }
                 Err(stop) = &mut intake, if reading => stop,
@@ -351,7 +363,7 @@ fn gateway_status(refused: &Refused) -> u16 {
 /// 立即关闭会让还在上传的应用收到 RST，读不到这段应答。
 async fn close(tcp: Tcp, last: &'static [u8]) {
     if tcp.write(Bytes::from_static(last), Some(LINGER)).await.is_ok() {
-        Channel::Tcp(tcp).settle(LINGER).await;
+        let _ = Channel::Tcp(tcp).settle(LINGER).await;
     }
 }
 

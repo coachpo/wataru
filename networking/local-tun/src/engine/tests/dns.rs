@@ -4,8 +4,12 @@ use super::{
     super::{Clock, names::Names},
     *,
 };
+use futures::poll;
 use std::{collections::HashSet, time::Duration};
-use tokio::{sync::oneshot, time::advance};
+use tokio::{
+    sync::{mpsc::unbounded_channel, oneshot},
+    time::advance,
+};
 
 const HOST: &str = "www.public.app.test";
 
@@ -206,6 +210,39 @@ async fn concurrent_lookups_are_shared_and_clearing_voids_those_in_flight() {
         assert_eq!(names.physical(host, family).await, Err(Refusal("dns_failed")), "只解析接管的域名");
     }
     assert_eq!(calls.borrow().len(), 4);
+}
+
+#[tokio::test(flavor = "local")]
+async fn a_lookup_survives_its_first_waiter_but_not_its_last() {
+    let (requests, mut upstream) = unbounded_channel();
+    let names = names_with(scope(json!({})), |host| {
+        resolving(host, move || {
+            let (send, reply) = oneshot::channel();
+            requests.send(send).unwrap();
+            async move { reply.await.unwrap() }.boxed_local()
+        });
+    })
+    .unwrap();
+    let lookup = || Box::pin(names.physical(HOST, Family::V4));
+    let (mut first, mut second) = (lookup(), lookup());
+    assert!(poll!(&mut first).is_pending());
+    assert!(poll!(&mut second).is_pending());
+    let reply = upstream.try_recv().unwrap();
+    assert!(upstream.try_recv().is_err());
+    drop(first);
+    let ip = "198.51.100.1".parse().unwrap();
+    reply.send(Some(vec![ip])).unwrap();
+    assert_eq!(second.await, Ok(ip));
+
+    let mut next = lookup();
+    assert!(poll!(&mut next).is_pending(), "已完成的应答不能复用");
+    let reply = upstream.try_recv().unwrap();
+    drop(next);
+    assert!(reply.is_closed(), "最后一人离开后仍保留上游查询");
+    let mut retry = lookup();
+    assert!(poll!(&mut retry).is_pending());
+    upstream.try_recv().unwrap().send(Some(vec![ip])).unwrap();
+    assert_eq!(retry.await, Ok(ip));
 }
 
 /// 失败与没有可用地址是两种原因。

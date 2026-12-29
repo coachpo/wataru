@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
     time::sleep,
 };
 use wataru_base::{Abort, Target, config::Token, dial::Dial, resolve::Resolver, sock};
@@ -13,7 +14,7 @@ use wataru_lab::{
     HOST, PATIENCE,
     app::{App, Proxy, Site, connect},
     fixture, pattern,
-    route::{Direction, Limits, Model, Route},
+    route::{Direction, Hop, Limits, Model, Route},
     soon,
     target::Tcp,
     until,
@@ -131,6 +132,41 @@ async fn a_finished_application_does_not_wait_for_the_tunnel_to_close() {
     usable(&route, (HOST, echo.port), Duration::from_secs(3)).await;
 }
 
+/// 没有 TLS 通知时，另一端即使继续写数据也不能靠映射的 FIN 或复位发现断开。
+#[tokio::test]
+async fn hiding_a_close_keeps_the_other_leg_open_for_writes() {
+    let target = TcpListener::bind((HOST, 0)).await.unwrap();
+    for (direction, reset) in
+        [(Direction::Out, false), (Direction::In, false), (Direction::Out, true), (Direction::In, true)]
+    {
+        let hop = Hop::start(target.local_addr().unwrap().port(), 0).await;
+        hop.hide_closing(&[direction]);
+        let near = connect(hop.port).await.unwrap();
+        let far = soon(target.accept()).await.unwrap().0;
+        let (mut leaving, mut live) = if direction == Direction::Out { (near, far) } else { (far, near) };
+        leaving.write_all(b"last").await.unwrap();
+        let mut last = [0; 4];
+        soon(live.read_exact(&mut last)).await.unwrap();
+        assert_eq!(&last, b"last");
+        if reset {
+            sock::reset(leaving, false);
+        } else {
+            leaving.shutdown().await.unwrap();
+            assert_eq!(soon(leaving.read(&mut [0])).await.unwrap(), 0);
+        }
+        until("映射已收到关闭", PATIENCE, || hop.hidden_closes() == 1).await;
+        live.write_all(b"late").await.unwrap();
+        tokio::select! {
+            biased;
+            end = live.read_u8() => panic!("映射传播了关闭：{direction:?} {end:?}"),
+            () = until("反向数据已被吞掉", PATIENCE, || hop.lost() == 4) => {}
+        }
+        assert_eq!(hop.connections(), 1);
+        live.shutdown().await.unwrap();
+        until("两端都已离开", PATIENCE, || hop.connections() == 0).await;
+    }
+}
+
 /// 有些映射不传播 TCP 的关闭。应用刚写完就离开时，取消要在 TLS 内送达，出口不能等到存活期限才释放。
 #[tokio::test]
 async fn a_hidden_close_still_releases_the_exit_after_the_last_bytes() {
@@ -147,7 +183,8 @@ async fn a_hidden_close_still_releases_the_exit_after_the_last_bytes() {
         }
     })
     .await;
-    for _ in 0..8 {
+    let attempts = 8;
+    for _ in 0..attempts {
         let mut app = soon(App::open(route.proxy(), Proxy::Socks5, (HOST, site.port))).await.unwrap();
         app.stream.write_all(&pattern(2000, 22)).await.unwrap();
         let left = Instant::now();
@@ -156,6 +193,8 @@ async fn a_hidden_close_still_releases_the_exit_after_the_last_bytes() {
         until("出口释放连接", PATIENCE, || route.exit.connections() == 0).await;
         assert!(left.elapsed() < Duration::from_secs(10), "{:?}", left.elapsed());
     }
+    route.drained().await;
+    assert_eq!(route.hops[0].hidden_closes(), attempts * 2);
 }
 
 /// 协议中途的复位只影响那一条连接。
@@ -190,7 +229,7 @@ async fn resets_in_the_middle_of_the_protocol_end_only_that_connection() {
     peer.flush().await.unwrap();
     soon(peer.read_exact(&mut [0; 5])).await.unwrap();
     let TlsStream::Client(peer) = peer else { unreachable!("由客户端发起") };
-    sock::reset(peer.into_inner().0, false);
+    sock::reset(peer.into_inner().0.into_tcp(), false);
     usable(&route, target, PATIENCE).await;
     // 进程异常退出会在这里表现为非零退出码。
     soon(route.stop()).await;

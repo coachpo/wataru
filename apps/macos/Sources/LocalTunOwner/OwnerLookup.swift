@@ -131,8 +131,10 @@ struct OwnerLookup {
               signature(pid, before.executable)?.signingID == expected.identifier,
               image(pid) == before,
               let info = SocketStamp.tcp(pid: pid, descriptor: accepted.descriptor),
-              info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_ESTABLISHED else { return false }
-        return SocketStamp(pid: pid, descriptor: accepted.descriptor, candidates: candidates, info: info) == accepted
+              info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_ESTABLISHED,
+              SocketStamp(pid: pid, descriptor: accepted.descriptor, candidates: candidates, info: info) == accepted
+        else { return false }
+        return expected.callerIsCurrent()
     }
 
     /// 并发流共用一次当前用户的描述符扫描；不把归属或签名结果带到下一批。

@@ -34,14 +34,24 @@ thread_local! {
 /// TCP 连接。同一方向同时只能有一处等待。
 pub struct Tcp {
     stream: TcpStream,
+    /// 放在套接字之后，释放时才标记关闭。普通 HTTP 请求可能仍在等待上传或按序写出。
+    meter: TcpMeter,
     /// 协商阶段多读到的字节，先于后续数据交付。
     early: Mutex<BytesMut>,
-    meter: Arc<Meter>,
     half: Mutex<Half>,
     /// `half` 中的状态有变化。
     changed: Notify,
     /// 连接关闭时归还的接入名额。放在最后，套接字先于它释放。
     _slot: Option<Slot>,
+}
+
+#[derive(Default)]
+struct TcpMeter(Arc<Meter>);
+
+impl Drop for TcpMeter {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 struct Half {
@@ -63,8 +73,8 @@ impl Tcp {
     pub fn with_early(stream: TcpStream, early: BytesMut) -> Self {
         Self {
             stream,
+            meter: TcpMeter::default(),
             early: Mutex::new(early),
-            meter: Arc::default(),
             half: Mutex::new(Half {
                 heard: Tick::now(),
                 write_ended: false,
@@ -121,11 +131,11 @@ impl Tcp {
         let chunk = if early.is_empty() { self.receive().await? } else { early.freeze() };
         if chunk.is_empty() {
             self.update(|half| half.read_ended = true);
-            self.meter.end_read();
+            self.meter().end_read();
             return Ok(None);
         }
         self.half().heard = Tick::now();
-        self.meter.add_down(chunk.len());
+        self.meter().add_down(chunk.len());
         Ok(Some(chunk))
     }
 
@@ -174,12 +184,25 @@ impl Tcp {
     }
 
     /// 写完整段数据。给出 `stall` 时，期限内没有写出任何字节即失败。
-    pub async fn write(&self, mut data: Bytes, stall: Option<Duration>) -> Result<()> {
+    pub async fn write(&self, data: Bytes, stall: Option<Duration>) -> Result<()> {
+        self.write_with_progress(data, stall, || {}).await
+    }
+
+    /// 同 `write`，每次向 TCP 写出非空的一段就报告进展，不等整段数据写完。
+    pub async fn write_with_progress(
+        &self,
+        mut data: Bytes,
+        stall: Option<Duration>,
+        mut progress: impl FnMut(),
+    ) -> Result<()> {
         while !data.is_empty() {
             match self.stream.try_write(&data[..data.len().min(WRITE_SIZE)]) {
                 Ok(count) => {
                     data.advance(count);
-                    self.meter.add_up(count);
+                    self.meter().add_up(count);
+                    if count > 0 {
+                        progress();
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let writable = self.stream.writable();
@@ -204,7 +227,7 @@ impl Tcp {
     /// 已写出的数据之后发送 FIN，之后仍可读取。
     pub fn finish(&self) -> Result<()> {
         self.update(|half| (half.write_ended, half.heard) = (true, Tick::now()));
-        self.meter.end_write();
+        self.meter().end_write();
         match SockRef::from(&self.stream).shutdown(Shutdown::Write) {
             Err(error) if error.kind() != io::ErrorKind::NotConnected => Err(error.into()),
             _ => Ok(()),
@@ -260,7 +283,7 @@ impl Tcp {
     }
 
     pub fn meter(&self) -> &Arc<Meter> {
-        &self.meter
+        &self.meter.0
     }
 }
 
@@ -303,9 +326,21 @@ impl Channel {
 
     /// 写完整段数据，不设期限。
     pub async fn write(&self, data: Bytes) -> Result<()> {
+        self.write_with_progress(data, || {}).await
+    }
+
+    /// 向 TCP 每次写入或向隧道一次交出非空数据时报告进展。等待可写不算进展。
+    pub async fn write_with_progress(&self, data: Bytes, mut progress: impl FnMut()) -> Result<()> {
         match self {
-            Self::Tunnel(tunnel) => tunnel.write(data).await,
-            Self::Tcp(tcp) => tcp.write(data, None).await,
+            Self::Tunnel(tunnel) => {
+                let empty = data.is_empty();
+                tunnel.write(data).await?;
+                if !empty {
+                    progress();
+                }
+                Ok(())
+            }
+            Self::Tcp(tcp) => tcp.write_with_progress(data, None, progress).await,
         }
     }
 
@@ -367,17 +402,49 @@ impl Channel {
         }
     }
 
-    /// 正常收尾：结束写侧，丢弃剩余数据，等到两端都关闭；超过 `limit` 就直接关闭。
-    pub async fn settle(self, limit: Duration) {
+    /// 结束写侧，丢弃剩余数据，等到连接释放。检查等有总预算的调用方也用此期限约束 TLS 收尾。
+    pub async fn settle(self, limit: Duration) -> Result<()> {
+        self.settle_with(limit, None).await
+    }
+
+    /// HTTP 响应已完整。`grace` 仅限制等源站 FIN 或 END 的时间；
+    /// 对端已结束时，待写数据仍按进展计时，双向 END 后由驱动的 TLS 关闭期限收尾。
+    pub async fn settle_response(self, grace: Duration, stall: Duration) -> Result<()> {
+        self.settle_with(grace, Some(stall)).await
+    }
+
+    async fn settle_with(self, limit: Duration, response_stall: Option<Duration>) -> Result<()> {
         match self {
-            Self::Tunnel(tunnel) => tunnel.settle(limit).await,
+            Self::Tunnel(tunnel) => {
+                if let Some(stall) = response_stall {
+                    tunnel.guard_writes(stall, "隧道排空超时");
+                }
+                let mut ending = std::pin::pin!(tunnel.drain());
+                if let Some(result) = within(limit, &mut ending).await {
+                    return result;
+                }
+                if tunnel.received_end() {
+                    if response_stall.is_some() {
+                        return ending.await;
+                    }
+                    tunnel.destroy(stalled("隧道排空超时", limit));
+                    return tunnel.closed().await;
+                }
+                // 只忽略自己发起的取消。驱动可能已经发现了其他错误，关闭时仍以首个原因为准。
+                let stopped = Fault::aborted("不再等待对端结束");
+                tunnel.destroy(stopped.clone());
+                match tunnel.closed().await {
+                    Err(fault) if fault == stopped => Ok(()),
+                    result => result,
+                }
+            }
             Self::Tcp(tcp) => {
                 let ending = async {
                     tcp.finish()?;
                     while tcp.read().await?.is_some() {}
-                    Ok::<_, Fault>(())
+                    Ok(())
                 };
-                let _ = within(limit, ending).await;
+                within(limit, ending).await.unwrap_or(Ok(()))
             }
         }
     }

@@ -4,12 +4,15 @@
 
 use std::{
     fmt::Write,
+    io::ErrorKind,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
-    sync::Notify,
+    sync::{Notify, Semaphore},
+    time::timeout,
 };
 use tokio_rustls::{
     TlsAcceptor,
@@ -33,6 +36,8 @@ const KEY: &[u8] = include_bytes!("../../../core/test/fixtures/tls-server-key.pe
 pub enum Step {
     /// 原样写出的应答。
     Reply(Vec<u8>),
+    /// 写完直接断开 TCP，不发 TLS close_notify。
+    Cut(Vec<u8>),
     /// 立即写出应答，只留最后一个字节等到放行。
     Held(Vec<u8>, Arc<Notify>),
     /// 收下请求，一直不应答。
@@ -90,6 +95,11 @@ impl Site {
                         log.lock().unwrap().push(request.clone());
                         match answer(&request) {
                             Step::Reply(reply) => stream.write_all(&reply).await.ok()?,
+                            Step::Cut(reply) => {
+                                stream.write_all(&reply).await.ok()?;
+                                stream.flush().await.ok()?;
+                                return Some(());
+                            }
                             Step::Held(reply, gate) => {
                                 let (last, first) = reply.split_last().unwrap();
                                 stream.write_all(first).await.ok()?;
@@ -140,6 +150,23 @@ pub enum Tunnel {
     Hang,
 }
 
+/// 只收一条 CONNECT，读完请求头再把套接字交给测试决定何时应答。
+pub async fn pending_connect(target: &'static str) -> (u16, impl Future<Output = TcpStream>) {
+    let (listener, port) = listen().await;
+    let incoming = async move {
+        let mut stream = listener.accept().await.unwrap().0;
+        let head = read_head(&mut stream).await.unwrap();
+        assert_eq!(head.lines().next().unwrap(), format!("CONNECT {target} HTTP/1.1"));
+        stream
+    };
+    (port, async { timeout(Duration::from_secs(5), incoming).await.unwrap() })
+}
+
+pub async fn expect_reset(mut stream: TcpStream) {
+    let received = timeout(Duration::from_secs(5), stream.read(&mut [0])).await.unwrap();
+    assert_eq!(received.map_err(|error| error.kind()), Err(ErrorKind::ConnectionReset));
+}
+
 /// 只处理 CONNECT 的本机代理。
 pub struct Proxy {
     pub port: u16,
@@ -148,14 +175,24 @@ pub struct Proxy {
 
 impl Proxy {
     pub async fn start(decide: impl Fn(&str) -> Tunnel + Send + Sync + 'static) -> Self {
+        Self::limited(Semaphore::MAX_PERMITS, decide).await
+    }
+
+    /// 隧道占满时，等已有连接断开才接受下一条 CONNECT。
+    pub async fn limited(limit: usize, decide: impl Fn(&str) -> Tunnel + Send + Sync + 'static) -> Self {
         let (listener, port) = listen().await;
         let (decide, heads) = (Arc::new(decide), Arc::new(Mutex::new(Vec::new())));
         let log = heads.clone();
         tokio::spawn(async move {
+            let slots = Arc::new(Semaphore::new(limit));
             loop {
+                let slot = slots.clone().acquire_owned().await.unwrap();
                 let mut stream = listener.accept().await.unwrap().0;
                 let (decide, log) = (decide.clone(), log.clone());
-                tokio::spawn(async move { serve(&mut stream, &*decide, &log).await });
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    serve(&mut stream, &*decide, &log).await
+                });
             }
         });
         Self { port, heads }

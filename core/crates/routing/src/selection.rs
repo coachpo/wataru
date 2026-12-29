@@ -11,6 +11,7 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
+    collections::HashMap,
     mem,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -22,11 +23,13 @@ use wataru_base::{
     fault::Text,
     listener::{self, SELF, conflicts},
     resolve::Resolver,
+    tasks,
 };
 use wataru_config::{
     self as config, DEFAULT_NETWORK, Plan, RouteKind, RoutePolicy, RouteState, RouteStatus, Transport, Wanted, category,
 };
 use wataru_tunnel::{
+    link::Observer,
     open::{Exit, Identity},
     packet::Capabilities,
 };
@@ -38,12 +41,13 @@ pub(crate) struct Selection {
     pub endpoints: Vec<Endpoint>,
     pub connect: Duration,
     pub heartbeat: Duration,
+    stall: Duration,
     /// 取消建链不能撤销已提交的系统查询，跨线路、跨网络代次共用名额，但不缓存地址。
     resolver: Resolver,
     notify: Option<Notify>,
     /// 快照被取代时触发，见 [`Selection::retire`]。
     pub retired: Abort,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     changed: tokio::sync::Notify,
 }
 
@@ -69,6 +73,9 @@ pub(crate) struct State {
     epoch: Abort,
     /// 最近一次成功交接业务的线路。
     active: Option<usize>,
+    /// 会话还会承载新的报文。按登记的次序编号，会话关闭后移除。
+    sessions: HashMap<u64, (usize, Observer)>,
+    last_session: u64,
     /// 与 `Selection::lines` 一一对应。
     pub lines: Vec<LineState>,
     /// 各出口正在建链的业务数。不为零时不开始探测。
@@ -112,6 +119,8 @@ impl Selection {
             network: options.network_id.clone().unwrap_or_else(|| DEFAULT_NETWORK.into()),
             epoch: Abort::new(),
             active: None,
+            sessions: HashMap::new(),
+            last_session: 0,
             lines: lines.iter().map(|_| LineState::default()).collect(),
             opening: vec![0; endpoints.len()],
             leases,
@@ -122,10 +131,11 @@ impl Selection {
             endpoints,
             connect: common.connect,
             heartbeat: common.heartbeat,
+            stall: common.stall,
             resolver: Resolver::new(Duration::ZERO),
             notify: options.notify.clone(),
             retired: Abort::new(),
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
             changed: tokio::sync::Notify::new(),
         };
         // 地址写明的线路由内核直接拨号，不必等宿主报告。
@@ -194,7 +204,7 @@ impl Selection {
         self.wake();
     }
 
-    /// 取消全部未交接的建链，丢弃旧网络的测量。
+    /// 取消全部未交接的建链和新锁定策略不再允许的数据报会话，丢弃旧网络的测量。
     pub fn change_network(&self, id: Option<String>) {
         {
             let mut state = self.lock();
@@ -202,6 +212,12 @@ impl Selection {
             state.network = id.unwrap_or_else(|| DEFAULT_NETWORK.into());
             state.active = None;
             state.lines.iter_mut().for_each(LineState::reset);
+            // 切换通知可能合并，必须在这里逐次执行，不能等使用者看到最新网络再判断。
+            for (line, session) in state.sessions.values() {
+                if !self.allows(&state, *line) {
+                    session.destroy(network_changed());
+                }
+            }
         }
         self.wake();
     }
@@ -316,7 +332,15 @@ impl Selection {
         }
         let identity = self.endpoints[self.lines[line].endpoint].identity.clone();
         let resolver = self.resolver.clone();
-        Ok(Exit { server, identity, resolver, avoid, connect: self.connect, heartbeat: self.heartbeat })
+        Ok(Exit {
+            server,
+            identity,
+            resolver,
+            avoid,
+            connect: self.connect,
+            heartbeat: self.heartbeat,
+            stall: self.stall,
+        })
     }
 
     /// `wanted` 改经这条线路时的去向。
@@ -331,9 +355,11 @@ impl Selection {
         }
     }
 
-    /// 记下线路此刻的代次，作为这次建链能否写回结果和交接的依据。
-    pub fn begin(&self, line: usize) -> Attempt {
-        Attempt { line, generation: self.lock().lines[line].generation, started: Tick::now() }
+    /// 用同一份线路状态确定报告的组件代次和建链交接时核对的代次。
+    pub fn begin(&self, line: usize, wanted: &Path) -> (Attempt, Path) {
+        let state = self.lock();
+        let attempt = Attempt { line, generation: state.lines[line].generation, started: Tick::now() };
+        (attempt, self.path(&state, line, wanted))
     }
 
     /// 开始之后线路没有变化。
@@ -349,7 +375,7 @@ impl Selection {
         attempt: Attempt,
         signal: &Abort,
         adopt: bool,
-        capabilities: Option<Capabilities>,
+        session: Option<(Capabilities, Observer)>,
     ) -> Result<()> {
         let mut state = self.lock();
         signal.check()?;
@@ -357,7 +383,19 @@ impl Selection {
         if line.generation != attempt.generation {
             return Err(outdated());
         }
-        line.opened(attempt.started.elapsed(), capabilities);
+        line.opened(attempt.started.elapsed(), session.as_ref().map(|(capabilities, _)| *capabilities));
+        if let Some((_, tunnel)) = session {
+            state.last_session += 1;
+            let id = state.last_session;
+            let (owner, observer) = (Arc::downgrade(&self.state), tunnel.clone());
+            state.sessions.insert(id, (attempt.line, tunnel));
+            tasks::spawn(async move {
+                observer.closed().await;
+                if let Some(state) = owner.upgrade() {
+                    state.lock().expect("线路状态锁").sessions.remove(&id);
+                }
+            });
+        }
         if adopt {
             state.active = Some(attempt.line);
         }
@@ -622,7 +660,8 @@ mod tests {
             "componentGeneration": 3, "code": "ERR_CLOUDFLARE_CONNECT", "access": "unknown", "outside": ["192.0.2.1"],
         });
         selection.update(vec![status("uu", "uu", json!({"path": "p2p"})), status("cloudflare", "cloudflare", trouble)]);
-        let attempt = selection.begin(1);
+        let path = wanted(&Abort::new(), Duration::ZERO, &Recorder::default()).path;
+        let (attempt, _) = selection.begin(1, &path);
         selection.accept(attempt, &Abort::new(), true, None).unwrap();
         selection.reject(attempt, &Fault::new("ECONNRESET", "x").at("AUTH"));
         let mut sample = Value::Object(selection.sample());

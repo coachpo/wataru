@@ -31,4 +31,6 @@ wataru-tls.workspace = true
 wataru-tunnel.workspace = true
 
 [dev-dependencies]
+rustls.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true

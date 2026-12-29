@@ -13,16 +13,24 @@ use std::{
     time::{Duration, Instant},
 };
 use support::*;
-use tokio::task::JoinHandle;
-use wataru_base::{Abort, Fault, service::listen};
+use tokio::{
+    io::{copy, copy_bidirectional},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::JoinHandle,
+    time::timeout,
+};
+use wataru_base::{Abort, Fault, Target, clock::Tick, service::listen};
 use wataru_client::{
     connection::Local,
     http,
+    metrics::Protocol,
+    open::open,
     probe::{Outcome, Plan, Report, Runner},
     socks5,
 };
 use wataru_tls::{Trust, WebTls};
-use wataru_tunnel::Tcp;
+use wataru_tunnel::{Channel, Tcp};
 
 /// 按产品的方式接入：认领检查，再由首字节区分协议。
 async fn serve_entry(lab: &TestEntry) -> (SocketAddr, JoinHandle<()>) {
@@ -176,4 +184,57 @@ async fn cancelling_a_check_releases_its_tunnel() {
     let ((results, _), ()) = tokio::join!(run(&lab, entry, &plan, &signal), answering);
     assert_eq!(results.len(), 2);
     assert_eq!((results[1].outcome, results[1].code.as_deref()), (Some(Outcome::Cancelled), Some("ABORT_ERR")));
+}
+
+/// 双向 END 已交接，映射仍未转发上行 END，出口因此没有结束 TLS。
+#[tokio::test]
+async fn cancelled_checks_release_tls_before_signalling_the_end() {
+    let mut gateway = Gateway::start(LONG).await;
+    let hop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lab = patient(hop.local_addr().unwrap());
+    for protocol in [Protocol::Tcp, Protocol::Socks5, Protocol::Connect, Protocol::Http] {
+        let (_app, mut local) = local().await;
+        let (peer, entry) = local.origin(protocol).ends.unwrap();
+        let signal = Abort::new();
+        let registration = lab.checks.register(peer, entry, &signal, Tick::now() + LONG, |_| {});
+        let check = lab.checks.claim(peer, entry).unwrap();
+        local.check = Some(check.clone());
+        let (send, held) = oneshot::channel();
+        let session = check.supervise(async {
+            let target = Target::new("h.test", 80).into();
+            let opened = open(&lab.entry, local.origin(protocol), &target, local.gone()).await.unwrap();
+            let Channel::Tunnel(tunnel) = opened.channel else { panic!("检查应经过出口") };
+            tunnel.finish();
+            assert_eq!(tunnel.read().await, Ok(None));
+            tunnel.flush().await.unwrap();
+            assert!(send.send(tunnel.observer()).is_ok());
+            let _ = tunnel.closed().await;
+        });
+        let cancel = async {
+            let tunnel = held.await.unwrap();
+            assert!(registration.handed_over() && !tunnel.is_closed());
+            if protocol == Protocol::Tcp {
+                registration.abort();
+            } else {
+                signal.abort(Fault::aborted("取消"));
+            }
+            timeout(Duration::from_secs(2), registration.finished()).await.expect("取消不能等满存活期限");
+            assert!(tunnel.is_closed(), "{protocol:?} 检查已宣告结束，驱动仍持有 TLS");
+        };
+        let mapping = async {
+            let mut client = hop.accept().await.unwrap().0;
+            let mut exit = TcpStream::connect(gateway.address).await.unwrap();
+            let upstream = tokio::select! {
+                session = gateway.next() => session,
+                result = copy_bidirectional(&mut client, &mut exit) => panic!("建链提前结束：{result:?}"),
+            };
+            upstream.grant();
+            upstream.tunnel.finish();
+            copy(&mut exit, &mut client).await
+        };
+        tokio::select! {
+            _ = soon(async { tokio::join!(biased; session, cancel) }) => {}
+            result = mapping => panic!("出口提前结束：{result:?}"),
+        }
+    }
 }

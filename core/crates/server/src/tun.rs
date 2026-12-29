@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 use wataru_base::{Fault, Result, clock::within, sock::LINGER};
@@ -43,13 +43,21 @@ pub async fn open(helper: &str, mtu: u16) -> Result<Tun> {
         .map_err(|error| Fault::syscall("spawn", &error, helper))?;
     // 等待退出会先关闭仍由 Child 持有的标准输入，对组件来说那就是停止信号。
     let input = child.stdin.take().expect("已设为管道");
+    let output = ready(&mut child).await?;
+    Ok(Tun { child, input, output, mtu })
+}
+
+async fn ready(child: &mut Child) -> Result<ChildStdout> {
     let mut output = child.stdout.take().expect("已设为管道");
     let mut ready = [0; 2];
     output.read_exact(&mut ready).await.map_err(|_| failed("TUN 组件意外退出"))?;
     if ready != [0, 0] {
         return Err(failed("TUN 就绪标志错误"));
     }
-    Ok(Tun { child, input, output, mtu })
+    if child.try_wait()?.is_some() {
+        return Err(failed("TUN 接口在交接前退出"));
+    }
+    Ok(output)
 }
 
 impl Tun {
@@ -61,12 +69,12 @@ impl Tun {
         let forwarding = async {
             tokio::try_join!(
                 to_device(&tunnel, input, mtu, stall, &ended, meter),
-                from_device(output, &tunnel, mtu, stall, &ended, meter)
+                from_device(output, &tunnel, mtu, &ended, meter)
             )?;
             let status = child.wait().await?;
             if status.success() { Ok(()) } else { Err(failed("TUN 组件未正常完成转发")) }
         };
-        let outcome = relay_device(&tunnel, stall, forwarding).await;
+        let outcome = relay_device(&tunnel, stall, "数据报排空超时", forwarding).await;
         if outcome.is_err() {
             stop(child).await;
         }
@@ -92,12 +100,23 @@ async fn to_device(
     let mut framer = Framer::ip(mtu);
     while let Some(chunk) = tunnel.take(usize::MAX).await? {
         let batch = framer.accept(chunk)?;
-        payloads(batch.clone()).for_each(|packet| meter.add_up(packet.len()));
-        let written = within(stall, input.write_all(&batch)).await;
-        written.ok_or_else(|| Fault::timed_out("数据报排空超时"))??;
+        write_batch(&mut input, &batch, stall).await?;
+        payloads(batch).for_each(|packet| meter.add_up(packet.len()));
     }
     framer.finish()?;
     ended.store(true, Relaxed);
+    Ok(())
+}
+
+/// 一批可能远大于管道容量。只有连续写不进去才算停滞，END 后总期限由 relay_device 负责。
+async fn write_batch(input: &mut (impl AsyncWrite + Unpin), mut batch: &[u8], stall: Duration) -> Result<()> {
+    while !batch.is_empty() {
+        let written = within(stall, input.write(batch)).await.ok_or_else(|| Fault::timed_out("数据报排空超时"))??;
+        if written == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+        }
+        batch = &batch[written..];
+    }
     Ok(())
 }
 
@@ -105,7 +124,6 @@ async fn from_device(
     mut output: ChildStdout,
     tunnel: &Tunnel,
     mtu: u16,
-    stall: Duration,
     ended: &AtomicBool,
     meter: &Meter,
 ) -> Result<()> {
@@ -120,7 +138,45 @@ async fn from_device(
         }
         let batch = framer.accept(buffer.split().freeze())?;
         payloads(batch.clone()).for_each(|packet| meter.add_down(packet.len()));
-        let written = within(stall, tunnel.write(batch)).await;
-        written.unwrap_or_else(|| Err(Fault::timed_out("数据报排空超时")))?;
+        tunnel.write(batch).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_device_may_take_several_idle_limits_to_consume_one_batch() {
+        let (mut input, mut device) = tokio::io::duplex(16 * 1024);
+        let batch: Vec<_> = (0..256 * 1024).map(|i| (i / 1024) as u8).collect();
+        let stall = Duration::from_secs(1);
+        let transfer = async {
+            write_batch(&mut input, &batch, stall).await.unwrap();
+            input.shutdown().await.unwrap();
+        };
+        let consume = async {
+            for expected in batch.chunks(16 * 1024) {
+                tokio::time::sleep(stall / 3).await;
+                let mut part = vec![0; expected.len()];
+                device.read_exact(&mut part).await.unwrap();
+                assert_eq!(part, expected);
+            }
+            assert_eq!(device.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::join!(transfer, consume);
+    }
+
+    #[tokio::test]
+    async fn a_ready_marker_from_an_exited_helper_refuses_the_handoff() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "printf '\\000\\000'"])
+            .env_clear()
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // 即使正常退出，管道里残留的就绪帧也不能证明接口仍然存在。
+        assert!(child.wait().await.unwrap().success());
+        assert_eq!(ready(&mut child).await.unwrap_err().code(), TUN_DEVICE);
     }
 }

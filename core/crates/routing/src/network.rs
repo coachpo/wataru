@@ -4,11 +4,11 @@
 //! 分流规则。配置变化时由 [`Router`](crate::Router) 换上新的快照，旧快照里的结果不会带到新的里面。
 
 use crate::{
-    Destination, Learned, Lease, Path, Preview, Purpose, Watch,
-    connect::{Session, Stream, Wanted},
+    Destination, Lease, Path, Preview, Purpose, Watch,
+    connect::{Session, Stream, Wanted, check_deadline},
     decide::{decide, preview},
     faults::{NETWORK_CHANGED, REJECTED, SUPERSEDED},
-    learning::{Learning, Subject},
+    learning::{Learned, Learning, Subject},
     selection::{LineReport, Selection},
 };
 use bytes::{BufMut, Bytes, BytesMut};
@@ -26,12 +26,13 @@ use tokio::{
 use wataru_base::{
     Abort, Fault, Result, Target,
     addr::is_ip,
-    clock::Tick,
+    clock::{Tick, until},
     config::Common,
     dial::Dial,
     fault::{RESET, TIMED_OUT},
     listener::{SELF, conflicts},
     resolve::Resolver,
+    sock::check_connected,
     tasks,
 };
 use wataru_config::{CaptureMode, Plan, Route, RouteStatus};
@@ -123,15 +124,35 @@ struct Basis {
     revision: u64,
 }
 
-/// 已接通、尚未交接的通道。
+/// 已接通、尚未交接的通道。丢弃它不会留下学习记录。
 pub struct Ready {
-    pub channel: Channel,
-    pub learned: Learned,
+    channel: Channel,
+    learned: Learned,
+    pending: Option<Abort>,
 }
 
 impl From<Channel> for Ready {
     fn from(channel: Channel) -> Self {
-        Self { channel, learned: Learned::default() }
+        Self { channel, learned: Learned::default(), pending: None }
+    }
+}
+
+impl Ready {
+    /// 本地连接仍有效时交接。直连和代理都必须保留选路时的网络代次直到这一步，
+    /// 交接后切网不再中止这条 TCP 连接。
+    pub fn hand_over(self) -> Result<Channel> {
+        if let Some(pending) = self.pending {
+            pending.check()?;
+        }
+        if let Some(fault) = self.channel.refusal() {
+            return Err(fault);
+        }
+        // 直连尚未写过数据，此时只有套接字知道对端是否已经复位。
+        if let Channel::Tcp(tcp) = &self.channel {
+            check_connected(tcp.stream())?;
+        }
+        self.learned.commit();
+        Ok(self.channel)
     }
 }
 
@@ -292,7 +313,7 @@ impl Network {
 
     /// 为一条流选择直连或线路并建链。
     ///
-    /// `deadline` 是整条建链的期限，用来分配各步的时间；到期由调用方丢弃或取消。
+    /// `deadline` 是整条建链的期限。调用方负责到期时停止等待，选路不再启动新的拨号或提交目标。
     pub async fn tcp(
         &self,
         destination: &Destination,
@@ -312,7 +333,7 @@ impl Network {
         let known = subject.as_ref().and_then(|subject| self.learning.read(subject));
         let ready = |channel, action| {
             let learned = subject.clone().map(|subject| self.learning.learned(revision, subject, action));
-            Ready { channel, learned: learned.unwrap_or_default() }
+            Ready { channel, learned: learned.unwrap_or_default(), pending: Some(signal.clone()) }
         };
         if known.is_some() {
             path.reason = "当前网络近期建链成功".into();
@@ -325,12 +346,16 @@ impl Network {
             watch.stage(DIRECT);
             watch.path(Path { action: Action::Direct, ..path.clone() });
             // 自动模式要给可能的代理连接留出时间。
-            let limit = if auto { self.selection.connect / 2 } else { self.selection.connect };
+            let limit = if auto {
+                self.selection.connect.min(deadline.saturating_since(Tick::now())) / 2
+            } else {
+                self.selection.connect
+            };
             // 还没有接通的直连没有访问过目标，选路更新后可以重新判定。
             let current = Abort::any(&[signal.clone(), self.selection.retired.clone()]);
-            match self.dial(&dialed(destination), limit, &current).await {
+            match self.dial(&dialed(destination), limit, deadline, &current).await {
                 Ok(stream) => return Ok(ready(Channel::Tcp(Tcp::new(stream)), Action::Direct)),
-                Err(fault) if auto && !current.is_aborted() && is_unreachable(&fault) => {
+                Err(fault) if auto && !current.is_aborted() && Tick::now() < deadline && is_unreachable(&fault) => {
                     path.reason = format!("直连建链失败 · {}", fault.code());
                 }
                 Err(fault) => return Err(fault),
@@ -345,12 +370,13 @@ impl Network {
     }
 
     /// 直连。目标及其解析结果都不能指回本地监听。
-    async fn dial(&self, target: &Target, limit: Duration, signal: &Abort) -> Result<TcpStream> {
+    async fn dial(&self, target: &Target, limit: Duration, deadline: Tick, signal: &Abort) -> Result<TcpStream> {
         let listener = self.selection.listener().filter(|listener| listener.port == target.port);
         if listener.as_ref().is_some_and(|listener| conflicts(listener, target)) {
             return Err(Fault::new(SELF, "目标指向本地入口"));
         }
-        Dial { target, timeout: limit, resolver: &self.dns, avoid: listener.as_ref(), signal }.connect().await
+        let dial = Dial { target, timeout: limit, resolver: &self.dns, avoid: listener.as_ref(), signal };
+        dial.connect_until(deadline).await
     }
 
     fn path(&self, decision: Decision, destination: &Destination) -> Path {
@@ -367,46 +393,45 @@ impl Network {
         signal: &Abort,
         watch: &dyn Watch,
     ) -> Result<Placed> {
+        let deadline = Tick::now() + self.selection.connect;
+        let Basis { signal: pending, policy, .. } = self.basis(signal);
+        pending.check()?;
         self.selection.retired.check()?;
-        let path = self.path(self.decide_datagrams(request, destination)?, destination);
-        match path.action {
-            Action::Reject => {
-                watch.path(path);
-                Err(rejected())
+        let path = self.path(decide_datagrams(&policy, request, destination)?, destination);
+        let opening = async {
+            match path.action {
+                Action::Reject => {
+                    watch.path(path);
+                    Err(rejected())
+                }
+                // UDP 没有可以判断目标是否可达的握手。自动模式按直连处理，不为试探重发报文。
+                Action::Direct | Action::Auto => {
+                    let path = Path { action: Action::Direct, ..path };
+                    watch.stage(DIRECT);
+                    watch.path(path.clone());
+                    let socket = udp::connect(&dialed(destination), &self.dns, &pending, deadline).await?;
+                    Ok(Placed { opened: Opened::Direct(socket), path, number: 0 })
+                }
+                Action::Proxy => {
+                    watch.path(path.clone());
+                    let wanted = Wanted { path: path.clone(), signal: &pending, deadline, adopt: true, watch };
+                    let session = Session { request, lifetime: signal };
+                    let ((tunnel, grant), line) = self.selection.connect(wanted, &session).await?;
+                    tunnel.failure().map_or(Ok(()), Err)?;
+                    tunnel.hold(self.selection.lease(line));
+                    let path = self.selection.path(&self.selection.lock(), line, &path);
+                    Ok(Placed { opened: Opened::Session { tunnel, grant }, path, number: self.selection.number(line) })
+                }
             }
-            // UDP 没有可以判断目标是否可达的握手。自动模式按直连处理，不为试探重发报文。
-            Action::Direct | Action::Auto => {
-                let path = Path { action: Action::Direct, ..path };
-                watch.stage(DIRECT);
-                watch.path(path.clone());
-                let socket = udp::connect(&dialed(destination), &self.dns, signal).await?;
-                Ok(Placed { opened: Opened::Direct(socket), path, number: 0 })
-            }
-            Action::Proxy => {
-                watch.path(path.clone());
-                let deadline = Tick::now() + self.selection.connect;
-                let wanted = Wanted { path: path.clone(), signal, deadline, adopt: true, watch };
-                let ((tunnel, grant), line) = self.selection.connect(wanted, &Session(request)).await?;
-                tunnel.hold(self.selection.lease(line));
-                let path = self.selection.path(&self.selection.lock(), line, &path);
-                Ok(Placed { opened: Opened::Session { tunnel, grant }, path, number: self.selection.number(line) })
-            }
-        }
-    }
-
-    fn decide_datagrams(&self, request: &Request, destination: &Destination) -> Result<Decision> {
-        if let Request::Udp(_) = request {
-            let policy = self.current().policy.clone();
-            return policy.decide(&self::request(destination));
-        }
-        // 接管之前已经按规则投影成系统路由，到这里的包都要经过出口。
-        Ok(Decision::new(Action::Proxy, "系统 IP 路由"))
+        };
+        pending.run(until(deadline, opening)).await?.unwrap_or_else(|| Err(Fault::timed_out("数据报建链超时")))
     }
 
     /// 按现在的规则、线路和网络，这个会话是否仍可以留在原来的路径上。会话还要承载之后的新报文，不允许时
     /// 必须结束，不能假装迁移。`number` 是它所在线路的编号。
     pub(crate) fn permits(&self, request: &Request, destination: &Destination, path: &Path, number: u64) -> bool {
-        let Ok(decision) = self.decide_datagrams(request, destination) else { return false };
+        let policy = self.current().policy.clone();
+        let Ok(decision) = decide_datagrams(&policy, request, destination) else { return false };
         match decision.action {
             Action::Reject => false,
             Action::Direct | Action::Auto => path.action == Action::Direct,
@@ -423,8 +448,9 @@ impl Network {
 
     /// 应答一条 DNS 查询。规则判为直连时返回 `ERR_DNS_LOCAL`，由系统扩展交还原解析器。
     pub async fn answer_dns(&self, packet: &[u8], context: &Context<'_>, signal: &Abort) -> Result<Bytes> {
+        let deadline = Tick::now() + self.selection.connect;
         let decide = |question: &Question| self.decide(question, context);
-        let exchange = |query, signal, decision| self.exchange(query, signal, decision);
+        let exchange = |query, signal, decision| self.exchange(query, signal, decision, deadline);
         self.dns.answer(packet, context, signal, decide, exchange).await
     }
 
@@ -450,18 +476,21 @@ impl Network {
     /// 在出口一侧查询。原查询使用 UDP 时也改用 TCP 报文格式，只支持 TCP 的出口同样可用。
     ///
     /// 问题提交之后不重发，任何失败都不能改用本机解析。
-    async fn exchange(&self, query: Bytes, signal: Abort, decision: Decision) -> Result<Bytes> {
+    async fn exchange(&self, query: Bytes, signal: Abort, decision: Decision, deadline: Tick) -> Result<Bytes> {
         match decision.action {
             Action::Proxy => {}
             // 拒绝不等于允许直连：不能交还给原解析器。
             Action::Reject => return Err(rejected()),
             Action::Direct | Action::Auto => return Err(Fault::new("ERR_DNS_LOCAL", "使用原解析器")),
         }
-        let tunnel = self.reach_resolver(path(decision), &signal).await?;
+        let tunnel = self.reach_resolver(path(decision), &signal, deadline).await?;
         let mut message = BytesMut::with_capacity(2 + query.len());
         message.put_u16(query.len() as u16);
         message.put(query);
-        tunnel.write(message).await?;
+        tunnel.writable().await?;
+        signal.check()?;
+        check_deadline(deadline)?;
+        tunnel.push(message)?;
         let length = tunnel.read_exact(2).await?;
         let answer = match u16::from_be_bytes([length[0], length[1]]) {
             // 没有内容可等，由随后的报文检查报告。
@@ -474,11 +503,10 @@ impl Network {
     }
 
     /// 依次尝试各解析器。只有出口报告无法连接时才换下一个，此时还没有提交问题。
-    async fn reach_resolver(&self, path: Path, signal: &Abort) -> Result<Tunnel> {
+    async fn reach_resolver(&self, path: Path, signal: &Abort, deadline: Tick) -> Result<Tunnel> {
         let mut refused = None;
         for host in &self.upstream {
             let target = Target::new(host, DNS_PORT);
-            let deadline = Tick::now() + self.selection.connect;
             let wanted = Wanted { path: path.clone(), signal, deadline, adopt: false, watch: &Unobserved };
             match self.selection.connect(wanted, &Stream(&target)).await {
                 Ok((tunnel, line)) => {
@@ -536,6 +564,14 @@ fn compile(plan: &Plan, rules_file: Option<&path::Path>) -> Result<Policy> {
     plan.compile(&read_database(rules_file)?)
 }
 
+fn decide_datagrams(policy: &Policy, request: &Request, destination: &Destination) -> Result<Decision> {
+    if let Request::Udp(_) = request {
+        return policy.decide(&self::request(destination));
+    }
+    // 接管之前已经按规则投影成系统路由，到这里的包都要经过出口。
+    Ok(Decision::new(Action::Proxy, "系统 IP 路由"))
+}
+
 fn request(destination: &Destination) -> policy::Request<'_> {
     let Destination { target, ip, app, .. } = destination;
     policy::Request { host: Some(&target.host), ip: ip.as_deref(), app: app.as_deref(), component: false }
@@ -561,6 +597,52 @@ fn is_unreachable(fault: &Fault) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        LineID,
+        lease::Leases,
+        testing::{Recorder, identity, plan, status},
+    };
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    use wataru_base::sock;
+
+    /// 目标在直连成功和业务交接之间发来复位，不能学习路径或向应用承诺连接已可用。
+    #[tokio::test]
+    async fn direct_handoff_rejects_a_pending_reset_but_preserves_greetings_and_fin() {
+        let plan = plan(&json!([["one", "tcp"]]), json!({"policy": {"mode": "auto"}}));
+        let states = vec![status("one", "tcp", json!({}))];
+        // 回环字面量命中保留地址规则，不会参与自动学习。
+        let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["127.0.0.1:0".parse().unwrap()]));
+        let options = Options { identities: [("exit".into(), identity())].into(), resolver, ..Options::default() };
+        let leases = Leases::new(Arc::new(|_| {}));
+        let lines = vec![leases.take(LineID { route_id: "one".into(), number: 0 })];
+        let network = Network::new(plan, states, &options, lines).unwrap();
+        let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::new("reachable.test", site.local_addr().unwrap().port()).into();
+        for reset in [true, false] {
+            let deadline = Tick::now() + Duration::from_secs(5);
+            let ready =
+                network.tcp(&target, Purpose::Business, &Abort::new(), deadline, &Recorder::default()).await.unwrap();
+            let mut peer = site.accept().await.unwrap().0;
+            if reset {
+                sock::reset(peer, false);
+                until(deadline, ready.channel.broken()).await.expect("未收到复位");
+                assert_eq!(ready.hand_over().err().expect("已复位却仍交接成功").code(), RESET);
+                assert_eq!(network.sample()["learned"], json!([]));
+            } else {
+                peer.write_all(b"hello").await.unwrap();
+                peer.shutdown().await.unwrap();
+                let Channel::Tcp(tcp) = &ready.channel else { panic!("应当直连") };
+                until(deadline, tcp.stream().readable()).await.unwrap().unwrap();
+                let channel = ready.hand_over().unwrap();
+                let mut greeting = Vec::new();
+                while let Some(bytes) = until(deadline, channel.read()).await.unwrap().unwrap() {
+                    greeting.extend_from_slice(&bytes);
+                }
+                assert_eq!(greeting, b"hello");
+                assert_eq!(network.sample()["learned"][0]["action"], "direct");
+            }
+        }
+    }
 
     #[test]
     fn only_an_unusable_network_moves_a_direct_target_to_the_exit() {

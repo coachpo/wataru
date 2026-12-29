@@ -29,12 +29,15 @@ fn refused() -> Fault {
 }
 
 /// 提交凭据，返回可以发送 OPEN 的隧道。总期限由调用方控制。
-pub async fn login(tls: TlsStream, token: &Token, own: Duration) -> Result<Tunnel> {
+/// 调用时接管 TLS，即使首次轮询前就撤销，也会向出口发送关闭通知。
+pub fn login(tls: TlsStream, token: &Token, own: Duration) -> impl Future<Output = Result<Tunnel>> {
     let mut held = Courtesy(Some(tls));
-    let mut early = BytesMut::new();
-    let peer = offer(held.0.as_mut().expect("刚放入的通道"), &mut early, token, own).await;
-    let tls = held.0.take().expect("未被取消");
-    Tunnel::start(tls, &early, Framing::Frames, Lifetime { own, peer: peer? })
+    async move {
+        let mut early = BytesMut::new();
+        let peer = offer(held.0.as_mut().expect("刚放入的通道"), &mut early, token, own).await;
+        let tls = held.0.take().expect("未被取消");
+        Tunnel::start(tls, &early, Framing::Frames, Lifetime { own, peer: peer? })
+    }
 }
 
 async fn offer(tls: &mut TlsStream, early: &mut BytesMut, token: &Token, own: Duration) -> Result<Duration> {

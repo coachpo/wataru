@@ -9,7 +9,7 @@ use super::{
 };
 use futures::{
     FutureExt,
-    future::{LocalBoxFuture, Shared, ready},
+    future::{LocalBoxFuture, WeakShared, ready},
 };
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, net::IpAddr, rc::Rc, sync::LazyLock, time::Duration};
 use wataru_base::{Abort, Fault, addr::is_ip};
@@ -69,7 +69,7 @@ pub struct Names {
     leases: Leases,
     synthetic: Dns<()>,
     resolve: Resolve,
-    pending: RefCell<Pending>,
+    pending: Rc<RefCell<Pending>>,
 }
 
 /// 同名同族的并发解析共享一次查询。
@@ -77,10 +77,26 @@ pub struct Names {
 struct Pending {
     /// 清理一次就进入下一代，不接纳上一代仍在途的结果。
     generation: u64,
-    lookups: HashMap<(String, Family), Lookup>,
+    lookups: HashMap<(String, Family), WeakShared<Lookup>>,
 }
 
-type Lookup = Shared<LocalBoxFuture<'static, Option<Vec<IpAddr>>>>;
+type Lookup = LocalBoxFuture<'static, Option<Vec<IpAddr>>>;
+
+/// 登记跟随共享查询，而不是某个等待者。上游应答或所有等待者离开时都要注销。
+struct Registration {
+    pending: Rc<RefCell<Pending>>,
+    generation: u64,
+    key: (String, Family),
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut pending = self.pending.borrow_mut();
+        if pending.generation == self.generation {
+            pending.lookups.remove(&self.key);
+        }
+    }
+}
 
 impl Names {
     pub fn new(config: &Config, clock: &Clock, resolve: Resolve) -> Decide<Self> {
@@ -158,7 +174,7 @@ impl Names {
             // 应答在本机生成，不会等待。
             synthetic: Dns::new(Duration::from_secs(5)),
             resolve,
-            pending: RefCell::default(),
+            pending: Rc::default(),
         })
     }
 
@@ -217,21 +233,21 @@ impl Names {
         let key = (host.to_owned(), family);
         let (generation, joined) = {
             let pending = self.pending.borrow();
-            (pending.generation, pending.lookups.get(&key).cloned())
+            (pending.generation, pending.lookups.get(&key).and_then(WeakShared::upgrade))
         };
-        let found = match joined {
-            Some(lookup) => lookup.await,
-            None => {
-                let lookup = (self.resolve)(host.to_owned(), family, servers.clone()).shared();
-                self.pending.borrow_mut().lookups.insert(key.clone(), lookup.clone());
-                let found = lookup.await;
-                let pending = &mut *self.pending.borrow_mut();
-                if pending.generation == generation {
-                    pending.lookups.remove(&key);
-                }
-                found
+        let lookup = joined.unwrap_or_else(|| {
+            let registration = Registration { pending: self.pending.clone(), generation, key: key.clone() };
+            let resolve = (self.resolve)(host.to_owned(), family, servers.clone());
+            let lookup = async move {
+                let _registration = registration;
+                resolve.await
             }
-        };
+            .boxed_local()
+            .shared();
+            self.pending.borrow_mut().lookups.insert(key, lookup.downgrade().expect("查询尚未开始"));
+            lookup
+        });
+        let found = lookup.await;
         if self.pending.borrow().generation != generation {
             return Err(UNRESOLVED);
         }

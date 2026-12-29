@@ -2,6 +2,8 @@
 
 #[path = "support/lab.rs"]
 mod lab;
+#[path = "support/reset.rs"]
+mod reset;
 #[path = "support/http.rs"]
 mod support;
 
@@ -13,6 +15,8 @@ use rustls::{
 use serde_json::{Value, json};
 use std::{
     net::SocketAddr,
+    os::fd::AsFd,
+    pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -20,11 +24,19 @@ use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
+    sync::{mpsc, oneshot},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
-use wataru_base::{Target, resolve::Resolver, service::listen, tasks::Tasks};
-use wataru_client::{Standalone, bridge, connection::Local, fixed, http, metrics::Metrics, socks5};
-use wataru_routing::Router;
+use wataru_base::{Fault, Result, Target, resolve::Resolver, service::listen, sock, tasks::Tasks};
+use wataru_client::{
+    Host, IpSession, bridge,
+    connection::Local,
+    fixed, http,
+    metrics::{self, Metrics},
+    open::open,
+    socks5,
+};
+use wataru_routing::{Notify, Options, Router};
 use wataru_tls::BridgeIdentity;
 use wataru_tunnel::Tcp;
 
@@ -181,11 +193,205 @@ async fn a_dual_stack_listener_reports_mapped_addresses() {
 }
 
 /// 只有一条线路的选路。`mode` 是没有命中规则时的去向，`exit` 是线路的端点，`resolver` 是本机的名称解析。
-fn network(mode: &str, exit: SocketAddr, resolver: Resolver) -> Arc<Router> {
+fn network(mode: &str, exit: SocketAddr, resolver: Resolver, notify: Option<Notify>) -> Arc<Router> {
+    network_for("transparent", mode, exit, resolver, notify)
+}
+
+fn network_for(capture: &str, mode: &str, exit: SocketAddr, resolver: Resolver, notify: Option<Notify>) -> Arc<Router> {
     let limit = millis(LONG);
     let inbound = json!({"connectTimeoutMs": limit, "heartbeatTimeoutMs": limit, "stallTimeoutMs": limit});
-    let options = json!({"inbound": inbound, "policy": {"mode": mode}, "capture": {"mode": "transparent"}});
-    router(plan(exit, options), TOKEN, resolver)
+    let options = json!({"inbound": inbound, "policy": {"mode": mode}, "capture": {"mode": capture, "mtu": 1280}});
+    router_with(plan(exit, options), TOKEN, Options { resolver, notify, ..Options::default() })
+}
+
+/// 线路通知发生在 RESULT 成功后的同一次轮询内。检查本地连接时业务尚未交接。
+async fn interrupted_handoff(change_network: bool) {
+    let mut gateway = Gateway::start(LONG).await;
+    let mut lab = patient(gateway.address);
+    let entry = Arc::get_mut(&mut lab.entry).unwrap();
+    let (leave, departed) = oneshot::channel();
+    let leave = Mutex::new(Some(leave));
+    let notify = Arc::new(move |_: &str, _| leave.lock().unwrap().take().unwrap().send(()).unwrap());
+    // 文档专用网段不可达，自动模式转向唯一的线路；不启动后台探测。
+    let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
+    let network = network("auto", gateway.address, resolver, Some(notify));
+    (entry.router, entry.unfiltered) = (network.clone(), false);
+    let (_app, local) = local().await;
+    let origin = local.origin(metrics::Protocol::Socks5);
+    let destination = Target::new("unreachable.test", 443).into();
+    let opening = open(entry, origin, &destination, async {
+        departed.await.unwrap();
+        if change_network {
+            network.network_changed(Some("metered/b".into()));
+            // 应用仍然在线，只有选路所依据的网络已经失效。
+            return std::future::pending().await;
+        }
+        Fault::aborted("应用离开")
+    });
+    let granting = async {
+        let session = gateway.next().await;
+        session.grant();
+        session
+    };
+    let (result, session) = tokio::join!(opening, granting);
+    let code = if change_network { "ERR_NETWORK_CHANGED" } else { "ABORT_ERR" };
+    assert_eq!(result.err().expect("已撤销的业务仍然交接成功").code, code);
+    assert_eq!(network.sample()["learned"], json!([]));
+    let event = lab.event().await;
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!(code)));
+    session.cancelled().await;
+    assert_eq!(gateway.connections(), 1);
+}
+
+#[tokio::test]
+async fn departure_during_the_final_poll_neither_opens_nor_teaches_a_path() {
+    interrupted_handoff(false).await;
+}
+
+#[tokio::test]
+async fn a_network_change_during_the_final_poll_cancels_the_unclaimed_connection() {
+    interrupted_handoff(true).await;
+}
+
+/// HTTP 外层刚检查完应用，正在同一次轮询内推进其中一条建链。扣住线路确认，
+/// 直到应用复位确已到达，不能把缓存的 POST 交给已接通的出口。
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn http_rechecks_the_application_at_the_actual_handoff() {
+    let mut gateway = Gateway::start(LONG).await;
+    let mut lab = patient(gateway.address);
+    let (mut app, local) = local().await;
+    let witness = local.tcp.stream().as_fd().try_clone_to_owned().unwrap();
+    let witness = TcpStream::from_std(witness.into()).unwrap();
+    let (notify, connected) = oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let gate = Mutex::new(Some((notify, resume)));
+    let notify = Arc::new(move |_: &str, _| {
+        let (notify, resume) = gate.lock().unwrap().take().unwrap();
+        // 只扣住本次 HTTP 轮询；同一运行时的 I/O 驱动仍要能通知观察套接字复位。
+        tokio::task::block_in_place(|| {
+            notify.send(()).unwrap();
+            resume.recv_timeout(LONG).expect("未等到复位");
+        });
+    });
+    let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
+    let network = network("auto", gateway.address, resolver, Some(notify));
+    let entry = Arc::get_mut(&mut lab.entry).unwrap();
+    (entry.router, entry.unfiltered) = (network.clone(), false);
+    let serving = tokio::spawn(http::serve(lab.entry.clone(), local));
+    app.write_all(b"POST http://unreachable.test/ HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\nonce").await.unwrap();
+    let session = gateway.next().await;
+    session.grant();
+    soon(connected).await.unwrap();
+    sock::reset(app, false);
+    // 不取走套接字错误，让入口决定交接结果。
+    soon(sock::broken(&witness)).await;
+    drop(witness);
+    release.send(()).unwrap();
+    soon(serving).await.unwrap();
+    let event = lab.event().await;
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ABORT_ERR")));
+    assert!(soon(session.tunnel.read()).await.is_err(), "应用复位后仍提交了请求");
+    assert_eq!(network.sample()["learned"], json!([]));
+    let total = sample(&lab.entry.metrics);
+    assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
+    assert_eq!(total["recentClosed"], json!([]));
+    assert_eq!(gateway.connections(), 1);
+}
+
+/// 同一轮询里先收到 RESULT，应用带着早到数据复位，不能发布成功、转发或学习。
+async fn reset_during_confirmation(protocol: Protocol) {
+    let mut gateway = Gateway::start(LONG).await;
+    let mut lab = patient(gateway.address);
+    let (mut app, local) = local().await;
+    let target = Target::new("unreachable.test", 443);
+    let mut input = if protocol == Protocol::Http {
+        b"POST http://unreachable.test/ HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\n".to_vec()
+    } else {
+        request(protocol, &target.host, target.port)
+    };
+    input.extend_from_slice(b"once");
+    app.write_all(&input).await.unwrap();
+    let reset = reset::reset_now(app, local.tcp.stream());
+    let notify = Arc::new(move |_: &str, _| reset());
+    let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(vec!["[2001:db8::1]:0".parse().unwrap()]));
+    let network = network("auto", gateway.address, resolver, Some(notify));
+    let entry = Arc::get_mut(&mut lab.entry).unwrap();
+    (entry.router, entry.unfiltered) = (network.clone(), false);
+    entry.target = (protocol == Protocol::Tcp).then_some(target.clone());
+    let entry = lab.entry.clone();
+    let serving = tokio::spawn(async move {
+        match protocol {
+            Protocol::Tcp => fixed::serve(&entry, local, &target).await,
+            Protocol::Socks5 => socks5::serve(&entry, local).await,
+            Protocol::Connect | Protocol::Http => http::serve(entry, local).await,
+        }
+    });
+    let session = gateway.next().await;
+    session.grant();
+    soon(serving).await.unwrap();
+    let event = lab.event().await;
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ABORT_ERR")), "{protocol:?}");
+    assert!(soon(session.tunnel.read()).await.is_err(), "应用复位后仍交付了早到数据");
+    assert_eq!(network.sample()["learned"], json!([]));
+    let total = sample(&lab.entry.metrics);
+    assert_eq!([&total["activeCount"], &total["upBytes"], &total["downBytes"]], [0, 0, 0]);
+    assert_eq!(total["recentClosed"], json!([]));
+    assert_eq!(gateway.connections(), 1);
+}
+
+#[tokio::test]
+async fn fixed_tcp_checks_the_socket_before_handoff() {
+    reset_during_confirmation(Protocol::Tcp).await;
+}
+
+#[tokio::test]
+async fn socks_checks_the_socket_before_handoff() {
+    reset_during_confirmation(Protocol::Socks5).await;
+}
+
+#[tokio::test]
+async fn connect_checks_the_socket_before_handoff() {
+    reset_during_confirmation(Protocol::Connect).await;
+}
+
+#[tokio::test]
+async fn http_checks_the_socket_before_handoff() {
+    reset_during_confirmation(Protocol::Http).await;
+}
+
+/// AUTH 已成功、OPEN 尚未发送时复位，同样不能等待异步错误通知。
+#[tokio::test]
+async fn a_reset_during_authentication_cannot_submit_the_target() {
+    use wataru_base::{Abort, clock::Tick, config::Token};
+    use wataru_client::checks::Progress;
+    use wataru_tls::ServerTls;
+    use wataru_tunnel::{handshake::admit, open::stage};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lab = patient(listener.local_addr().unwrap());
+    let (app, mut local) = local().await;
+    let (peer, entry) = local.origin(metrics::Protocol::Connect).ends.unwrap();
+    let reset = reset::reset_now(app, local.tcp.stream());
+    let report = move |progress| {
+        if progress == Progress::Stage(stage::OPEN) {
+            reset();
+        }
+    };
+    let _registration = lab.checks.register(peer, entry, &Abort::new(), Tick::now() + LONG, report);
+    local.check = Some(lab.checks.claim(peer, entry).unwrap());
+    let origin = local.origin(metrics::Protocol::Connect);
+    let target = Target::new("held.test", 443).into();
+    let opening = open(&lab.entry, origin, &target, local.gone());
+    let exit = async {
+        let read = |file| std::fs::read(format!("{FIXTURES}/{file}")).unwrap();
+        let tls = ServerTls::new(&read("tls-server.pem"), &read("tls-server-key.pem")).unwrap();
+        let (tls, _) = tls.accept(listener.accept().await.unwrap().0).await.unwrap();
+        let tunnel = admit(tls, &Token::parse(TOKEN).unwrap(), LONG, LONG).await.unwrap();
+        tunnel.read().await
+    };
+    let (result, first) = soon(async { tokio::join!(opening, exit) }).await;
+    assert_eq!(result.err().unwrap().code, "ABORT_ERR");
+    assert!(first.is_err(), "应用复位后仍发出 OPEN: {first:?}");
 }
 
 /// 交给代理的名称只由出口解析。本机哪怕多查一次，用户访问的域名就会泄漏给当地的解析器。
@@ -209,7 +415,7 @@ async fn proxied_names_are_never_looked_up_locally() {
                 Ok(vec!["127.0.0.1:0".parse().unwrap()])
             });
             let entry = Arc::get_mut(&mut lab.entry).unwrap();
-            (entry.router, entry.unfiltered) = (network(mode, gateway.address, resolver), false);
+            (entry.router, entry.unfiltered) = (network(mode, gateway.address, resolver, None), false);
             let opening = enter(&mut lab, protocol, "h.test", port);
             let accepting = async {
                 if direct {
@@ -228,9 +434,22 @@ async fn proxied_names_are_never_looked_up_locally() {
     }
 }
 
+/// 扣住外层采样的宿主。
+struct Sampling(mpsc::UnboundedSender<oneshot::Sender<()>>);
+
+impl Host for Sampling {
+    fn refresh_outside(&self, _: IpSession) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        let (reply, answer) = oneshot::channel();
+        self.0.send(reply).unwrap();
+        Box::pin(async { answer.await.map_err(|_| Fault::new("ERR_OUTSIDE", "采样失败")) })
+    }
+}
+
 /// 系统扩展经本机桥接入的一侧。
 struct Extension {
     lab: TestEntry,
+    /// 等待外层采样的请求，由测试决定何时答复。
+    samples: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     bridge: Value,
     /// 本机桥随它结束。
     _tasks: Tasks,
@@ -238,16 +457,17 @@ struct Extension {
 
 impl Extension {
     /// `mode` 是没有命中规则时的去向，`exit` 是唯一一条线路的端点。
-    async fn start(mode: &str, exit: SocketAddr) -> Self {
-        let lab = TestEntry::over(network(mode, exit, Resolver::new(Duration::ZERO)), None, false);
-        let (tasks, host) = (Tasks::new(), Arc::new(Standalone));
+    async fn start(capture: &str, mode: &str, exit: SocketAddr) -> Self {
+        let router = network_for(capture, mode, exit, Resolver::new(Duration::ZERO), None);
+        let lab = TestEntry::over(router, None, false);
+        let (requests, samples) = mpsc::unbounded_channel();
+        let (tasks, host) = (Tasks::new(), Arc::new(Sampling(requests)));
         let identity = BridgeIdentity::create();
         let bridge = bridge::start(lab.entry.clone(), host, &tasks, 0, 0, &identity).await.unwrap();
-        Self { lab, bridge, _tasks: tasks }
+        Self { lab, samples, bridge, _tasks: tasks }
     }
 
-    /// 发出一个请求，等到内核确认接管。
-    async fn open(&self, request: Value) -> TlsStream<TcpStream> {
+    async fn request(&self, request: Value) -> TlsStream<TcpStream> {
         let decode = |key: &str| STANDARD.decode(self.bridge[key].as_str().unwrap()).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(decode("certificate"))).unwrap();
@@ -264,6 +484,12 @@ impl Extension {
         tls.write_all(&decode("token")).await.unwrap();
         assert_eq!(soon(tls.read_u8()).await.unwrap(), 0, "令牌没有得到确认");
         tls.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        tls
+    }
+
+    /// 发出一个请求，等到内核确认接管。
+    async fn open(&self, request: Value) -> TlsStream<TcpStream> {
+        let mut tls = self.request(request).await;
         let mut answer = [0; 12];
         soon(tls.read_exact(&mut answer)).await.unwrap();
         assert_eq!(&answer, b"{\"ok\":true}\n");
@@ -273,6 +499,89 @@ impl Extension {
     async fn event(&mut self) -> Value {
         self.lab.event().await
     }
+}
+
+/// 先接通出口，扣住宿主的外层采样，尚未向扩展确认。
+async fn pending_ip() -> (Extension, TlsStream<TcpStream>, wataru_tunnel::Tunnel, oneshot::Sender<()>) {
+    use wataru_base::config::Token;
+    use wataru_tls::ServerTls;
+    use wataru_tunnel::{handshake::admit, packet::Request};
+
+    let listener = listen(HOST, 0).await.unwrap();
+    let mut extension = Extension::start("tun", "proxy", listener.address).await;
+    let ip = extension.request(json!({"kind": "ip"})).await;
+    let read = |file| std::fs::read(format!("{FIXTURES}/{file}")).unwrap();
+    let server = ServerTls::new(&read("tls-server.pem"), &read("tls-server-key.pem")).unwrap();
+    let (tls, _) = server.accept(soon(listener.socket.accept()).await.unwrap().0).await.unwrap();
+    let tunnel = admit(tls, &Token::parse(TOKEN).unwrap(), LONG, LONG).await.unwrap();
+    assert_eq!(soon(Request::read(&tunnel)).await.unwrap(), Request::Ip { mtu: 1280 });
+    tunnel.push(&[0, 2, 5, 0][..]).unwrap();
+    let sampled = soon(extension.samples.recv()).await.unwrap();
+    (extension, ip, tunnel, sampled)
+}
+
+#[tokio::test]
+async fn ip_end_before_confirmation_refuses_the_bridge_without_waiting_for_outside() {
+    let (mut extension, mut ip, tunnel, _sampled) = pending_ip().await;
+    tunnel.finish();
+    let event = extension.event().await;
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ERR_TUNNEL_CLOSED")));
+    assert_eq!(soon(tunnel.read()).await.unwrap(), None, "没有收到反向 END");
+    soon(tunnel.closed()).await.unwrap();
+    let mut routes = extension.request(json!({"kind": "routes"})).await;
+    for channel in [&mut ip, &mut routes] {
+        let mut response = Vec::new();
+        soon(channel.read_to_end(&mut response)).await.unwrap();
+        let refused = serde_json::from_slice::<Value>(&response).unwrap();
+        assert_eq!(refused, json!({"ok": false, "code": "ERR_TUNNEL_CLOSED"}));
+    }
+    let metrics = sample(&extension.lab.entry.metrics);
+    assert_eq!(metrics["activeCount"], 0);
+    assert_eq!(metrics["recentClosed"], json!([]));
+}
+
+#[tokio::test]
+async fn ip_end_after_confirmation_delivers_the_final_packet_before_closing() {
+    use std::io::ErrorKind;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (mut extension, mut ip, tunnel, sampled) = pending_ip().await;
+    sampled.send(()).unwrap();
+    let mut response = String::new();
+    soon(BufReader::new(&mut ip).read_line(&mut response)).await.unwrap();
+    let plan = serde_json::from_str::<Value>(&response).unwrap();
+    assert_eq!((&plan["ok"], &plan["mtu"]), (&json!(true), &json!(1280)));
+    let mut routes = extension.open(json!({"kind": "routes"})).await;
+    let mut update = String::new();
+    soon(BufReader::new(&mut routes).read_line(&mut update)).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&update).unwrap(), plan);
+    assert_eq!(extension.event().await["kind"], "tunnel.opened");
+    let mut packet = vec![0; 22];
+    packet[..6].copy_from_slice(&[0, 20, 0x45, 0, 0, 20]);
+    tunnel.push(packet.clone()).unwrap();
+    tunnel.finish();
+    // 扣住扩展的数据读取，直到出口已释放。此时订阅断开会触发 PacketTunnelProvider
+    // 撤销同代 IP 通道，即使包已经到达本机套接字也无法交付。
+    assert_eq!(soon(tunnel.read()).await.unwrap(), None);
+    soon(tunnel.closed()).await.unwrap();
+    tokio::time::pause();
+    let disconnected = tokio::time::timeout(LONG / 2, routes.read_u8()).await;
+    tokio::time::resume();
+    if let Ok(result) = disconnected {
+        drop(ip);
+        panic!("IP 尾包尚未交付，路由订阅已中断或仍在推送: {result:?}");
+    }
+    let mut received = Vec::new();
+    soon(ip.read_to_end(&mut received)).await.unwrap();
+    assert_eq!(received, packet);
+    assert_eq!(sample(&extension.lab.entry.metrics)["activeCount"], 1);
+    ip.shutdown().await.unwrap();
+    let closed = soon(routes.read_u8()).await.unwrap_err();
+    assert!(matches!(closed.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset), "{closed}");
+    assert_eq!(extension.event().await["kind"], "tunnel.closed");
+    let metrics = sample(&extension.lab.entry.metrics);
+    assert_eq!((&metrics["activeCount"], &metrics["downBytes"]), (&json!(0), &json!(20)));
+    assert_eq!((&metrics["upBytes"], &metrics["recentClosed"][0]["downBytes"]), (&json!(0), &json!(20)));
 }
 
 /// 桥上看到的是扩展自己的连接，不是应用的，拿它的端口会查到错误的来源进程。数据报会话两样都不给出。
@@ -289,7 +598,7 @@ async fn flows_from_the_extension_carry_no_socket_of_their_own() {
         // 端口与出口相同，也不能把出口当作目标。
         ("proxy", json!({"kind": "tcp", "host": "192.0.2.1", "port": exit.port()}), "TCP", Value::Null),
     ] {
-        let mut extension = Extension::start(mode, exit).await;
+        let mut extension = Extension::start("transparent", mode, exit).await;
         let granting = async {
             if mode == "proxy" {
                 let session = gateway.next().await;

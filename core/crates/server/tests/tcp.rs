@@ -109,18 +109,18 @@ async fn cancelling_during_resolution_never_reaches_the_target() {
     let exit = TestExit::start(|_| {}).await;
     let site = Site::start().await;
     exit.names.hold();
-    let exit_view = exit.exit();
+    let (hop, exit_view) = mapped(exit.address.port()).await;
     let target = Target::new("target.test", site.port);
     let cancel = signal();
     let opening = open_tcp(&exit_view, &target, &cancel, &quiet);
     let leaving = async {
         exit.names.wait_asked().await;
         cancel.abort(Fault::aborted("离开"));
+        released_without_fin(&hop, exit.drained()).await;
     };
     let (opened, ()) = soon(async { tokio::join!(opening, leaving) }).await;
-    assert_eq!(opened.err().unwrap().code(), "ABORT_ERR");
-    exit.drained().await;
-    exit.names.release();
+    assert_eq!(opened.err().unwrap(), Fault::aborted("离开").at(stage::OPEN));
+    exit.names.answer_pending().await;
     site.untouched().await;
 }
 

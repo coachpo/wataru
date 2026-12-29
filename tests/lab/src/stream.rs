@@ -18,14 +18,14 @@ pub async fn frames(
     tunnel: &Tunnel,
     mut input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
-    end: impl AsyncFnOnce(),
+    end: impl FnOnce(),
 ) -> Result<()> {
     let upload = async {
         let mut buffer = BytesMut::new();
         loop {
             buffer.reserve(64 * 1024);
             if input.read_buf(&mut buffer).await? == 0 {
-                end().await;
+                end();
                 return Ok::<_, Fault>(());
             }
             tunnel.write(buffer.split().freeze()).await?;
@@ -78,20 +78,16 @@ pub async fn run(port: &str, ca_file: &str, token_file: &str, request: &str) {
     }
     match specification["cancel"].as_str() {
         None => {
-            let carried = frames(&tunnel, stdin(), stdout(), async || tunnel.finish()).await;
+            let carried = frames(&tunnel, stdin(), stdout(), || tunnel.finish()).await;
             carried.expect("数据报会话中断");
         }
         Some("abort") => {
             signal.abort(Fault::aborted("测试取消"));
-            let cancelled = signal.run(tunnel.failed()).await;
-            assert!(cancelled.is_err(), "取消信号没有生效");
-            let observer = tunnel.observer();
-            drop(tunnel);
-            soon(observer.closed()).await;
+            assert_eq!(soon(tunnel.closed()).await.unwrap_err().code(), "ABORT_ERR");
         }
         Some("destroy") => {
             tunnel.destroy(Fault::aborted("测试取消"));
-            assert!(soon(tunnel.closed()).await.is_err());
+            assert_eq!(soon(tunnel.closed()).await.unwrap_err().code(), "ABORT_ERR");
         }
         Some(other) => panic!("未知的取消方式 {other}"),
     }

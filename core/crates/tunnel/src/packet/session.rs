@@ -10,7 +10,16 @@ use wataru_base::{
 
 /// 设备侧收到 END 后，剩余输入、设备排空、发送 END 和等待 TLS 关闭共用一个期限。
 /// `forward` 在设备正常排空后返回，不负责结束隧道。
-pub async fn relay_device(tunnel: &Tunnel, stall: Duration, forward: impl Future<Output = Result<()>>) -> Result<()> {
+pub async fn relay_device(
+    tunnel: &Tunnel,
+    stall: Duration,
+    blocked: &'static str,
+    forward: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    // 已收到 END 时直接按整个会话的排空期限收尾。
+    if !tunnel.received_end() {
+        tunnel.guard_writes(stall, blocked);
+    }
     let deadline = async {
         tunnel.ended().await;
         sleep(stall).await;
@@ -44,51 +53,37 @@ pub async fn relay(
     stall: Duration,
     meter: &Meter,
 ) -> Result<()> {
+    far.guard_writes(stall, "数据报排空超时");
+    near.guard_writes(stall, "数据报排空超时");
     let framer = || if matches!(request, Request::Ip { .. }) { Framer::ip(mtu) } else { Framer::udp() };
-    far.monitor();
-    let outcome = {
-        let mut down = pin!(copy(&far, &near, framer(), stall, |size| meter.add_down(size)));
-        tokio::select! {
+    let outcome = async {
+        let mut down = pin!(copy(&far, &near, framer(), |size| meter.add_down(size)));
+        let exit_finished = tokio::select! {
             biased;
-            result = &mut down => result,
-            result = copy(&near, &far, framer(), stall, |size| meter.add_up(size)) => match result {
-                Ok(()) => {
-                    far.finish();
-                    meter.end_write();
-                    let ending = within(stall, down).await;
-                    ending.unwrap_or_else(|| Err(Fault::timed_out("等待数据报会话结束超时")))
-                }
-                failed => failed,
-            },
-        }
-    };
-    let outcome = match outcome {
-        Ok(()) => {
-            // 出口结束后不再有回包，本机一侧还没结束也不必再等。
-            far.finish();
-            meter.end_write();
+            result = &mut down => { result?; true }
+            result = copy(&near, &far, framer(), |size| meter.add_up(size)) => { result?; false }
+        };
+        // 任一端结束后共用一次期限，直到排在上行报文后面的 END 和 TLS 都已送出。
+        far.finish();
+        meter.end_write();
+        let drain = async {
+            if !exit_finished {
+                down.await?;
+            }
             meter.end_read();
-            let (closed, ()) = tokio::join!(far.closed(), near.settle(stall));
-            closed
-        }
-        Err(fault) => {
-            far.destroy(fault.clone());
-            near.destroy(fault.clone());
-            let _ = far.closed().await;
-            Err(fault)
-        }
-    };
+            tokio::try_join!(far.closed(), near.drain()).map(drop)
+        };
+        within(stall, drain).await.ok_or_else(|| Fault::timed_out("等待数据报会话结束超时"))?
+    }
+    .await;
+    if let Err(fault) = &outcome {
+        far.cancel_pair(&near, fault).await;
+    }
     meter.close();
     outcome
 }
 
-async fn copy(
-    source: &Tunnel,
-    sink: &Tunnel,
-    mut framer: Framer,
-    stall: Duration,
-    count: impl Fn(usize),
-) -> Result<()> {
+async fn copy(source: &Tunnel, sink: &Tunnel, mut framer: Framer, count: impl Fn(usize)) -> Result<()> {
     loop {
         let chunk = tokio::select! {
             biased;
@@ -110,9 +105,7 @@ async fn copy(
         let size = payload_length(&batch);
         tokio::select! {
             biased;
-            result = within(stall, sink.write(batch)) => {
-                result.unwrap_or_else(|| Err(Fault::timed_out("数据报排空超时")))?;
-            }
+            result = sink.write(batch) => result?,
             fault = source.failed() => return Err(fault),
         }
         count(size);

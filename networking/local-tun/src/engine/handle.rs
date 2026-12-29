@@ -6,6 +6,8 @@ use super::{
 };
 use serde_json::Value;
 use std::{
+    cell::RefCell,
+    future::poll_fn,
     io,
     net::SocketAddr,
     rc::Rc,
@@ -14,13 +16,14 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
+    time::Duration,
 };
 use tokio::{
     runtime::Builder,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
-    time::{Duration, timeout},
 };
+use wataru_base::clock::{Tick, sleep, until};
 
 /// 还没有开始处理的请求数上限，满了就拒绝。
 pub const QUEUE: usize = 1024;
@@ -30,7 +33,7 @@ pub const CONCURRENCY: usize = 256;
 pub const DEADLINE: Duration = Duration::from_secs(15);
 
 enum Request {
-    Ask(Question),
+    Ask(Question, Tick),
     Report(Report),
 }
 
@@ -46,6 +49,7 @@ enum Question {
 pub struct Engine {
     queue: mpsc::Sender<Request>,
     next: Arc<AtomicU64>,
+    _attached: watch::Sender<()>,
 }
 
 /// 引擎线程的状态。发送的一方直接丢弃也算通知：`ready` 是没能就绪，`stopped` 是线程已经结束。
@@ -60,6 +64,7 @@ impl Engine {
     /// 在独立的线程上启动引擎。`events` 在那个线程上调用。
     pub fn start(config: Config, events: impl Fn(Value) + Send + 'static) -> io::Result<(Self, Thread)> {
         let (queue, requests) = mpsc::channel(QUEUE);
+        let (attached, detached) = watch::channel(());
         let (announce, ready) = oneshot::channel();
         let (alive, stopped) = oneshot::channel::<()>();
         thread::Builder::new().name("engine".into()).spawn(move || {
@@ -68,9 +73,10 @@ impl Engine {
             let Ok(runtime) = Builder::new_current_thread().enable_all().build_local(Default::default()) else {
                 return;
             };
-            runtime.block_on(run(config, Rc::new(events), requests, announce));
+            runtime.block_on(run(config, Rc::new(events), requests, detached, announce));
         })?;
-        Ok((Self { queue, next: Arc::new(AtomicU64::new(1)) }, Thread { ready, stopped }))
+        let engine = Self { queue, next: Arc::new(AtomicU64::new(1)), _attached: attached };
+        Ok((engine, Thread { ready, stopped }))
     }
 
     /// 判定一条新连接。同时返回请求号，报告拨号结果时使用。
@@ -101,12 +107,19 @@ impl Engine {
 
     async fn ask<T>(&self, question: impl FnOnce(oneshot::Sender<T>) -> Question) -> Option<T> {
         let (answer, wait) = oneshot::channel();
-        self.queue.try_send(Request::Ask(question(answer))).ok()?;
-        timeout(DEADLINE, wait).await.ok()?.ok()
+        let deadline = Tick::now() + DEADLINE;
+        self.queue.try_send(Request::Ask(question(answer), deadline)).ok()?;
+        until(deadline, wait).await?.ok()
     }
 }
 
-async fn run(config: Config, emit: Emit, mut requests: mpsc::Receiver<Request>, announce: oneshot::Sender<()>) {
+async fn run(
+    config: Config,
+    emit: Emit,
+    mut requests: mpsc::Receiver<Request>,
+    mut detached: watch::Receiver<()>,
+    announce: oneshot::Sender<()>,
+) {
     let Ok(decider) = Decider::new(&config, Host::system(&config), emit) else { return };
     let decider = Rc::new(decider);
     drop(config);
@@ -114,10 +127,13 @@ async fn run(config: Config, emit: Emit, mut requests: mpsc::Receiver<Request>, 
     let _ = announce.send(());
     let mut running = JoinSet::new();
     loop {
+        let full = running.len() == CONCURRENCY;
         tokio::select! {
-            request = requests.recv(), if running.len() < CONCURRENCY => match request {
+            // 满载时不读请求队列，必须另行监听最后一个句柄的释放，不能等归属助手超时。
+            _ = detached.changed(), if full => return,
+            request = requests.recv(), if !full => match request {
                 Some(Request::Report(report)) => decider.report(&report),
-                Some(Request::Ask(question)) => _ = running.spawn_local(question.answer(decider.clone())),
+                Some(Request::Ask(question, deadline)) => question.start(&mut running, decider.clone(), deadline),
                 None => return,
             },
             Some(_) = running.join_next() => {}
@@ -126,12 +142,43 @@ async fn run(config: Config, emit: Emit, mut requests: mpsc::Receiver<Request>, 
 }
 
 impl Question {
-    /// 处理并答复。提问的一方可能已经离开。
-    async fn answer(self, decider: Rc<Decider>) {
+    fn start(self, running: &mut JoinSet<()>, decider: Rc<Decider>, deadline: Tick) {
         match self {
-            Self::Tcp(connection, answer) => _ = answer.send(decider.tcp(connection).await),
-            Self::Dns(id, query, answer) => _ = answer.send(decider.dns(id, &query).await),
-            Self::Verify(port, peer, answer) => _ = answer.send(decider.verify(port, peer).await),
+            Self::Tcp(connection, answer) => {
+                serve(running, deadline, answer, async move |live| decider.tcp(connection, live).await)
+            }
+            Self::Dns(id, query, answer) => {
+                serve(running, deadline, answer, async move |live| decider.dns(id, &query, live).await)
+            }
+            Self::Verify(port, peer, answer) => {
+                serve(running, deadline, answer, async move |_| decider.verify(port, peer).await)
+            }
         }
     }
+}
+
+/// 只为仍在等待的请求占用名额。排队、执行共用同一期限，取消优先于同时到达的结果。
+fn serve<T: 'static>(
+    running: &mut JoinSet<()>,
+    deadline: Tick,
+    answer: oneshot::Sender<T>,
+    work: impl AsyncFnOnce(&dyn Fn() -> bool) -> T + 'static,
+) {
+    if answer.is_closed() || Tick::now() >= deadline {
+        return;
+    }
+    running.spawn_local(async move {
+        // 在同一次轮询内，规则编译等同步工作也可能跨过取消边界。
+        let answer = RefCell::new(answer);
+        let live = || !answer.borrow().is_closed() && Tick::now() < deadline;
+        let result = tokio::select! {
+            biased;
+            () = poll_fn(|cx| answer.borrow_mut().poll_closed(cx)) => return,
+            () = sleep(deadline.saturating_since(Tick::now())) => return,
+            result = work(&live) => result,
+        };
+        if live() {
+            let _ = answer.into_inner().send(result);
+        }
+    });
 }

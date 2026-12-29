@@ -2,6 +2,7 @@
 # 仅在无外网的一次性 Linux 容器内运行，详见 transports/uu/docs/testing.md。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tests/lab/network.sh
 unset WATARU_UU_SIGN_KEY WATARU_UU_APPLICATION
 export CARGO_NET_OFFLINE=true
 
@@ -18,6 +19,7 @@ while [[ $# -gt 0 ]]; do
   shift 2
 done
 
+require_exit_name
 if [[ -z "$lab" ]]; then
   target=$(realpath -m "${CARGO_TARGET_DIR:-transports/uu/target}")
   cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
@@ -35,8 +37,6 @@ fi
 client="$lab/uu-client"
 host="$lab/uu-host"
 kernel=(--core "$lab/wataru-core" --peer "$lab/wataru-lab")
-# 只有出口需要解析的目标名称。它不是回环名称，分流规则会把它交给出口。
-grep -qw only-at-exit.test /etc/hosts || echo '127.0.0.1 only-at-exit.test' >> /etc/hosts
 sha256sum "$client" "$relay" "$host" "${kernel[1]}"
 tests=transports/uu/tests
 failures=()

@@ -143,17 +143,22 @@ impl Context {
         self.running.lock().expect("请求登记锁").insert(id.clone(), signal.clone());
         let (this, request) = (self.clone(), Request { id, action, body });
         tasks.spawn(async move {
-            let result = this.perform(&request, &signal).await;
-            this.output.send(&answer(&request, &signal, result));
+            // 停止和取消不排队。只有延后的快照需要持有名额到应答入队。
+            let turn = match request.action.as_str() {
+                "stop" => Ok(None),
+                "snapshot" => signal.run(this.output.snapshot_turn()).await,
+                _ => signal.run(this.output.ready()).await.map(|()| None),
+            };
+            let reply = |result| this.output.send(&answer(&request, &signal, result));
+            match turn {
+                Ok(_turn) => reply(this.perform(&request, &signal).await),
+                Err(reason) => reply(Err(reason)),
+            }
             this.running.lock().expect("请求登记锁").remove(&request.id);
         });
     }
 
     async fn perform(&self, request: &Request, signal: &Abort) -> Result<Value> {
-        // 输出积压只推迟新任务。停止不能等，否则控制台停住时无法撤销。
-        if request.action != "stop" {
-            signal.run(self.output.ready()).await?;
-        }
         match (request.action.as_str(), self.role) {
             ("runtime", _) => Ok(json!({"version": self.verify_kernel(signal).await?})),
             ("snapshot" | "stop", _) => self.command(request, Map::new(), signal).await,
@@ -203,12 +208,9 @@ impl Context {
             config_revision: request.text("configRevision").to_owned(),
             work,
         };
-        let snapshot = launch(&self.kernel, settings, signal).await?;
-        let Some(reason) = signal.reason() else { return Ok(snapshot) };
-        // 交接与取消同时发生：已经接管的实例由本次请求负责停止。
-        let stop = Command { expected: Some(snapshot), ..Command::new(self.role, self.state_dir.clone(), "stop") };
-        command(&self.kernel, stop, &Abort::new(), |_| {}).await?;
-        Err(reason)
+        // launch 持有本次监管进程，在交接前裁决取消。此后直到应答入队、注销请求，适配器
+        // 不再让出主线程；交接后的取消由控制台按实际归属处理。
+        launch(&self.kernel, settings, signal).await
     }
 }
 

@@ -117,15 +117,22 @@ impl<'a> Subject<'a> {
         self.owner.get_or_init(|| self.evidence.owner()).await
     }
 
+    /// 原始地址或本次判定中先前规则已查到的地址，不发起查询。
+    fn known_address(&self) -> Decide<Option<IpAddr>> {
+        Ok(self.address.or(self.resolved.get().copied().transpose()?))
+    }
+
     /// 直连解析的结果。预览不解析。
     pub async fn resolve(&self) -> Decide<IpAddr> {
         if self.preview {
             return Err(Refusal("resolution_required"));
         }
         let family = self.family.ok_or(Refusal("dns_failed"))?;
-        let resolved = self.resolved.get_or_init(|| self.evidence.resolve(self.host, family)).await;
-        resolved
-            .and_then(|address| if Family::of(address) == family { Ok(address) } else { Err(Refusal("dns_failed")) })
+        let lookup = || async {
+            let address = self.evidence.resolve(self.host, family).await?;
+            if Family::of(address) == family { Ok(address) } else { Err(Refusal("dns_failed")) }
+        };
+        *self.resolved.get_or_init(lookup).await
     }
 }
 

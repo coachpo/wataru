@@ -3,7 +3,7 @@
 //! 标准输出每行一个 JSON 事件。向标准输入写一行即索取当前状态，关闭标准输入即要求退出；监管者被强制
 //! 结束时管道随之关闭，组件同样会退出。会话断开由组件自行恢复，这里不另建重连循环。
 
-use crate::{Event, Exit, Report, expired, log_refusal, terminate, text};
+use crate::{Event, Exit, Report, due, expired, log_refusal, terminate, text};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -179,21 +179,23 @@ async fn execute(
     let (mut cancelling, mut overdue) = (false, false);
     loop {
         tokio::select! {
-            event = component.next() => match event {
-                Some(event) if matches!(event["event"].as_str(), Some("result" | "error")) => last = Some(event),
-                Some(event) => on_event(event),
-                None => break,
-            },
+            biased;
             _ = signal.aborted(), if !cancelling => {
                 cancelling = true;
                 component.stdin = None;
                 deadline = Some(Timer::after(CANCEL_GRACE));
             }
-            () = expired(&mut deadline) => {
-                deadline = None;
-                overdue = true;
-                component.kill();
-            }
+            event = component.next() => match event {
+                Some(event) if matches!(event["event"].as_str(), Some("result" | "error")) => last = Some(event),
+                Some(event) => on_event(event),
+                None => break,
+            },
+            () = expired(&mut deadline) => {}
+        }
+        if due(&deadline) {
+            deadline = None;
+            overdue = true;
+            component.kill();
         }
     }
     if signal.is_aborted() {
@@ -225,6 +227,8 @@ impl Component {
     fn start(helper: &str, state_dir: &str, args: &[&str], stderr: Stdio) -> io::Result<Self> {
         let mut command = tokio::process::Command::new(helper);
         command.args(["--json", "--state-dir", state_dir]).args(args);
+        // 预检取消时会直接丢弃整个 future，不能只靠组件读到标准输入关闭后自行退出。
+        command.kill_on_drop(true);
         // 只保留查找程序和字符集所需的变量，组件得不到隧道凭据。
         command.env_clear();
         for name in ["PATH", "LANG"] {
@@ -279,7 +283,7 @@ pub(crate) struct State {
     channels: Value,
     version: Option<String>,
     /// 组件此刻使用的外层地址，只在管道上输出。
-    pub outside: Option<Vec<String>>,
+    outside: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -384,8 +388,21 @@ struct Inner {
     stdin: Option<ChildStdin>,
     /// 已发出的索取次数。
     asked: u64,
+    /// 本代组件最近一次采集外层地址所需的最小应答序号，超时后仍有效。
+    outside_since: u64,
+    /// 达到门槛但尚未交给线路池的最新地址，空集也要交付。
+    outside: Option<Vec<String>>,
     /// 最近一份状态，组件退出后清空。
     state: Option<Arc<State>>,
+}
+
+impl Inner {
+    /// 管道是非阻塞的。只有写入的行才计数，序号因此不会错位。
+    fn ask(&mut self) -> Option<u64> {
+        rustix::io::write(self.stdin.as_ref()?, b"\n").ok()?;
+        self.asked += 1;
+        Some(self.asked)
+    }
 }
 
 impl Link {
@@ -398,23 +415,20 @@ impl Link {
         self.lock().state.as_ref().map_or(Some(HELPER.to_owned()), |state| state.problem())
     }
 
-    pub fn outside(&self) -> Option<Vec<String>> {
-        self.lock().state.as_ref().and_then(|state| state.outside.clone())
+    pub fn take_outside(&self) -> Option<Vec<String>> {
+        self.lock().outside.take()
     }
 
-    /// 索取一份不早于此刻的状态，返回它的序号。组件已被要求退出时为 `None`。
-    pub fn ask(&self) -> Option<u64> {
+    /// 开始新一轮地址采集。即使写入失败，旧轮次已缓存或迟到的状态也不能替代新地址。
+    pub fn ask_outside(&self) -> Option<u64> {
         let mut inner = self.lock();
-        // 管道是非阻塞的。写不进去说明组件早已停止读取，不会有应答；只有写入的行才计数，序号因此不会错位。
-        rustix::io::write(inner.stdin.as_ref()?, b"\n").ok()?;
-        inner.asked += 1;
-        Some(inner.asked)
+        inner.outside = None;
+        inner.outside_since = inner.asked + 1;
+        inner.ask()
     }
 
-    /// 索取并等到一份不早于此刻的状态。组件复位一条连接时已经更新了状态，但那一行可能还在管道里。
-    /// 到期或组件退出也会返回，调用方继续使用已有的状态。
-    pub async fn refresh(&self) {
-        let Some(number) = self.ask() else { return };
+    /// 等待索取的状态，到期或组件退出也会返回。
+    pub async fn wait_for(&self, number: u64) {
         let mut answered = self.answered.subscribe();
         let answer = async { answered.wait_for(|count| *count >= number).await.is_ok() };
         within(REFRESH_LIMIT, answer).await;
@@ -434,7 +448,11 @@ impl Link {
             return report;
         }
         if self.problem().is_none() {
-            self.refresh().await;
+            // 组件复位连接时已经更新了状态，但那一行可能还在管道里。归因不改变地址采集的门槛。
+            let request = self.lock().ask();
+            if let Some(number) = request {
+                self.wait_for(number).await;
+            }
         }
         let Some(code) = self.problem() else { return report };
         // 目标状态只能解释尚未建立的内层连接。
@@ -469,7 +487,7 @@ impl Transport {
             log_refusal("UU", config.helper.as_ref(), &error);
             Exit::new(HELPER)
         })?;
-        let inner = Inner { stdin: component.stdin.take(), asked: 0, state: None };
+        let inner = Inner { stdin: component.stdin.take(), asked: 0, outside_since: 0, outside: None, state: None };
         let link = Arc::new(Link { inner: Mutex::new(inner), answered: watch::Sender::new(0) });
         Ok(Self { component, link, answered: 0, fault: None })
     }
@@ -486,9 +504,16 @@ impl Transport {
             match event["event"].as_str() {
                 Some("error") => self.fault = event["code"].as_str().map(code),
                 Some("state") => {
-                    if let Ok(state) = State::deserialize(event["state"].take()).map(Arc::new) {
+                    if let Ok(mut state) = State::deserialize(event["state"].take()) {
                         self.answered = event["asked"].as_u64().unwrap_or_default();
-                        self.link.lock().state = Some(state.clone());
+                        let mut inner = self.link.lock();
+                        if let Some(outside) = state.outside.take()
+                            && self.answered >= inner.outside_since
+                        {
+                            inner.outside = Some(outside);
+                        }
+                        let state = Arc::new(state);
+                        inner.state = Some(state.clone());
                         return Event::State(state);
                     }
                 }
@@ -497,7 +522,7 @@ impl Transport {
         }
         {
             let mut inner = self.link.lock();
-            (inner.stdin, inner.state) = (None, None);
+            (inner.stdin, inner.state, inner.outside) = (None, None, None);
         }
         self.answered = u64::MAX;
         self.link.answered.send_replace(self.answered);

@@ -217,7 +217,8 @@ async fn business_waits_for_a_connecting_session() {
         })
     })
     .await;
-    assert_eq!(exchange(&ready.unwrap().channel, "one").await.as_deref(), Ok("exit"));
+    let channel = ready.unwrap().hand_over().unwrap();
+    assert_eq!(exchange(&channel, "one").await.as_deref(), Ok("exit"));
     assert_eq!(watch.stages(), ["UU", "TCP/TLS", "AUTH", "OPEN/RESULT"]);
 }
 

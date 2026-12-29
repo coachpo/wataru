@@ -90,7 +90,7 @@ fn messages_are_forwarded_as_recorded() {
         let mut input = BytesMut::from(&raw(&vector["response"])[..]);
         let response = HeadReader::new(None).response(&mut input, &head.method).unwrap().unwrap();
         let mut received = BytesMut::new();
-        let (writer, keep) = response_out(&response, &head, &mut received);
+        let (writer, keep) = response_out(&response, &head, &mut received).unwrap();
         copy(response.framing, writer, &mut input, &mut received);
         let mut view = view_response(&received, &head.method);
         // 源站没有给出日期时由编码器补上当前时间，夹具中写作 `*`。

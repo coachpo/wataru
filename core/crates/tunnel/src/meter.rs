@@ -1,6 +1,13 @@
 //! 单条业务流的计数与阶段，供采样方随时读取。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::{
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use wataru_base::clock::{Tick, Timer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -13,8 +20,8 @@ pub enum Phase {
 #[derive(Default)]
 pub struct Meter {
     counting: AtomicBool,
-    /// 每次收发递增，空数据报也算。用来判断会话是否空闲。
-    moves: AtomicU64,
+    /// 仅监听空闲的会话需要在收发时读时钟。
+    moved: OnceLock<Mutex<Tick>>,
     up: AtomicU64,
     down: AtomicU64,
     read_ended: AtomicBool,
@@ -29,17 +36,20 @@ impl Meter {
 
     /// 已交给远端方向发送的应用字节。
     pub fn add_up(&self, count: usize) {
-        self.moves.fetch_add(1, Relaxed);
-        if self.counting.load(Relaxed) {
-            self.up.fetch_add(count as u64, Relaxed);
-        }
+        self.add(&self.up, count);
     }
 
     /// 已交给本地消费者的应用字节。
     pub fn add_down(&self, count: usize) {
-        self.moves.fetch_add(1, Relaxed);
+        self.add(&self.down, count);
+    }
+
+    fn add(&self, bytes: &AtomicU64, count: usize) {
+        if let Some(moved) = self.moved.get() {
+            *moved.lock().expect("收发时间锁") = Tick::now();
+        }
         if self.counting.load(Relaxed) {
-            self.down.fetch_add(count as u64, Relaxed);
+            bytes.fetch_add(count as u64, Relaxed);
         }
     }
 
@@ -51,8 +61,21 @@ impl Meter {
         self.down.load(Relaxed)
     }
 
-    pub fn moves(&self) -> u64 {
-        self.moves.load(Relaxed)
+    /// 从首次调用起跟踪收发，持续 `limit` 没有收发时返回。空数据报也算一次收发。
+    pub fn idle(&self, limit: Duration) -> impl Future<Output = ()> {
+        let moved = self.moved.get_or_init(|| Mutex::new(Tick::now()));
+        let remaining = move || limit.saturating_sub(moved.lock().expect("收发时间锁").elapsed());
+        let mut timer = Timer::after(remaining());
+        async move {
+            loop {
+                timer.expired().await;
+                let left = remaining();
+                if left.is_zero() {
+                    return;
+                }
+                timer.reset(left);
+            }
+        }
     }
 
     pub fn end_read(&self) {

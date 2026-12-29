@@ -279,6 +279,91 @@ struct EntryCollectionTests {
         }
     }
 
+    @Test(arguments: ["returned", "cancelled", "lost"], [false, true])
+    func dynamicPortConflictRejectsTheLaunchEvenIfCleanupIsUnconfirmed(receipt: String, fail: Bool) async throws {
+        try await withCollection { collection in
+            let second = try await addSecond(collection).model
+            let saved = second.config
+            var candidate = saved
+            candidate.proxy.listenPort = "0"
+            let control = try #require(second.control as? SimulatedControl)
+            let failure = DesktopError(code: "ERR_CONTROL", message: "未收到完整监管应答")
+            control.onStart = {
+                control.current.boundPort = Int(collection.primary.config.proxy.listenPort)
+                if receipt == "cancelled" { second.cancelStart() }
+                if receipt == "lost" { throw DesktopError.offline }
+            }
+            control.onStop = {
+                try Task.checkCancellation()
+                #expect(control.calls.last?.expected == control.current.instance)
+                #expect(try second.store.load().pending?.phase == .cancelling)
+                if fail { throw failure }
+            }
+            defer { control.onStart = nil; control.onStop = nil }
+            second.submit(candidate, launch: true) { Issue.record("冲突的监听不应提交") }
+            await second.operation?.value
+            await second.syncStatus()
+            let stored = try second.store.load()
+            #expect(stored.current == saved && stored.configRevision == nil)
+            #expect(control.actions.filter { $0 == .start }.count == 1)
+            #expect(control.actions.filter { $0 == .stop }.count == 1)
+            if fail {
+                #expect(stored.pending?.phase == .cancelling && stored.pending?.requestID == control.current.requestID)
+                #expect(second.recovery == .cancelledStart && !second.canProbe)
+                #expect(second.feedbackMessage.contains(failure.message))
+            } else {
+                #expect(second.snapshot.state == .absent && stored.pending == nil)
+                #expect(second.formErrors["listenPort"]?.contains("冲突") == true)
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func recoveredDynamicConflictRequiresAnExplicitStop(reopen: Bool) async throws {
+        try await withCollection { collection in
+            let second = try await addSecond(collection)
+            let model = second.model
+            let saved = model.config
+            var candidate = saved
+            candidate.proxy.listenPort = "0"
+            let control = try #require(model.control as? SimulatedControl)
+            control.onStart = {
+                control.current.boundPort = Int(collection.primary.config.proxy.listenPort)
+                if reopen { control.onSnapshot = { throw DesktopError.conflict } }
+                else { control.current.requestID = "another" }
+                throw DesktopError.offline
+            }
+            defer { control.onStart = nil; control.onSnapshot = nil }
+            model.submit(candidate, launch: true) { Issue.record("冲突的监听不应提交") }
+            await model.operation?.value
+            try #require(model.snapshot.state == .unknown && model.record.pending?.phase == .starting)
+            #expect(!control.actions.contains(.stop))
+            control.onSnapshot = nil
+            control.current.requestID = model.record.pending?.requestID
+
+            let workspace = reopen ? open(collection.base) : collection
+            defer { if reopen { workspace.endMonitoring() } }
+            let recovered = try #require(workspace.entries.first { $0.id == second.id }?.model)
+            let active = try #require(recovered.control as? SimulatedControl)
+            active.current = control.current
+            if reopen { await recovered.bootstrap() } else { await recovered.syncStatus() }
+            await recovered.syncStatus()
+            let disk = try recovered.store.load()
+            #expect(disk.current == saved && disk.configRevision == nil)
+            #expect(disk.pending?.phase == .cancelling && disk.pending?.requestID == active.current.requestID)
+            #expect(recovered.recovery == .cancelledStart && !recovered.busy && !recovered.canProbe)
+            #expect(recovered.feedbackMessage.contains("冲突"))
+            #expect(!active.actions.contains(.stop))
+            let owner = try #require(active.current.instance)
+            recovered.requestStop()
+            try await confirm(recovered)
+            #expect(active.calls.filter { $0.action == .stop }.compactMap(\.expected) == [owner])
+            #expect(recovered.snapshot.state == .absent && recovered.recovery == nil)
+            let stopped = try recovered.store.load()
+            #expect(stopped.current == saved && stopped.pending == nil)
+        }
+    }
+
     @Test func captureAndDeviceReservationsCannotCrossEntryBoundaries() async throws {
         try await withCollection { collection in
             let first = collection.primary
@@ -1056,6 +1141,133 @@ struct EntryCollectionTests {
             while collection.stoppingAll { await Task.yield() }
             #expect(!collection.hasBackground && quits == 1)
             #expect(first.snapshot.state == .absent && second.snapshot.state == .absent)
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func quitShowsTheEntryWithAnUnsavedCancellationAndItsCleanupReply(selected: Bool, compensatingStop: Bool) async throws {
+        try await withCollection { collection in
+            let first = collection.primary
+            let second = try await addSecond(collection).model
+            let failed = selected ? second : first
+            let peer = selected ? first : second
+            let control = try #require(failed.control as? SimulatedControl)
+            let lock = failed.store.directory.appending(path: "config.lock")
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            let failCleanup: () throws -> Void = {
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            control.onStart = {
+                try FileManager.default.removeItem(at: lock)
+                try FileManager.default.createDirectory(at: lock, withIntermediateDirectories: false)
+                failed.cancelStart()
+                if !compensatingStop { try failCleanup() }
+            }
+            control.onStop = failCleanup
+            defer { control.onStart = nil; control.onStop = nil; control.onSnapshot = nil }
+            failed.start()
+            await failed.operation?.value
+            try #require(failed.cancellationNeedsSave && failed.snapshot.state == .absent)
+            var exited = false
+            collection.onQuit = { exited = true }
+            if selected {
+                // 退出时另一入口仍在查询，等待提示不能变成取消操作的回执。
+                peer.reload()
+                failed.requestQuit()
+                while peer.snapshot.state == .loading || peer.isRefreshing { await Task.yield() }
+                #expect(!exited && failed.feedbackMessage.contains(failure.message))
+            }
+            var opened = false
+            collection.openConsole = { opened = true }
+            second.requestQuit(keepRunning: selected ? nil : true)
+            #expect(!exited && opened && collection.selected.model === failed)
+            #expect(peer.issue == nil)
+            #expect(failed.issue == failure.message)
+            #expect(failed.feedbackMessage.contains("重试保存") && failed.feedbackMessage.contains(failure.message))
+            #expect(try failed.store.load().pending?.phase == .starting)
+
+            try FileManager.default.removeItem(at: lock)
+            let (queried, signal) = AsyncStream<Void>.makeStream()
+            control.onSnapshot = { signal.finish() }
+            failed.refresh()
+            #expect(!failed.feedbackMessage.contains("重试保存"))
+            for await _ in queried {}
+            while failed.isRefreshing { await Task.yield() }
+            #expect(!failed.saveFailed && failed.recovery == nil)
+            #expect(try failed.store.load().pending == nil)
+            #expect(failed.feedbackMessage == failure.message)
+            failed.requestQuit()
+            #expect(exited)
+            #expect(control.actions.filter { $0 == .start }.count == 1)
+            #expect(control.actions.filter { $0 == .stop }.count == (compensatingStop ? 1 : 0))
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func stopAllRequiresEachCleanupReplyEvenWhenTheListenerIsGone(quit: Bool, failFirst: Bool) async throws {
+        try await withCollection { collection in
+            let first = collection.primary
+            let second = try await addSecond(collection).model
+            _ = try await start(first)
+            _ = try await start(second)
+            let failed = failFirst ? first : second
+            if !failFirst { collection.select(collection.entries[0]) }
+            let presenter = collection.selected.model
+            try #require(presenter !== failed)
+            let control = try #require(failed.control as? SimulatedControl)
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            control.onStop = {
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            defer { control.onStop = nil }
+            var exited = false
+            collection.onQuit = { exited = true }
+            if quit { presenter.requestQuit(keepRunning: false) } else { collection.requestStopAll() }
+            try await confirm(presenter)
+            while collection.stoppingAll { await Task.yield() }
+            #expect(!exited && collection.selected.model === failed)
+            #expect(failed.snapshot.state == .absent && failed.feedbackMessage.contains(failure.message))
+            #expect(control.actions.filter { $0 == .stop }.count == 1)
+            #expect(second.snapshot.state == (failFirst ? .listening : .absent))
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func stoppingAllPreservesAnUnrelatedDraftOnCleanupFailure(failFirst: Bool) async throws {
+        try await withCollection { collection in
+            let first = collection.entries[0]
+            let second = try await addSecond(collection)
+            _ = try await start(first.model)
+            _ = try await start(second.model)
+            let failed = failFirst ? first : second
+            if !failFirst { collection.select(first) }
+            let presenter = collection.selected.model
+            try #require(presenter !== failed.model)
+            let route = try #require(presenter.config.selectedRoute)
+            presenter.editor = .route(route)
+            presenter.dirty = true
+            let resetID = presenter.formResetID
+            let control = try #require(failed.model.control as? SimulatedControl)
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            control.onStop = {
+                control.current = ServiceSnapshot(state: .absent)
+                throw failure
+            }
+            defer { control.onStop = nil }
+            collection.requestStopAll()
+            try await confirm(presenter)
+            while collection.stoppingAll { await Task.yield() }
+            #expect(collection.selected.model === presenter && presenter.dirty)
+            #expect(presenter.feedbackMessage.contains(failed.name) && presenter.feedbackMessage.contains(failure.message))
+            #expect(failed.model.feedbackMessage.contains(failure.message))
+            collection.select(failed)
+            try #require(presenter.confirmation?.cancel == "继续编辑")
+            presenter.confirmation = nil
+            #expect(collection.selected.model === presenter && presenter.dirty)
+            #expect(presenter.editor == .route(route) && presenter.formResetID == resetID)
+            #expect(control.actions.filter { $0 == .stop }.count == 1)
         }
     }
 

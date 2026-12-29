@@ -123,7 +123,7 @@ impl Context {
         let policy = match &plan {
             Some((plan, _)) => plan.compile(&database)?,
             None => {
-                let profile = PolicyProfile::from(request.value("policy").unwrap_or_else(|| json!({})));
+                let profile = request.body.get("policy").cloned().map(PolicyProfile::from).unwrap_or_default();
                 Policy::new(&profile, &database)?
             }
         };

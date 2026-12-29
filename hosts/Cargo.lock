@@ -1384,6 +1384,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "wataru-base",
 ]
@@ -1394,9 +1395,11 @@ version = "1.0.0"
 dependencies = [
  "base64",
  "libc",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "uuid",
  "wataru-base",
  "wataru-client",
@@ -1444,6 +1447,7 @@ dependencies = [
  "bytes",
  "serde",
  "serde_json",
+ "socket2",
  "time",
  "tokio",
  "tokio-rustls",

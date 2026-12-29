@@ -3,6 +3,17 @@
 password
 *.password
 *.token
+# 仅纳入仓库公开的 TLS 夹具，不归档本地生成的身份。
+*.pem
+!/core/test/fixtures/tls-ca.pem
+!/core/test/fixtures/tls-expired-server.pem
+!/core/test/fixtures/tls-server-key.pem
+!/core/test/fixtures/tls-server.pem
+!/core/test/fixtures/tls-wrong-ca.pem
+!/networking/rule-sources/tests/fixtures/sites-ca.pem
+!/networking/rule-sources/tests/fixtures/sites.pem
+.uu-state/
+*.account.json
 tunnel.env
 apps/macos/.build/
 apps/macos/.swiftpm/

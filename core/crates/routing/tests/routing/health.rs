@@ -6,9 +6,9 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use wataru_base::{Abort, clock::Tick};
-use wataru_routing::{Notify, Purpose};
-use wataru_tunnel::packet::Capabilities;
+use wataru_base::{Abort, addr::parse_authority, clock::Tick};
+use wataru_routing::{Destination, Notify, Purpose};
+use wataru_tunnel::packet::{Capabilities, Request};
 
 /// 收到的线路接通通知。
 type Notices = Arc<Mutex<Vec<(String, u16)>>>;
@@ -70,6 +70,46 @@ async fn failed_probes_name_the_step_that_failed() {
     assert_eq!((&route["code"], &route["stage"]), (&json!("ECONNREFUSED"), &json!("TCP/TLS")));
 }
 
+/// 探测与业务都已提交 OPEN，但只有业务可能访问了目标。探测中断要更新健康和新连接的次序。
+#[tokio::test]
+async fn a_reset_before_the_probe_result_overrides_a_previous_success() {
+    let (main, backup, names) = (Exit::start("main").await, Exit::start("backup").await, Names::default());
+    let relay = Relay::start(&main).await;
+    let lines = [line("main", "uu", relay.port), line("backup", "tcp", backup.port)];
+    let network = network(&lines, &names, json!({"routePolicy": "preferUU"}));
+    let destination = target("a.test", 80);
+    assert_eq!(post(&network, &destination, "before").await.0.as_deref(), Ok("main"));
+    assert!(healthy(&sample(&network, "main")));
+
+    main.set(|behaviour| behaviour.hold_probes = true);
+    bind(&network);
+    main.probed(1).await;
+    relay.cut();
+    // 同一出口的下一条线路完成探测时，第一条的结果一定已经处理。
+    settled(&network, "backup", healthy).await;
+    let route = sample(&network, "main");
+    assert_eq!((&route["healthy"], &route["code"]), (&json!(false), &json!("ECONNRESET")));
+    assert_eq!(route["stage"], "TCP/TLS");
+    assert_eq!(post(&network, &destination, "after").await.0.as_deref(), Ok("backup"));
+    assert_eq!(main.opened(), ["a.test:80"]);
+}
+
+/// 协议错误会使探测失败，但不是外层连接故障，不能据此改变线路偏好。
+#[tokio::test]
+async fn a_malformed_probe_result_is_reported_without_demoting_the_line() {
+    let (main, backup, names) = (Exit::start("main").await, Exit::start("backup").await, Names::default());
+    let lines = [line("main", "uu", main.port), line("backup", "tcp", backup.port)];
+    let network = network(&lines, &names, json!({"routePolicy": "preferUU"}));
+    main.set(|behaviour| behaviour.probe_result = Some([0, 4, 0, 0])); // 未定义的能力位
+    bind(&network);
+    settled(&network, "backup", healthy).await;
+    let route = sample(&network, "main");
+    assert_eq!((&route["healthy"], &route["code"]), (&json!(false), &json!("ERR_PACKET_PROTOCOL")));
+    assert_eq!(route["stage"], "TCP/TLS");
+    assert!(main.business().is_empty());
+    assert_eq!(post(&network, &target("a.test", 80), "once").await.0.as_deref(), Ok("main"));
+}
+
 /// 没有探测过的线路，由第一次成功的业务证明它已接通。认证没有通过时两种途径都不得上报。
 #[tokio::test]
 async fn only_an_authenticated_connection_is_reported() {
@@ -87,6 +127,35 @@ async fn only_an_authenticated_connection_is_reported() {
     bind(&network);
     settled(&network, "refusing", |route| route["code"] == "ERR_TUNNEL_AUTH").await;
     assert!(connected.lock().unwrap().is_empty());
+}
+
+/// 本地无法编码 OPEN，不能把刚接通过的线路记成故障，也不能尝试备用线路。
+#[tokio::test]
+async fn invalid_opens_preserve_line_health_without_dialing() {
+    let (main, backup) = (Exit::start("main").await, Exit::start("backup").await);
+    let lines = [line("main", "uu", main.port), line("backup", "tcp", backup.port)];
+    let network = network(&lines, &Names::default(), json!({"routePolicy": "preferUU"}));
+    assert_eq!(post(&network, &target("a.test", 80), "before").await.0.as_deref(), Ok("main"));
+    main.forget();
+    let before = network.sample();
+    assert!(healthy(&sample(&network, "main")));
+
+    let destination: Destination = parse_authority("[::ffff:192.0.2.1]:443", Some(443)).unwrap().into();
+    let udp = Request::Udp(destination.target.clone());
+    for (request, code) in [(None, ""), (Some(udp), ""), (Some(Request::Ip { mtu: 1279 }), "ERR_PACKET_PROTOCOL")] {
+        let watch = Recorder::default();
+        let fault = match &request {
+            None => open(&network, &destination, Purpose::Business, &watch).await.err(),
+            Some(request) => soon(network.datagrams(request, &destination, &Abort::new(), &watch)).await.err(),
+        }
+        .expect("不应交接无法编码的请求");
+        assert!(watch.stages().is_empty());
+        let tried: Vec<_> = watch.paths().into_iter().filter_map(|path| path.route_id).collect();
+        assert_eq!(tried, ["main"]);
+        assert_eq!(network.sample(), before, "{request:?}: {fault:?}");
+        assert_eq!((fault.code(), fault.status, fault.stage.as_deref()), (code, None, Some("OPEN/RESULT")));
+    }
+    assert!(main.business().is_empty() && backup.business().is_empty());
 }
 
 /// 同一出口可能只接受一条连接，它的线路依次探测；其他出口不受影响。
@@ -130,7 +199,7 @@ async fn a_stuck_probe_gives_way_without_blaming_the_line() {
     let opening = network.tcp(&destination, Purpose::Business, &signal, started + Duration::from_secs(9), &watch);
     let ready = soon(opening).await.unwrap();
     assert!(started.elapsed() >= Duration::from_secs(3));
-    assert_eq!(exchange(&ready.channel, "one").await.as_deref(), Ok("exit"));
+    assert_eq!(exchange(&ready.hand_over().unwrap(), "one").await.as_deref(), Ok("exit"));
     stuck.drained().await;
     let route = sample(&network, "stuck");
     assert!(route.get("healthy").is_none() && route.get("code").is_none(), "{route}");

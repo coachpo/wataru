@@ -32,7 +32,8 @@ impl Links {
         let current = target(&active)?;
         let commands = ["wataru", "wataru-server"].map(|name| (bin.join(name), active.join("bin").join(name)));
         for (link, to) in &commands {
-            if target(link)?.is_some_and(|found| found != *to) {
+            // Path 比较忽略尾随斜杠和点，而这些后缀会让命令链接按目录解析。
+            if target(link)?.is_some_and(|found| found.as_os_str() != to.as_os_str()) {
                 return Err(Fault::plain(format!("命令位置已被其他程序占用：{}", link.display())));
             }
         }
@@ -52,11 +53,17 @@ fn target(link: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
+/// 通过版本指针本身核对实际目录。旧版有管理脚本，新版用两个命令名分派同一程序。
+fn is_package(active: &Path) -> bool {
+    active.join("bin/wataru").is_file()
+        && (active.join("lib/cli.js").is_file()
+            || fs::read_link(active.join("bin/wataru-server")).is_ok_and(|to| to.as_os_str() == "wataru"))
+}
+
 /// 把本软件包设为当前版本。
 pub fn install(package: &Package) -> Result<Value> {
     let Links { bin, active, commands, current } = Links::read(package)?;
-    // 每个版本都有管理命令。指针悬空或指向别处时，不能确定会替换掉什么。
-    if current.as_ref().is_some_and(|root| !root.join("bin/wataru").exists()) {
+    if current.is_some() && !is_package(&active) {
         return Err(Fault::plain(format!("无法核对原安装，请检查 {}", active.display())));
     }
     create_dir(&bin)?;
@@ -81,7 +88,7 @@ pub fn install(package: &Package) -> Result<Value> {
 /// 撤销命令链接。配置、身份、账号、日志和软件包目录都保留。
 pub fn uninstall(package: &Package) -> Result<Value> {
     let Links { active, commands, current, .. } = Links::read(package)?;
-    if current.as_ref() != Some(&package.root) {
+    if current.as_deref().map(Path::as_os_str) != Some(package.root.as_os_str()) {
         return Err(Fault::plain("请用当前安装的版本卸载"));
     }
     for (link, _) in commands.iter().filter(|(link, _)| link.is_symlink()) {

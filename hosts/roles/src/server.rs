@@ -42,8 +42,6 @@ const FLAGS: &[(&str, &str)] = &[
 ];
 
 pub const HELP: &str = "\
-用法: wataru-core server [选项]
-
 Wataru 出口：认证后转发 TCP、可选 UDP 或原始 IP 包。不提供本地 SOCKS5/HTTP 代理。
 
   -p, --port <端口>             监听端口（默认 57723）
@@ -70,9 +68,9 @@ Wataru 出口：认证后转发 TCP、可选 UDP 或原始 IP 包。不提供本
 仅接受 TLS 1.3：TCP 用 wataru/tcp-1，能力探测、UDP 与 IP 用 wataru/packet-1。
 ";
 
-/// 角色入口。
-pub fn main(args: impl IntoIterator<Item = String>) -> ! {
-    shell::run(run(args.into_iter().collect()))
+/// 角色入口。`command` 是用户实际输入的命令，写在帮助的开头。
+pub fn main(command: &str, args: impl IntoIterator<Item = String>) -> ! {
+    shell::run(run(command, args.into_iter().collect()))
 }
 
 /// 监管者发来的消息。
@@ -82,16 +80,18 @@ enum Message {
     Sample { id: String },
 }
 
-async fn run(args: Vec<String>) -> Result<()> {
-    let env = Env::process();
-    let parent = Parent::inherited(&env);
-    let started = match load(args, &env) {
+async fn run(command: &str, args: Vec<String>) -> Result<()> {
+    let mut parent = Parent::inherited();
+    let started = match load(args, &Env::process()) {
         Ok(Some(config)) => {
             shell::guard();
-            start(config).await
+            match shell::started(parent.as_mut(), start(config)).await {
+                Some(started) => started,
+                None => return Ok(()),
+            }
         }
         Ok(None) => {
-            print!("{HELP}");
+            print!("用法: {command} [选项]\n\n{HELP}");
             return Ok(());
         }
         Err(fault) => Err(fault),
@@ -137,10 +137,10 @@ pub fn load(args: impl IntoIterator<Item = String>, env: &Env) -> Result<Option<
         return Ok(None);
     }
     let common = load_common(&options, env, DEFAULT_PORT, "端口")?;
-    let pick = |key: &str, name: &str| options.get(key).or_else(|| env.get(name));
+    let pick = |key, name| env.pick(options.get(key), name);
     let dns_ttl =
-        pick("dnsTtl", "TUNNEL_DNS_TTL").map_or(Ok(DNS_TTL), |value| parse_integer(value, "DNS 缓存有效期"))?;
-    let allow_target = pick("allowTarget", "TUNNEL_ALLOW_TARGET")
+        pick("dnsTtl", "TUNNEL_DNS_TTL")?.map_or(Ok(DNS_TTL), |value| parse_integer(value, "DNS 缓存有效期"))?;
+    let allow_target = pick("allowTarget", "TUNNEL_ALLOW_TARGET")?
         .map(|text| parse_fixed_target(text, "--allow-target"))
         .transpose()?;
     let udp = match options.get("udp") {
@@ -159,9 +159,9 @@ pub fn load(args: impl IntoIterator<Item = String>, env: &Env) -> Result<Option<
         return Err(Fault::plain("--tun-helper 需要绝对路径"));
     }
     let token = load_token(options.get("tokenFile"), env)?;
-    let identity = [("certFile", "TUNNEL_TLS_CERT_FILE"), ("keyFile", "TUNNEL_TLS_KEY_FILE")]
-        .map(|(key, name)| pick(key, name).filter(|path| !path.is_empty()));
-    let [Some(cert), Some(key)] = identity else {
+    let cert = pick("certFile", "TUNNEL_TLS_CERT_FILE")?.filter(|path| !path.is_empty());
+    let key = pick("keyFile", "TUNNEL_TLS_KEY_FILE")?.filter(|path| !path.is_empty());
+    let (Some(cert), Some(key)) = (cert, key) else {
         return Err(Fault::plain(
             "TLS 服务器必须设置 --cert-file / --key-file（或 TUNNEL_TLS_CERT_FILE / TUNNEL_TLS_KEY_FILE）",
         ));

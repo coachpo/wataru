@@ -99,6 +99,7 @@ struct UUStatus: Decodable, Equatable, Sendable {
     var targetFailure: Failure?
     var channels: Channels?
     var mapping: Mapping?
+    var componentGeneration: Int?
 }
 
 struct ServiceSnapshot: Decodable, Equatable, Sendable {

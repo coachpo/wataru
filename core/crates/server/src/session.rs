@@ -12,13 +12,13 @@ use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpStream;
 use wataru_base::{
-    Abort, Fault, Target,
-    clock::sleep,
+    Abort, Fault, Result, Target,
+    clock::Timer,
     config::HANDSHAKE,
     dial::Dial,
     log::log,
     resolve::Resolver,
-    sock::{LINGER, tune},
+    sock::{LINGER, check_connected, tune},
 };
 use wataru_tunnel::{
     Channel, Protocol, Tcp, Tunnel,
@@ -95,7 +95,7 @@ impl Server {
             Some(allowed) => allowed,
             None => &requested,
         };
-        let signal = Abort::new();
+        let signal = tunnel.target_signal();
         let dial = Dial { target, timeout: common.connect, resolver: &self.resolver, avoid: None, signal: &signal };
         // 对端的 END 是合法的单向结束，只有隧道失败才取消尚未接通的目标。
         let connected = tokio::select! {
@@ -103,7 +103,7 @@ impl Server {
             _ = tunnel.failed() => return drop(tunnel.closed().await),
             connected = dial.connect() => connected,
         };
-        let upstream = match connected {
+        let upstream = match verified(connected) {
             Ok(stream) => stream,
             Err(fault) => {
                 let code = connect_status(&fault);
@@ -141,11 +141,13 @@ impl Server {
             return refuse(tunnel, status::COMMAND_NOT_SUPPORTED).await;
         }
         let target = if let Request::Udp(target) = &request { Some(target) } else { None };
-        let signal = Abort::new();
+        let signal = tunnel.target_signal();
         let mtu = if let Request::Ip { mtu } = request { mtu.min(grant.mtu) } else { grant.mtu };
+        let mut timer = Timer::after(common.connect);
+        let deadline = timer.deadline();
         let opening = async {
             match &request {
-                Request::Udp(target) => udp::connect(target, &self.resolver, &signal).await.map(Device::Udp),
+                Request::Udp(target) => udp::connect(target, &self.resolver, &signal, deadline).await.map(Device::Udp),
                 _ => {
                     let helper = tun_helper.as_deref().expect("已确认启用");
                     signal.attempt(tun::open(helper, mtu)).await.map(|tun| Device::Tun(Box::new(tun)))
@@ -153,7 +155,7 @@ impl Server {
             }
         };
         let expiry = async {
-            sleep(common.connect).await;
+            timer.expired().await;
             signal.abort(Fault::timed_out("数据报出口建链超时"));
             std::future::pending().await
         };
@@ -205,6 +207,11 @@ impl Server {
     }
 }
 
+/// 拨号成功到交接之间，目标可能已经复位。
+fn verified(connected: Result<TcpStream>) -> Result<TcpStream> {
+    connected.and_then(|stream| check_connected(&stream).map(|()| stream))
+}
+
 enum Device {
     Udp(tokio::net::UdpSocket),
     Tun(Box<tun::Tun>),
@@ -212,9 +219,10 @@ enum Device {
 
 /// 发送最后的应答并等待会话收尾，超过 `limit` 就直接关闭。
 async fn answer(tunnel: Tunnel, reply: &[u8], limit: Duration) {
-    if tunnel.push(Bytes::copy_from_slice(reply)).is_ok() {
-        tunnel.settle(limit).await;
+    if tunnel.push(Bytes::copy_from_slice(reply)).is_err() {
+        return drop(tunnel.closed().await);
     }
+    tunnel.settle(limit).await;
 }
 
 /// 隧道失败，或对端已结束写侧。
@@ -222,5 +230,117 @@ async fn abandoned(tunnel: &Tunnel) {
     tokio::select! {
         _ = tunnel.failed() => {}
         () = tunnel.ended() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{pin::pin, sync::Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        sync::oneshot,
+        time::timeout,
+    };
+    use wataru_base::{config::Token, sock};
+    use wataru_tls::{ClientTls, ServerTls, TlsDial, Trust};
+    use wataru_tunnel::link::{Framing, Lifetime};
+
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/fixtures");
+
+    async fn soon<T>(work: impl Future<Output = T>) -> T {
+        timeout(Duration::from_secs(10), work).await.expect("等待超时")
+    }
+
+    /// 驱动已经观察到客户端取消，建链任务还没有恢复轮询。此时返回的地址既不能
+    /// 进入缓存，也不能让同名请求并入已经没有等待者的解析。
+    #[tokio::test]
+    async fn a_closed_tunnel_retires_its_lookup_before_the_opening_task_resumes() {
+        for packet in [false, true] {
+            let read = |name: &str| std::fs::read(format!("{FIXTURES}/{name}")).unwrap();
+            let tls = ServerTls::new(&read("tls-server.pem"), &read("tls-server-key.pem")).unwrap();
+            let config = Config { udp: true, ..Config::new(Token::new([7; 32]), tls) };
+            let (started, waiting) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            let first = Mutex::new(Some((started, gate)));
+            let resolver = Resolver::with_lookup(config.dns_ttl, move |_, _| {
+                let held = first.lock().unwrap().take();
+                let address = if let Some((started, gate)) = held {
+                    started.send(()).unwrap();
+                    gate.blocking_recv().unwrap();
+                    "127.0.0.1:0"
+                } else {
+                    "127.0.0.2:0"
+                };
+                Ok(vec![address.parse().unwrap()])
+            });
+            let server = Server::with_resolver(config, resolver);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = Target::new("127.0.0.1", listener.local_addr().unwrap().port());
+            let (signal, direct) = (Abort::new(), Resolver::new(Duration::ZERO));
+            let dial = Dial { target: &address, timeout: HANDSHAKE, resolver: &direct, avoid: None, signal: &signal };
+            let tls = ClientTls::new(&Trust::from_pem(&read("tls-ca.pem")));
+            let dial = TlsDial { dial, name: "localhost", tls: &tls, packet };
+            let accept = async { server.config.tls.accept(listener.accept().await.unwrap().0).await.unwrap().0 };
+            let (client, tls) = soon(async { tokio::join!(dial.connect(), accept) }).await;
+            let mut client = client.unwrap();
+            let lifetime = Lifetime { own: HANDSHAKE, peer: HANDSHAKE };
+            let tunnel = Tunnel::start(tls, &[], Framing::Frames, lifetime).unwrap();
+            let observer = tunnel.observer();
+            let (target, closing) = (Target::new("held.test", address.port), Abort::new());
+            let mut opening = pin!(async {
+                if packet {
+                    server.serve_packets(tunnel, Request::Udp(target), "peer", &closing).await;
+                } else {
+                    server.serve_tcp(tunnel, target, "peer", &closing).await;
+                }
+            });
+            tokio::select! {
+                () = &mut opening => panic!("解析还没有返回"),
+                started = soon(waiting) => started.unwrap(),
+            }
+            client.shutdown().await.unwrap();
+            soon(observer.closed()).await;
+            release.send(()).unwrap();
+            let next = server.resolver.lookup("held.test", !packet, &signal, None);
+            let result = soon(next).await.unwrap();
+            assert_eq!(result[0].to_string(), "127.0.0.2:0", "packet={packet}");
+            soon(opening).await;
+        }
+    }
+
+    async fn connected() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        (stream, listener.accept().await.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn a_target_reset_after_connect_refuses_the_handoff() {
+        let (stream, mut site) = connected().await;
+        site.write_all(b"early").await.unwrap();
+        sock::reset(site, false);
+        // 等复位到达，但不取走内核记录的错误。
+        timeout(HANDSHAKE, sock::broken(&stream)).await.unwrap();
+        assert_eq!(connect_status(&verified(Ok(stream)).unwrap_err()), status::GENERAL_FAILURE);
+    }
+
+    #[tokio::test]
+    async fn handoff_preserves_an_early_greeting_and_fin() {
+        for greeting in [&b""[..], b"hello"] {
+            let (stream, mut site) = connected().await;
+            site.write_all(greeting).await.unwrap();
+            site.shutdown().await.unwrap();
+            timeout(HANDSHAKE, stream.readable()).await.unwrap().unwrap();
+            let mut upstream = verified(Ok(stream)).unwrap();
+            let mut received = Vec::new();
+            timeout(HANDSHAKE, upstream.read_to_end(&mut received)).await.unwrap().unwrap();
+            assert_eq!(received, greeting);
+            upstream.write_all(b"reply").await.unwrap();
+            let mut reply = [0; 5];
+            timeout(HANDSHAKE, site.read_exact(&mut reply)).await.unwrap().unwrap();
+            assert_eq!(&reply, b"reply");
+        }
     }
 }

@@ -98,6 +98,16 @@ async fn negotiate(mut socket: TcpStream, request: &[u8], policy: &Policy, port:
     // The listener's port could have been reused before this connect.
     // Authenticate the accepted socket before revealing its destination.
     policy.verify(port, socket.local_addr()?.port()).await?;
+    // CONNECT 交给入口后，普通关闭只会发 FIN，入口仍会继续建链。
+    // 等待答复时取消或超时要发 RST；协商返回后恢复普通关闭和双向半关闭。
+    SockRef::from(&socket).set_linger(Some(Duration::ZERO))?;
+    let result = socks_connect(&mut socket, request).await;
+    SockRef::from(&socket).set_linger(None)?;
+    result?;
+    Ok(socket)
+}
+
+async fn socks_connect(socket: &mut TcpStream, request: &[u8]) -> io::Result<()> {
     socket.write_all(request).await?;
     let mut head = [0; 4];
     socket.read_exact(&mut head).await?;
@@ -111,7 +121,7 @@ async fn negotiate(mut socket: TcpStream, request: &[u8], policy: &Policy, port:
         _ => return Err(invalid()),
     };
     socket.read_exact(&mut [0; 257][..n + 2]).await?;
-    Ok(socket)
+    Ok(())
 }
 
 async fn dial(policy: &Policy, src: SocketAddr, dst: SocketAddr) -> io::Result<(TcpStream, Option<Flow>)> {

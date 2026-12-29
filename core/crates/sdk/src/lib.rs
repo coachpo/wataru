@@ -46,8 +46,8 @@ pub use client::*;
 #[cfg(feature = "client")]
 mod client {
     pub use wataru_client::{
-        Bridge, Check, Engine as ClientEngine, Host, Listening, Prepared, Settings, Snapshot as ClientSnapshot,
-        Standalone,
+        Bridge, Check, Engine as ClientEngine, Host, IpSession, Listening, Prepared, Settings,
+        Snapshot as ClientSnapshot, Standalone,
         metrics::{Connection, Protocol, Totals},
         probe,
     };

@@ -96,13 +96,23 @@ private struct Response<Payload: Decodable>: Decodable {
     let progress: ControlProgress?
 }
 
-private extension ControlRequest {
+extension ControlRequest {
+    // 内核、文件和策略校验沿用普通请求的余量；每条内置线路还会依次执行最长 5 秒的版本检查。
+    private var preflightSeconds: Int {
+        let components = config?.configuration.routes.count { $0.kind != .tcp } ?? 0
+        return 12 + (components + (exit?.connector == nil ? 0 : 1)) * 5
+    }
+
     /// 只用于适配器无应答，长于它自己对每项操作的期限。
     var watchdogSeconds: Int {
         switch action {
         case .probe: 245
-        case .apply where compare != true, .checkRoute: 45
-        case .start: 30
+        case .preflight: preflightSeconds
+        // 切换和单独检查先预检，再等新线路可用。内核自己最多等 35 秒。
+        case .apply where compare != true, .checkRoute: preflightSeconds + 40
+        // 启动会再次预检，交接期限之后仍可能撤销监管者并等待强制回收。
+        case .start: preflightSeconds + 15 + 24 + 1
+        case .stop: 45 // 写入和应答各有 20 秒。
         case .cloudflareLogin: 330
         case .updateRules: 180
         case .uu: uu?.command == .login ? 330 : 25

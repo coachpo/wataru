@@ -15,39 +15,83 @@ final class LocalTunHealth {
     private var generation = UUID()
     private var sequence = 0
     private var owners: [String: Instance] = [:]
+    private var pending: [String: HealthOwner] = [:]
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private(set) var round: Task<Void, Never>?
 
     func activate(settings: LocalTunSettings, in collection: EntryCollection, file: URL,
-                  entries: [LocalTunEntry]) throws {
-        stop()
-        workspace = collection.primary.store.directory
-        sequence = 0
-        let config = try LocalTunHealthConfig.load(from: collection.primary.store)
+                  entries: [LocalTunEntry], owners: [String: Instance]) throws {
+        let store = collection.primary.store
+        let continuing = periodic && self.file == file
+        let previous = continuing && workspace == store.directory ? samples : [:]
+        reset(for: file)
+        workspace = store.directory
+        let config = try LocalTunHealthConfig.load(from: store)
         let ids = Set(settings.groups.filter(\.enabled).flatMap(\.members))
         members = entries.filter { ids.contains($0.id) }
-        guard config.enabled, !members.isEmpty else { return }
-        for entry in collection.entries where ids.contains(entry.localTunID) {
-            owners[entry.localTunID] = entry.model.snapshot.instance
+        guard config.enabled else {
+            if continuing { try publish(to: file) }
+            return
         }
+        // 归属由接管时的核验确定。切组时短暂缺样只中断该成员的连续计数，不丢失原代的探测资格。
+        self.owners = owners
+        let participating = Set(members.map(\.id))
+        for entry in collection.entries where participating.contains(entry.localTunID) {
+            let id = entry.localTunID
+            if config == self.config, let owner = owners[id],
+               entry.model.snapshot.instance?.sharesListener(with: owner) == true,
+               let sample = previous[id], sample.belongs(to: entry.model.snapshot) {
+                samples[id] = sample
+            }
+        }
+        try publish(to: file)
+        guard !members.isEmpty else { return }
         self.config = config
-        self.file = file
-        try LocalTunFiles.publish(Data("[]".utf8), to: file)
         periodic = true
         startRound(in: collection)
     }
 
+    /// 即使组和监听未变，也要在下一轮前撤回旧组件的结果。记录在途检查期间观察到的代次，
+    /// 以免整轮汇总时恰好缺样，又采纳迟到的结果。
+    func checkBindings(in collection: EntryCollection) throws {
+        guard periodic, let file else { return }
+        let previousCount = samples.count
+        for member in members {
+            let id = member.id
+            guard let entry = collection.entries.first(where: { $0.localTunID == id }),
+                  let current = HealthOwner.observed(in: entry.model.snapshot) else {
+                samples[id] = nil
+                pending[id] = nil
+                continue
+            }
+            if let sample = samples[id], !sample.belongs(to: entry.model.snapshot) { samples[id] = nil }
+            if let started = pending[id] { pending[id] = started.combining(current) }
+        }
+        if samples.count != previousCount { try publish(to: file) }
+    }
+
+    private func publish(to file: URL) throws {
+        try LocalTunFiles.publish(JSONEncoder().encode(samples.values.sorted { $0.id < $1.id }), to: file)
+    }
+
     func stop() {
+        reset(for: nil)
+    }
+
+    private func reset(for file: URL?) {
         generation = UUID()
         timer?.cancel()
         round?.cancel()
         timer = nil
         round = nil
-        file = nil
+        // 每次接管独占一个文件。切换组或暂时没有组员时，运行中的选路引擎仍记得各入口的上次序号。
+        if self.file != file { sequence = 0 }
+        self.file = file
         periodic = false
         checking = false
         members = []
         owners = [:]
+        pending = [:]
         samples = [:]
         issue = nil
     }
@@ -81,13 +125,21 @@ final class LocalTunHealth {
         checking = true
         let members = members
         let config = config
-        let expected = periodic ? owners : nil
+        let expected = Dictionary(uniqueKeysWithValues: members.compactMap { member -> (String, HealthOwner)? in
+            guard let entry = collection.entries.first(where: { $0.localTunID == member.id }),
+                  let owner = HealthOwner.observed(in: entry.model.snapshot),
+                  // 更换线路后仍是同一个监听，按新线路重新取样；换了监管者或进程就不再是核对过的入口。
+                  !periodic || owners[member.id]?.sharesListener(with: owner.instance) == true else { return nil }
+            return (member.id, owner)
+        })
+        pending = expected
         round = Task { [weak self, weak collection] in
             guard let collection else { return }
             let results = await withTaskGroup(of: (String, HealthMeasurement?).self) { tasks in
                 for member in members {
+                    guard let owner = expected[member.id] else { continue }
                     tasks.addTask {
-                        let value = await LocalTunHealth.measure(member, config: config, in: collection, expected: expected)
+                        let value = await LocalTunHealth.measure(member, config: config, in: collection, owner: owner)
                         return (member.id, value)
                     }
                 }
@@ -104,17 +156,19 @@ final class LocalTunHealth {
             var next: [String: HealthSample] = [:]
             sequence += 1
             for (id, measurement) in results {
-                guard let entry = collection.entries.first(where: { $0.localTunID == id }),
-                      entry.model.snapshot.instance == measurement.instance else { continue }
+                guard let observed = pending[id], measurement.owner.covers(observed),
+                      let entry = collection.entries.first(where: { $0.localTunID == id }),
+                      measurement.owner.matches(entry.model.snapshot) else { continue }
                 var sample = samples[id] ?? HealthSample(id: id)
                 sample.record(measurement, sequence: sequence, policy: config.thresholds)
                 next[id] = sample
             }
+            pending = [:]
             samples = next
             issue = nil
             guard periodic, let file else { return }
             do {
-                try LocalTunFiles.publish(JSONEncoder().encode(next.values.sorted { $0.id < $1.id }), to: file)
+                try publish(to: file)
             } catch {
                 issue = "无法发布检测结果。请核对本地 TUN 运行目录。"
             }
@@ -129,33 +183,30 @@ final class LocalTunHealth {
     }
 
     private static func measure(_ member: LocalTunEntry, config: LocalTunHealthConfig,
-                                in collection: EntryCollection, expected: [String: Instance]?) async -> HealthMeasurement? {
+                                in collection: EntryCollection, owner: HealthOwner) async -> HealthMeasurement? {
         guard !Task.isCancelled,
               let entry = collection.entries.first(where: { $0.localTunID == member.id }),
               (try? LocalTunSettings.eligibleEntry(entry)) == member,
-              let owner = entry.model.snapshot.instance, entry.model.canProbe,
+              owner.matches(entry.model.snapshot), entry.model.canProbe,
               let probe = try? config.request() else { return nil }
-        if let expected {
-            // 更换线路后仍是同一个监听，按新线路重新取样；换了监管者就不再是核对过的入口。
-            guard expected[member.id]?.supervisorID == owner.supervisorID else { return nil }
-        }
         let model = entry.model
-        let request = ControlRequest(action: .probe, expected: owner, probe: probe)
+        let request = ControlRequest(action: .probe, expected: owner.instance, probe: probe)
         let response: ProbeResponse
         do {
             response = try await model.control.send(request, using: model.config.runtime)
         } catch {
-            guard !Task.isCancelled, model.snapshot.instance == owner else { return nil }
-            return HealthMeasurement(instance: owner, stage: .local)
+            guard !Task.isCancelled, owner.matches(model.snapshot) else { return nil }
+            return HealthMeasurement(owner: owner, stage: .local)
         }
-        guard !Task.isCancelled, model.snapshot.instance == owner,
+        guard !Task.isCancelled,
               (try? LocalTunSettings.eligibleEntry(entry)) == member,
               response.probeID == probe.probeID, response.results.count == 1, let item = response.results.first,
               item.probeID == probe.probeID, item.caseID == probe.cases.first?.caseID,
-              item.protocol == .connect, item.outcome != .cancelled else { return nil }
+              item.protocol == .connect, item.outcome != .cancelled,
+              let confirmed = owner.confirming(item), confirmed.matches(model.snapshot) else { return nil }
         let success = item.stage == .response && item.outcome == .succeeded && item.code == nil &&
             item.httpStatus == probe.cases.first?.expectedStatus
-        return HealthMeasurement(instance: owner, latency: success ? item.elapsedMs : nil,
+        return HealthMeasurement(owner: confirmed, latency: success ? item.elapsedMs : nil,
                                  stage: item.stage, status: item.httpStatus)
     }
 }

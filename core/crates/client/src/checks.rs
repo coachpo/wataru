@@ -6,29 +6,29 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::watch;
-use wataru_base::{Abort, Fault, fault::Text};
+use wataru_base::{Abort, Fault, clock::Tick, fault::Text};
+use wataru_tunnel::{Channel, link};
 
-/// 接入侧报告的一步进度。带 `code` 或 `result` 的是失败。
+/// 接入侧报告的一步进度。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Progress {
-    pub stage: Text,
-    pub code: Option<String>,
-    /// 出口返回的 RESULT 状态。
-    pub result: Option<u8>,
+pub enum Progress {
+    /// 等待组件和实际拨号时可能使用不同代次。更新路径本身不产生新的阶段。
+    Route {
+        route_id: Option<String>,
+        component_generation: Option<u64>,
+    },
+    Stage(&'static str),
+    /// `result` 是出口返回的 RESULT 状态。
+    Failed {
+        stage: Text,
+        code: String,
+        result: Option<u8>,
+    },
     /// 固定 TCP 检查只等目标接通，不收发应用数据。
-    pub connected: bool,
-}
-
-impl Progress {
-    pub(crate) fn at(stage: impl Into<Text>) -> Self {
-        Self { stage: stage.into(), code: None, result: None, connected: false }
-    }
+    Connected,
 }
 
 /// 检查侧接收进度的方式。
@@ -39,24 +39,41 @@ pub struct Check {
     observer: Observer,
     /// 检查结束时中止仍未收尾的接入侧会话。
     signal: Abort,
-    handed_over: AtomicBool,
+    deadline: Tick,
+    /// 每项只交接一次。直连随会话释放，只有隧道还需要等独立的 TLS 驱动。
+    upstream: OnceLock<Option<link::Observer>>,
     finished: watch::Sender<bool>,
 }
 
 impl Check {
+    /// 检查和接入分属两个任务。不能等检查侧重新获得调度后才发现分项已经到期。
+    pub(crate) fn pending(&self, deadline: Tick) -> (Abort, Tick) {
+        (self.signal.child(), self.deadline.min(deadline))
+    }
+
     /// 同步交给检查侧。返回之后发生的断开、取消和采样，都晚于这一步。
     pub(crate) fn report(&self, progress: Progress) {
         (self.observer)(progress);
     }
 
-    /// 隧道已交给本项检查，结束后需要等它释放出口名额。
-    pub(crate) fn hand_over(&self) {
-        self.handed_over.store(true, Relaxed);
+    /// 在报告接通之前登记本项专属的上游。
+    pub(crate) fn hand_over(&self, channel: &Channel) {
+        self.upstream.get_or_init(|| match channel {
+            Channel::Tunnel(tunnel) => Some(tunnel.observer()),
+            Channel::Tcp(_) => None,
+        });
     }
 
-    /// 运行接入侧会话，检查结束时中止它。会话释放后才通知检查侧，此时两端的名额都已归还。
+    /// 运行接入侧会话，等本地连接和专属隧道都释放后才通知检查侧。
     pub async fn supervise(&self, session: impl Future<Output = ()>) {
-        let _ = self.signal.run(session).await;
+        let outcome = self.signal.run(session).await;
+        if let Some(Some(tunnel)) = self.upstream.get() {
+            // 双向 END 后丢弃会话只会让驱动继续等待 TLS 关闭，检查撤销时不能等满存活期限。
+            if let Err(reason) = outcome {
+                tunnel.destroy(reason);
+            }
+            tunnel.closed().await;
+        }
         self.finished.send_replace(true);
     }
 }
@@ -89,12 +106,14 @@ impl Checks {
         local: SocketAddr,
         entry: SocketAddr,
         signal: &Abort,
+        deadline: Tick,
         observer: impl Fn(Progress) + Send + Sync + 'static,
     ) -> Registration {
         let check = Arc::new(Check {
             observer: Box::new(observer),
             signal: signal.child(),
-            handed_over: AtomicBool::new(false),
+            deadline,
+            upstream: OnceLock::new(),
             finished: watch::channel(false).0,
         });
         let key = (canonical(local), canonical(entry));
@@ -121,9 +140,9 @@ impl Registration {
         let _ = self.claimed.wait_for(|claimed| *claimed).await;
     }
 
-    /// 是否已经建立过隧道。目标 TLS 或 HTTP 失败时，出口可能仍占着名额。
+    /// 是否已经交接过上游。目标 TLS 或 HTTP 失败时，出口可能仍占着名额。
     pub fn handed_over(&self) -> bool {
-        self.check.handed_over.load(Relaxed)
+        self.check.upstream.get().is_some()
     }
 
     /// 立即中止接入侧会话。
@@ -159,14 +178,15 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         let signal = Abort::new();
-        let mut registration = checks.register(local, entry, &signal, move |step| log.lock().unwrap().push(step));
+        let mut registration =
+            checks.register(local, entry, &signal, Tick::now(), move |step| log.lock().unwrap().push(step));
         assert!(checks.claim(address("127.0.0.1:50001"), entry).is_none());
         // 双栈监听看到的是映射地址。
         let check = checks.claim(address("[::ffff:127.0.0.1]:50000"), address("[::ffff:127.0.0.1]:57724")).unwrap();
         registration.claimed().await;
         assert!(checks.claim(local, entry).is_none());
-        check.report(Progress::at("AUTH"));
-        assert_eq!(*seen.lock().unwrap(), [Progress::at("AUTH")]);
+        check.report(Progress::Stage("AUTH"));
+        assert_eq!(*seen.lock().unwrap(), [Progress::Stage("AUTH")]);
         assert!(!registration.handed_over());
         drop(registration);
         assert!(check.signal.is_aborted());
@@ -177,7 +197,7 @@ mod tests {
     async fn an_unclaimed_registration_leaves_nothing_behind() {
         let checks = Checks::default();
         let (local, entry) = (address("127.0.0.1:50000"), address("127.0.0.1:57724"));
-        drop(checks.register(local, entry, &Abort::new(), |_| {}));
+        drop(checks.register(local, entry, &Abort::new(), Tick::now(), |_| {}));
         assert!(checks.claim(local, entry).is_none());
     }
 }

@@ -46,7 +46,7 @@ impl Decoder {
 
     /// 处理一批明文，载荷依次交给 `deliver`。返回错误时，本批里已出现的 END 不得当作正常结束。
     pub fn feed(&mut self, mut input: &[u8], mut deliver: impl FnMut(&[u8])) -> Result<()> {
-        while let Some(&first) = input.first() {
+        while !input.is_empty() {
             if self.left > 0 {
                 let (payload, rest) = input.split_at(self.left.min(input.len()));
                 deliver(payload);
@@ -54,42 +54,58 @@ impl Decoder {
                 input = rest;
                 continue;
             }
-            if self.filled == 0 && self.ended && first != HEARTBEAT {
-                return Err(Fault::plain("应用 END 之后仍有数据"));
-            }
             let (part, rest) = input.split_at((HEADER - self.filled).min(input.len()));
             self.header[self.filled..][..part.len()].copy_from_slice(part);
             self.filled += part.len();
             input = rest;
+            // 长度按大端序编码，未到的字节补零就是下界。非法前缀立即拒绝，帧头完整才执行。
+            self.header[self.filled..].fill(0);
+            let length = self.check_header()?;
             if self.filled == HEADER {
                 self.filled = 0;
-                self.begin()?;
+                match self.header[0] {
+                    DATA => self.left = length,
+                    END => self.ended = true,
+                    CANCEL => return Err(Fault::new(CANCELLED, "对端取消数据报会话")),
+                    _ => {}
+                }
             }
         }
         Ok(())
     }
 
-    fn begin(&mut self) -> Result<()> {
+    fn check_header(&self) -> Result<usize> {
         let [kind, high, low] = self.header;
+        if self.ended && kind != HEARTBEAT {
+            return Err(Fault::plain("应用 END 之后仍有数据"));
+        }
         let length = usize::from(u16::from_be_bytes([high, low]));
-        if length > MAX_PAYLOAD {
-            return Err(Fault::plain(format!("隧道帧长度非法: {length}")));
-        }
         match kind {
-            DATA => self.left = length,
-            HEARTBEAT if length == 0 => {}
-            HEARTBEAT => return Err(Fault::plain("心跳帧的载荷必须为空")),
-            CANCEL if self.cancellable && length == 0 => return Err(Fault::new(CANCELLED, "对端取消数据报会话")),
-            CANCEL if self.cancellable => return Err(Fault::plain("会话取消帧的载荷必须为空")),
-            END if length == 0 => self.ended = true,
-            END => return Err(Fault::plain("应用 END 的载荷必须为空")),
-            _ => return Err(Fault::plain(format!("未知帧类型 0x{kind:x}"))),
+            DATA if length > MAX_PAYLOAD => {
+                let qualifier = if self.filled == HEADER { "" } else { "至少 " };
+                Err(Fault::plain(format!("隧道帧长度非法: {qualifier}{length}")))
+            }
+            DATA => Ok(length),
+            HEARTBEAT | END if length == 0 => Ok(0),
+            HEARTBEAT => Err(Fault::plain("心跳帧的载荷必须为空")),
+            END => Err(Fault::plain("应用 END 的载荷必须为空")),
+            CANCEL if self.cancellable && length == 0 => Ok(0),
+            CANCEL if self.cancellable => Err(Fault::plain("会话取消帧的载荷必须为空")),
+            _ => Err(Fault::plain(format!("未知帧类型 0x{kind:x}"))),
         }
-        Ok(())
     }
 
     pub fn ended(&self) -> bool {
         self.ended
+    }
+
+    /// 已交给读取方、但所在 DATA 帧尚未收全的尾部字节数。
+    pub(crate) fn unfinished_bytes(&self) -> usize {
+        if self.left == 0 {
+            return 0;
+        }
+        let [_, high, low] = self.header;
+        usize::from(u16::from_be_bytes([high, low])) - self.left
     }
 
     /// 没有收到一半的帧。
@@ -138,6 +154,12 @@ mod tests {
     fn violations_are_reported_however_they_arrive() {
         for (cancellable, input, message) in [
             (false, [&[DATA, 0x40, 1][..], &[0; 9]].concat(), "隧道帧长度非法: 16385"),
+            (false, vec![DATA, 0x41], "隧道帧长度非法: 至少 16640"),
+            (false, vec![HEARTBEAT, 1], "心跳帧的载荷必须为空"),
+            (false, vec![END, 1], "应用 END 的载荷必须为空"),
+            (false, vec![CANCEL], "未知帧类型 0x3"),
+            (true, vec![CANCEL, 1], "会话取消帧的载荷必须为空"),
+            (true, vec![9], "未知帧类型 0x9"),
             (false, frame(HEARTBEAT, b"x"), "心跳帧的载荷必须为空"),
             (false, frame(END, b"x"), "应用 END 的载荷必须为空"),
             (false, frame(CANCEL, b""), "未知帧类型 0x3"),
@@ -153,6 +175,26 @@ mod tests {
             }
         }
         assert_eq!(decode(true, &frame(CANCEL, b""), 3).2.unwrap_err().code(), CANCELLED);
+    }
+
+    #[test]
+    fn a_valid_header_prefix_waits_for_the_last_byte() {
+        for header in [data_header(MAX_PAYLOAD), END_FRAME, HEARTBEAT_FRAME, CANCEL_FRAME] {
+            let mut decoder = Decoder::new(true);
+            // 前一帧的长度字节不能混入下一帧。
+            decoder.feed(&frame(DATA, &[0; 257]), |_| {}).unwrap();
+            for byte in &header[..2] {
+                decoder.feed(&[*byte], |_| unreachable!()).unwrap();
+                assert!(!decoder.ended() && !decoder.is_complete());
+            }
+            let result = decoder.feed(&header[2..], |_| unreachable!());
+            if header == CANCEL_FRAME {
+                assert_eq!(result.unwrap_err().code(), CANCELLED);
+            } else {
+                result.unwrap();
+                assert_eq!(decoder.ended(), header == END_FRAME);
+            }
+        }
     }
 
     #[test]

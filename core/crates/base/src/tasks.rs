@@ -3,7 +3,7 @@
 //! 引擎运行在宿主的运行时里，停止后不能留下任务、监听或连接。会话和它派生的任务都登记在所属引擎的
 //! 一组任务里，派生处不必知道自己属于哪个引擎。
 
-use crate::{Abort, Fault, clock::within};
+use crate::{Abort, Fault, abort::AbortOnDrop, clock::within};
 use std::time::Duration;
 use tokio::{runtime::Handle, task_local};
 use tokio_util::task::TaskTracker;
@@ -46,6 +46,11 @@ impl Tasks {
     pub fn cancel(&self, reason: Fault) {
         self.stop.abort(reason);
         self.tracker.close();
+    }
+
+    /// 启动或停止到一半就被放弃时，不能留下任务。丢弃返回值即要求全部任务停止，已经交接时先解除。
+    pub fn cancel_on_drop(&self, reason: Fault) -> AbortOnDrop {
+        AbortOnDrop::new(self.stop.clone(), reason)
     }
 
     /// 要求全部任务停止，并等到它们释放资源，最多等 `limit`。返回是否已经全部结束。

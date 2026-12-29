@@ -67,8 +67,12 @@ extension AppModel {
 
     func cancelStart() {
         guard canCancelStart else { return }
-        phase = .cancelling
         operation?.cancel()
+        markStartCancelling()
+    }
+
+    func markStartCancelling() {
+        if phase == .starting { phase = .cancelling }
         // 回执可能已发出。即使中途退出，重新接回的实例也不能作为已申请保存的候选写回。
         guard record.pending != nil else { return }
         record.pending?.phase = .cancelling
@@ -95,7 +99,6 @@ extension AppModel {
             cancellationNeedsSave = false
             clearSaveFailure()
             needsReload = false
-            issue = nil
         } catch {
             reportSaveFailure(error)
             // 版本冲突时需要重载；原请求已被替换或取消标记已落盘，不能覆盖其他编辑。
@@ -179,6 +182,7 @@ extension AppModel {
         }
         generation += 1
         phase = launch == nil ? .stopping : .validating
+        cancellationIssue = nil
         issue = nil
         if let launch, launch.changing, launch.candidate.outbound != config.outbound {
             switchTarget = launch.candidate.outbound
@@ -238,6 +242,7 @@ extension AppModel {
 
     /// 说明失败的原因，再按重新取得的快照确认实际状态。
     private func failed(_ error: Error, launch: ServiceCommand.Launch?) async {
+        var launchFailure: String?
         if !(error is CancellationError), error as? ConfigStoreError != .write {
             // 停旧回执和候选启动之间仍须核对接管范围。收到 absent 才能区分
             // 候选被拒与停旧失败；两者都不应把旧环境的错误标在新表单上。
@@ -245,23 +250,20 @@ extension AppModel {
                 issue = "原服务已停止，新配置尚未启动：\(UUProblem.describe(error))"
             } else if phase == .stopping {
                 issue = "停止本地服务失败：\(UUProblem.describe(error))"
+                if record.pending?.phase == .cancelling { cancellationIssue = issue }
             } else if phase == .starting || phase == .switching, record.pending == nil, snapshot.state == .listening {
                 issue = "本地入口已\(phase == .starting ? "启动" : "应用更改")，但系统接管失败：\(error.localizedDescription)"
             } else if let launch {
-                switch launch.feedback {
-                case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
-                case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
-                case .form:
-                    showError(error, candidate: launch.candidate)
-                    if launch.changing, launch.candidate.outbound != config.outbound {
-                        failedOutbound = launch.candidate.outbound
-                    }
-                }
+                reportFailure(of: launch, error)
+                launchFailure = issue
             }
         }
         guard phase != .validating || error as? DesktopError == .conflict else { return }
         // 即使发起任务已取消，仍须用新请求确认清理结果。
-        let result = await Task { [self] in try await readSnapshot() }.result
+        let result = await Task { [self] in try await snapshotAfterFailure(launch) }.result
+        // 查询期间仍可能收到取消。此时保存提示可以覆盖 issue，但不能替代先前的
+        // 启动回执；复查中若已有补偿停机的结果，则保留更具体的那一份。
+        if phase == .cancelling, cancellationIssue == nil { cancellationIssue = launchFailure }
         switch result {
         case .success(let value): ingest(value)
         case .failure(let failure):
@@ -277,6 +279,34 @@ extension AppModel {
             persist(next)
         }
         reconcile()
+    }
+
+    private func snapshotAfterFailure(_ launch: ServiceCommand.Launch?) async throws -> ServiceSnapshot {
+        let value = try await readSnapshot()
+        // 启动回执丢失时，首次复查仍属于在途启动。已经交接或发过补偿的请求只核对状态。
+        guard let launch, phase == .starting, snapshot.state == .absent,
+              let change = record.pending, change.phase == .starting,
+              let owner = change.listener(in: value) else { return value }
+        do {
+            try await checkUnclaimedLaunch(value, owner: owner, change: change)
+            return value
+        } catch {
+            reportFailure(of: launch, error)
+            return try await readSnapshot()
+        }
+    }
+
+    private func reportFailure(of launch: ServiceCommand.Launch, _ error: Error) {
+        switch launch.feedback {
+        case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
+        case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
+        case .form:
+            showError(error, candidate: launch.candidate)
+            if launch.changing, launch.candidate.outbound != config.outbound {
+                failedOutbound = launch.candidate.outbound
+            }
+        }
+        if phase == .cancelling { cancellationIssue = issue }
     }
 
     func showError(_ error: Error, candidate: Configuration? = nil, routeID: String? = nil) {

@@ -212,9 +212,10 @@ pub async fn the_selected_session_is_reported_apart_from_outside_addresses() {
     assert_eq!((&transport["id"], &transport["path"]), (&json!("uu"), &json!("p2p")));
     assert_eq!((&transport["generation"], transport.get("problem")), (&json!(1), None));
     // 外层地址只用于防环：交给入口，并在快照中单独列出，不混入会话状态、事件和日志。
-    let replies = json!([{"type": "refreshOutside"}, {"type": "probeResult", "data": {}}]);
+    let replies = json!([{"type": "refreshOutside", "peer": "192.0.2.1:1"}, {"type": "probeResult", "data": {}}]);
     fixture.send(fixture.act_on(&live, "probe", "probe", json!({"replies": replies}))).await.unwrap();
     let outside = eventually("外层地址", async || fixture.received("outside").pop()).await;
+    assert_eq!(outside["id"], fixture.received("probe")[0]["id"]);
     assert_eq!(outside["states"][0]["outside"], json!(["198.51.100.7"]));
     assert!(transport.get("outside").is_none());
     let mut shown = fixture.snapshot().await;
@@ -319,20 +320,30 @@ pub async fn mapping_diagnostics_reach_the_console_without_private_text() {
 }
 
 pub async fn outer_failures_are_attributed_once_per_item() {
+    for restart in [false, true] {
+        check_outer_failures(restart).await;
+    }
+}
+
+async fn check_outer_failures(restart: bool) {
     let fixture = Fixture::new();
     let helper = Helper::new(&fixture, json!({}));
     let network = Case { routes: json!([helper.route(), plain()]), ..through(&helper) };
     let live = fixture.launch_managed(&network, json!({})).await;
-    fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
-    let item = |case: &str, stage: &str, code: Option<&str>| {
-        let mut data = json!({"probeID": "check", "caseID": case, "protocol": "HTTP", "stage": stage});
+    let first = fixture.until("会话建立", |now| now["transport"]["session"] == "connected").await;
+    let generation = first["transport"]["componentGeneration"].as_u64().unwrap();
+    let item = |case: &str, stage: &str, code: Option<&str>, component: u64| {
+        let mut data = json!({
+            "probeID": "check", "caseID": case, "protocol": "HTTP", "stage": stage,
+            "routeID": "uu", "componentGeneration": component,
+        });
         if let Some(code) = code {
             for (name, value) in [("code", json!(code)), ("outcome", json!("failed")), ("retryable", json!(false))] {
                 data[name] = value;
             }
         }
         let event = json!({"source": "probe", "kind": "probe.stage", "message": "检查", "probeID": "check", "caseID": case,
-            "stage": stage, "code": code});
+            "stage": stage, "code": code, "routeID": "uu", "componentGeneration": component});
         json!({"type": "probeProgress", "data": data, "event": event})
     };
     let business = |route: Option<&str>| {
@@ -343,13 +354,20 @@ pub async fn outer_failures_are_attributed_once_per_item() {
         }
         json!({"type": "event", "event": event})
     };
+    let current = generation + u64::from(restart);
+    let mut untraced = item("unknown", "TCP/TLS", Some("ECONNRESET"), generation);
+    for field in ["data", "event"] {
+        untraced[field].as_object_mut().unwrap().remove("componentGeneration");
+    }
     let probe = json!({
         "probeID": "check",
-        // 第一项由目标截断。它有了结论之后，会话才中断。
-        "replies": [item("cut", "RESPONSE", Some("ERR_INCOMPLETE_RESPONSE"))],
+        // 第一项已经结束，第二项的拨号报告在会话中断或组件重启之后才到达。
+        "replies": [item("cut", "RESPONSE", Some("ERR_INCOMPLETE_RESPONSE"), generation)],
         "later": [
-            item("lost", "TCP/TLS", None), item("lost", "TCP/TLS", Some("ECONNRESET")),
-            item("certificate", "TCP/TLS", Some("CERT_HAS_EXPIRED")),
+            item("late", "TCP/TLS", None, generation), item("late", "TCP/TLS", Some("ECONNRESET"), generation),
+            untraced,
+            item("lost", "TCP/TLS", None, current), item("lost", "TCP/TLS", Some("ECONNRESET"), current),
+            item("certificate", "TCP/TLS", Some("CERT_HAS_EXPIRED"), current),
             business(Some("uu")), business(Some("plain")), business(None),
             {"type": "probeResult", "data": {"probeID": "check", "results": ["入口自己的结论不采用"]}},
         ],
@@ -361,24 +379,35 @@ pub async fn outer_failures_are_attributed_once_per_item() {
     let check = command(&kernel, control, &signal, |item| progress.push(item));
     let disturb = async {
         fixture.until("第一项结束", |now| !events(now, "probe.stage").is_empty()).await;
+        if restart {
+            kill(helper.runs()[0].into());
+        }
         helper.set(json!({"session": "reconnecting", "error": {"code": "session_lost"}}));
-        fixture.until("会话中断", |now| now["transport"]["problem"] == "ERR_UU_SESSION_LOST").await;
+        let lost = fixture.until("会话中断", |now| now["transport"]["problem"] == "ERR_UU_SESSION_LOST").await;
+        assert_eq!(lost["transport"]["componentGeneration"], current);
         fixture.act("clearLearning", &live, None).await;
     };
     let (result, ()) = tokio::join!(check, disturb);
     let summary = |item: &Value| json!([item["caseID"], item["stage"], item["code"], item["retryable"]]);
-    let results: Vec<_> = result.unwrap()["results"].as_array().unwrap().iter().map(summary).collect();
+    let result = result.unwrap();
+    assert_eq!(result["results"][1], progress[2]);
+    assert_eq!(result["results"][1]["componentGeneration"], generation);
+    let results: Vec<_> = result["results"].as_array().unwrap().iter().map(summary).collect();
+    let (stage, code) = if restart { ("TCP/TLS", "ECONNRESET") } else { ("UU", "ERR_UU_SESSION_LOST") };
     assert_eq!(
         results,
         [
             json!(["cut", "RESPONSE", "ERR_INCOMPLETE_RESPONSE", false]),
+            json!(["late", stage, code, !restart]),
+            json!(["unknown", "TCP/TLS", "ECONNRESET", false]),
             json!(["lost", "UU", "ERR_UU_SESSION_LOST", true]),
             json!(["certificate", "TCP/TLS", "CERT_HAS_EXPIRED", false]),
         ]
     );
-    // 会话恢复之前，这一步不能显示为正在连接出口。
+    // 只有同一代的拨号才应显示为正在等待 UU。
     let steps: Vec<_> = progress.iter().map(|item| json!([item["caseID"], item["stage"], item["code"]])).collect();
-    assert_eq!(steps[1], json!(["lost", "UU", null]));
+    assert_eq!(steps[1], json!(["late", stage, null]));
+    assert_eq!(steps[4], json!(["lost", "UU", null]));
     let current = fixture.snapshot().await;
     let logged: Vec<_> =
         events(&current, "probe.stage").iter().map(|e| json!([e["caseID"], e["stage"], e["code"]])).collect();

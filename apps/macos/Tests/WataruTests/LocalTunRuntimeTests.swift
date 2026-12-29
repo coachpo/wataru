@@ -135,7 +135,7 @@ struct LocalTunRuntimeTests {
         }
     }
 
-    private func withRuntime(_ lease: FixtureLease,
+    private func withRuntime(_ lease: FixtureLease, managedProbes: Bool = false,
                              run: (EntryCollection, LocalTunSettings, Process) async throws -> Void) async throws {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let fs = FileManager.default
@@ -180,7 +180,9 @@ struct LocalTunRuntimeTests {
         let base = ConfigStore(directory: dir, runtime: launch)
         for (i, store) in [base, base.child(id: UUID())].enumerated() {
             let identity = Endpoint(name: "测试", serverName: "tls.test", tokenFile: "/unused/credential")
-            let route = Route(name: "已有映射", endpointID: identity.id, dialPort: String(31000 + i))
+            let route = managedProbes
+                ? Route(name: "合成组件", endpointID: identity.id, transport: .cloudflare, hostname: "edge\(i).test")
+                : Route(name: "已有映射", endpointID: identity.id, dialPort: String(31000 + i))
             var config = Configuration(runtime: launch, proxy: .init(listenPort: "0"), endpoints: [identity],
                                        routes: [route], selectedRouteID: route.id)
             config.policy.mode = .proxy
@@ -191,7 +193,8 @@ struct LocalTunRuntimeTests {
                                   servicePresent: { true }, leaseFactory: { _, _ in lease })
         let rules = SubscriptionStore(tools: .bundled(runtime: launch))
         let collection = EntryCollection(store: base, localTun: tun, subscriptions: rules) {
-            AppModel(store: $0, control: SimulatedControl())
+            if managedProbes { return AppModel(store: $0, control: GroupProbeControl()) }
+            return AppModel(store: $0, control: SimulatedControl())
         }
         defer { collection.endMonitoring() }
         for (index, entry) in collection.entries.enumerated() {
@@ -317,6 +320,54 @@ struct LocalTunRuntimeTests {
             #expect(lease.closed && !tun.isRunning)
             #expect(collection.entries.map { $0.model.snapshot.instance } == before)
             #expect(collection.subscriptions.activeTargetsConstraint == nil)
+        }
+    }
+
+    @Test(.enabled(if: !helpers.isEmpty))
+    func replacingComponentsWithoutChangingListenersWithdrawsGroupCandidatesFromTheStack() async throws {
+        let lease = try FixtureLease()
+        try await withRuntime(lease, managedProbes: true) { collection, original, driver in
+            let tun = collection.localTun
+            let store = collection.primary.store
+            let group = LocalTunGroup(name: "顺序", mode: .fallback, members: collection.entries.map(\.localTunID))
+            var settings = original
+            settings.groups = [group]
+            settings.defaultEntry = group.target
+            try settings.save(to: store, replacing: original)
+            let checks = LocalTunHealthConfig(enabled: true, target: ProbeTarget(url: "https://probe.test/ok"))
+            try checks.save(to: store, replacing: .init())
+            for entry in collection.entries {
+                let route = try #require(entry.model.config.selectedRoute)
+                let status = RouteHealth(id: route.id, endpointID: route.endpointID, kind: "cloudflare",
+                                         state: "ready", generation: 1)
+                entry.model.snapshot.metrics = Metrics(seq: 1, sampleTimeMs: 1, upBytes: 0, downBytes: 0,
+                                                       activeCount: 0, tunnels: [], routes: [status])
+            }
+            let owners = collection.entries.map { $0.model.snapshot.instance }
+            tun.start(settings, in: collection)
+            try await wait("启用组员检查") { !tun.busy }
+            try #require(tun.isRunning && lease.active, "\(tun.status)")
+            await tun.health.round?.value
+            try #require(tun.health.samples.count == 2 && tun.health.samples.values.allSatisfy { $0.available })
+
+            // 驱动依次核对第一入口、第二入口、拒绝三个落点。两处原监听都保持可拨。
+            for index in 0..<3 {
+                if index > 0 {
+                    collection.entries[index - 1].model.snapshot.metrics?.routes?[0].generation = 2
+                    tun.checkBindings()
+                }
+                #expect(Set(tun.health.samples.keys) == Set(group.members.dropFirst(index)))
+                try Data().write(to: store.directory.appending(path: "start-\(index)"))
+                let done = store.directory.appending(path: "done-\(index)")
+                try await wait("核对本轮实际代理落点") { FileManager.default.fileExists(atPath: done.path) || !driver.isRunning }
+                try #require(driver.isRunning, "\(tun.status)")
+            }
+            try Data().write(to: store.directory.appending(path: "finished"))
+            try await wait("驱动完成检查") { !driver.isRunning }
+            #expect(driver.terminationStatus == 0)
+            #expect(collection.entries.map { $0.model.snapshot.instance } == owners)
+            #expect(await tun.stopForExit())
+            #expect(lease.closed)
         }
     }
 
