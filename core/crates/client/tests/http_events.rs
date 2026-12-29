@@ -118,6 +118,52 @@ async fn leaving_an_idle_connection_is_not_a_rejection() {
     no_more_events(&mut lab).await;
 }
 
+/// 出口随响应立即结束，回程的 TLS 关闭仍须等入口的 END 走完一轮。
+#[tokio::test]
+async fn a_delayed_tls_close_after_the_response_is_not_an_interruption() {
+    use tokio::{
+        io::copy,
+        net::{TcpListener, TcpStream},
+        time::{advance, pause, resume},
+    };
+
+    let mut gateway = Gateway::start(LONG).await;
+    let hop = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut lab = patient(hop.local_addr().unwrap());
+    let mut app = App::open(&lab).await;
+    app.send(request("GET", "")).await;
+    let (mut client, _) = soon(hop.accept()).await.unwrap();
+    let mut exit = TcpStream::connect(gateway.address).await.unwrap();
+    let (mut request_bytes, mut to_client) = client.split();
+    let (mut response_bytes, mut to_exit) = exit.split();
+    let through = async {
+        let mut upload = std::pin::pin!(copy(&mut request_bytes, &mut to_exit));
+        let (session, _) = tokio::select! {
+            connected = granted(&mut gateway, "/") => connected,
+            result = &mut upload => panic!("请求未发完就结束：{result:?}"),
+        };
+        // 暂停上行，确保入口收到完整正文与 END，但出口尚未收到对向 END。
+        session.send(answer("ok"));
+        session.tunnel.finish();
+        app.expect(&answered("ok")).await;
+        pause();
+        advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+        resume();
+        let (copied, ()) = tokio::join!(&mut upload, async {
+            assert_eq!(soon(session.tunnel.read()).await, Ok(None));
+            soon(session.tunnel.closed()).await.unwrap();
+        });
+        copied.unwrap();
+    };
+    let ((), copied) = soon(async { tokio::join!(through, copy(&mut response_bytes, &mut to_client)) }).await;
+    copied.unwrap();
+    let events = [lab.event().await, lab.event().await];
+    assert_eq!(kinds(&events), ["tunnel.opened", "tunnel.closed"], "{events:?}");
+    assert_eq!(sample(&lab)["activeCount"], 0);
+    app.leave().await;
+}
+
 /// 响应定界独立于隧道收尾。出口没有发 END 就中断时，应用仍得到完整响应，下一条请求照常处理。
 #[tokio::test]
 async fn a_failed_close_after_a_complete_response_is_a_tunnel_interruption() {

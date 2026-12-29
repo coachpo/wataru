@@ -392,15 +392,31 @@ impl Channel {
         }
     }
 
-    /// 结束写侧，丢弃剩余数据，等到连接释放。最多等 `limit` 就主动停止等对端的 FIN 或 END。
-    /// 收到 END 后隧道仍未排空则是超时；连接本身的错误始终返回。
+    /// 结束写侧，丢弃剩余数据，等到连接释放。检查等有总预算的调用方也用此期限约束 TLS 收尾。
     pub async fn settle(self, limit: Duration) -> Result<()> {
+        self.settle_with(limit, None).await
+    }
+
+    /// HTTP 响应已完整。`grace` 仅限制等源站 FIN 或 END 的时间；
+    /// 对端已结束时，待写数据仍按进展计时，双向 END 后由驱动的 TLS 关闭期限收尾。
+    pub async fn settle_response(self, grace: Duration, stall: Duration) -> Result<()> {
+        self.settle_with(grace, Some(stall)).await
+    }
+
+    async fn settle_with(self, limit: Duration, response_stall: Option<Duration>) -> Result<()> {
         match self {
             Self::Tunnel(tunnel) => {
-                if let Some(result) = within(limit, tunnel.drain()).await {
+                if let Some(stall) = response_stall {
+                    tunnel.guard_writes(stall, "隧道排空超时");
+                }
+                let mut ending = std::pin::pin!(tunnel.drain());
+                if let Some(result) = within(limit, &mut ending).await {
                     return result;
                 }
                 if tunnel.received_end() {
+                    if response_stall.is_some() {
+                        return ending.await;
+                    }
                     tunnel.destroy(stalled("隧道排空超时", limit));
                     return tunnel.closed().await;
                 }

@@ -118,7 +118,7 @@ impl Session<'_> {
         }
 
         // 释放上游与写出响应互不等待。
-        tokio::join!(release(channel, complete, &flow, &route), async {
+        tokio::join!(release(channel, complete, &flow, &route, self.entry.common.stall), async {
             let outcome = self.drive(sequence, &reply, pin!(delivered(&reply, &mut body))).await;
             match outcome {
                 Err(Failure::Stalled) => {
@@ -190,12 +190,12 @@ async fn drain(reply: &Reply, body: &mut mpsc::Receiver<Body>) {
 /// 释放上游。响应不完整时取消，让出口立即断开源站。
 ///
 /// 链路检查等出口释放名额再开始下一项，收尾不改变已经得出的检查结论。
-async fn release(channel: Channel, complete: bool, flow: &Flow, route: &str) {
+async fn release(channel: Channel, complete: bool, flow: &Flow, route: &str, stall: Duration) {
     if flow.check().is_some() {
         let _ = channel.settle(LINGER).await;
     } else if !complete {
         channel.abort(Fault::aborted("请求已结束")).await;
-    } else if let Err(fault) = channel.settle(SETTLE).await {
+    } else if let Err(fault) = channel.settle_response(SETTLE, stall).await {
         // HTTP 已经完整，只记录上游中断，不改写响应或取消后续请求。
         log(format_args!("中断 [HTTP] {route}: {fault}"));
         flow.interrupted(&fault);
