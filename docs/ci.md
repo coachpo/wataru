@@ -4,20 +4,20 @@
 
 | 工作流 | 可核对的结果 |
 | --- | --- |
-| [core](../.github/workflows/core.yml) | [Node.js 26.15.1 LTS](https://nodejs.org/en/blog/release/v26.15.1) 上的 `bin/test-core`、`bin/test-policy`、`bin/test-dns`、`node --test "tests/local-tun/*.test.js"`，含本地分流、订阅、TCP、数据报和规则更新 |
+| [core](../.github/workflows/core.yml) | Rust 1.100.1 上的 `bin/test-core`、`bin/test-policy`、`bin/test-dns`：格式、Clippy、内核与 Linux 管理命令的测试、规则更新、DNS、本地分流、规则订阅和用户态协议栈。另用[独立协议实现](../tests/integration/wire.py)双向核对 TCP 与数据报协议的线上字节，包括没有协商出所需协议时不发送凭据 |
 | [uu](../.github/workflows/uu.yml) | Rust 1.100.1、格式、Clippy、工作区测试、可执行文件依赖；非特权 Chromium 作为主控验证直连及 TURN UDP/TCP/TLS，作为应答端验证主动 DTLS、开流与指纹拒绝；在 Apple 芯片 Mac 上原生构建客户端并检查无登录状态 |
-| [integration](../.github/workflows/integration.yml) | [四类入口并发收发](../tests/integration/transport.test.js)；UU 主控与主机运行真实四进程、断线恢复、UDP、QUIC 和 Linux TUN 实验。账号、信令、TURN 均为本地测试服务 |
-| [networking](../.github/workflows/networking.yml) | 专用容器内的弱网、双栈、Linux TUN 及 QUIC 行为，启用分流后的转发性能、规则库加载与查询、双栈路由投影；真实 cloudflared 客户端连接回环 WSS 模型，不使用 Cloudflare 账号或线上 Access 服务 |
-| [linux](../.github/workflows/linux.yml) | GNU amd64、arm64 原生构建，检查内置组件、独立 uu-host 包和身份工具，在未预装 Node.js 的容器中验证完整软件包。另在专用容器中仅给包内 TUN helper 授予网络管理能力，检查普通用户启动、双栈收发、MTU 协商及会话释放 |
-| [macos](../.github/workflows/macos.yml) | 用合成描述文件检查团队、证书、有效期和扩展能力匹配；检查本地栈和规则解析器的格式、Clippy 与测试，从普通包提取本地栈做模拟网卡集成；运行 Swift 测试、编译并嵌入系统扩展，分别构建和验证普通版及 Loopback 版应用与磁盘映像 |
+| [integration](../.github/workflows/integration.yml) | [四类入口并发收发](../tests/lab/src/transport.rs)和经出口的双栈 DNS；UU 主控与主机运行真实四进程、断线恢复、UDP、QUIC 和 Linux TUN 实验，以及 UU 与官方 cloudflared 并行的双线路检查。账号、信令、TURN 和 WebSocket 边缘均为本地测试服务 |
+| [networking](../.github/workflows/networking.yml) | 专用容器内的弱网、双栈、Linux TUN 及 QUIC 行为，本机扩展桥的认证、按应用选路与 DNS，启用分流后的转发性能、规则库加载与查询、双栈路由投影；真实 cloudflared 客户端连接回环 WSS 模型，不使用 Cloudflare 账号或线上 Access 服务 |
+| [linux](../.github/workflows/linux.yml) | GNU amd64、arm64 原生构建，检查内置组件、[许可证声明](runtime.md#第三方许可证声明)的拒绝分支、独立 uu-host 包和身份工具，在不含 Rust 工具链和 UU 凭据的容器中验证完整软件包。另在专用容器中仅给包内 TUN helper 授予网络管理能力，检查普通用户启动、双栈收发、MTU 协商及会话释放 |
+| [macos](../.github/workflows/macos.yml) | 用合成描述文件检查团队、证书、有效期和扩展能力匹配；检查许可证声明的拒绝分支；对内核工作区运行 Clippy 和测试，从普通包提取内核做模拟网卡集成；运行 Swift 测试、编译并嵌入系统扩展，分别构建和验证普通版及 Loopback 版应用与磁盘映像 |
 
 ## 复现和环境
 
-- 内核、网络、UU 主机与集成测试使用 Linux arm64。内核和网络镜像共用 [Node.js 26.15.1 Bookworm](https://github.com/docker-library/official-images/blob/master/library/node) 构建阶段，版本必须匹配[内置运行时清单](../packaging/runtime/lock.json)。Mac 原生测试使用该清单解包的 Node，不依赖运行器预装版本。
-- 各包只在对应的[原生运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)构建和运行，不使用转译或交叉编译。Linux arm64、amd64 分别使用 `ubuntu-24.04-arm`、`ubuntu-24.04`；macOS 仅支持 arm64，使用 `macos-26`。
-- 命令入口及本机测试边界见[贡献指南](../CONTRIBUTING.md)。Linux CI 用[多阶段镜像](../.github/scripts/ci.Dockerfile)准备依赖；正式检查使用[独立状态目录](../.github/scripts/isolated.env)、只读源码挂载或源码副本，以及 `docker run --rm --init --network none`。网络相关作业只在各自容器内开启 `NET_ADMIN`、`/dev/net/tun` 和双栈转发；不要在宿主或共享命名空间复现。
-- [四进程检查](uu-e2e.md)使用同一份源码构建主控、主机和中继夹具，`bin/test-integration --binaries` 接受包含这三个文件的目录。
-- [双线路检查](../transports/uu/tests/dual.py)分别将UU 直连、TURN/TLS 与官方 `cloudflared access tcp` 放在同一监管进程下。两条线路使用相同出口身份，按实际目标连接核对故障切换、手动锁定和不重放；IP 会话经真实 Linux TUN 核对双栈回包。账号、信令、TURN、WSS 边缘和系统 `packetFlow` 为隔离夹具，不代表线上账号或 Apple 接管验收。
+- 内核、网络、UU 主机与集成测试使用 Linux arm64，编译用的镜像都来自同一个 Rust 1.100.1 Bookworm 阶段；macOS 作业安装相同版本的工具链。Rust 依赖按锁文件、cloudflared 按[清单](../packaging/runtime/lock.json)预先取得，正式构建和检查不再联网获取。
+- 各包只在对应的[原生运行器](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)构建和运行，不使用转译或交叉编译。Linux arm64、amd64 分别使用 `ubuntu-24.04-arm`、`ubuntu-24.04`；macOS 仅支持 arm64，使用 `macos-26`。Mac 验包同时检查内置程序都没有放宽强化运行时。
+- 命令入口及本机测试边界见[贡献指南](../CONTRIBUTING.md)。Linux CI 用[多阶段镜像](../.github/scripts/ci.Dockerfile)准备依赖；正式检查使用[独立状态目录](../.github/scripts/isolated.env)、只读源码挂载或源码副本，以及 `docker run --rm --init --network none`，构建产物写入容器内的 `/build`。网络相关作业只在各自容器内开启 `NET_ADMIN`、`/dev/net/tun` 和双栈转发；不要在宿主或共享命名空间复现。
+- 集成和网络作业先在断网的构建容器里编译一次内核与测试对端，再用 `--binaries` 交给各项检查。[bin/test-network](../bin/test-network) 的目录须有 `wataru-core` 和 `wataru-lab`；[bin/test-integration](../bin/test-integration) 另需 `uu-client`、`uu-host` 和 `relay-fixture`。省略该选项时两个脚本自行构建。
+- [双线路检查](../transports/uu/tests/dual.py)分别将 UU 直连、TURN/TLS 与官方 `cloudflared access tcp` 放在同一监管进程下。两条线路使用相同出口身份，按实际目标连接核对故障切换、手动锁定和不重放；IP 会话经真实 Linux TUN 核对双栈回包。账号、信令、TURN、WSS 边缘和系统 `packetFlow` 为隔离夹具，不代表线上账号或 Apple 接管验收。
 - macOS 作业在独立 Mac 运行器上使用公开测试材料。普通版包含 UU 的服务描述，Loopback 版包含回环描述；[两种验包](../tests/packaging/macos.sh)都使用临时用户目录、合成 Access 助手及回环出口，并另以独立 Swift 可执行文件验证同代本机桥。CI 不启用系统扩展、改动系统网络偏好、进行真实登录或连接线上出口。临时签名不验证 Developer ID 分发能力，也不验证 Mac 系统真实接管路径。
 
 ## 产物与正式交付

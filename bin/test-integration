@@ -2,6 +2,7 @@
 # 仅在无外网的一次性 Linux 容器内运行，详见 transports/uu/docs/testing.md。
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source tests/lab/network.sh
 unset WATARU_UU_SIGN_KEY WATARU_UU_APPLICATION
 export CARGO_NET_OFFLINE=true
 
@@ -18,21 +19,25 @@ while [[ $# -gt 0 ]]; do
   shift 2
 done
 
+require_exit_name
 if [[ -z "$lab" ]]; then
   target=$(realpath -m "${CARGO_TARGET_DIR:-transports/uu/target}")
   cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
     --target-dir "$target" -p uu-client -p uu-host
   cargo build --locked --release --manifest-path transports/uu/Cargo.toml \
     --target-dir "$target" -p uu-rtc --example relay-fixture
+  cargo build --locked --release --manifest-path core/Cargo.toml \
+    --target-dir "$target" -p wataru-app -p wataru-lab
   lab="$target/release"
   relay="$target/release/examples/relay-fixture"
 else
-  # CI 分开使用含 Rust 的构建容器和只带 Node.js 的离线运行容器。
+  # CI 分开使用构建容器和离线运行容器。
   relay="$lab/relay-fixture"
 fi
 client="$lab/uu-client"
 host="$lab/uu-host"
-sha256sum "$client" "$relay" "$host"
+kernel=(--core "$lab/wataru-core" --peer "$lab/wataru-lab")
+sha256sum "$client" "$relay" "$host" "${kernel[1]}"
 tests=transports/uu/tests
 failures=()
 check() {
@@ -54,11 +59,11 @@ check client far-host-150 --route udp
 check client far-host-300 --route udp
 check client faults
 check client frozen --route tcp
-check four_process managed
+check four_process managed "${kernel[@]}"
 for route in direct udp tls; do
-  check four_process proxy --route "$route"
-  check four_process recovery --route "$route"
-  check four_process packets --route "$route" "${packet_options[@]}"
+  check four_process proxy --route "$route" "${kernel[@]}"
+  check four_process recovery --route "$route" "${kernel[@]}"
+  check four_process packets --route "$route" "${kernel[@]}" "${packet_options[@]}"
 done
 if ((${#failures[@]})); then
   printf 'FAILED %s\n' "${failures[@]}" >&2

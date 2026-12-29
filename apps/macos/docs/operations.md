@@ -4,10 +4,10 @@ Wataru.app 可同时管理多个代理入口，内置 UU 远程和 Cloudflare �
 
 ## 安装和首次配置
 
-需要搭载 Apple 芯片（arm64）的 Mac，运行 macOS 14 或更高版本。核对安装包校验值，将 **Wataru.app** 拖入「应用程序」，推出磁盘镜像后从应用程序目录打开。不要使用开发用的 Loopback 包登录真实 UU。系统扩展依赖匹配的签名、能力和系统批准，临时签名不能代替正式安装。见[正式分发](#developer-id-分发)。
+需要搭载 Apple 芯片（arm64）的 Mac，运行 macOS 14 或更高版本。核对安装包校验值，将 **Wataru.app** 拖入「应用程序」，推出磁盘镜像后从应用程序目录打开。不要使用开发用的 Loopback 包登录真实 UU。系统扩展依赖匹配的签名、能力和系统批准，临时签名不能代替正式安装。见[正式分发](#developer-id-分发)。第三方组件的许可证见应用包内的 `Contents/Resources/THIRD-PARTY-LICENSES.txt`。
 
 1. 打开引导，确认内置组件可用。换机请先看[配置备份与恢复](backup.md)；从独立客户端切换请先看[逐路切换](migration.md#独立命令行客户端逐路切换)。
-2. **出口身份**：给出口命名，填写其证书里的服务器名称，例如 `exit.wataru.test`。选择出口提供的私有 CA 证书和客户端凭据文件；只有在内置 Node.js 默认信任该证书链时才可省略 CA。服务器私钥只留在出口服务器。证书名称、UU 设备和 Cloudflare 主机名是不同概念。
+2. **出口身份**：给出口命名，填写其证书里的服务器名称，例如 `exit.wataru.test`。选择出口提供的私有 CA 证书和客户端凭据文件；只有证书链受内核自带的公共根证书信任时才可省略 CA，系统钥匙串中的根证书不起作用。服务器私钥只留在出口服务器。证书名称、UU 设备和 Cloudflare 主机名是不同概念。
 3. **线路与接管**：选择下文的一种线路，填写对应参数。通常先用手动代理和默认监听地址 `127.0.0.1:57724` 验证；本地入口无需认证，改成非回环地址前应确认访问范围。需要自动接管时，请仔细核对[各模式的实际作用范围](capture.md)。
 4. **验证**：代理入口可填写响应可预期的 HTTPS 目标，选择「启动并检查」。固定映射只检查目标 TCP 建链。没有检查目标时可先保存，稍后在「诊断」中配置。想持续验证可开启[定时检查链路](#定时检查链路)。不要把本机监听成功当作线路、出口身份或系统接管通过。
 
@@ -63,7 +63,7 @@ UU 的设备选择按设备 ID 保存，登录状态独立于线路。同一份�
 1. 在「分流与规则」新建规则，或在「连接」详情点「按应用建规则」或「按目标建规则」。新规则进入草稿首行。应用规则使用系统报告的[来源签名标识](https://developer.apple.com/documentation/networkextension/neflowmetadata/sourceappsigningidentifier)，可选择应用读取标识；实际联网的辅助进程可能另有标识。
 2. 按需要设置精确域名、域名后缀、应用、IP、CIDR、GeoSite 或 GeoIP，并选择直连或代理。代理规则可指定出口或线路。系统回环与必要的防循环排除项优先，其余覆盖规则先匹配先使用；可以禁用、上移、下移、编辑或删除。冲突提示描述重叠部分采用哪条规则。显式代理不会因线路故障回落直连。
 3. 在「规则预览」输入域名或 IP，可附加应用标识和端口。预览使用当前草稿，不会连接目标或证明真实流量路径。确认后保存；「还原」放弃未应用的编辑。导入 JSON 会先要求确认替换草稿，导出只含策略、默认动作及规则，不含凭据、DNS、接管或本机进程配置。跨设备导入前后要核对指定出口、线路标识。
-4. 在「DNS 与数据库」查看版本或在线更新 GeoSite 与 GeoIP。更新独立于规则草稿，下载或校验失败保留旧数据。出口 DNS 地址用逗号分隔，支持 IPv4、IPv6；适用范围见[DNS 分流](../../../docs/dns.md)。
+4. 在「DNS 与数据库」查看版本或在线更新 GeoSite 与 GeoIP。更新独立于规则草稿，下载或校验失败保留旧数据；提示「规则库无效」时，在线更新可以换掉损坏的文件。出口 DNS 地址用逗号分隔，支持 IPv4、IPv6；适用范围见[DNS 分流](../../../docs/dns.md)。
 5. 「临时路径」可清除当前学习结果，也可将一项目标的动作固定为精确规则。固定后的规则覆盖所有网络、端口与应用，而非只对这条历史连接生效；请检查优先级。
 
 ## 观察与排障
@@ -103,6 +103,6 @@ UU 的设备选择按设备 ID 保存，登录状态独立于线路。同一份�
 分发检查按 [Apple TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) 分别核对两个描述文件的有效期、设备范围、实际签名叶证书、团队与应用标识，以及签名和描述文件中三类网络扩展能力与 App 的安装权限。它使用可读的 plist 做构建诊断，不替代系统对 DER 描述文件的验证。可在隔离容器内运行 `python3 -IB tests/packaging/macos-profiles.py`，仅用合成描述文件和公开测试证书检查拒绝分支。
 
 1. 在获准的签名环境设置 `WATARU_SIGN_IDENTITY`（Developer ID Application 身份）、`WATARU_TEAM_ID`、`WATARU_APP_PROFILE` 和 `WATARU_NETWORK_PROFILE`（两个独立的 Developer ID 描述文件路径）。两个标识分别是 `local.wataru.app` 与 `local.wataru.app.network`。能力与 [App.entitlements](../Extensions/App.entitlements)、[Network.entitlements](../Extensions/Network.entitlements) 一致，`TEAMID` 在组装时替换。App 包含安装系统扩展的能力，两个签名都需要对应的 Network Extension 能力和应用组。
-2. 运行 `bin/build-macos --distribution --dmg`。脚本嵌入描述文件，按[从内到外的顺序](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac)签名并检查包和镜像。不要在签名后修改包内运行时或脚本。镜像名为 `dist/Wataru-v<版本>-macos-arm64.dmg`。
+2. 运行 `bin/build-macos --distribution --dmg`。脚本嵌入描述文件，按[从内到外的顺序](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac)签名并检查包和镜像。不要在签名后修改包内文件。镜像名为 `dist/Wataru-v<版本>-macos-arm64.dmg`。
 3. 仅在明确获准上传对应镜像后，执行 `bash packaging/macos/notarize.sh --submit <钥匙串配置名>`。脚本使用已有的 [notarytool 钥匙串配置](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)，等待 Apple 应答；通过后附加票据、检查 Gatekeeper 结果并输出最终 SHA-256。发布清单使用附加票据**之后**的摘要。
 4. 在获准的干净机器上验证安装、应用启动、[扩展激活和替换](https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers)及实际网络路径。应用应先复制到“应用程序”，不要在镜像内启动服务。升级和卸载前先停止接管，检查系统代理、路由与 DNS 已恢复。

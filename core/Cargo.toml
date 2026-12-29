@@ -1,0 +1,75 @@
+# Wataru 内核的独立工作区。与 transports/uu、packaging/linux/identity 分开锁定依赖：
+# 升级内核依赖不应连带重新验收 UU 组件，也不把 GPL 组件链接进内核。
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "../networking/policy",
+    "../networking/dns",
+    "../networking/routing",
+    "../networking/rule-import",
+    "../networking/rule-sources",
+    "../networking/local-tun",
+    "../packaging/linux/manager",
+    "../tests/lab",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+wataru-base = { path = "crates/base" }
+wataru-tls = { path = "crates/tls" }
+wataru-http1 = { path = "crates/http1" }
+wataru-transports = { path = "crates/transports" }
+wataru-supervisor = { path = "crates/supervisor" }
+wataru-tunnel = { path = "crates/tunnel" }
+wataru-server = { path = "crates/server" }
+wataru-client = { path = "crates/client" }
+wataru-fetch = { path = "crates/fetch" }
+wataru-control = { path = "crates/control" }
+wataru-policy = { path = "../networking/policy" }
+wataru-dns = { path = "../networking/dns" }
+wataru-routing = { path = "../networking/routing" }
+wataru-rule-import = { path = "../networking/rule-import" }
+wataru-rule-sources = { path = "../networking/rule-sources" }
+wataru-local-tun = { path = "../networking/local-tun" }
+wataru-manager = { path = "../packaging/linux/manager" }
+wataru-lab = { path = "../tests/lab" }
+
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "alloc"] }
+base64 = "0.22"
+bytes = "1"
+flate2 = "1"
+futures = "0.3"
+httparse = "1.10"
+idna = "1.1"
+libc = "0.2"
+netstack-smoltcp = "0.2.5"
+pin-project-lite = "0.2"
+rcgen = { version = "0.13.2", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustix = { version = "1", features = ["fs", "process", "net"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"] }
+saphyr-parser = "0.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+socket2 = { version = "0.6", features = ["all"] }
+time = { version = "0.3", features = ["formatting", "macros"] }
+tokio = { version = "1.55", features = ["io-util", "io-std", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1.0.12"
+x509-parser = "0.16"
+zstd = { version = "0.13", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+strip = "debuginfo"

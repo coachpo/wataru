@@ -23,6 +23,29 @@ struct ProcessStamp: Equatable {
     }
 }
 
+/// 内核只有一个可执行文件，按第一个参数区分角色。参数取自系统的进程记录，不采用请求里的声明。
+enum ProcessRole: String {
+    case client
+    case localTun = "local-tun"
+
+    static func read(_ pid: pid_t) -> Self? {
+        var name = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&name, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctl(&name, 3, &bytes, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
+        // 依次是参数个数、可执行文件路径、补齐用的零，然后才是以零结尾的各个参数。
+        let count = bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        let record = bytes[MemoryLayout<Int32>.size..<size]
+        guard count >= 2, let end = record.firstIndex(of: 0) else { return nil }
+        let arguments = record[end...].drop { $0 == 0 }
+        // 空的第 0 个参数与补齐用的零无法区分，会使后面的参数前移。正常启动时它就是可执行文件路径。
+        guard let next = arguments.firstIndex(of: 0), arguments[..<next] == record[..<end] else { return nil }
+        let role = arguments[(next + 1)...].prefix { $0 != 0 }
+        return String(bytes: role, encoding: .utf8).flatMap(Self.init)
+    }
+}
+
 struct SignedIdentity {
     let signingID: String
     let bundle: String?
@@ -65,7 +88,7 @@ struct Owner: Codable, Equatable {
     static let unknown = Owner()
 
     private static let forwarders: Set<String> = [
-        "local-tun-stack", "localtunstack", "localtunowner", "localtunservice",
+        "wataru-core", "localtunowner", "localtunservice",
         "wataru", "wataru loopback", "watarunetwork", "uu-client", "uu-host",
         "cloudflared", "uuremote", "uuremotehelper", "uuremoteservice", "uuremoteserver", "uuremotedaemon",
     ]
@@ -77,7 +100,8 @@ struct Owner: Codable, Equatable {
                 id == $0 || id.hasPrefix($0 + ".")
             }
         }
-        // 普通 Node 应用不是 Wataru 的控制内核；不能仅凭可执行名称一并排除。
+        // 升级应用不会停止仍在运行的旧后台。它的内核是包内的 node，文件被替换后读不到签名；
+        // 普通 Node 应用不能仅凭名称排除。
         let bundledNode = name == "node" && url.path.hasSuffix("/Contents/Helpers/node")
         if internalID || bundledNode || forwarders.contains(name.lowercased()) {
             return Owner(originStatus: "forwarder")

@@ -33,16 +33,11 @@ struct SubscriptionTools: Sendable {
         }
     }
 
-    static func bundled(runtime: RuntimeConfig, parser: URL = Bundle.main.bundleURL
-        .appending(path: "Contents/Helpers/rule-import")) -> Self {
-        let node = URL(fileURLWithPath: runtime.nodePath)
-        let root = URL(fileURLWithPath: runtime.projectPath, isDirectory: true)
-            .deletingLastPathComponent().appending(path: "networking/local-tun")
-        let fetcher = root.appending(path: "subscription-fetch.js")
-        let validator = root.appending(path: "subscriptions.js")
+    static func bundled(runtime: RuntimeConfig) -> Self {
+        let core = URL(fileURLWithPath: runtime.corePath)
         return Self(
             download: { request in
-                let output = try run(node, [fetcher.path], input: request, limit: 12 * 1024 * 1024)
+                let output = try run(core, "download", input: request, limit: 12 * 1024 * 1024)
                 try JSONDecoder().decode(Status.self, from: output).check()
                 let result = try JSONDecoder().decode(SubscriptionDownloadResponse.self, from: output)
                 if result.notModified == true && result.data == nil && request.cache != nil { return result }
@@ -52,13 +47,13 @@ struct SubscriptionTools: Sendable {
                 return result
             },
             parse: { bytes, format, behavior in
-                let output = try run(parser, [], input: Input(data: bytes, format: format, behavior: behavior),
+                let output = try run(core, "parse", input: Input(data: bytes, format: format, behavior: behavior),
                                      limit: 32 * 1024 * 1024)
                 try JSONDecoder().decode(Status.self, from: output).check()
                 return try JSONDecoder().decode(ImportedRules.self, from: output)
             },
             validate: { snapshot, targets in
-                let bytes = try run(node, [validator.path, "--validate"],
+                let bytes = try run(core, "validate",
                                     input: Validation(snapshot: snapshot, targets: targets.sorted()),
                                     limit: 4096, validation: true)
                 let result = try JSONDecoder().decode(Status.self, from: bytes)
@@ -76,14 +71,14 @@ struct SubscriptionTools: Sendable {
     }
 
     /// 所有数据经匿名管道传递。每个工具只处理一次请求；超时和诊断输出均不写入系统配置或日志。
-    private static func run(_ executable: URL, _ args: [String], input: some Encodable,
+    private static func run(_ core: URL, _ operation: String, input: some Encodable,
                             limit: Int, validation: Bool = false) throws -> Data {
         let request = try encode(input)
         let process = Process()
         let stdin = Pipe(), stdout = Pipe()
-        process.executableURL = executable
-        process.currentDirectoryURL = executable.deletingLastPathComponent()
-        process.arguments = args
+        process.executableURL = core
+        process.currentDirectoryURL = core.deletingLastPathComponent()
+        process.arguments = ["subscription", operation]
         process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
         process.standardInput = stdin
         process.standardOutput = stdout

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# 分流规则、规则库与在线更新。在已预取锁文件依赖的一次性容器内运行，参数传给 cargo test。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec node --test "$@" 'tests/policy/*.test.js'
+export CARGO_NET_OFFLINE=true
+CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
+export CARGO_TARGET_DIR
+exec cargo test --locked --manifest-path core/Cargo.toml -p wataru-policy --all-targets "$@"

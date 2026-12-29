@@ -3,6 +3,28 @@ import Testing
 @testable import Wataru
 
 @MainActor
+final class GroupProbeControl: DesktopControlling {
+    var failing = false
+    var reply: (@MainActor (Instance, ProbeProgress) async -> ProbeProgress)?
+    private(set) var probed: [Instance] = []
+
+    func call<T: Decodable & Sendable>(
+        _ request: ControlRequest, using runtime: RuntimeConfig, progress: ProgressHandler?
+    ) async throws -> T {
+        try #require(request.action == .probe)
+        let owner = try #require(request.expected)
+        probed.append(owner)
+        if failing { throw DesktopError.offline }
+        let probe = try #require(request.probe)
+        let item = try #require(probe.cases.first)
+        var result = ProbeProgress(probeID: probe.probeID, caseID: item.caseID, protocol: item.protocol,
+                                   stage: .response, outcome: .succeeded, httpStatus: 200, elapsedMs: 42)
+        if let reply { result = await reply(owner, result) }
+        return try #require(ProbeResponse(probeID: probe.probeID, results: [result]) as? T)
+    }
+}
+
+@MainActor
 struct HealthTests {
     @Test func explicitOptInAndWorkspaceSeparation() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -36,8 +58,8 @@ struct HealthTests {
                              routeID: "route", configRevision: "config")
         let config = LocalTunHealthPolicy(failures: 2, recoveries: 2)
         var sample = HealthSample(id: "primary")
-        let success = HealthMeasurement(instance: owner, latency: 23, stage: .response, status: 204)
-        let failed = HealthMeasurement(instance: owner, stage: .target)
+        let success = HealthMeasurement(owner: HealthOwner(instance: owner), latency: 23, stage: .response, status: 204)
+        let failed = HealthMeasurement(owner: HealthOwner(instance: owner), stage: .target)
         for (index, pair) in [(success, true), (failed, true), (success, true), (failed, true), (failed, false),
                               (success, false), (failed, false), (success, false), (success, true)].enumerated() {
             sample.record(pair.0, sequence: index + 1, policy: config)
@@ -45,7 +67,7 @@ struct HealthTests {
         }
         var other = owner
         other.runID = "next"
-        sample.record(HealthMeasurement(instance: other, stage: .transport), sequence: 10, policy: config)
+        sample.record(HealthMeasurement(owner: HealthOwner(instance: other), stage: .transport), sequence: 10, policy: config)
         #expect(!sample.available && sample.failures == 1 && sample.successes == 0)
         let data = try JSONEncoder().encode(sample)
         let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -55,7 +77,7 @@ struct HealthTests {
 }
 
 extension NativeIntegrationTests {
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"] != nil), arguments: [false, true])
+    @Test(.enabled(if: TestCore.isAvailable), arguments: [false, true])
     func healthChecksUseTheSelectedTunnelAndIsolateCounters(cancel: Bool) async throws {
         try await withFixture { store, runtime, identity, ports, _ in
             let route = Route(name: "测试", endpointID: identity.id, dialPort: String(ports.exit))
@@ -76,13 +98,14 @@ extension NativeIntegrationTests {
             try await withRunningEntries([model]) {
                 defer { health.stop() }
                 let members = try settings.resolve(in: collection)
-                try health.activate(settings: settings, in: collection, file: file, entries: members)
+                let owners = ["primary": try #require(model.snapshot.instance)]
+                try health.activate(settings: settings, in: collection, file: file, entries: members, owners: owners)
                 #expect(!health.checking && health.round == nil && !FileManager.default.fileExists(atPath: file.path))
                 let target = ProbeTarget(url: base + "/ok")
                 var options = LocalTunHealthConfig(enabled: true, target: target)
                 options.thresholds.intervalSeconds = 5
                 try options.save(to: store, replacing: .init())
-                try health.activate(settings: settings, in: collection, file: file, entries: members)
+                try health.activate(settings: settings, in: collection, file: file, entries: members, owners: owners)
                 await health.round?.value
                 let sample = try #require(health.samples["primary"])
                 #expect(sample.ok && sample.available && sample.latencyMs != nil && sample.statusCode == 200)
@@ -91,6 +114,7 @@ extension NativeIntegrationTests {
                 #expect(!String(decoding: bytes, as: UTF8.self).contains("https://"))
                 let snapshot = try await model.readSnapshot()
                 let metrics = try #require(snapshot.metrics)
+                let component = try #require(metrics.routes?.first { $0.id == route.id }?.generation)
                 #expect(metrics.upBytes == 0 && metrics.downBytes == 0 && metrics.activeCount == 0)
                 #expect(model.probe.passed == nil)
                 try health.refresh(settings: settings, in: collection, using: options)
@@ -107,9 +131,9 @@ extension NativeIntegrationTests {
                 health.stop()
                 let previous = options
                 options.target.url = base + "/pending"
-                options.thresholds.timeoutSeconds = cancel ? 30 : 1
+                options.thresholds.timeoutSeconds = cancel ? 30 : 5
                 try options.save(to: store, replacing: previous)
-                try health.activate(settings: settings, in: collection, file: file, entries: members)
+                try health.activate(settings: settings, in: collection, file: file, entries: members, owners: owners)
                 let pending = health.round
                 let deadline = ContinuousClock.now + .seconds(8)
                 while !FileManager.default.fileExists(atPath: store.directory.appending(path: "waiting").path) {
@@ -129,6 +153,8 @@ extension NativeIntegrationTests {
                 let until = ContinuousClock.now + .seconds(10)
                 while model.probe.isRunning && ContinuousClock.now < until { try await Task.sleep(for: .milliseconds(10)) }
                 #expect(model.probe.passed == true)
+                #expect(model.probe.selectedResult?.routeID == route.id)
+                #expect(model.probe.selectedResult?.componentGeneration == component)
                 #expect((try await model.readSnapshot()).metrics?.activeCount == 0)
             }
         }

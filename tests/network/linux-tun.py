@@ -16,6 +16,11 @@ import time
 
 
 echo = importlib.import_module("linux-echo")
+# 实验对端与受管实例都承载 IP 会话，标准输入输出与 TUN 组件的格式相同。
+CLIENTS = {
+    "managed": [sys.executable, "-IB", "tests/network/managed-tun.py"],
+    "direct": [os.environ.get("WATARU_LAB", "wataru-lab"), "tun"],
+}
 NETWORK = "networking/packet/linux/tun-network"
 INTERFACE = Path("/sys/class/net/wataru0")
 UNPRIVILEGED = dict(user=65534, group=65534, extra_groups=[])
@@ -51,14 +56,28 @@ def check_released():
 
 
 @contextlib.contextmanager
-def session(*args):
+def session(*args, rejection=None):
     with subprocess.Popen(args, **UNPRIVILEGED, start_new_session=True,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE if rejection else None) as proc:
         try:
             assert receive(proc) == b""
             yield proc
+            if rejection:
+                # 必须在 stdin 仍打开时观察到拒绝，否则 EOF 本身会触发计划中的 SIGKILL。
+                deadline = time.monotonic() + 5
+                log = bytearray()
+                while rejection not in log:
+                    if not select.select([proc.stderr], [], [], max(0, deadline - time.monotonic()))[0]:
+                        break
+                    chunk = os.read(proc.stderr.fileno(), 4096)
+                    if not chunk:
+                        break
+                    log.extend(chunk)
+                assert rejection in log, log
             proc.stdin.close()
-            assert proc.wait(timeout=5) == 0
+            status = proc.wait(timeout=5)
+            assert (status > 0 if rejection else status == 0), status
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -231,18 +250,22 @@ def nat(proc, dev, version, client_port):
 
 
 def recovery(helper):
-    # 先让持有 helper 管道的真实服务端崩溃，随后新建会话并正常完成双向关闭。
-    for mode in ("crash", "finish"):
-        with session("node", "tests/network/linux-client.js", helper, mode) as proc:
+    # 先排除误报，再强制终止真实出口，随后新建会话并正常完成双向关闭。
+    for mode, rejection in (("crash", "IP 会话提前中断".encode()), ("crash", None), ("finish", None)):
+        with session(*CLIENTS["direct"], helper, mode, rejection=rejection) as proc:
             body = os.urandom(64)
             proc.stdin.write(frame(echo.request(4, body)))
             proc.stdin.flush()
             echo.verify(receive(proc), 4, body)
+            if rejection:
+                # 在 EOF 触发 SIGKILL 之前发出非法长度，协议失败不能冒充预期的出口崩溃。
+                proc.stdin.write(b"\x00\x13")
+                proc.stdin.flush()
     print("Wataru packet: server SIGKILL, reconnect and orderly close OK")
 
 
 def tunnel(helper, dev, entry, client_port):
-    with session("node", f"tests/network/{entry}.js", helper) as proc:
+    with session(*CLIENTS[entry], helper) as proc:
         assert int((INTERFACE / "mtu").read_text()) == 1280
         assert "正在使用" in command(NETWORK, "down", success=False)
         for version in (4, 6):
@@ -290,8 +313,8 @@ def main(helper):
         try:
             recovery(helper)
             # 不复用上一条会话的 conntrack 映射。
-            tunnel(helper, dev, "linux-client", 40123)
-            tunnel(helper, dev, "managed-tun", 40124)
+            tunnel(helper, dev, "direct", 40123)
+            tunnel(helper, dev, "managed", 40124)
             command("nft", "add", "chain", "inet", "wataru", "changed")
             assert "已被修改" in command(NETWORK, "down", success=False)
             command("nft", "delete", "chain", "inet", "wataru", "changed")

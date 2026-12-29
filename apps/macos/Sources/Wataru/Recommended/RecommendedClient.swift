@@ -32,11 +32,10 @@ enum RecommendedClient {
     static func run(_ runtime: RuntimeConfig, _ request: RecommendedRequest) async throws -> RecommendedSnapshot {
         let worker = Process()
         let input = try JSONEncoder().encode(request)
-        let project = URL(fileURLWithPath: runtime.projectPath, isDirectory: true)
-        let script = project.deletingLastPathComponent().appending(path: "networking/local-tun/recommended.js")
-        worker.executableURL = URL(fileURLWithPath: runtime.nodePath)
-        worker.arguments = [script.path]
-        worker.currentDirectoryURL = project
+        let core = URL(fileURLWithPath: runtime.corePath)
+        worker.executableURL = core
+        worker.arguments = ["recommended"]
+        worker.currentDirectoryURL = core.deletingLastPathComponent()
         worker.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
         worker.standardError = FileHandle.nullDevice
         let child = Task.detached(priority: .utility) { () throws -> RecommendedSnapshot in

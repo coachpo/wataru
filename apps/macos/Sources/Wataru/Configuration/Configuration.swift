@@ -61,8 +61,7 @@ struct Route: Codable, Equatable, Identifiable, Sendable {
 
 /// 运行位置由当前应用包提供，不是用户配置。不从磁盘、环境变量或 PATH 恢复可执行文件。
 struct RuntimeConfig: Equatable, Sendable {
-    var nodePath = Bundle.main.bundleURL.appending(path: "Contents/Helpers/node").path
-    var projectPath = Bundle.main.bundleURL.appending(path: "Contents/Resources/core").path
+    var corePath = Bundle.main.bundleURL.appending(path: "Contents/Helpers/wataru-core").path
 }
 
 struct ProxyConfig: Codable, Equatable, Sendable {

@@ -1,0 +1,18 @@
+# 直接用工作树构建镜像时，本机配置、凭据和构建产物不进入镜像层。
+# bin/source-tar 会排除 .gitignore 列出的全部文件，本机优先使用它。
+**/tunnel.env
+**/*.token
+**/*.pem
+!core/test/fixtures/tls-ca.pem
+!core/test/fixtures/tls-expired-server.pem
+!core/test/fixtures/tls-server-key.pem
+!core/test/fixtures/tls-server.pem
+!core/test/fixtures/tls-wrong-ca.pem
+!networking/rule-sources/tests/fixtures/sites-ca.pem
+!networking/rule-sources/tests/fixtures/sites.pem
+**/password
+**/*.password
+**/.uu-state
+**/*.account.json
+**/target
+**/.build

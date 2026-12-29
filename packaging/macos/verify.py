@@ -1,18 +1,28 @@
 """核对同一架构的完整 App；不启动 UI、不注册扩展、不登录。"""
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "packaging/licenses"))
+import notices
+
 VERSION = (ROOT / "VERSION").read_text().strip()
 LOCK = json.loads((ROOT / "packaging/runtime/lock.json").read_text())
+CS_RUNTIME = 0x00010000  # XNU kern/cs_blobs.h
+# 文件名 → 签名标识的后缀。系统服务的标识写在它自己的安装记录里。
+HELPERS = {"wataru-core": "wataru-core", "cloudflared": "cloudflared", "uu-client": "uu-client",
+           "LocalTunOwner": "LocalTunOwner", "LocalTunService": "localtun"}
 PROVIDER_CAPABILITIES = {
     "packet-tunnel-provider-systemextension", "app-proxy-provider-systemextension", "dns-proxy-systemextension"
 }
@@ -37,14 +47,20 @@ def native_arch():
 def inspect_binary(binary, identifier, arch, team):
     actual = subprocess.check_output(["lipo", "-archs", binary], text=True).strip()
     require(actual == arch, f"{binary}: 只允许本机原生架构 {arch}，实际 {actual}")
-    details = subprocess.check_output(
+    signature = subprocess.check_output(
         ["codesign", "-dvv", binary], text=True, stderr=subprocess.STDOUT
-    ).splitlines()
+    )
+    details = signature.splitlines()
     require(f"Identifier={identifier}" in details, f"{binary}: 签名标识不符")
+    flags = re.search(r"^CodeDirectory\b.*\bflags=(0x[0-9a-fA-F]+)\b", signature, re.M)
+    require(flags and int(flags[1], 16) & CS_RUNTIME, f"{binary}: 签名未启用强化运行时")
     if team != "LOCALBUILD":
         require(f"TeamIdentifier={team}" in details
                 and any(line.startswith("Authority=Developer ID Application:") for line in details),
                 f"{binary}: 非指定团队的 Developer ID Application 签名")
+    claims = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", binary])
+    exceptions = [name for name in (plistlib.loads(claims) if claims else {}) if name.startswith("com.apple.security.cs.")]
+    require(not exceptions, f"{binary}: 不应放宽强化运行时，实际 {exceptions}")
     links = subprocess.check_output(["otool", "-L", binary], text=True).splitlines()[1:]
     for link in links:
         require(link.strip().startswith(("/System/Library/", "/usr/lib/")),
@@ -106,42 +122,75 @@ def inspect_bundle(bundle, identifier, executable, arch, team):
     return info
 
 
+def preflight(core, helpers, work):
+    """经控制接口预检一条 UU 线路，由内核自己确认随包组件配套，不拨号、不登录。"""
+    token = Path(work) / "client.token"
+    token.write_text(secrets.token_urlsafe(32))
+    identity = {"endpointID": "exit", "serverName": "exit.wataru.test", "tokenFile": str(token)}
+    uu = {"helper": str(helpers / "uu-client"), "stateDir": f"{work}/uu",
+          "deviceID": "verify", "exitHost": "127.0.0.1", "exitPort": 57723}
+    config = {
+        **identity, "listenHost": "127.0.0.1", "listenPort": 57724, "selectedRouteID": "uu",
+        "routes": [{"id": "uu", "kind": "uu", **identity, "uu": uu}], "routePolicy": "locked",
+        "policy": {"mode": "smart", "rules": []}, "capture": {"mode": "manual"},
+        "connectTimeoutMs": 15000, "heartbeatTimeoutMs": 90000, "stallTimeoutMs": 300000, "maxConnections": 16,
+    }
+    request = {"requestID": "verify", "action": "preflight", "config": config}
+    with subprocess.Popen([core, "desktop", "--state-dir", f"{work}/state"], text=True, cwd=work,
+                          env={"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work},
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as adapter:
+        limit = threading.Timer(20, adapter.kill)
+        limit.start()
+        try:
+            # 标准输入关闭表示控制台离开，会撤销未完成的请求，收到应答后才能关闭。
+            print(json.dumps(request), file=adapter.stdin, flush=True)
+            reply = adapter.stdout.readline()
+            adapter.stdin.close()
+            status = adapter.wait()
+        finally:
+            limit.cancel()
+            if adapter.poll() is None:
+                adapter.kill()
+    require(status == 0, f"随包组件预检期间适配器异常退出: {status}")
+    result = json.loads(reply) if reply else {}
+    require(result.get("requestID") == request["requestID"] and result.get("outcome") == "succeeded",
+            f"内核未通过随包组件预检: {reply.strip()}")
+
+
+def check_uu(uu, application):
+    require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
+    require(uu["version"] == VERSION, f"uu-client 版本与 VERSION 不符: {uu['version']}")
+
+
 def inspect_helpers(contents, identifier, arch, team, application):
     helpers = contents / "Helpers"
-    for helper in ("node", "cloudflared", "uu-client", "local-tun-stack", "rule-import", "LocalTunOwner"):
-        inspect_binary(helpers / helper, f"{identifier}.{helper}", arch, team)
-    inspect_binary(helpers / "LocalTunService", f"{identifier}.localtun", arch, team)
-    claims = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", helpers / "node"])
-    require(claims and plistlib.loads(claims) == {"com.apple.security.cs.allow-jit": True},
-            "内置 Node 应仅具有 JIT 权限")
+    require({helper.name for helper in helpers.iterdir()} == set(HELPERS), "内置组件与清单不符")
+    for helper, suffix in sorted(HELPERS.items()):
+        inspect_binary(helpers / helper, f"{identifier}.{suffix}", arch, team)
     with tempfile.TemporaryDirectory() as work:
-        def run(*args):
+        def run(*args, request=None):
             return subprocess.check_output(
-                args, text=True, cwd=work, timeout=20,
-                env={"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work,
-                     "XDG_STATE_HOME": work, "TUNNEL_STATE_DIR": work, "TUNNEL_ENV": f"{work}/unused"}
+                args, text=True, cwd=work, timeout=20, input=request and json.dumps(request),
+                env={"PATH": "/usr/bin:/bin", "HOME": work, "TMPDIR": work, "XDG_STATE_HOME": work}
             ).strip()
 
-        core = contents / "Resources/core"
-        local = contents / "Resources/networking/local-tun"
-        for module in ("policy", "subscriptions", "subscription-fetch", "recommended"):
-            require((local / (module + ".js")).is_file(), f"缺少本地 TUN 组件 {module}")
-        require((contents / "Resources/rules/database.json").is_file(), "缺少离线规则库")
-        node = run(helpers / "node", "--version")
-        require(node == LOCK["node"]["version"], f"Node.js 版本不符: {node}")
-        # 复用运行时的组件握手，不通过解析 JS 常量猜测控制接口版本。
-        run(helpers / "node", "--require", core / "desktop.js", "--require", core / "client.js",
-            "--require", core / "src/control/preflight.js", "-e",
-            "const [, modulePath, helper, stateDir] = process.argv; "
-            "require(modulePath).checkHelper({ helper, stateDir })",
-            core / "src/control/uu.js", helpers / "uu-client", work)
+        # 集成测试用的构建信任公开的测试 CA，不能进入应用包。
+        fixture = (ROOT / "core/test/fixtures/tls-ca.pem").read_text().splitlines()[1].encode()
+        require(fixture not in (helpers / "wataru-core").read_bytes(), "内核是测试构建")
+        core = run(helpers / "wataru-core", "version")
+        require(core == VERSION, f"内核版本不符: {core}")
+        rules = json.loads(run(helpers / "wataru-core", "recommended",
+                               request={"action": "status", "path": f"{work}/recommended.json"}))
+        database = hashlib.sha256((ROOT / "rules/database.json").read_bytes()).hexdigest()
+        require(rules["ok"] and rules["bundled"] and rules["digest"] == database, "随包规则库与源码不符")
         cf = run(helpers / "cloudflared", "--version")
         require(cf.split()[:3] == ["cloudflared", "version", LOCK["cloudflared"]["version"]],
                 f"cloudflared 版本不符: {cf}")
         run(helpers / "cloudflared", "access", "tcp", "--help")
         uu = json.loads(run(helpers / "uu-client", "--state-dir", work, "version", "--json"))["data"]
-        require(uu["application"] == application and uu["name"] == "uu-client", "uu-client 与应用不配套")
-        print(f"Node.js {node} (JIT) · {cf} · uu-client {uu['version']} ({application})")
+        check_uu(uu, application)
+        preflight(helpers / "wataru-core", helpers, work)
+        print(f"wataru-core {core} · {cf} · uu-client {uu['version']} ({application})")
 
 
 def main(path, application, team):
@@ -154,10 +203,13 @@ def main(path, application, team):
     require(app["WataruDataDirectory"] == bundle.stem
             and app["WataruNetworkProvisioned"] == (team != "LOCALBUILD"), "应用数据目录或扩展构建类型不符")
     resources = contents / "Resources"
+    # SwiftPM 的旧构建引擎把资源直接放在资源包里，Swift 6.4 起默认的引擎放进它的 Contents/Resources。
     artwork = resources / "Wataru_Wataru.bundle"
+    images = ("AppIcon.png", "WataruTemplate.png", "WataruTemplate@2x.png")
     require((resources / app["CFBundleIconFile"]).is_file()
-            and all((artwork / name).is_file() for name in
-                    ("AppIcon.png", "WataruTemplate.png", "WataruTemplate@2x.png")), "应用缺少图标资源")
+            and any(all((artwork / place / name).is_file() for name in images) for place in ("", "Contents/Resources")),
+            "应用缺少图标资源")
+    notices.check(contents)
     plugin = inspect_bundle(extension, identifier + ".network", "WataruNetwork", arch, team)
     network = plugin["NetworkExtension"]
     require(plugin["CFBundlePackageType"] == "SYSX" and plugin.get("NSSystemExtensionUsageDescription"),

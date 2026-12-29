@@ -63,6 +63,47 @@ struct LocalTunHealthConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// 入口、所选线路的组件和 UU 会话可以分别换代。只核对实际观测到的代次，不从端口或状态推断。
+struct HealthOwner: Equatable, Sendable {
+    let instance: Instance
+    var component: Int?
+    var session: Int?
+
+    static func observed(in snapshot: ServiceSnapshot) -> Self? {
+        guard let instance = snapshot.instance else { return nil }
+        let route = snapshot.metrics?.routes?.first { $0.id == instance.routeID }
+        let transport = snapshot.transport
+        // 入口采样与监管者的 UU 快照并非同时取得，换代期间不能把两个组件拼成一个归属。
+        if let component = route?.generation, let current = transport?.componentGeneration,
+           component != current { return nil }
+        return Self(instance: instance, component: route?.generation ?? transport?.componentGeneration,
+                    session: transport?.generation)
+    }
+
+    /// 缺少本次采样不抹去已知代次；反过来，不能把未核实的旧结果归给新观察到的组件或会话。
+    func covers(_ current: Self) -> Bool {
+        instance == current.instance && (current.component == nil || component == current.component)
+            && (current.session == nil || session == current.session)
+    }
+
+    func matches(_ snapshot: ServiceSnapshot) -> Bool {
+        guard let current = Self.observed(in: snapshot) else { return false }
+        return covers(current)
+    }
+
+    func combining(_ other: Self) -> Self? {
+        let combined = Self(instance: instance, component: component ?? other.component, session: session ?? other.session)
+        return combined.covers(other) ? combined : nil
+    }
+
+    func confirming(_ result: ProbeProgress) -> Self? {
+        if let routeID = result.routeID, routeID != instance.routeID { return nil }
+        guard let actual = result.componentGeneration else { return self }
+        guard result.routeID == instance.routeID else { return nil }
+        return combining(Self(instance: instance, component: actual))
+    }
+}
+
 struct HealthSample: Encodable, Equatable, Identifiable {
     let id: String
     private(set) var seq = 0
@@ -75,7 +116,7 @@ struct HealthSample: Encodable, Equatable, Identifiable {
     private(set) var stage: ProbeStage?
     private(set) var statusCode: Int?
     private var recovering = false
-    private var instance: Instance?
+    private var owner: HealthOwner?
 
     enum CodingKeys: String, CodingKey {
         case id, seq, checkedAtMs, available, ok, latencyMs
@@ -86,8 +127,8 @@ struct HealthSample: Encodable, Equatable, Identifiable {
     /// 首次成功即可用；失效后的恢复必须连续成功，且不能沿用旧后台的可用性。
     mutating func record(_ measurement: HealthMeasurement, sequence: Int, policy: LocalTunHealthPolicy) {
         seq = sequence
-        if instance != measurement.instance {
-            instance = measurement.instance
+        if owner?.covers(measurement.owner) != true {
+            owner = measurement.owner
             available = false
             failures = 0
             recovering = false
@@ -120,11 +161,11 @@ struct HealthSample: Encodable, Equatable, Identifiable {
         return available ? "不稳定" : "不可用"
     }
 
-    func belongs(to owner: Instance?) -> Bool { owner != nil && instance == owner }
+    func belongs(to snapshot: ServiceSnapshot) -> Bool { owner?.matches(snapshot) == true }
 }
 
 struct HealthMeasurement: Sendable {
-    let instance: Instance?
+    let owner: HealthOwner
     let checkedAtMs = Int(Date().timeIntervalSince1970 * 1000)
     var latency: Int?
     var stage: ProbeStage?

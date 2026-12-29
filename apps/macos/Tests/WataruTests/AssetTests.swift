@@ -55,7 +55,7 @@ struct AssetTests {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = AppModel(store: ConfigStore(directory: directory))
-        model.record.current.runtime = RuntimeConfig(nodePath: "/fixture/node", projectPath: "/fixture/project")
+        model.record.current.runtime = RuntimeConfig(corePath: "/fixture/wataru-core")
         let endpoint = Endpoint(name: "测试出口", serverName: "localhost", tokenFile: "/fixture/test.token")
         model.record.current.upsert(endpoint)
         model.record.current.upsert(Route(name: "当前线路", endpointID: endpoint.id, dialPort: "57725"))

@@ -14,27 +14,31 @@ jobs:
           persist-credentials: false
       - name: Prepare the locked transport and network dependencies
         run: |
-          docker build --target rust -t wataru-integration -f .github/scripts/ci.Dockerfile .
-          docker build --target network -t wataru-network -f .github/scripts/ci.Dockerfile .
-      - name: Check the client and exit in separate processes
-        run: |
-          docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -v "$PWD:/src:ro" -w /src wataru-network node --test tests/integration/transport.test.js
-      - name: Build the UU client, host and relay fixture
+          docker build --target core -t wataru-integration -f .github/scripts/ci.Dockerfile .
+          docker build --target connector -t wataru-network -f .github/scripts/ci.Dockerfile .
+      - name: Build the kernel, the UU client, host and relay fixture
         id: binaries
         run: |
           mkdir "$RUNNER_TEMP/lab"
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
-            -w /src/transports/uu -v "$RUNNER_TEMP/lab:/out" wataru-integration bash -ec '
-              cargo build --locked --release -p uu-client -p uu-host
-              cargo build --locked --release -p uu-rtc --example relay-fixture
-              install /build/release/{uu-client,uu-host,examples/relay-fixture} /out/
+            -v "$RUNNER_TEMP/lab:/out" wataru-integration bash -ec '
+              cargo build --locked --release --manifest-path core/Cargo.toml -p wataru-app -p wataru-lab
+              cargo build --locked --release --manifest-path transports/uu/Cargo.toml -p uu-client -p uu-host
+              cargo build --locked --release --manifest-path transports/uu/Cargo.toml -p uu-rtc --example relay-fixture
+              install /build/release/{wataru-core,wataru-lab,uu-client,uu-host,examples/relay-fixture} /out/
             '
+      - name: Check the client and exit in separate processes
+        run: |
+          docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+            --add-host only-at-exit.test:127.0.0.1 \
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
+            -e WATARU_CORE=/bin-test/wataru-core wataru-network /bin-test/wataru-lab transport
       - name: Test login, transport faults and both tunnel protocols
         run: |
           # The frozen TURN/TCP case needs a small send buffer; IP forwarding is
           # restricted to the disposable container's private network namespace.
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+            --add-host only-at-exit.test:127.0.0.1 \
             --sysctl net.ipv4.tcp_wmem="4096 16384 65536" --cap-add NET_ADMIN \
             --device /dev/net/tun:/dev/net/tun:rw --sysctl net.ipv4.ip_forward=1 \
             --sysctl net.ipv6.conf.all.forwarding=1 \
@@ -47,7 +51,6 @@ jobs:
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
         shell: bash
         run: |
-          docker build --target connector -t wataru-dual -f .github/scripts/ci.Dockerfile .
           failed=0
           for route in direct tls; do
             docker run --rm --init --network none --env-file .github/scripts/isolated.env \
@@ -55,14 +58,16 @@ jobs:
               --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
               --dns 127.0.0.1 --add-host edge.wataru.test:127.0.0.1 \
               -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/lab:/bin-test:ro" \
-              wataru-dual bash -ec '
+              wataru-network bash -ec '
                 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=edge.wataru.test \
                   -addext subjectAltName=DNS:edge.wataru.test -keyout /tmp/edge.key \
                   -out /etc/ssl/certs/wataru-edge.pem
                 cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o /tmp/wataru-tun
                 timeout 240 python3 -IB transports/uu/tests/dual.py \
                   --client /bin-test/uu-client --host /bin-test/uu-host --relay /bin-test/relay-fixture \
-                  --route "$1" --cloudflared /helpers/cloudflared --tun-helper /tmp/wataru-tun
+                  --core /bin-test/wataru-core --route "$1" \
+                  --cloudflared /helpers/cloudflared --tun-helper /tmp/wataru-tun \
+                  --edge-certificate /etc/ssl/certs/wataru-edge.pem --edge-key /tmp/edge.key
               ' -- "$route" || failed=1
           done
           exit "$failed"

@@ -6,7 +6,7 @@
 
 从仓库根执行 [tests/network/linux-lab](../tests/network/linux-lab)，脚本在准备容器安装工具，再把源码副本和网络权限交给断网实验容器。在已有[专用实验容器](network-e2e.md#复现)中则直接运行 `bin/test-network packet`。两种入口均可在末尾追加持续采样秒数。
 
-[功能实验](../tests/network/linux-tun.py)覆盖直接入口和[受管入口](../tests/network/managed-tun.js)。按会话对照：
+[功能实验](../tests/network/linux-tun.py)覆盖直接入口和[受管入口](../tests/network/managed-tun.py)。按会话对照：
 
 - **权限与归属**：未授权 helper 拒绝建卡；授权后只在已认证的 IP 会话中创建 `wataru0`。就绪后核对 helper 已降权，第二条独占会话不能抢占设备。
 - **内核收发**：核对实际 MTU、IPv6 首包、双栈分片重组和 ICMP 回显。用独立测试出口抓取 NAT 前后的报文，逐项检查地址、端口、载荷和反向回程。

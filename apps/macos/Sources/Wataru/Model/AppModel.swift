@@ -103,6 +103,8 @@ final class AppModel {
     var issue: String? {
         didSet { showingSaveError = false }
     }
+    // 取消操作的回执独立于保存故障和其他界面提示，直到这笔请求完成核对。
+    var cancellationIssue: String?
     var rejectedField: RejectedField?
     var failedRouteID: String? { rejectedField?.routeID }
     @ObservationIgnored private(set) var observedListenerID: String?
@@ -176,7 +178,7 @@ final class AppModel {
         self.store = store
         self.periodicProbe = periodicProbe
         self.capture = capture ?? CaptureController(directory: store.directory)
-        let control = control ?? NodeControl(store: store)
+        let control = control ?? CoreControl(store: store)
         self.control = control
         uu = UUAccount(control: control)
         self.capture.validateUpstreams = { [weak self] lease, bridge in
@@ -224,13 +226,19 @@ final class AppModel {
 
     func load() {
         recoveryLease = nil
+        let previous = record.pending
         do {
             record = try store.load()
             wizard = record.wizard ?? WizardDraft(configuration: record.current)
             loadFailed = false
             failedSave = nil
             needsReload = false
-            issue = nil
+            // 重载只解决配置冲突，不能证明这次取消的组件已经退出。
+            issue = cancellationIssue
+            if record.pending?.phase != .cancelling || record.pending?.requestID != previous?.requestID ||
+                record.pending?.configRevision != previous?.configRevision {
+                cancellationIssue = nil
+            }
             showWizard = record.current.routes.isEmpty && record.wizard == nil && record.version == nil
             if record.wizard != nil && record.current.routes.isEmpty { showWizard = true }
         } catch {
@@ -287,6 +295,11 @@ final class AppModel {
         if (error as? ConfigStoreError) == .conflict {
             needsReload = true
             periodicProbe.reset()
+        }
+        // 取消记录未写回与组件清理未确认是两个结果。保留后者，反馈区另行提示保存失败。
+        if source == .record, let cancellationIssue {
+            issue = cancellationIssue
+            return
         }
         issue = needsReload ? ConfigStoreError.conflict.localizedDescription : error.localizedDescription
         showingSaveError = true
@@ -364,7 +377,7 @@ final class AppModel {
         }
     }
 
-    // 后台重拉只经过客户端入口，不能代替内置启动器、desktop.js 及身份预检。
+    // 后台重拉只经过客户端入口，不能代替控制适配器及身份预检。
     // 重新接回同一代或重试写盘都不产生新的监听证明。
     func acceptLaunchValidation() {
         guard snapshot.state == .listening, let runID = snapshot.runID, runID != observedListenerID else { return }

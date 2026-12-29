@@ -51,9 +51,7 @@ fn sequence(node: &Node, behavior: &str, budget: &mut usize) -> Result<Vec<Rule>
         return Err(at(node.line, "规则列表为空或规则总数超过 100000 条"));
     }
     *budget -= list.len();
-    list.iter()
-        .map(|item| rules::parse(item.text()?, item.line, behavior))
-        .collect()
+    list.iter().map(|item| rules::parse(item.text()?, item.line, behavior)).collect()
 }
 
 fn provider(name: &str, node: &Node, budget: &mut usize) -> Result<Provider, String> {
@@ -61,19 +59,11 @@ fn provider(name: &str, node: &Node, budget: &mut usize) -> Result<Provider, Str
     let name = symbol(name, node.line)?;
     let kind = node.require("type")?.text()?;
     let behavior = node.require("behavior")?.text()?;
-    let format = fields
-        .get("format")
-        .map(Node::text)
-        .transpose()?
-        .unwrap_or("yaml");
+    let format = fields.get("format").map(Node::text).transpose()?.unwrap_or("yaml");
     check_format(format, behavior).map_err(|why| at(node.line, why))?;
     let interval = fields
         .get("interval")
-        .map(|n| {
-            n.text()?
-                .parse::<u32>()
-                .map_err(|_| at(n.line, "更新间隔应为非负整数秒"))
-        })
+        .map(|n| n.text()?.parse::<u32>().map_err(|_| at(n.line, "更新间隔应为非负整数秒")))
         .transpose()?;
     for (field, value) in fields {
         match (kind, field.as_str()) {
@@ -83,24 +73,15 @@ fn provider(name: &str, node: &Node, budget: &mut usize) -> Result<Provider, Str
             | ("http" | "file", "path") => (),
             (_, "size-limit") if value.text()? == "0" => (),
             _ => {
-                return Err(at(
-                    value.line,
-                    "不支持该规则集参数，请检查类型、下载选项与附加字段",
-                ));
+                return Err(at(value.line, "不支持该规则集参数，请检查类型、下载选项与附加字段"));
             }
         }
     }
 
     // Only the GUI can authorize an exact nested URL or pick a local file.
     // Never pass paths, request headers, proxy references or credentials through.
-    let mut result = Provider {
-        name,
-        behavior: behavior.to_owned(),
-        format: format.to_owned(),
-        interval,
-        rules: None,
-        url: None,
-    };
+    let mut result =
+        Provider { name, behavior: behavior.to_owned(), format: format.to_owned(), interval, rules: None, url: None };
     match kind {
         "inline" => {
             if format == "mrs" {
@@ -112,9 +93,7 @@ fn provider(name: &str, node: &Node, budget: &mut usize) -> Result<Provider, Str
         "http" => {
             let item = node.require("url")?;
             let url = item.text()?;
-            let host = url
-                .strip_prefix("https://")
-                .and_then(|tail| tail.split(['/', '?']).next());
+            let host = url.strip_prefix("https://").and_then(|tail| tail.split(['/', '?']).next());
             if url.len() > 4096
                 || url.contains(['#', '\\'])
                 || url.contains(char::is_whitespace)
@@ -142,16 +121,10 @@ fn groups(node: &Node) -> Result<Vec<Group>, String> {
                 return Err(at(item.line, "策略组名称重复或占用保留动作"));
             }
             let kind = item.require("type")?.text()?;
-            if !matches!(
-                kind,
-                "select" | "url-test" | "fallback" | "load-balance" | "relay"
-            ) {
+            if !matches!(kind, "select" | "url-test" | "fallback" | "load-balance" | "relay") {
                 return Err(at(item.line, "不支持的策略组类型"));
             }
-            Ok(Group {
-                name,
-                kind: kind.to_owned(),
-            })
+            Ok(Group { name, kind: kind.to_owned() })
         })
         .collect()
 }
@@ -187,17 +160,8 @@ fn config(root: &Node) -> Result<Imported, String> {
             providers.push(provider(&rule.value, node, &mut budget)?);
         }
     }
-    let groups = fields
-        .get("proxy-groups")
-        .map(groups)
-        .transpose()?
-        .unwrap_or_default();
-    Ok(Imported {
-        rules,
-        providers,
-        policies,
-        groups,
-    })
+    let groups = fields.get("proxy-groups").map(groups).transpose()?.unwrap_or_default();
+    Ok(Imported { rules, providers, policies, groups })
 }
 
 pub fn import(format: &str, behavior: &str, data: &[u8]) -> Result<Imported, String> {

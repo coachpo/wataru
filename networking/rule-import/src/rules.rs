@@ -21,9 +21,7 @@ pub fn symbol(name: &str, line: usize) -> Result<String, String> {
         || name.trim() != name
         || name.contains([',', '?', '#', '=', '\\'])
         || name.contains("://")
-        || name.chars().any(|c| {
-            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
+        || name.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
     {
         return Err(at(line, "策略或规则集名称为空、过长或含不安全字符"));
     }
@@ -33,9 +31,7 @@ pub fn symbol(name: &str, line: usize) -> Result<String, String> {
 pub fn target(name: &str, line: usize) -> Result<String, String> {
     // These are control-flow or delivery semantics, not user-named proxies.
     match name {
-        "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE" => {
-            Err(at(line, "该内置动作无法映射到本地策略"))
-        }
+        "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE" => Err(at(line, "该内置动作无法映射到本地策略")),
         _ => symbol(name, line),
     }
 }
@@ -73,23 +69,15 @@ fn ports(value: &str) -> bool {
 
 /// A domain provider uses Clash labels, not the character globs of DOMAIN-WILDCARD.
 fn domain(value: &str, provider: bool) -> bool {
-    let name = if provider {
-        value
-            .strip_prefix("+.")
-            .or_else(|| value.strip_prefix('.'))
-            .unwrap_or(value)
-    } else {
-        value
-    };
+    let name =
+        if provider { value.strip_prefix("+.").or_else(|| value.strip_prefix('.')).unwrap_or(value) } else { value };
     !name.is_empty()
         && name.len() <= 253
         && name.split('.').all(|label| {
             provider && label == "*"
                 || !label.is_empty()
                     && label.len() <= 63
-                    && label
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+                    && label.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
         })
 }
 
@@ -143,28 +131,14 @@ pub fn parse(input: &str, line: usize, behavior: &str) -> Result<Rule, String> {
     if !valid {
         return Err(at(line, "匹配值格式错误"));
     }
-    let policy = if top {
-        Some(target(parts.next().unwrap_or_default(), line)?)
-    } else {
-        None
-    };
+    let policy = if top { Some(target(parts.next().unwrap_or_default(), line)?) } else { None };
     let no_resolve = match parts.next() {
         None => false,
-        Some("no-resolve")
-            if matches!(kind.as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP" | "RULE-SET") =>
-        {
-            true
-        }
+        Some("no-resolve") if matches!(kind.as_str(), "IP-CIDR" | "IP-CIDR6" | "GEOIP" | "RULE-SET") => true,
         _ => return Err(at(line, "不支持该修饰符或额外的目标策略")),
     };
     if parts.next().is_some() {
         return Err(at(line, "规则包含多余参数"));
     }
-    Ok(Rule {
-        kind,
-        value: value.to_owned(),
-        policy,
-        no_resolve,
-        line,
-    })
+    Ok(Rule { kind, value: value.to_owned(), policy, no_resolve, line })
 }

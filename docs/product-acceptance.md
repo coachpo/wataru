@@ -8,10 +8,10 @@
 
 | 任务 | 实现位置 | 验收方法 |
 |---|---|---|
-| A1 从安装包启动 | [组装](../bin/build-macos)、[控制桥](../apps/macos/Sources/Wataru/Control/NodeControl.swift) | 仅拷 App，清空缓存、隔离 PATH 和用户目录，执行包内代理与检查；移走源码仍能运行 |
+| A1 从安装包启动 | [组装](../bin/build-macos)、[控制桥](../apps/macos/Sources/Wataru/Control/CoreControl.swift) | 仅拷 App，清空缓存、隔离 PATH 和用户目录，执行包内代理与检查；移走源码仍能运行 |
 | A2 首次配置、修复缺件 | [向导](../apps/macos/Sources/Wataru/Forms/SetupView.swift)、[文件预检](../apps/macos/Sources/Wataru/Forms/SetupValidation.swift) | 空配置从入口到目标响应；另用缺件副本，核对错误、重装及再次打开 |
 | A3 正式交付 | [分发入口](../apps/macos/docs/operations.md#developer-id-分发) | 验证 Gatekeeper、安装、授权和升级；核对拒绝时的恢复说明 |
-| A4 Linux 独立出口 | [安装与身份](../packaging/linux/lib/cli.js)、[运维](linux.md) | 初始化身份，取服务器名、CA 和客户端凭据；分别以 UU、Cloudflare、已有 TCP 映射启停并诊断 |
+| A4 Linux 独立出口 | [安装与身份](../packaging/linux/manager/src/)、[运维](linux.md) | 初始化身份，取服务器名、CA 和客户端凭据；分别以 UU、Cloudflare、已有 TCP 映射启停并诊断 |
 | A5 服务与权限恢复 | [用户单元](../packaging/linux/systemd/wataru.service)、[IP 出口](linux-tun.md) | 开机及注销后查询；轮换、升级、回退、卸载；检查旧身份仍在、独立转发器未停、专属规则和接口已收回 |
 
 ## B · 同一应用恢复两个独立入口
@@ -36,7 +36,7 @@
 
 ## C · 三种线路类型
 
-首次引导、添加和编辑的[表单](../apps/macos/Sources/Wataru/Forms/TransportFields.swift)都只列「UU 远程」「Cloudflare」「通用 TCP」，没有客户端模式或映射工具选择器。分别核对保存重开、切换、诊断、停用后的[线路配置](../apps/macos/Sources/Wataru/Configuration/Configuration.swift)与[进程归属](../core/src/control/transports.js)。首次手动代理分别验证保留原设置和主动开启「沿用固定代理设置」，不把 B 的 45 秒预设当作通用 TCP 默认值。
+首次引导、添加和编辑的[表单](../apps/macos/Sources/Wataru/Forms/TransportFields.swift)都只列「UU 远程」「Cloudflare」「通用 TCP」，没有客户端模式或映射工具选择器。分别核对保存重开、切换、诊断、停用后的[线路配置](../apps/macos/Sources/Wataru/Configuration/Configuration.swift)与[进程归属](../core/crates/transports/src/pool.rs)。首次手动代理分别验证保留原设置和主动开启「沿用固定代理设置」，不把 B 的 45 秒预设当作通用 TCP 默认值。
 
 C3–C5 是同一种线路的独立场景。锁定通用 TCP 后只拨填写的地址和端口，不请求 UU 登录、设备连接或 Access 验证，不拉起受管转发组件。对照连接拒绝、超时和中断的提示，不得推断账号、设备或 Access 状态；另查证书与出口认证失败的归因。
 
@@ -45,9 +45,9 @@ C3–C5 是同一种线路的独立场景。锁定通用 TCP 后只拨填写的�
 | C1 UU 远程 | [UU 授权与设备](../apps/macos/Sources/Wataru/Forms/UUFields.swift) | 无官方客户端配置；再在已有会话占用时检查提示、主动释放后重试，不抢占 |
 | C2 Cloudflare | [Access](../apps/macos/Sources/Wataru/Model/AccessLogin.swift) | 不另装 cloudflared，测试登录、拒绝、过期再登录，核对浏览器和连接器，最终目标响应正确 |
 | C3 通用 TCP：官方 UU Remote 映射 | [线路表单](../apps/macos/Sources/Wataru/Forms/TransportFields.swift) | 关闭映射后核对拨号错误，恢复后重试；停入口不关闭官方客户端或映射 |
-| C4 通用 TCP：独立 cloudflared 映射 | [TCP 预检](../core/src/control/preflight.js) | 在原工具恢复失效映射后重试；停入口后转发器仍可用 |
+| C4 通用 TCP：独立 cloudflared 映射 | [TCP 预检](../core/crates/control/src/preflight.rs) | 在原工具恢复失效映射后重试；停入口后转发器仍可用 |
 | C5 通用 TCP：直连出口 | [拨号参数](../apps/macos/Sources/Wataru/Configuration/Validation.swift) | 不运行映射工具，核对出口实际接入、TLS 与认证；固定目标另按出口视角验证 |
-| C6 同一出口内置双线的离线切换 | [受管线路](../core/src/control/transports.js) | 对照真实出口套接字及目标接收次数，核对仅新请求改线、锁定失败拒绝 |
+| C6 同一出口内置双线的离线切换 | [受管线路](../core/crates/transports/src/pool.rs) | 对照真实出口套接字及目标接收次数，核对仅新请求改线、锁定失败拒绝 |
 
 ## D · 换机恢复
 
@@ -67,10 +67,10 @@ C3–C5 是同一种线路的独立场景。锁定通用 TCP 后只拨填写的�
 | 任务 | 实现位置 | 验收方法 |
 |---|---|---|
 | E1 端口与配置冲突 | [入口集合](../apps/macos/Sources/Wataru/Model/EntryCollection.swift)、[配置事务](../apps/macos/Sources/Wataru/Model/Changes.swift) | 入口重复、第三方占用、保存竞争；修改端口或恢复上次配置，不停占用者 |
-| E2 线路故障 | [组件监管](../core/src/control/supervisor.js)、[诊断](../apps/macos/Sources/Wataru/Diagnostics/) | 分别撤销映射、终止受管助手、断开外层和使会话过期；仅所属组件允许自动恢复 |
-| E3 身份和目标故障 | [链路检查](../core/src/control/client-probes.js)、[握手](../core/src/tunnel/handshake.js) | 分别注入错误；认证前无目标访问，协议不匹配或能力未启用时均明确失败；拒绝访问不能静默走其他线路 |
+| E2 线路故障 | [组件监管](../core/crates/supervisor/src/)、[诊断](../apps/macos/Sources/Wataru/Diagnostics/) | 分别撤销映射、终止受管助手、断开外层和使会话过期；仅所属组件允许自动恢复 |
+| E3 身份和目标故障 | [链路检查](../core/crates/client/src/checks.rs)、[握手](../core/crates/tunnel/src/handshake.rs) | 分别注入错误；认证前无目标访问，协议不匹配或能力未启用时均明确失败；拒绝访问不能静默走其他线路 |
 | E4 网络切换与睡眠 | [监控](../apps/macos/Sources/Wataru/Model/Monitoring.swift) | Wi-Fi、有线、热点、休眠唤醒；复验 DNS、锁定、断流、重连和防循环 |
-| E5 崩溃及局部重启 | [控制桥](../apps/macos/Sources/Wataru/Control/NodeControl.swift)、[后台归属](control.md) | 关闭控制管道、重开，验证不重复启动；只让一路失败重启，另一路长连接和统计连续 |
+| E5 崩溃及局部重启 | [控制桥](../apps/macos/Sources/Wataru/Control/CoreControl.swift)、[后台归属](control.md) | 关闭控制管道、重开，验证不重复启动；只让一路失败重启，另一路长连接和统计连续 |
 
 ## F · 业务与系统路径
 
@@ -98,8 +98,8 @@ C3–C5 是同一种线路的独立场景。锁定通用 TCP 后只拨填写的�
 | 任务 | 实现位置 | 验收方法 |
 |---|---|---|
 | H1 安装、修复、停用与升级 | [服务](../apps/macos/Sources/LocalTunService/)、[IPC](../apps/macos/Sources/LocalTunIPC/) | 初次批准、异主拒绝、重复启停、卸载 |
-| H2 不改远端复用代理 | [数据面](../networking/local-tun/stack/) | 双栈、并发、慢读、程序重绑、交接后失败 |
-| H3 域名与规则 | [本地策略](../networking/local-tun/) | 核对 TTL、清理、真实落点、未知身份拒绝 |
+| H2 不改远端复用代理 | [数据面](../networking/local-tun/src/stack/) | 双栈、并发、慢读、程序重绑、交接后失败 |
+| H3 域名与规则 | [选路引擎](../networking/local-tun/src/engine/) | 核对 TTL、清理、真实落点、未知身份拒绝 |
 | H4 组与稳定出口 | [策略组](local-tun.md#策略组) | 主备切断、抖动、恢复和轮转；核对推荐顺序只看实际线路类型，保留用户指定的顺序、固定入口和锁线 |
 | H5 规则订阅和推荐 | [规则来源](rule-sources.md) | 断网首启、模拟 HTTPS、原子切换和一键恢复 |
 | H6 连接归属和快捷覆盖 | [连接中心](../apps/macos/docs/connections.md) | 短连接、端口复用、未知应用、热覆盖 |

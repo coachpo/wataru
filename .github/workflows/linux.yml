@@ -37,6 +37,7 @@ jobs:
               cargo clippy --locked --manifest-path "$manifest" --all-targets -- -D warnings
               cargo test --locked --manifest-path "$manifest" --all-targets
               python3 -IB tests/packaging/runtime.py linux ${{ matrix.arch }}
+              python3 -IB tests/packaging/licenses.py
               bin/build-linux
               mkdir /tmp/standalone
               package=(transports/uu/dist/uu-host-v*-linux-${{ matrix.arch }}.tar.gz)
@@ -47,14 +48,15 @@ jobs:
               /tmp/standalone/uu-host status
               cp dist/wataru-v*-linux-${{ matrix.arch }}.tar.gz{,.sha256} /out/
             '
-      - name: Verify the package without a system Node.js or UU credentials
+      - name: Verify the package as an unprivileged user without a toolchain or UU credentials
         run: |
-          docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+          docker run --rm --init --network none --user 65534:65534 --env-file .github/scripts/isolated.env \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/packages:/packages:ro" \
             wataru-verifier bash -ec '
               file="wataru-v$(cat VERSION)-linux-${{ matrix.arch }}.tar.gz"
               (cd /packages && sha256sum --strict --check "$file.sha256")
               python3 -IB tests/packaging/linux.py "/packages/$file"
+              python3 -IB tests/packaging/native-pair-relay.py
             '
       - name: Verify the packaged TUN helper in a dedicated dual-stack network namespace
         run: |

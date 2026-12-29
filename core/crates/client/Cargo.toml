@@ -1,0 +1,38 @@
+[package]
+name = "wataru-client"
+description = "本地入口：HTTP、SOCKS5、固定 TCP 与系统扩展的本机桥"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# 只用于应用的集成测试：链路检查改为只信任公开夹具的测试 CA。发行构建不得启用。
+fixture-site = []
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+bytes.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+wataru-base.workspace = true
+wataru-dns.workspace = true
+wataru-http1.workspace = true
+wataru-policy.workspace = true
+wataru-routing.workspace = true
+wataru-tls.workspace = true
+wataru-tunnel.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
+wataru-server.workspace = true

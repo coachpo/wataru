@@ -45,7 +45,7 @@ final class RejectedField {
         case "listenPort", "listenHost", "fixedTarget", "capture", "mtu", "bypass": .settings(.proxy)
         case "routes", "routePolicy", "selectedRouteID": .routes
         case "policy", "dnsServers": .policy
-        case "nodePath", "projectPath", "connectSeconds", "heartbeatSeconds", "stallSeconds", "maxConnections":
+        case "corePath", "connectSeconds", "heartbeatSeconds", "stallSeconds", "maxConnections":
             .settings(.advanced)
         default: nil
         }
@@ -65,7 +65,7 @@ final class RejectedField {
     private static func input(_ field: String, in config: Configuration, capability: Capability?) -> Input? {
         let proxy = config.proxy
         switch field {
-        case "nodePath", "projectPath":
+        case "corePath":
             switch capability {
             case .fixed: return .fixedSupport(config.runtime, proxy.fixedTarget)
             case .uu: return config.selectedRoute?.transport == .uu ? .uuSupport(config.runtime) : nil

@@ -9,30 +9,30 @@
 转发工具连接两个隧道端点；入口模式决定本机应用怎么用。下文先说明代理模式。若应用只需访问指定的远端服务，改用[固定 TCP 映射](#固定-tcp-映射)示例，不要同时启动两套示例。
 
 ```text
-入口应用 → 127.0.0.1:40513 client.js
+入口应用 → 127.0.0.1:40513 客户端
              ↓
            127.0.0.1:40512 映射工具的本地端口
              ↓ 远程 TCP 映射
-出口       127.0.0.1:39821 server.js → 目标
+出口       127.0.0.1:39821 服务端 → 目标
 ```
 
 ## 准备两台电脑
 
-- 两端均准备完整的 Wataru 源码和 Node.js `^26.15.1`，用 `node --version` 检查。运行 Node.js 的终端先从仓库根执行 `cd core`。
-- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例使用私有 CA 和 `exit.wataru.test`。使用自己的证书时替换预期身份，使用默认可信 CA 时省略 `--ca-file`。
+- 两端均按[源码入口](../README.md#从源码运行-tcp-代理)构建内核。运行内核的终端先从仓库根执行 `cd core`，用 `target/release/wataru-core version` 检查。
+- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例使用私有 CA 和 `exit.wataru.test`。使用自己的证书时替换预期身份，使用公共 CA 签发的证书时省略 `--ca-file`。
 - 选好三个端口。示例值可以独立替换，入口两个端口必须彼此不同且可用。出口电脑需要能访问应用的目标。
 
 | 位置 | 示例 | 必须匹配的设置 |
 | --- | --- | --- |
-| 出口 TLS 服务 | `127.0.0.1:39821` | `server.js --host`、`--port` 与映射规则的目标地址、目标端口 |
-| 入口映射端口 | `127.0.0.1:40512` | 工具的本地端口与 `client.js --server` |
-| 入口应用代理 | `127.0.0.1:40513` | `client.js --host`、`--port` 与应用的代理地址 |
+| 出口 TLS 服务 | `127.0.0.1:39821` | 服务端的 `--host`、`--port` 与映射规则的目标地址、目标端口 |
+| 入口映射端口 | `127.0.0.1:40512` | 工具的本地端口与客户端的 `--server` |
+| 入口应用代理 | `127.0.0.1:40513` | 客户端的 `--host`、`--port` 与应用的代理地址 |
 
 ## 在出口启动服务端
 
 ```bash
 D="$HOME/.wataru/identity"
-node server.js --host 127.0.0.1 --port 39821 \
+target/release/wataru-core server --host 127.0.0.1 --port 39821 \
   --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem" \
   --token-file "$D/client.token"
 ```
@@ -59,7 +59,7 @@ node server.js --host 127.0.0.1 --port 39821 \
 
 ```bash
 D="$HOME/.wataru/identity"
-node client.js --host 127.0.0.1 --port 40513 --server 127.0.0.1:40512 \
+target/release/wataru-core client --host 127.0.0.1 --port 40513 --server 127.0.0.1:40512 \
   --server-name exit.wataru.test --ca-file "$D/ca.pem" \
   --token-file "$D/client.token" --connect-timeout 45000
 ```
@@ -85,21 +85,21 @@ curl -fsS --noproxy "" --max-time 75 --proxy http://127.0.0.1:40513 https://exam
 假设 Linux 上的 HTTP 服务只监听 `127.0.0.1:8080`。要在 Mac 上通过 `127.0.0.1:18080` 直接使用它，应用不必设置 SOCKS5 或 HTTP 代理。两端沿用[准备阶段](#准备两台电脑)的身份配置。
 
 ```text
-Mac    应用 → client.js 127.0.0.1:18080 → 转发入口 127.0.0.1:40512
-                                            ↓ 透明 TCP
-Linux  服务 127.0.0.1:8080 ← server.js 127.0.0.1:39821 ← 转发出口
+Mac    应用 → 客户端 127.0.0.1:18080 → 转发入口 127.0.0.1:40512
+                                         ↓ 透明 TCP
+Linux  服务 127.0.0.1:8080 ← 服务端 127.0.0.1:39821 ← 转发出口
 ```
 
 **出口**：用 `--allow-target` 把此服务端限制为一个目标。这里的回环地址指 Linux 本机。
 
 ```bash
 D="$HOME/.wataru/identity"
-node server.js --host 127.0.0.1 --port 39821 --allow-target 127.0.0.1:8080 \
+target/release/wataru-core server --host 127.0.0.1 --port 39821 --allow-target 127.0.0.1:8080 \
   --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem" \
   --token-file "$D/client.token"
 ```
 
-**转发层**：需要一条已就绪的 `40512 → 39821` 通路，外层目标是 `server.js` 的端口，不是业务端口 `8080`。可以用[建立映射](#建立映射)中的任一种方式，也可以在 Mac 终端单独运行 [uu-client](../../transports/uu/docs/configuration.md#uu-client) 连接 Linux 上的 `uu-host`。将 `DEVICE_ID` 替换成设备列表返回的值：
+**转发层**：需要一条已就绪的 `40512 → 39821` 通路，外层目标是服务端的端口，不是业务端口 `8080`。可以用[建立映射](#建立映射)中的任一种方式，也可以在 Mac 终端单独运行 [uu-client](../../transports/uu/docs/configuration.md#uu-client) 连接 Linux 上的 `uu-host`。将 `DEVICE_ID` 替换成设备列表返回的值：
 
 ```bash
 uu-client login
@@ -111,7 +111,7 @@ uu-client run --device DEVICE_ID --target 127.0.0.1:39821 --listen 127.0.0.1:405
 
 ```bash
 D="$HOME/.wataru/identity"
-node client.js --host 127.0.0.1 --port 18080 --target 127.0.0.1:8080 \
+target/release/wataru-core client --host 127.0.0.1 --port 18080 --target 127.0.0.1:8080 \
   --server 127.0.0.1:40512 --server-name exit.wataru.test \
   --ca-file "$D/ca.pem" --token-file "$D/client.token" --connect-timeout 45000
 ```

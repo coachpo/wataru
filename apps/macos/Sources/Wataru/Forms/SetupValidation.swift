@@ -69,7 +69,7 @@ private struct FileCheckModifier: ViewModifier {
                 model.acceptFileCheck(observed, runtime: runtime, endpoint: endpoint)
             } catch {
                 guard !Task.isCancelled, reviewID == model.fileReviewID(for: runtime) else { return }
-                let field = (error as? DesktopError)?.field ?? (endpoint == nil ? "nodePath" : "tokenFile")
+                let field = (error as? DesktopError)?.field ?? (endpoint == nil ? "corePath" : "tokenFile")
                 state = FileCheck(errors: [field: error.localizedDescription])
             }
         }

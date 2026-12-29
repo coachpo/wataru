@@ -98,6 +98,7 @@ struct OwnerLookup {
 
     var image: (pid_t) -> ProcessStamp? = ProcessStamp.read
     var signature: (pid_t, URL) -> SignedIdentity? = SignedIdentity.read
+    var role: (pid_t) -> ProcessRole? = ProcessRole.read
 
     /// SOCKS 问候后、交付目标前检查服务端。只查已选入口的一个 PID，
     /// 核对它同时持有监听和本次接受的连接；同端口重绑不继承旧进程授权。
@@ -106,7 +107,8 @@ struct OwnerLookup {
               opened > 0, opened <= UInt64(Date.now.timeIntervalSince1970 * 1000),
               flow.srcIP == "127.0.0.1", flow.ip == "127.0.0.1", flow.srcPort != flow.port,
               let key = SocketKey(flow), let before = image(pid),
-              before.executable == expected.node, before.startMicros / 1000 <= opened else { return false }
+              before.executable == expected.core, role(pid) == .client,
+              before.startMicros / 1000 <= opened else { return false }
         let candidates = [key.localPort: [key]]
         let files = Self.table(proc_fdinfo()) { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0, $1) }
         var accepted: SocketStamp?
@@ -129,8 +131,10 @@ struct OwnerLookup {
               signature(pid, before.executable)?.signingID == expected.identifier,
               image(pid) == before,
               let info = SocketStamp.tcp(pid: pid, descriptor: accepted.descriptor),
-              info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_ESTABLISHED else { return false }
-        return SocketStamp(pid: pid, descriptor: accepted.descriptor, candidates: candidates, info: info) == accepted
+              info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_ESTABLISHED,
+              SocketStamp(pid: pid, descriptor: accepted.descriptor, candidates: candidates, info: info) == accepted
+        else { return false }
+        return expected.callerIsCurrent()
     }
 
     /// 并发流共用一次当前用户的描述符扫描；不把归属或签名结果带到下一批。

@@ -1,4 +1,4 @@
-name: Node core, policy and DNS
+name: Core, policy and DNS
 on:
   workflow_call:
 
@@ -12,15 +12,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Match the Node image to the packaged runtime
+      - name: Prepare the locked toolchain and dependencies
         run: docker build --target core -t wataru-core -f .github/scripts/ci.Dockerfile .
       - name: Check both wire protocols and the routing policy
         run: |
           docker run --rm --init --network none --env-file .github/scripts/isolated.env \
             -v "$PWD:/src:ro" -w /src wataru-core bash -ec '
-              node --version
               bin/test-core
               bin/test-policy
               bin/test-dns
-              node --test "tests/local-tun/*.test.js"
+              for check in utun streams; do
+                python3 -IB "networking/local-tun/tests/$check.py" /build/debug/wataru-core
+              done
             '

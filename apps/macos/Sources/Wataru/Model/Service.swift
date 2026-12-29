@@ -48,8 +48,12 @@ extension AppModel {
 
     func cancelStart() {
         guard canCancelStart else { return }
-        phase = .cancelling
         operation?.cancel()
+        markStartCancelling()
+    }
+
+    func markStartCancelling() {
+        if phase == .starting { phase = .cancelling }
         // 回执可能已发出。即使中途退出，重新接回的实例也不能作为已申请保存的候选写回。
         guard record.pending != nil else { return }
         record.pending?.phase = .cancelling
@@ -76,7 +80,6 @@ extension AppModel {
             cancellationNeedsSave = false
             clearSaveFailure()
             needsReload = false
-            issue = nil
         } catch {
             reportSaveFailure(error)
             // 版本冲突时需要重载；原请求已被替换或取消标记已落盘，不能覆盖其他编辑。
@@ -130,16 +133,16 @@ extension AppModel {
                                                           using: runtime)
         guard accepted.uu == args.uu else {
             throw DesktopError(code: "ERR_PROJECT", message: "内置 UU 与控制组件不配套，请重新安装 Wataru。",
-                               field: "projectPath", capability: "uu")
+                               field: "corePath", capability: "uu")
         }
         guard accepted.cloudflare == args.cloudflare, accepted.selectedRouteID == args.selectedRouteID else {
             throw DesktopError(code: "ERR_PROJECT", message: "内置控制组件未确认线路，请重新安装 Wataru。",
-                               field: "projectPath")
+                               field: "corePath")
         }
         // 省略固定目标意味着普通代理，预检必须确认入口模式和目标。
         guard accepted.fixedTarget == args.fixedTarget else {
             throw DesktopError(code: "ERR_FIXED_UNSUPPORTED", message: "控制组件未确认固定 TCP 目标，请重新安装 Wataru。",
-                               field: "projectPath")
+                               field: "corePath")
         }
     }
 
@@ -164,6 +167,7 @@ extension AppModel {
         case .stopping: phase = .stopping
         case .launch: phase = .validating
         }
+        cancellationIssue = nil
         issue = nil
         operation = Task {
             var completed = false
@@ -179,6 +183,7 @@ extension AppModel {
                 try await body()
                 completed = true
             } catch {
+                var launchFailure: String?
                 if !(error is CancellationError), error as? ConfigStoreError != .write {
                     // 停旧回执和候选启动之间仍须核对接管范围。收到 absent 才能区分
                     // 候选被拒与停旧失败；两者都不应把旧环境的错误标在新表单上。
@@ -186,19 +191,20 @@ extension AppModel {
                         issue = "原服务已停止，新配置尚未启动：\(UUProblem.describe(error))"
                     } else if phase == .stopping {
                         issue = "停止本地服务失败：\(UUProblem.describe(error))"
+                        if record.pending?.phase == .cancelling { cancellationIssue = issue }
                     } else if phase == .starting, record.pending == nil, snapshot.state == .listening {
                         issue = "本地入口已启动，但系统接管失败：\(error.localizedDescription)"
                     } else if case .launch(let candidate, _, let feedback) = command {
-                        switch feedback {
-                        case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
-                        case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
-                        case .form: showError(error, candidate: candidate)
-                        }
+                        reportLaunchFailure(error, candidate: candidate, feedback: feedback)
+                        launchFailure = issue
                     }
                 }
                 if phase != .validating || error as? DesktopError == .conflict {
                     // 即使发起任务已取消，仍须用新请求确认清理结果。
-                    let result = await Task { [self] in try await readSnapshot() }.result
+                    let result = await Task { [self] in try await snapshotAfterFailure(command) }.result
+                    // 查询期间仍可能收到取消。此时保存提示可以覆盖 issue，但不能替代先前的
+                    // 启动回执；复查中若已有补偿停机的结果，则保留更具体的那一份。
+                    if phase == .cancelling, cancellationIssue == nil { cancellationIssue = launchFailure }
                     switch result {
                     case .success(let value): ingest(value)
                     case .failure(let failure):
@@ -227,6 +233,30 @@ extension AppModel {
         }
     }
 
+    private func snapshotAfterFailure(_ command: ServiceCommand) async throws -> ServiceSnapshot {
+        let value = try await readSnapshot()
+        // 启动回执丢失时，首次复查仍属于在途启动。已经交接或发过补偿的请求只核对状态。
+        guard case .launch(_, _, let feedback) = command, phase == .starting, snapshot.state == .absent,
+              let change = record.pending, change.phase == .starting,
+              let owner = change.listener(in: value) else { return value }
+        do {
+            try await checkUnclaimedLaunch(value, owner: owner, change: change)
+            return value
+        } catch {
+            reportLaunchFailure(error, candidate: change.config, feedback: feedback)
+            return try await readSnapshot()
+        }
+    }
+
+    private func reportLaunchFailure(_ error: Error, candidate: Configuration, feedback: LaunchFeedback) {
+        switch feedback {
+        case .saved: issue = "启动已保存的配置失败：\(UUProblem.describe(error))"
+        case .restore: issue = "恢复上次配置失败：\(UUProblem.describe(error))"
+        case .form: showError(error, candidate: candidate)
+        }
+        if phase == .cancelling { cancellationIssue = issue }
+    }
+
     func showError(_ error: Error, candidate: Configuration? = nil, routeID: String? = nil) {
         if let failure = error as? DesktopError, let field = failure.field {
             if showWizard, let id = failure.routeID, id != wizard.route.id,
@@ -240,7 +270,7 @@ extension AppModel {
             formErrors = [field: failure.message]
             if showWizard {
                 switch field {
-                case "nodePath", "projectPath": wizard.step = 1
+                case "corePath": wizard.step = 1
                 case "caFile", "tokenFile", "serverName": wizard.step = 2
                 default: wizard.step = 3
                 }

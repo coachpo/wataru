@@ -50,8 +50,7 @@ extension WizardDraft {
     /// 暂缓引导后，只同步用户在控制台实际修改的字段；同一表单的其他输入仍属于引导草稿。
     func mergingChanges(from old: Configuration, to current: Configuration) -> WizardDraft? {
         var draft = self
-        if old.runtime.nodePath != current.runtime.nodePath { draft.runtime.nodePath = current.runtime.nodePath }
-        if old.runtime.projectPath != current.runtime.projectPath { draft.runtime.projectPath = current.runtime.projectPath }
+        if old.runtime != current.runtime { draft.runtime = current.runtime }
         if old.capture != current.capture { draft.capture = current.capture }
         if old.policy != current.policy || old.routePolicy != current.routePolicy ||
             old.routePolicies != current.routePolicies || old.limits.connectSeconds != current.limits.connectSeconds {

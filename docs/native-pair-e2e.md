@@ -1,6 +1,6 @@
 # Mac 与 Linux 离线成品互通
 
-使用独立打包的 [Mac Loopback 应用](macos-e2e.md)和 [GNU Linux 出口](linux-e2e.md)。两端各自使用包内运行时，不能用源码进程代替成品。
+使用独立打包的 [Mac Loopback 应用](macos-e2e.md)和 [GNU Linux 出口](linux-e2e.md)。两端各自使用包内的程序，不能用源码进程代替成品。
 
 ## 复现
 

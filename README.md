@@ -2,7 +2,7 @@
 
 # Wataru · 渡
 
-Wataru 是一套自托管代理。用原生 macOS 应用管理入口和分流规则，在 Linux 上运行自己的出口。两端都内置运行时和连接组件，不需要另装 Node.js 或代理内核。
+Wataru 是一套自托管代理。用原生 macOS 应用管理入口和分流规则，在 Linux 上运行自己的出口。两端都内置内核和连接组件，不需要另装代理内核或语言运行时。
 
 [macOS 控制台](apps/macos/docs/operations.md) · [Linux 出口](docs/linux.md) · [线路配置](docs/transports.md) · [开发指南](CONTRIBUTING.md)
 

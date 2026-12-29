@@ -89,12 +89,18 @@ extension AppModel {
             }
             probe.invalidate()
             if !Task.isCancelled { accessPhase = .browser }
-            var loginError: Error?
+            var loginIssue: String?
+            var cancelled = false
             do {
                 try Task.checkCancellation()
                 let request = ControlRequest(action: .cloudflareLogin, cloudflare: .init(hostname: host))
                 let _: EmptyResponse = try await control.send(request, using: config.runtime)
-            } catch { loginError = error }
+            } catch is CancellationError {
+                cancelled = true
+            } catch {
+                // 取消意图不是回执。即使任务已取消，守卫丢失或回收未确认也必须如实展示。
+                loginIssue = error.localizedDescription
+            }
 
             if let lease {
                 accessPhase = .resuming
@@ -109,14 +115,15 @@ extension AppModel {
                         try await capture.resume(lease, snapshot: current)
                     }.value
                 } catch {
-                    issue = "Access 验证结束，尚未恢复接管：\(error.localizedDescription) 请在「设置 → 入口」核对并重试。"
+                    let recovery = "尚未恢复接管：\(error.localizedDescription) 请在「设置 → 入口」核对并重试。"
+                    issue = [loginIssue, recovery].compactMap { $0 }.joined(separator: "\n")
                     return
                 }
             }
-            if Task.isCancelled || loginError is CancellationError {
+            if cancelled {
                 notify("Access 登录已取消，请核对接管状态")
-            } else if let loginError {
-                issue = loginError.localizedDescription
+            } else if let loginIssue {
+                issue = loginIssue
             } else {
                 notify("Access 登录完成，请核对接管状态并检查链路")
             }

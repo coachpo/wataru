@@ -33,19 +33,13 @@ struct LocalTunUplink: Equatable, Sendable {
 }
 
 struct LocalTunPrograms: Sendable {
-    let node: URL
-    let stack: URL
-    let policy: URL
+    let core: URL
     let owner: URL
     let environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
 
     init(_ runtime: RuntimeConfig) {
-        node = URL(fileURLWithPath: runtime.nodePath)
-        let helpers = node.deletingLastPathComponent()
-        stack = helpers.appending(path: "local-tun-stack")
-        owner = helpers.appending(path: "LocalTunOwner")
-        policy = URL(fileURLWithPath: runtime.projectPath, isDirectory: true)
-            .deletingLastPathComponent().appending(path: "networking/local-tun/policy.js")
+        core = URL(fileURLWithPath: runtime.corePath)
+        owner = core.deletingLastPathComponent().appending(path: "LocalTunOwner")
     }
 }
 

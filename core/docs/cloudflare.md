@@ -7,19 +7,19 @@
 下文仅用于运行源码及自行维护 `cloudflared` 的场景。出口连接器主动向 Cloudflare 建立连接，入口电脑上的 `cloudflared access tcp` 提供本地 TCP 端口。Wataru 的 TLS 从入口客户端一直延伸至出口服务端。
 
 ```text
-入口应用 → 127.0.0.1:57724 client.js
+入口应用 → 127.0.0.1:57724 客户端
              ↓
            127.0.0.1:57725 cloudflared access tcp
              ↓
            tunnel.example.com 对应的 Cloudflare Tunnel
              ↓
-出口       cloudflared → 127.0.0.1:57723 server.js → 目标
+出口       cloudflared → 127.0.0.1:57723 服务端 → 目标
 ```
 
 ## 准备两台电脑
 
-- 两端都准备完整的 Wataru 源码、Node.js `^26.15.1` 和 [cloudflared](https://developers.cloudflare.com/tunnel/downloads/)。用 `node --version` 和 `cloudflared --version` 检查环境。运行 Node.js 的终端先从仓库根执行 `cd core`。
-- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例用私有 CA 和证书身份 `exit.wataru.test`。使用自己的证书时替换该值，使用默认可信 CA 时省略 `--ca-file`。
+- 两端都按[源码入口](../README.md#从源码运行-tcp-代理)构建内核，并安装 [cloudflared](https://developers.cloudflare.com/tunnel/downloads/)。运行内核的终端先从仓库根执行 `cd core`。用 `target/release/wataru-core version` 和 `cloudflared --version` 检查环境。
+- 按[身份与凭据](identity.md)准备 `$HOME/.wataru/identity`。示例用私有 CA 和证书身份 `exit.wataru.test`。使用自己的证书时替换该值，使用公共 CA 签发的证书时省略 `--ca-file`。
 - 准备由 Cloudflare 管理的可用域名和远程管理的 Tunnel。将下文的 `tunnel.example.com` 替换为自己的路由主机名。确认两端能访问对应服务，出口能解析并连接目标。
 
 ## 启动出口服务
@@ -28,7 +28,7 @@
 
 ```bash
 D="$HOME/.wataru/identity"
-node server.js --host 127.0.0.1 --port 57723 \
+target/release/wataru-core server --host 127.0.0.1 --port 57723 \
   --cert-file "$D/server-chain.pem" --key-file "$D/server-key.pem" \
   --token-file "$D/client.token"
 ```
@@ -62,7 +62,7 @@ env -u TUNNEL_TOKEN -u TUNNEL_TOKEN_FILE \
 
 ```bash
 D="$HOME/.wataru/identity"
-node client.js --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
+target/release/wataru-core client --host 127.0.0.1 --port 57724 --server 127.0.0.1:57725 \
   --server-name exit.wataru.test --ca-file "$D/ca.pem" \
   --token-file "$D/client.token" --connect-timeout 45000
 ```

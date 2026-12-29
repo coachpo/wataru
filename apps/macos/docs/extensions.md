@@ -23,8 +23,9 @@
 
 ## 透明代理与独立 DNS
 
-[透明代理](https://developer.apple.com/documentation/networkextension/netransparentproxyprovider)接收系统投递的出站 TCP 和 UDP 流。通配出站规则不包含回环。识别到 Wataru 应用、扩展及其 Node、UU、Cloudflare 组件签名标识时明确放行，避免其出站流再次进入代理。其余流交给后台的同一套策略引擎。不能把“桥接失败”处理为返回 `false`：在透明代理中这会让系统直接连接原目标。
+[透明代理](https://developer.apple.com/documentation/networkextension/netransparentproxyprovider)接收系统投递的出站 TCP 和 UDP 流。通配出站规则不包含回环。识别到 Wataru 应用、扩展及内核、UU、Cloudflare 组件的[签名标识](../Extensions/FlowTransfer.swift)时明确放行，避免其出站流再次进入代理。其余流交给后台的同一套策略引擎。不能把“桥接失败”处理为返回 `false`：在透明代理中这会让系统直接连接原目标。
 
+- 放行名单须与[组装脚本](../../../bin/build-macos)使用的签名标识一致。升级应用不会停止仍在运行的旧后台，名单因此保留旧版内核的 `.node` 标识。
 - 只传递同一条流中可取得的应用签名标识、目的端点及 `remoteHostname`。系统进程的标识可能为空，固定 IP 或自行解析的应用可能没有域名。没有这些信息就不能依靠缓存中的共享 IP 还原来源。
 - TCP 等待目标通路确定后再向应用开放流。两个方向各自按下游写入完成情况读取，保留先到字节。本机桥用 DATA 和 END 表达独立的业务半关闭，双向 END 之前的 TLS 结束是截断。UDP 按实际目标区分关联，回包标注各自来源；某个关联关闭后，只有下一份新数据报才能建立新关联。
 - 透明代理的配置不能替代[独立 DNS 代理](../../../docs/dns.md)。DNS Provider 处理系统交付的 TCP 或 UDP 查询。直连时由 Provider 向原解析器发出原始问题，不让后台再次向本机 53 端口发出同一问题；代理时返回出口应答。关闭、超时、无效应答或认证失败都不代表允许直连。启用 DNS 代理会停用其他应用的 DNS 代理，必须单独选择。
@@ -44,6 +45,6 @@
 
 ## 验证边界
 
-经授权后，`bin/test-macos --filter WataruNetworkTests` 运行[扩展测试](../Tests/WataruNetworkTests)。它检查类映射、桥的真实回环字节流、Swift 与 Node 互通、DNS 分支、分帧、路由设置对象及取消，不安装或启用扩展。
+经授权后，`bin/test-macos --filter WataruNetworkTests` 运行[扩展测试](../Tests/WataruNetworkTests)。它检查类映射、桥的真实回环字节流、Swift 与内核互通、DNS 分支、分帧、路由设置对象及取消，不安装或启用扩展。
 
 在具备正式能力且明确获准的环境中，还要验证扩展激活与替换、不同应用的实际来源元数据、DNS 解析位置、两族真实路由、大表安装、外层防环、Linux 端真实收发、QUIC、断线与唤醒、停止和异常后恢复。只看设置对象、连接状态或本地监听均不足以证明这些属性。

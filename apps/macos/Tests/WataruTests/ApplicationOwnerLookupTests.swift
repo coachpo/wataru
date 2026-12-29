@@ -85,7 +85,7 @@ struct ApplicationOwnerLookupTests {
 
     @Test func missingOrStaleRepliesCannotCreateAnApplication() async {
         let lookup = ApplicationOwnerLookup { _ in
-            [.init(process: "local-tun-stack", bundle: nil, originStatus: "forwarder"), nil]
+            [.init(process: "wataru-core", bundle: nil, originStatus: "forwarder"), nil]
         }
         let job = lookup.reconcile([request("a"), request("b", port: 31000)]) { _ in Issue.record("误认转发来源") }
         await job?.value
@@ -94,8 +94,7 @@ struct ApplicationOwnerLookupTests {
     }
 
     @Test func helperReceivesNoTrackingIDsAndKeepsEmptyRepliesAligned() async throws {
-        let fixture = try #require(ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"])
-        let file = URL(fileURLWithPath: fixture).deletingLastPathComponent().appending(path: UUID().uuidString)
+        let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let mock = #"""
             #!/bin/sh
             while IFS= read -r line; do
@@ -109,6 +108,8 @@ struct ApplicationOwnerLookupTests {
         try Data(mock.utf8).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        // 系统在首次运行新文件前先检查它，这段时间不应占用助手的期限。
+        _ = await ApplicationOwnerTool.lookup([], helper: file)
         let rows = [request("one"), request("two", port: 41111)].compactMap(ApplicationOwnerSocket.init)
         let replies = await ApplicationOwnerTool.lookup(rows, helper: file)
         #expect(replies == [.init(process: "Fixture", bundle: nil, pid: 77,

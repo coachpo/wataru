@@ -350,7 +350,7 @@ extension LifecycleTests {
 }
 
 extension LifecycleTests {
-    @Test(arguments: ["nodePath", "projectPath", "tokenFile", "caFile", "serverName", "listenPort", "dialHost"],
+    @Test(arguments: ["corePath", "tokenFile", "caFile", "serverName", "listenPort", "dialHost"],
           [true, false])
     func savedLaunchOnlyValidatesTheRejectedInputs(field: String, same: Bool) async throws {
         try await withFixture { model, control in
@@ -359,14 +359,11 @@ extension LifecycleTests {
             let original = model.config
             var proposed = original
             switch field {
-            case "nodePath", "projectPath":
+            case "corePath":
                 model.page = .settings
                 model.settingsTab = .advanced
                 proposed.limits.connectSeconds = "16"
-                if !same {
-                    if field == "nodePath" { proposed.runtime.nodePath += "-other" }
-                    else { proposed.runtime.projectPath += "-other" }
-                }
+                if !same { proposed.runtime.corePath += "-other" }
             case "listenPort":
                 model.page = .settings
                 model.settingsTab = .proxy
@@ -453,7 +450,7 @@ extension LifecycleTests {
             model.start()
             await model.operation?.value
             var next = model.config
-            next.runtime.projectPath += "-proposed"
+            next.runtime.corePath += "-proposed"
             if wizard {
                 model.wizard = WizardDraft(step: 3, runtime: next.runtime, endpoint: next.endpoints[0],
                                            route: next.routes[0], proxy: next.proxy,
@@ -478,14 +475,14 @@ extension LifecycleTests {
             let draft = model.wizard
             let errors = model.formErrors
             let form = model.formResetID
-            control.preflightError = DesktopError(code: "ERR_PROJECT", message: "原项目不可用", field: "projectPath")
+            control.preflightError = DesktopError(code: "ERR_PROJECT", message: "原组件不可用", field: "corePath")
             model.retryCandidate(restore: true)
             try await confirm(model)
-            #expect(model.issue?.contains("原项目不可用") == true)
+            #expect(model.issue?.contains("原组件不可用") == true)
             #expect(model.record.pending == pending && model.recovery == .candidate)
             #expect(model.formErrors == errors && model.wizard == draft)
             model.editCandidate()
-            #expect(model.formErrors["projectPath"] == nil && model.wizard == draft)
+            #expect(model.formErrors["corePath"] == nil && model.wizard == draft)
             #expect(model.dirty == !wizard && form == model.formResetID)
         }
     }
@@ -573,16 +570,16 @@ extension LifecycleTests {
             try await ui.waitUntil { resume != nil }
             control.acceptsFixed = false
             if !capability {
-                control.preflightError = DesktopError(code: "ERR_PROJECT", message: "项目不可读", field: "projectPath")
+                control.preflightError = DesktopError(code: "ERR_CORE", message: "内核不可读", field: "corePath")
             }
             model.start()
             await model.operation?.value
-            let failure = try #require(model.formErrors["projectPath"])
+            let failure = try #require(model.formErrors["corePath"])
             resume?.resume()
             resume = nil
             try await ui.waitUntil { check.ready(runtime: saved.runtime, revision: 0) }
-            #expect(model.formErrors["projectPath"] == failure)
-            // 同路径的后发检查可证明项目可读，但不包含固定目标能力回执。
+            #expect(model.formErrors["corePath"] == failure)
+            // 同路径的后发检查可证明内核可用，但不包含固定目标能力回执。
             let mounted = MountedConsole(model, content: SettingsView())
             defer { mounted.unmount() }
             try await mounted.waitUntil { resume != nil }
@@ -591,7 +588,7 @@ extension LifecycleTests {
             resume = nil
             try await mounted.waitUntil { model.dirty && mounted.input("16") != nil }
             if capability {
-                #expect(model.formErrors["projectPath"] == failure && !mounted.enabled("应用更改"))
+                #expect(model.formErrors["corePath"] == failure && !mounted.enabled("应用更改"))
             } else {
                 try await mounted.waitUntil { mounted.enabled("应用更改") }
                 #expect(model.formErrors.isEmpty)
@@ -599,7 +596,7 @@ extension LifecycleTests {
         }
     }
 
-    @Test func supervisorRestartDoesNotRecheckTheSelectedLauncher() async throws {
+    @Test func supervisorRestartDoesNotRecheckTheSelectedCore() async throws {
         try await withFixture { model, control in
             model.start()
             await model.operation?.value
@@ -608,16 +605,16 @@ extension LifecycleTests {
             model.settingsTab = .advanced
             var proposed = model.config
             proposed.limits.connectSeconds = "16"
-            control.preflightError = DesktopError(code: "ERR_NODE", message: "启动器失效", field: "nodePath")
+            control.preflightError = DesktopError(code: "ERR_CORE", message: "内核失效", field: "corePath")
             model.apply(proposed)
             await model.operation?.value
-            try #require(model.formErrors["nodePath"] != nil)
+            try #require(model.formErrors["corePath"] != nil)
             control.current.state = .backoff
             await model.syncStatus()
             control.current.state = .listening
             control.current.runID = "auto-restart"
             await model.syncStatus()
-            #expect(model.snapshot.runID != original && model.formErrors["nodePath"] != nil)
+            #expect(model.snapshot.runID != original && model.formErrors["corePath"] != nil)
             #expect(control.actions.filter { $0 == .start }.count == 1)
         }
     }

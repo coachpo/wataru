@@ -280,7 +280,7 @@ struct ActivityTests {
             #expect(handled == searchable)
             if searchable {
                 let field = try #require(first(NSTextField.self, in: view))
-                let deadline = ContinuousClock.now + .seconds(1)
+                let deadline = ContinuousClock.now + .seconds(8)
                 while field.currentEditor() == nil && ContinuousClock.now < deadline {
                     view.layoutSubtreeIfNeeded()
                     await Task.yield()

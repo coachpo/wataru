@@ -4,22 +4,18 @@
 
 ## 如何复验
 
-按[贡献指南](../CONTRIBUTING.md#本地-tun-与订阅)准备原生 Linux 临时容器和两份锁文件依赖。测试使用 `--network none`、[隔离环境](../.github/scripts/isolated.env)及可执行临时目录。以下命令在容器内的仓库副本运行：
+按[贡献指南](../CONTRIBUTING.md#本地-tun-与订阅)准备原生 Linux 临时容器和内核的锁文件依赖。测试使用 `--network none`、[隔离环境](../.github/scripts/isolated.env)及可执行临时目录。以下命令在容器内的仓库副本运行：
 
 ```bash
-node --test "tests/local-tun/*.test.js"
-for crate in networking/local-tun/stack networking/rule-import; do
-  cargo fmt --manifest-path "$crate/Cargo.toml" --all -- --check
-  cargo test --manifest-path "$crate/Cargo.toml" --locked --offline
-  cargo clippy --manifest-path "$crate/Cargo.toml" --locked --offline --all-targets -- -D warnings
-done
-cargo build --manifest-path networking/local-tun/stack/Cargo.toml --locked --offline
-stack="$CARGO_TARGET_DIR/debug/local-tun-stack"
-python3 -IB networking/local-tun/stack/tests/utun.py "$stack" "$(command -v node)"
-python3 -IB networking/local-tun/stack/tests/streams.py "$stack" "$(command -v node)"
+bin/test-core
+core="$CARGO_TARGET_DIR/debug/wataru-core"
+python3 -IB networking/local-tun/tests/utun.py "$core"
+python3 -IB networking/local-tun/tests/streams.py "$core"
 ```
 
-[直连对照](../tests/local-tun/isolated-direct.py)会增加测试地址，须另用仅有回环接口的容器，加 `--network none --cap-add NET_ADMIN -e WATARU_ISOLATED_TUN=1`。带入已构建的协议栈，设置 `stack` 为其绝对路径，执行 `python3 -IB tests/local-tun/isolated-direct.py "$stack" "$(command -v node)"`。
+只改选路、订阅或推荐规则时，可用 `bin/test-core -p wataru-local-tun -p wataru-rule-sources -p wataru-rule-import` 缩小范围。
+
+[直连对照](../tests/local-tun/isolated-direct.py)会增加测试地址，须另用仅有回环接口的容器，加 `--network none --cap-add NET_ADMIN -e WATARU_ISOLATED_TUN=1`。带入已构建的内核，设置 `core` 为其绝对路径，执行 `python3 -IB tests/local-tun/isolated-direct.py "$core"`。
 
 ## 交接和异常判据
 

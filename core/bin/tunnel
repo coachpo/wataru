@@ -17,7 +17,7 @@
 #   TUNNEL_TOKEN_FILE          凭据文件（推荐，不回显凭据）
 #   TUNNEL_TLS_CERT_FILE       server 的 PEM 证书链
 #   TUNNEL_TLS_KEY_FILE        server 的 PEM 私钥
-#   TUNNEL_TLS_CA_FILE         client 的私有 CA（可选，默认 Node.js CA 信任）
+#   TUNNEL_TLS_CA_FILE         client 的私有 CA（可选，默认信任内置的公共根证书）
 #   TUNNEL_TLS_SERVER_NAME     client 预期的服务器 DNS 名或 IP（可选）
 #   TUNNEL_SERVER              实际拨号地址，转发时填入口本地转发端口，默认 127.0.0.1:<server 端口>
 #   TUNNEL_SERVER_PORT         服务器监听端口，默认 57723
@@ -31,16 +31,20 @@
 #   TUNNEL_HEARTBEAT_TIMEOUT_MS  已建隧道存活超时毫秒（可选）
 #   TUNNEL_STALL_TIMEOUT_MS    背压、半关闭与普通 HTTP 无进展超时毫秒（可选）
 #   TUNNEL_MAX_CONNECTIONS     连接上限（可选）
+#
+# 以下设置只能来自环境变量，写进配置文件不起作用：
 #   TUNNEL_STATE_DIR           状态目录，默认 ~/.wataru
 #   TUNNEL_ENV                 第二个配置文件，默认 core/tunnel.env
+#   WATARU_CORE                内核可执行文件，默认 core/target/release/wataru-core
 #
-# 后台进程由 daemon.js 监管：角色退出后自动拉起，向 daemon 发送 SIGTERM 停止监管。
+# 后台进程由内核的 daemon 角色监管：角色退出后自动拉起，向监管进程发送 SIGTERM 停止监管。
 
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_DIR="${TUNNEL_STATE_DIR:-$HOME/.wataru}"
 ENV_FILE="${TUNNEL_ENV:-$ROOT/tunnel.env}"
+CORE="${WATARU_CORE:-$ROOT/target/release/wataru-core}"
 
 # 顺序 source，文件直接赋值会覆盖已有环境；后加载文件覆盖前一个。
 for candidate in "$STATE_DIR/env" "$ENV_FILE"; do
@@ -77,7 +81,7 @@ check_token() {
   return 1
 }
 
-# 组装传递给 server.js / client.js 的参数。
+# 组装传递给角色的参数。
 build_args() {
   ARGS=()
   if [ -n "${TUNNEL_TOKEN_FILE:-}" ]; then
@@ -100,8 +104,9 @@ build_args() {
   return 0
 }
 
+# 入口标识沿用 1.0.0 的写法，仍在运行的旧实例可以直接查询和停止。文件本身不必存在。
 control_role() {
-  node "$ROOT/daemon.js" --entry "$ROOT/$1.js" --pid-file "$(role_file "$1" pid)" "$2"
+  "$CORE" daemon --entry "$ROOT/$1.js" --pid-file "$(role_file "$1" pid)" "$2"
 }
 
 start_role() {
@@ -118,7 +123,7 @@ start_role() {
   check_token || return 1
   mkdir -p -m 700 "$STATE_DIR" || return 1
   build_args "$role"
-  if ! node "$ROOT/daemon.js" --entry "$ROOT/$role.js" --detach --log "$log_file" --pid-file "$pid_file" -- "${ARGS[@]}"; then
+  if ! "$CORE" daemon --entry "$ROOT/$role.js" --detach --log "$log_file" --pid-file "$pid_file" -- "${ARGS[@]}"; then
     warn "启动 $role 失败，最近日志:"
     if [ -f "$log_file" ]; then tail -n 8 "$log_file" >&2; fi
     return 1
@@ -144,7 +149,7 @@ hint() {
   local host="$LOCAL_HOST"
   case "$host" in
     0.0.0.0|*:*)
-      host="$(node -p 'require(process.argv[1]).localHost(process.argv[2])' "$ROOT/src/shared/listener.js" "$host")" || return 1
+      host="$("$CORE" loopback "$host")" || return 1
       if [[ "$host" == *:* ]]; then host="[$host]"; fi
       ;;
   esac
@@ -172,6 +177,15 @@ require_role() {
 }
 
 COMMAND="${1:-status}"
+case "$COMMAND" in
+  help|-h|--help|logs) ;;
+  *)
+    if [ ! -x "$CORE" ]; then
+      warn "找不到内核 $CORE。先运行 cargo build --release --manifest-path core/Cargo.toml -p wataru-app，或设置 WATARU_CORE。"
+      exit 1
+    fi
+    ;;
+esac
 case "$COMMAND" in
   help|-h|--help)
     usage
@@ -220,7 +234,7 @@ case "$COMMAND" in
     require_role "${2:-}"
     check_token || exit 1
     build_args "$2"
-    exec node "$ROOT/$2.js" "${ARGS[@]}"
+    exec "$CORE" "$2" "${ARGS[@]}"
     ;;
   *)
     warn "未知命令: $COMMAND"

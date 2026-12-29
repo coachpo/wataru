@@ -149,7 +149,7 @@ extension AppModel {
             } ?? false
             guard value.instance != nil && (current || candidate) else { throw DesktopError.conflict }
             return value
-        } catch let failure as DesktopError where ["ERR_NODE", "ERR_PROJECT", "ERR_OFFLINE"].contains(failure.code) {
+        } catch let failure as DesktopError where ["ERR_CORE", "ERR_PROJECT", "ERR_OFFLINE"].contains(failure.code) {
             // 内置组件异常时，只有明确不存在控制记录才允许新建配置。
             do {
                 _ = try FileManager.default.attributesOfItem(atPath: stateDir.appendingPathComponent("client.pid").path)
@@ -188,7 +188,6 @@ extension AppModel {
         }
         snapshot = value
         uu.follow(value.transport)
-        acceptLaunchValidation()
         if !quitBlocked { showingQuitWait = false }
         retryDate = value.retryAt.flatMap(ActivityFormat.timestamp)
         activity.ingest(runID: value.state == .listening ? value.runID : nil, metrics: value.metrics,
@@ -196,7 +195,7 @@ extension AppModel {
 
         if value.state != .unknown { notice = nil }
         if !busy {
-            if !initialRefresh && old.state == .listening &&
+            if !initialRefresh && old.state == .listening && recovery != .cancelledStart &&
                 (value.state == .backoff || value.state == .absent ||
                  (old.supervisorID == value.supervisorID && old.runID != value.runID)) {
                 if value.state == .absent { issue = "后台\(previousEntry)已退出，请检查最近事件。" }
@@ -207,8 +206,9 @@ extension AppModel {
             }
             if value.state == .listening && old.instance == value.instance { notifiedSupervisor = nil }
             reconcile()
-            syncNetworkState()
         }
+        acceptLaunchValidation()
+        if !busy { syncNetworkState() }
     }
 
     private func reconcileProbePath(from previous: RouteHealth, to current: RouteHealth?) {
@@ -237,9 +237,9 @@ extension AppModel {
         } else if snapshot.state == .absent {
             recovery = .candidate
         } else if snapshot.state == .listening {
-            if snapshot.requestID == pending.requestID && snapshot.configRevision == pending.configRevision {
+            if pending.listener(in: snapshot) != nil {
                 recovery = .writeBack
-                if !saveFailed { commitCandidate() }
+                commitCandidate(automatically: true)
             } else {
                 recovery = .previousRunning
             }
@@ -247,10 +247,19 @@ extension AppModel {
     }
 
     @discardableResult
-    func commitCandidate() -> Bool {
-        guard let change = record.pending, change.phase != .cancelling,
-              snapshot.requestID == change.requestID, snapshot.routeID == change.config.selectedRouteID,
-              snapshot.configRevision == change.configRevision, snapshot.state == .listening else { return false }
+    func commitCandidate(automatically: Bool = false) -> Bool {
+        guard let change = record.pending, change.phase != .cancelling, change.listener(in: snapshot) != nil else {
+            return false
+        }
+        if let conflict = listenerConflict(snapshot, for: change) {
+            // 重开或重试写回时已不持有在途启动，只记录取消并让用户核对、停止实际实例。
+            markStartCancelling()
+            recovery = .cancelledStart
+            cancellationIssue = conflict.message
+            issue = conflict.message
+            return false
+        }
+        guard !automatically || !saveFailed else { return false }
         // 重试或重载后的写回不再经过原编辑器的回调。等候快照时挂载的设置仍以旧配置为基线。
         // 仅启动已保存的参数时，不影响窗口中无关的编辑。
         let submittedEdit = !showWizard && pendingReplacesDraft
@@ -291,8 +300,10 @@ extension AppModel {
         guard persist(next) else { return }
         // 设置和已生效的表单仍可能显示刚放弃的参数。独立草稿及未能启动的编辑保留给用户修正。
         if !dirty && (page == .settings || resetEditor) { formResetID += 1 }
+        // absent 只证明监听已消失，不能代替取消启动或补偿停机的组件清理回执。
+        issue = cancellationIssue
+        cancellationIssue = nil
         recovery = nil
-        issue = nil
     }
 
     func editCandidate() {

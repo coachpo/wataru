@@ -22,18 +22,17 @@
 
 ```bash
 (
-  set -eu
+  set -euC
   umask 077
   D="$HOME/.wataru/identity"
   mkdir -p "$D"
-  node -e 'const fs = require("node:fs"), crypto = require("node:crypto");
-    fs.writeFileSync(process.argv[1], crypto.randomBytes(32).toString("base64url") + "\n", {flag:"wx",mode:0o600})' "$D/client.token"
+  head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=' > "$D/client.token"
 )
 ```
 
 ## 服务器证书
 
-有可用证书时，把 PEM 证书链和匹配私钥放到表中位置，示例的 `--server-name` 换成实际的 DNS 或 IP SAN。服务端需要能直接读取私钥，CLI 不接收解锁口令。使用 Node.js 默认信任的 CA 时，客户端省略 `--ca-file`。
+有可用证书时，把 PEM 证书链和匹配私钥放到表中位置，示例的 `--server-name` 换成实际的 DNS 或 IP SAN。服务端需要能直接读取私钥，CLI 不接收解锁口令。使用公共 CA 签发的证书时，客户端省略 `--ca-file`；此时只信任内核内置的公共根证书。签发者不在其中，或只装进了系统信任库时，仍要用 `--ca-file` 指定。
 
 ### 用私有 CA 签发
 

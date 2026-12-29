@@ -2,35 +2,51 @@
 # 仅在本次实验专用的无外网 Docker 网络空间运行。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ -f /.dockerenv && $(ls /sys/class/net) == lo ]] || {
-  echo '需要隔离的 Docker --network none' >&2
-  exit 1
-}
+source tests/lab/network.sh
+usage='用法: bin/test-network [--binaries 目录] [all|tcp|bridge|packet [秒数]|weak|outage|performance [policy|rules]|soak [秒数]|soak-udp [秒数]]'
+binaries=
+if [[ ${1:-} == --binaries ]]; then
+  # 目录内已有同一源码构建的 wataru-core 与 wataru-lab，多项实验不必各自构建。
+  binaries=$(realpath "${2:?$usage}")
+  shift 2
+fi
+case "${1:-all}" in
+  all|tcp|soak) require_exit_name ;;
+  performance) if [[ ${2:-} != rules ]]; then require_exit_name; fi ;;
+esac
+if [[ -z "$binaries" ]]; then
+  target=$(realpath -m "${CARGO_TARGET_DIR:-core/target}")
+  cargo build --locked --offline --release --manifest-path core/Cargo.toml --target-dir "$target" \
+    -p wataru-app -p wataru-lab
+  binaries="$target/release"
+fi
+export WATARU_CORE="$binaries/wataru-core" WATARU_LAB="$binaries/wataru-lab"
 case "${1:-all}" in
   all)
-    for suite in tcp packet weak outage performance; do bin/test-network "$suite"; done ;;
+    for suite in tcp bridge packet weak outage performance; do bin/test-network --binaries "$binaries" "$suite"; done ;;
   tcp)
-    for mode in A B; do (cd core && node test/netem.js "$mode"); done ;;
+    for model in A B; do "$WATARU_LAB" tcp "$model"; done ;;
+  bridge)
+    # 先中断 Python，让它有机会撤销临时地址并停止监管者。
+    timeout --signal=INT --kill-after=30 300 python3 -IB tests/integration/bridge.py --core "$WATARU_CORE" ;;
   packet)
     bash tests/network/linux-check "${@:2}" ;;
   weak|outage)
     work=$(mktemp -d)
     trap 'if [[ -f $work/wataru-tun ]]; then unlink "$work/wataru-tun"; fi; rmdir "$work"' EXIT
     cc -std=c11 -O2 -Wall -Wextra -Werror networking/packet/linux/tun.c -o "$work/wataru-tun"
-    script=weak
-    if [[ $1 == outage ]]; then script=weak-outage; fi
-    node "tests/network/$script.js" "$work/wataru-tun" ;;
+    "$WATARU_LAB" "$1" "$work/wataru-tun" ;;
   performance)
     case "${2:-}" in
-      ""|policy) (cd core && node ../tests/network/performance.js "${@:2}") ;;
-      rules) node --expose-gc tests/network/performance-rules.js ;;
-      *) echo '用法: bin/test-network performance [policy|rules]' >&2; exit 2 ;;
+      ""|policy) "$WATARU_LAB" performance "${@:2}" ;;
+      rules) "$WATARU_LAB" rules ;;
+      *) echo "$usage" >&2; exit 2 ;;
     esac ;;
   soak)
-    for mode in A B; do (cd core && node test/soak.js "$mode" "${2:-1800}"); done ;;
+    for model in A B; do "$WATARU_LAB" soak "$model" "${2:-1800}"; done ;;
   soak-udp)
-    node tests/network/performance-udp.js "${2:-1800}" ;;
+    "$WATARU_LAB" soak-udp "${2:-1800}" ;;
   *)
-    echo '用法: bin/test-network [all|tcp|packet [秒数]|weak|outage|performance [policy|rules]|soak [秒数]|soak-udp [秒数]]' >&2
+    echo "$usage" >&2
     exit 2 ;;
 esac

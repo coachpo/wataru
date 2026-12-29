@@ -1,0 +1,24 @@
+[package]
+name = "wataru-fetch"
+description = "规则更新和订阅下载使用的 HTTPS GET"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+wataru-base.workspace = true
+wataru-http1.workspace = true
+wataru-policy.workspace = true
+wataru-tls.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

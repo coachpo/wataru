@@ -1,7 +1,7 @@
 # UDP 与 IP 隧道协议
 
 > **读取时机**：改动 UDP/IP 能力协商、报文边界、取消或设备接口之前
-> **适用路径**：`core/src/packet/**`、`core/src/tunnel/protocol.js`、`networking/packet/linux/**`、`apps/macos/Extensions/Packet*.swift`
+> **适用路径**：`core/crates/tunnel/src/packet/**`、`core/crates/tunnel/src/frame.rs`、`core/crates/tunnel/src/handshake.rs`、`core/crates/tunnel/src/link.rs`、`core/crates/tunnel/src/open.rs`、`core/crates/tunnel/src/proto.rs`、`core/crates/server/src/session.rs`、`core/crates/server/src/tun.rs`、`networking/packet/linux/**`、`apps/macos/Extensions/Packet*.swift`
 
 Wataru 在同一个出口监听端口上以 ALPN 区分两种协议。传输线路只提供双向字节流，不终止内层 TLS；外层使用了 UDP、WebRTC 或 QUIC，不等于应用可以发送 UDP。
 
@@ -34,7 +34,7 @@ Wataru 在同一个出口监听端口上以 ALPN 区分两种协议。传输线�
 
 不认识的类型、非法长度、残帧、重复 END 及 END 后除完整空心跳外的任何数据均为协议错误。双向 END 前发生的 TLS EOF 或复位均表示会话中断。双向 END 后等待实际 TLS 关闭。IP 组件输入已排空、输出已交付且进程正常退出，出口才会正常结束 IP 会话。
 
-完成协商后，心跳周期取双方存活超时较小值的三分之一（向下取整，至少 1 毫秒）。每一端独立判断对端沉默期限。主动停读期间用排空期限约束背压；心跳不会延长排空期限或在收到 END 后无限保留另一方向。
+完成协商后，心跳周期取双方存活超时较小值的三分之一（至少 1 毫秒）。每一端独立判断对端沉默期限。主动停读期间用排空期限约束背压；心跳不会延长排空期限或在收到 END 后无限保留另一方向。
 
 等待 AUTH 应答时撤销，客户端用 TLS `close_notify` 通知出口，不发送 OPEN。通过认证且尚未发 END 时，客户端在可写的 TLS 中尽力发送 CANCEL，最多等待本端存活期限和 2 秒中的较小值。写入完成不证明对端已释放接口；外层彻底断开时依靠远端连接关闭或存活超时回收。参见[协议与取消验证](protocol-e2e.md)。
 
@@ -50,7 +50,7 @@ Wataru 在同一个出口监听端口上以 ALPN 区分两种协议。传输线�
 
 服务端 DATA 前缀：`status:u8 | capabilities:u8 | mtu:u16`。能力位 `0x01` 表示 UDP，`0x02` 表示 IP，其余位必须为 0。未启用 IP 时 MTU 为 0；启用时返回出口上限，IP 成功响应返回双方允许的较小值。缺少所请求能力但声称成功、MTU 非法或超过请求值，均不能交付会话。
 
-- `00` 成功。UDP 仅表示已在出口解析并[绑定指定对端](https://nodejs.org/api/dgram.html#socketconnectsyncport-address)，不证明应用收到数据或能够响应。IP 表示本次 Linux 虚拟接口已就绪，不证明出口公网路由可用。
+- `00` 成功。UDP 仅表示已在出口解析并[绑定指定对端](https://man7.org/linux/man-pages/man2/connect.2.html)，不证明应用收到数据或能够响应。IP 表示本次 Linux 虚拟接口已就绪，不证明出口公网路由可用。
 - `01` 至 `08` 对应 [TCP 结果码](../core/docs/tcp.md#目标与结果)，其中 `07` 表示出口未启用请求的能力（`ERR_TUNNEL_CAPABILITY`）。
 - `09` 表示 Linux 接口未能建立（`ERR_TUN_DEVICE`），例如已有 IP 会话、缺少权限或转发未开启。`0a` 表示 UDP 目标解析错误或超时（`ERR_TARGET_DNS`）。
 
@@ -68,6 +68,6 @@ IP 隧道直接承载 TCP、UDP、QUIC 等 IP 流量，不依赖单目标 UDP �
 
 ## 实现与验证
 
-- [客户端](../core/src/packet/client.js)的 `openPacket(config, request)` 返回出口能力、MTU 与本次实际拨号 IP `peerAddress`。后者可能是回环地址，不是 UU 或 Cloudflare 公网端点清单。UDP 和 IP 另返回双向长度前缀字节流；流的 `data` 回调边界不是协议边界。正常退出用 `end()` 并等待 `finished()`，撤销使用 `AbortSignal` 或 `destroy()`。
-- [隔离源码副本](../CONTRIBUTING.md)中运行 `node --test core/test/packet-client.test.js core/test/packet.test.js`，核对独立线上字节向量、拒绝路径、回收、背压与双栈 UDP。测试中的管道组件仅验证协议，不证明真实 TUN 可用。
+- [客户端](../core/crates/tunnel/src/open.rs)的 `open_packet` 返回隧道，以及出口给出的能力与 MTU。`Tunnel::peer` 是本次实际拨号地址，可能是回环地址，不是 UU 或 Cloudflare 公网端点清单。能力探测返回时会话已经正常关闭；UDP 和 IP 的隧道双向传递长度前缀字节流，每次读取的边界不是协议边界。正常退出用 `finish` 并等待 `closed`，撤销使用 `Abort` 或 `destroy`；双向 END 完成前丢弃隧道也按撤销处理。
+- 在[隔离环境](../CONTRIBUTING.md#验证命令)中运行 `bin/test-core -p wataru-tunnel -p wataru-server`，核对拒绝路径、回收、背压与双栈 UDP。测试中的替身组件仅验证协议，不证明真实 TUN 可用。不带参数的 `bin/test-core` 另用[独立协议实现](../tests/integration/wire.py)双向核对线上字节。
 - 在专属的无外网 Linux 网络空间运行 `bin/test-network packet`、`bin/test-network weak`、`bin/test-network outage`，以及[四进程互通](uu-e2e.md#一次跑完-uu-与内核互通)。实际 Cloudflare 客户端的本地 WSS 检查见[传输线路](transports.md#离线验证)。离线检查不能替代真实账号、Apple 系统扩展与跨网验收。

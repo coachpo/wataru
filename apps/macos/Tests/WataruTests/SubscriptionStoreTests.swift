@@ -19,7 +19,7 @@ private func nested(_ address: String?) -> ImportedRules {
     return ImportedRules(rules: [rule], providers: [provider], policies: ["Route"], groups: [])
 }
 
-/// 代替远端及 Rust 语法层，匹配和参考目标校验仍由随包 Node 脚本执行。
+/// 代替远端和语法解析，匹配和参考目标仍由真实内核校验。
 private final class FeedFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var data: [String: Data] = [:]
@@ -36,11 +36,8 @@ private final class FeedFixture: @unchecked Sendable {
         }
     }
 
-    var tools: SubscriptionTools {
-        var tools = SubscriptionTools.bundled(runtime: RuntimeConfig(
-            nodePath: ProcessInfo.processInfo.environment["WATARU_TEST_NODE"]!,
-            projectPath: ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"]!
-        ))
+    func tools() throws -> SubscriptionTools {
+        var tools = SubscriptionTools.bundled(runtime: RuntimeConfig(corePath: try TestCore.path()))
         tools.download = { [self] request in
             try lock.withLock {
                 calls.append(request)
@@ -69,7 +66,7 @@ struct SubscriptionStoreTests {
         defer { try? fs.removeItem(at: folder) }
         let context = ConfigStore(directory: folder)
         let feed = FeedFixture()
-        let store = SubscriptionStore(tools: feed.tools)
+        let store = SubscriptionStore(tools: try feed.tools())
         store.availableTargets = { ["primary"] }
         store.activate(context)
         defer { store.deactivate() }
@@ -213,7 +210,7 @@ struct SubscriptionStoreTests {
             #expect(store.sources.isEmpty)
             await store.apply(mapping: ["DIRECT": "direct"])
             #expect(store.activeTargets.isEmpty)
-            let stale = SubscriptionStore(tools: fixture.tools)
+            let stale = SubscriptionStore(tools: try fixture.tools())
             stale.availableTargets = { ["primary"] }
             stale.activate(context)
             defer { stale.deactivate() }
@@ -382,7 +379,7 @@ struct SubscriptionStoreTests {
             try fixture.set(feed, flat(["beta.example", "gamma.example"]))
             let (events, gate) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
             var iterator = events.makeAsyncIterator()
-            var tools = fixture.tools
+            var tools = try fixture.tools()
             let fetch = tools.download
             tools.download = { request in
                 await withCheckedContinuation { wait in gate.yield(wait) }

@@ -61,7 +61,7 @@ protocol LocalTunLease: Sendable {
 
 extension LocalTunServiceClient: LocalTunLease {}
 
-/// 服务只持有路由与 DNS 的所有权。数据面进程、Node 和进程归属查询都以当前用户运行。
+/// 服务只持有路由与 DNS 的所有权。数据面、选路和进程归属查询都以当前用户运行。
 final class LocalTunWorker: Sendable {
     let process: Process
     let events: FileHandle
@@ -74,9 +74,9 @@ final class LocalTunWorker: Sendable {
         let group = DispatchGroup()
         process = child
         exited = group
-        child.executableURL = programs.stack
-        child.currentDirectoryURL = programs.stack.deletingLastPathComponent()
-        child.arguments = [programs.node.path, programs.policy.path]
+        child.executableURL = programs.core
+        child.currentDirectoryURL = programs.core.deletingLastPathComponent()
+        child.arguments = ["local-tun"]
         child.environment = programs.environment.merging(
             ["WATARU_LOCAL_TUN_CONFIG_PATH": files.configuration.path]) { _, path in path }
         child.standardInput = device
@@ -174,9 +174,9 @@ extension LocalTunPrograms {
     func preview(_ request: Preview, validating: Bool = false) throws -> LocalTunDecision {
         let child = Process()
         let input = Pipe(), output = Pipe()
-        child.executableURL = node
-        child.currentDirectoryURL = policy.deletingLastPathComponent()
-        child.arguments = [policy.path, validating ? "--validate" : "--preview"]
+        child.executableURL = core
+        child.currentDirectoryURL = core.deletingLastPathComponent()
+        child.arguments = ["local-tun", validating ? "--validate" : "--preview"]
         child.environment = environment
         child.standardInput = input
         child.standardOutput = output

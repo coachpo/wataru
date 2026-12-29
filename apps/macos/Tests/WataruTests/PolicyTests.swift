@@ -143,13 +143,11 @@ struct PolicyTests {
     }
 
     @MainActor
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"] != nil))
+    @Test(.enabled(if: TestCore.isAvailable))
     func connectionSeedStaysInDraftUntilSavedByTheNativeEditor() async throws {
-        let root = try #require(ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"])
-        let node = try #require(ProcessInfo.processInfo.environment["WATARU_TEST_NODE"])
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = ConfigStore(directory: directory, runtime: .init(nodePath: node, projectPath: root))
+        let store = ConfigStore(directory: directory, runtime: .init(corePath: try TestCore.path()))
         let config = configured()
         _ = try store.save(ConfigRecord(current: config))
         let model = AppModel(store: store)
@@ -188,13 +186,11 @@ struct PolicyTests {
     }
 
     @MainActor
-    @Test(.enabled(if: ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"] != nil))
+    @Test(.enabled(if: TestCore.isAvailable))
     func nativePreviewUsesTheCoreEngineWithoutActivatingCapture() async throws {
-        let root = try #require(ProcessInfo.processInfo.environment["WATARU_FIXTURE_ROOT"])
-        let node = try #require(ProcessInfo.processInfo.environment["WATARU_TEST_NODE"])
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = ConfigStore(directory: directory, runtime: .init(nodePath: node, projectPath: root))
+        let store = ConfigStore(directory: directory, runtime: .init(corePath: try TestCore.path()))
         let model = AppModel(store: store)
         let profile = PolicyProfile(mode: .custom, defaultAction: .direct, rules: [
             .init(id: "app", type: .app, value: "app.test", action: .proxy, endpointID: "e", routeID: "b"),

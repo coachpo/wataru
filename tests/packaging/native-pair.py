@@ -1,7 +1,7 @@
 """Mac ARM 临时 Loopback 应用与隔离的原生 Linux ARM 成品包互通。只在另行授权的 Mac 上运行。"""
 
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -19,13 +19,46 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/support"))
+from console import Console
+
 VERSION = (ROOT / "VERSION").read_text().strip()
-NODE = json.loads((ROOT / "packaging/runtime/lock.json").read_text())["node"]["version"]
 APP = ROOT / "apps/macos/.build/Wataru Loopback.app"
 PACKAGE = f"wataru-v{VERSION}-linux-arm64.tar.gz"
 DOCKER = ["docker"]
 if Path("/Applications/OrbStack.app").is_dir() or shutil.which("orb"):
     DOCKER.extend(["--context", "orbstack"])
+
+
+# docker exec -i 不能在进程仍接收上传时用退出表示下行 EOF。
+# 下行用四字节长度分帧，零长度表示 FIN；每个方向最多暂存一块。
+CONNECT = """
+import os, select, signal, socket, sys
+signal.alarm(int(sys.argv[2]))
+link = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
+link.setblocking(False)
+os.set_blocking(1, False)
+routes = {0: link.fileno(), link.fileno(): 1}
+pending = {}
+while routes or pending:
+    inputs = [src for src, dst in routes.items() if dst not in pending]
+    ready, writable, _ = select.select(inputs, list(pending), [])
+    for dst in writable:
+        data = pending.pop(dst)
+        if rest := data[os.write(dst, data):]:
+            pending[dst] = rest
+    for src in ready:
+        data = os.read(src, 65536)
+        dst = routes[src]
+        if not data:
+            del routes[src]
+        if dst == 1:
+            pending[dst] = len(data).to_bytes(4, "big") + data
+        elif data:
+            pending[dst] = data
+        else:
+            link.shutdown(socket.SHUT_WR)
+"""
 
 
 def read_line(process):
@@ -70,7 +103,7 @@ class Exit:
 
     def prepare(self):
         files = [f"dist/{PACKAGE}", f"dist/{PACKAGE}.sha256", "tests/network/quic.py",
-                 "tests/dns/messages.js", "tests/packaging/paired-targets.cjs"]
+                 "tests/support/dns.py", "tests/packaging/paired-targets.py"]
         files.extend("core/test/fixtures/tls-" + name + ".pem" for name in ["ca", "server", "server-key"])
         with subprocess.Popen(["tar", "--no-xattrs", "--format=ustar", "-cf", "-", *files], cwd=ROOT, stdout=subprocess.PIPE,
                               env={"PATH": "/usr/bin:/bin", "COPYFILE_DISABLE": "1"}) as archive:
@@ -79,7 +112,7 @@ class Exit:
         self.run("bash", "-ec", 'cd dist; sha256sum --strict -c "$1.sha256"; tar -xzf "$1" -C ..',
                  "--", PACKAGE)
         versions = self.cli("version")
-        assert (versions["wataru"], versions["node"], versions["arch"]) == (VERSION, NODE, "arm64")
+        assert (versions["wataru"], versions["arch"]) == (VERSION, "arm64")
         return self.cli("setup", "--udp", "--tun", "--mtu", "1280")
 
     def exercise(self, peer, kind, version, dns):
@@ -103,8 +136,6 @@ class Exit:
 
 @contextmanager
 def forward(linux, port):
-    # 只有回环监听；Docker stdio 透明转发 TLS 字节。允许一端先关闭读取方向，
-    # 否则出口先发 FIN 时，另一方向尚未交付的 TLS 关闭记录会写到已关闭的 socket。
     failures = []
 
     class Server(socketserver.ThreadingTCPServer):
@@ -113,13 +144,38 @@ def forward(linux, port):
 
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
-            subprocess.run([*linux.command, "wataru/lib/native-node", "-e", """
-                const socket = require('node:net').connect({
-                  port: Number(process.argv[1]), host: '127.0.0.1', allowHalfOpen: true,
-                });
-                process.stdin.pipe(socket);
-                socket.pipe(process.stdout);
-            """, str(port)], stdin=self.request, stdout=self.request, check=True, timeout=120)
+            args = [*linux.command, "python3", "-IBc", CONNECT, str(port), "120"]
+            with subprocess.Popen(args, stdin=self.request, stdout=subprocess.PIPE) as child:
+                # 容器内的 alarm 管不到 Docker 客户端或宿主端阻塞的 sendall。
+                def expire():
+                    child.kill()
+                    with suppress(OSError):
+                        self.request.shutdown(socket.SHUT_RDWR)
+
+                limit = threading.Timer(125, expire)
+                limit.start()
+                try:
+                    complete = self.download(child.stdout)
+                    if code := child.wait():
+                        raise subprocess.CalledProcessError(code, args)
+                    if not complete:
+                        raise EOFError("中继下行在 FIN 前截断")
+                finally:
+                    limit.cancel()
+                    if child.poll() is None:
+                        child.kill()
+
+        def download(self, stream):
+            while len(header := stream.read(4)) == 4:
+                size = int.from_bytes(header, "big")
+                if not size:
+                    self.request.shutdown(socket.SHUT_WR)
+                    return True
+                data = stream.read(size)
+                if len(data) != size:
+                    break
+                self.request.sendall(data)
+            return False
 
     with Server(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever)
@@ -144,7 +200,7 @@ def client(call, config):
 
 
 def check_flows(linux, config, call, isolated):
-    with process([*linux.command, "wataru/lib/native-node", "tests/packaging/paired-targets.cjs"]) as origin:
+    with process([*linux.command, "python3", "-IB", "tests/packaging/paired-targets.py"]) as origin:
         targets = read_line(origin)
         challenges = json.loads(targets)
         fixed = dict(config, capture={"mode": "manual"}, fixedTarget="127.0.0.1:8080", policy={"mode": "direct"})
@@ -192,17 +248,11 @@ def test(work, linux):
     subprocess.run(["ditto", APP, app], check=True, **isolated)
     subprocess.run([sys.executable, "-IB", verify, app, "loopback", "LOCALBUILD"], check=True, **isolated)
     subprocess.run(["bash", ROOT / "tests/packaging/build-peer.sh"], check=True, **isolated)
-    control = [app / "Contents/Helpers/node", app / "Contents/Resources/core/desktop.js",
-               "--state-dir", env["TUNNEL_STATE_DIR"]]
 
     def call(action, **fields):
-        request = dict(action=action, requestID=str(uuid.uuid4()), **fields)
-        with process(control, **isolated) as child:
-            child.stdin.write(json.dumps(request).encode() + b"\n")
-            child.stdin.flush()
-            reply = json.loads(read_line(child))
-            assert reply["requestID"] == request["requestID"] and reply["outcome"] == "succeeded", reply.get("error")
-            return reply["data"]
+        # 每次使用全新的适配器，模拟界面退出后重新认领后台。
+        with Console(app / "Contents/Helpers/wataru-core", env["TUNNEL_STATE_DIR"], timeout=60, **isolated) as console:
+            return console.call(action, **fields)
 
     info = linux.prepare()
     route = dict(id="pipe", kind="tcp", endpointID="linux", serverName=info["serverName"], dialHost="127.0.0.1")

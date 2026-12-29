@@ -4,6 +4,7 @@
 
 ## 开启前
 
+- 先按出口手册（软件包根目录的 `README.md`）核对系统要求并完成安装。
 - 使用专用双栈 Linux 出口或独立网络空间，确认有可用的 IPv4 和 IPv6 出网路径。保留接口名 `wataru0`、网段 `10.77.0.0/30`、`fd77:7761:7461:7275::/126`，不得与现有地址、路由重叠。Linux 为 `.1`、`::1`，Mac 为 `.2`、`::2`。每个网络空间同时接待一个 IP 会话，独立 TCP / UDP 会话不占此位置。
 - 需要 Linux TUN 驱动、可读写的 `/dev/net/tun`、`setcap` / `getcap`（Debian：`libcap2-bin`）、支持文件能力的安装目录。下文检查用到 `ip`、`sysctl`（Debian：`iproute2`、`procps`）。使用附带 NAT 工具还需要 Bash、`flock` 和支持 `inet` NAT 的 `nftables`。容器只给本出口映射 `/dev/net/tun` 并放行 `NET_ADMIN` 能力上限，不要使用宿主网络或共享本机命名空间。
 - `--allow-target` 是内层 TCP 出口限制，不适用于 UDP 或完整 IP，也不约束其他独立 UU 映射。启用该限制时出口拒绝同时配置 UDP 或 TUN。IP 会话可访问 Linux 本机和允许转发的网络；如需进一步约束，在出口原有防火墙上明确配置 INPUT / FORWARD 策略。
@@ -69,7 +70,7 @@ WantedBy=multi-user.target
 
 ## 启动与诊断
 
-以下命令从软件包根目录执行。只让专用服务用户组运行 helper，示例组名为 `wataru`。软件包应由管理员安装，确认该组仅含运行出口的用户。不要向 Node、UU 或 cloudflared 授予网络管理能力。
+以下命令从软件包根目录执行。只让专用服务用户组运行 helper，示例组名为 `wataru`。软件包应由管理员安装，确认该组仅含运行出口的用户。不要向 `wataru`、`uu-host` 或 `cloudflared` 授予网络管理能力。
 
 ```bash
 sudo chown root:wataru bin/wataru-tun
@@ -98,4 +99,5 @@ bin/wataru ip status
 
 1. 断开 Mac 的 IP 会话，停用出口服务。helper 退出自动释放虚拟接口和对应的连接路由，包括异常退出。管理员准备的转发、回程规则独立于每次建链，重连不反复修改全局设置。
 2. 手动安装的 NAT 表用 `sudo bin/wataru-tun-network down` 停用。若由可选系统单元管理，改用 `sudo systemctl disable --now wataru-nat.service`，卸载时一并移除对应单元和脚本副本并执行 `sudo systemctl daemon-reload`。工具按当前网络空间在 `/run` 下保存规则快照，忽略计数器变化；接口仍在使用、没有快照或规则已被外部修改时拒绝删除。出现冲突请对照 `sudo nft -asn list table inet wataru` 和原配置人工确认，不要清空规则集。
-3. 不再提供 IP 出口时执行 `bin/wataru setup --no-tun`、`sudo setcap -r bin/wataru-tun`，按上文恢复专用网络空间，再按需启动 TCP 服务。升级替换二进制后，核对并重新配置 helper 的属主、权限和文件能力。
+3. 不再提供 IP 出口时执行 `bin/wataru setup --no-tun`、`sudo setcap -r bin/wataru-tun`，按上文恢复专用网络空间，再按需启动 TCP 服务。
+4. 升级、回退或从携带 Node.js 的候选包切换时，软件包目录随之改变，而属主、权限和文件能力只属于原目录中的文件。先断开 IP 会话并停止服务，按出口手册切换安装，再对新目录的 `bin/wataru-tun` 重新执行上文的 `chown`、`chmod`、`setcap` 和 `--check`。转发、NAT 规则和接口地址不随软件包改变，无需重做。确认不再使用旧目录后，用 `sudo setcap -r` 撤销其中 helper 的能力；仍保留它作为回退点时，退回后同样先用 `--check` 核对。

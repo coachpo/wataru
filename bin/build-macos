@@ -59,25 +59,10 @@ cp "$products/Wataru" "$contents/MacOS/"
 cp "$products/WataruNetwork" "$extension/Contents/MacOS/"
 cp -R "$products/Wataru_Wataru.bundle" "$contents/Resources/"
 cp "$transport/LICENSE" "$contents/Resources/uu-client-LICENSE"
-python3 -IB packaging/macos/stage.py "$contents/Resources"
 python3 -IB packaging/runtime/fetch.py darwin "$arch" "$contents/Helpers"
 cp "$products/LocalTunService" "$products/LocalTunOwner" "$contents/Helpers/"
-
-build_local_helper() (
-  local manifest=$1 executable=$2 build
-  build=${CARGO_TARGET_DIR:-"$project/.build/cargo"}/"$executable"
-  export MACOSX_DEPLOYMENT_TARGET=14.0 CARGO_PROFILE_RELEASE_STRIP=none
-  local separator=$'\x1f' registry=${CARGO_HOME:-~/.cargo} sysroot
-  sysroot=$(rustc --print sysroot)
-  export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$PWD=wataru${separator}--remap-path-prefix=$registry=cargo${separator}--remap-path-prefix=$sysroot/lib/rustlib/src/rust=rust"
-  export CFLAGS="-ffile-prefix-map=$registry=cargo"
-  cargo fetch --locked --target "$target" --manifest-path "$manifest"
-  cargo build --locked --offline --release --target "$target" --manifest-path "$manifest" --target-dir "$build"
-  install -m 755 "$build/$target/release/$executable" "$contents/Helpers/$executable"
-  strip -S -x "$contents/Helpers/$executable"
-)
-build_local_helper networking/local-tun/stack/Cargo.toml local-tun-stack
-build_local_helper networking/rule-import/Cargo.toml rule-import
+cargo fetch --locked --target "$target" --manifest-path core/Cargo.toml
+bash packaging/macos/build-core.sh "$contents/Helpers/wataru-core"
 
 (
   cd "$transport"
@@ -85,6 +70,7 @@ build_local_helper networking/rule-import/Cargo.toml rule-import
   if [ "$application" = loopback ]; then set -- --loopback; else set --; fi
   bash scripts/package-macos.sh "$@" "$contents/Helpers/uu-client"
 )
+python3 -IB packaging/licenses/notices.py "$contents"
 
 # Bundle 身份、系统扩展名和 NEMachServiceName 必须作为整体切换。
 cp "$project/Info.plist" "$contents/"
@@ -115,11 +101,11 @@ for pt in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
 
-for helper in uu-client cloudflared local-tun-stack rule-import LocalTunOwner; do
+# 系统扩展与来源核验按这些签名标识识别 Wataru 自己的程序，改名须同步修改两处。
+for helper in wataru-core uu-client cloudflared LocalTunOwner; do
   codesign "${sign[@]}" --identifier "$identifier.$helper" "$contents/Helpers/$helper"
 done
 codesign "${sign[@]}" --identifier "$identifier.localtun" "$contents/Helpers/LocalTunService"
-codesign "${sign[@]}" --identifier "$identifier.node" --entitlements packaging/macos/Node.entitlements "$contents/Helpers/node"
 if (( distribution )); then
   render App.entitlements "$work/App.entitlements"
   render Network.entitlements "$work/Network.entitlements"

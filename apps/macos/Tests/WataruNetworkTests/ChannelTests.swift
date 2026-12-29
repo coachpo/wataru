@@ -9,7 +9,7 @@ import os
        .timeLimit(.minutes(1)))
 struct ChannelTests {
     @Test func streamPreservesBothEndsOfAHalfClose() async throws {
-        try await NodeFixture.run(scripted: true) { server in
+        try await CoreFixture.run(scripted: true) { server in
             let config = server.config
             async let served: Void = server.serve { peer in
                 let request = try peer.request()
@@ -42,7 +42,7 @@ struct ChannelTests {
     }
 
     @Test func targetCanFinishFirstAndStillReceiveAllUploads() async throws {
-        try await NodeFixture.run(scripted: true) { server in
+        try await CoreFixture.run(scripted: true) { server in
             async let served: Void = server.serve { peer in
                 _ = try peer.request()
                 try peer.write(Data("{\"ok\":true}\n".utf8) + Data([0, 0, 1, 41, 1, 0, 0]))
@@ -63,7 +63,7 @@ struct ChannelTests {
 
     @Test(arguments: [true, false])
     func tlsCloseBeforeBothEndsIsTruncation(peerEnded: Bool) async throws {
-        try await NodeFixture.run(scripted: true) { server in
+        try await CoreFixture.run(scripted: true) { server in
             async let served: Void = server.serve { peer in
                 _ = try peer.request()
                 let tail = peerEnded ? Data([1, 0, 0]) : Data([0, 0, 2, 55])
@@ -83,7 +83,7 @@ struct ChannelTests {
     }
 
     @Test func truncatedDatagramNeverLooksLikeACompleteOne() async throws {
-        try await NodeFixture.run(scripted: true) { server in
+        try await CoreFixture.run(scripted: true) { server in
             let config = server.config
             async let served: Void = server.serve { peer in
                 let request = try peer.request()
@@ -101,7 +101,7 @@ struct ChannelTests {
     }
 
     @Test func cancellingHandshakeReleasesTheBridge() async throws {
-        try await NodeFixture.run(scripted: true) { server in
+        try await CoreFixture.run(scripted: true) { server in
             let config = server.config
             let (greeting, accepted) = AsyncStream<Void>.makeStream()
             async let served: Void = server.serve { peer in
@@ -121,7 +121,7 @@ struct ChannelTests {
     }
 
     @Test func packetBurstMayShareAReadWithTheRouteTable() async throws {
-        try await NodeFixture.run(scripted: true) { server in
+        try await CoreFixture.run(scripted: true) { server in
             let config = server.config
             let packets = [Data([0x45, 0, 4, 255]) + Data(repeating: 0, count: 1275),
                            Data([0x60, 0, 0, 0, 4, 236]) + Data(repeating: 0, count: 1294)]
@@ -147,7 +147,7 @@ struct ChannelTests {
 
     @Test(arguments: [true, false])
     func routeFeedReplacesTheWholeTableThenReportsFailure(changeMTU: Bool) async throws {
-        try await NodeFixture.run(scripted: true) { server in
+        try await CoreFixture.run(scripted: true) { server in
             let config = server.config
             let initial = #"{"ok":true,"mtu":1280,"includedRoutes":["::/0"],"excludedRoutes":[],"dnsServers":[]}"#
             let changed = #"{"ok":true,"mtu":1280,"includedRoutes":["0.0.0.0/0"],"excludedRoutes":["203.0.113.1/32"],"dnsServers":["192.0.2.1"]}"#
@@ -186,7 +186,7 @@ struct ChannelTests {
     @Test(arguments: [true, false])
     func dnsProxyNeverTriesOriginalResolverOnSuccessOrFailure(success: Bool) async throws {
         let resolver = try LocalPeer()
-        try await NodeFixture.run(scripted: true) { bridge in
+        try await CoreFixture.run(scripted: true) { bridge in
             let exchange = DNSExchange(config: bridge.config, app: "org.example.client", component: false)
             let query = query
             let answer = answer
@@ -213,7 +213,7 @@ struct ChannelTests {
 
     @Test func dnsDirectSendsTheOriginalMessage() async throws {
         let resolver = try LocalPeer()
-        try await NodeFixture.run(scripted: true) { bridge in
+        try await CoreFixture.run(scripted: true) { bridge in
             let exchange = DNSExchange(config: bridge.config, app: nil, component: false)
             let query = query
             let answer = answer
@@ -237,7 +237,7 @@ struct ChannelTests {
 
     @Test func offlineExitFailsOnlyTheDNSQuestionWithoutLocalFallback() async throws {
         let resolver = try LocalPeer(udp: true)
-        try await NodeFixture.run(scripted: true) { bridge in
+        try await CoreFixture.run(scripted: true) { bridge in
             let exchange = DNSExchange(config: bridge.config, app: "org.example.proxy", component: false)
             async let denied: Void = bridge.serve { peer in
                 _ = try peer.request()
@@ -286,7 +286,7 @@ private final class LocalPeer: Sendable {
     }
 
     func config() throws -> BridgeConfiguration {
-        try BridgeConfiguration(NodeFixture.sampleParameters(port: Int(destination.port)))
+        try BridgeConfiguration(CoreFixture.sampleParameters(port: Int(destination.port)))
     }
 
     func hasRequest(timeout: Int32 = 0) -> Bool {

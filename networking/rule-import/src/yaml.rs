@@ -22,9 +22,7 @@ pub fn at(line: usize, reason: &str) -> String {
 impl Node {
     pub fn text(&self) -> Result<&str, String> {
         match &self.value {
-            Value::Text(value) if !value.is_empty() && !value.chars().any(char::is_control) => {
-                Ok(value)
-            }
+            Value::Text(value) if !value.is_empty() && !value.chars().any(char::is_control) => Ok(value),
             _ => Err(at(self.line, "需要非空的单行文本")),
         }
     }
@@ -44,9 +42,7 @@ impl Node {
     }
 
     pub fn require(&self, key: &'static str) -> Result<&Node, String> {
-        self.fields()?
-            .get(key)
-            .ok_or_else(|| at(self.line, &format!("缺少 {key}")))
+        self.fields()?.get(key).ok_or_else(|| at(self.line, &format!("缺少 {key}")))
     }
 }
 
@@ -57,11 +53,8 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn next(&mut self) -> Result<(Event<'a>, usize), String> {
-        let (event, span) = self
-            .parser
-            .next()
-            .ok_or("YAML 文档未结束")?
-            .map_err(|e| at(e.marker().line(), "YAML 语法错误"))?;
+        let (event, span) =
+            self.parser.next().ok_or("YAML 文档未结束")?.map_err(|e| at(e.marker().line(), "YAML 语法错误"))?;
         Ok((event, span.start.line()))
     }
 
@@ -100,10 +93,7 @@ impl<'a> Reader<'a> {
                 }
                 Value::Mapping(fields)
             }
-            Event::Alias(_)
-            | Event::Scalar(..)
-            | Event::MappingStart(..)
-            | Event::SequenceStart(..) => {
+            Event::Alias(_) | Event::Scalar(..) | Event::MappingStart(..) | Event::SequenceStart(..) => {
                 return Err(at(line, "不支持 YAML 锚点、别名或标签"));
             }
             _ => return Err(at(line, "YAML 结构错误")),
@@ -113,13 +103,8 @@ impl<'a> Reader<'a> {
 }
 
 pub fn parse(input: &str) -> Result<Node, String> {
-    let mut reader = Reader {
-        parser: Parser::new_from_str(input),
-        remaining: 250_000,
-    };
-    if reader.next()?.0 != Event::StreamStart
-        || !matches!(reader.next()?.0, Event::DocumentStart(_))
-    {
+    let mut reader = Reader { parser: Parser::new_from_str(input), remaining: 250_000 };
+    if reader.next()?.0 != Event::StreamStart || !matches!(reader.next()?.0, Event::DocumentStart(_)) {
         return Err("需要一个 YAML 文档".into());
     }
     let first = reader.next()?;
