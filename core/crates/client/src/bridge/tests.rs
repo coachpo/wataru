@@ -2,8 +2,6 @@
 
 #[path = "../../tests/support/reset.rs"]
 mod reset;
-#[path = "../../../tunnel/tests/support/mod.rs"]
-mod support;
 
 use super::*;
 use crate::{events::Publisher, metrics::Metrics};
@@ -92,6 +90,32 @@ async fn a_provider_that_stops_reading_the_initial_routes_releases_the_session()
     let mut bytes = vec![];
     provider.read_to_end(&mut bytes).await.unwrap();
     assert!(!bytes.is_empty() && !bytes.contains(&b'\n'));
+}
+
+#[tokio::test]
+async fn ip_end_interrupts_a_partial_confirmation_without_sending_a_second_reply() {
+    let (tunnel, mut peer) = against_raw(Alpn::Packet, LIFETIME).await;
+    let (mut bridge, mut provider) = tokio::io::duplex(8);
+    let fault = {
+        let response = confirm(&mut bridge, "{\"ok\":true,\"excludedRoutes\":[]}\n", STALL);
+        let mut sending = pin!(while_active(&tunnel, response));
+        assert!(within(Duration::ZERO, &mut sending).await.is_none());
+        peer.write_all(&END_FRAME).await.unwrap();
+        peer.flush().await.unwrap();
+        soon(tunnel.ended()).await;
+        within(Duration::ZERO, sending).await.expect("仍在等扩展读取").unwrap_err()
+    };
+    assert_eq!(fault.code(), "ERR_TUNNEL_CLOSED");
+    drop(bridge);
+    let mut prefix = Vec::new();
+    provider.read_to_end(&mut prefix).await.unwrap();
+    assert_eq!(prefix, b"{\"ok\":tr");
+    let exit = async {
+        assert_eq!(read_all(&mut peer).await, (END_FRAME.to_vec(), true));
+        peer.shutdown().await.unwrap();
+    };
+    soon(async { tokio::join!(release_pending(&tunnel, &fault), exit) }).await;
+    assert!(tunnel.observer().is_closed());
 }
 
 #[tokio::test(start_paused = true)]

@@ -193,11 +193,22 @@ async fn a_dual_stack_listener_reports_mapped_addresses() {
 
 /// 只有一条线路的选路。`mode` 是没有命中规则时的去向，`exit` 是线路的端点，`resolver` 是本机的名称解析。
 fn network(mode: &str, exit: SocketAddr, common: &Common, resolver: Resolver, notify: Option<Notify>) -> Arc<Network> {
+    network_for("transparent", mode, exit, common, resolver, notify)
+}
+
+fn network_for(
+    capture: &str,
+    mode: &str,
+    exit: SocketAddr,
+    common: &Common,
+    resolver: Resolver,
+    notify: Option<Notify>,
+) -> Arc<Network> {
     let line =
         json!({"id": "tcp", "endpointID": "exit", "kind": "tcp", "dialHost": exit.ip(), "dialPort": exit.port()});
     let profile = json!({
         "routes": [line], "endpointID": "exit", "selectedRouteID": "tcp", "routePolicy": "locked",
-        "policy": {"mode": mode}, "capture": {"mode": "transparent"},
+        "policy": {"mode": mode}, "capture": {"mode": capture},
     });
     let mut state = line;
     (state["state"], state["componentGeneration"]) = (json!("ready"), json!(1));
@@ -435,25 +446,27 @@ async fn proxied_names_are_never_looked_up_locally() {
 /// 系统扩展经本机桥接入的一侧。
 struct Extension {
     metrics: Arc<Metrics>,
+    supervisor: ipc::Sender,
     messages: ipc::Receiver,
     bridge: Value,
 }
 
 impl Extension {
     /// `mode` 是没有命中规则时的去向，`exit` 是唯一一条线路的端点。
-    async fn start(mode: &str, exit: SocketAddr) -> Self {
-        let ((_, messages), peer) = ipc::pair().unwrap();
-        let desktop = Desktop::new(ipc::adopt(peer).unwrap().0);
+    async fn start(capture: &str, mode: &str, exit: SocketAddr) -> Self {
+        let ((supervisor, messages), peer) = ipc::pair().unwrap();
+        let (sender, inbox) = ipc::adopt(peer).unwrap();
+        let desktop = Desktop::new(sender);
         let common =
             Common { host: HOST.into(), port: 0, connect: LONG, heartbeat: LONG, stall: LONG, max_connections: 0 };
-        let network = network(mode, exit, &common, Resolver::new(Duration::ZERO), None);
+        let network = network_for(capture, mode, exit, &common, Resolver::new(Duration::ZERO), None);
+        tokio::spawn(desktop.clone().listen(inbox, Some(network.clone()), exit, false));
         let metrics = desktop.metrics.clone();
         let bridge = bridge::start(&common, network, desktop, 0, &BridgeIdentity::create()).await.unwrap();
-        Self { metrics, messages, bridge }
+        Self { metrics, supervisor, messages, bridge }
     }
 
-    /// 发出一个请求，等到内核确认接管。
-    async fn open(&self, request: Value) -> TlsStream<TcpStream> {
+    async fn request(&self, request: Value) -> TlsStream<TcpStream> {
         let decode = |key: &str| STANDARD.decode(self.bridge[key].as_str().unwrap()).unwrap();
         let mut roots = RootCertStore::empty();
         roots.add(CertificateDer::from(decode("certificate"))).unwrap();
@@ -470,6 +483,12 @@ impl Extension {
         tls.write_all(&decode("token")).await.unwrap();
         assert_eq!(soon(tls.read_u8()).await.unwrap(), 0, "令牌没有得到确认");
         tls.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        tls
+    }
+
+    /// 发出一个请求，等到内核确认接管。
+    async fn open(&self, request: Value) -> TlsStream<TcpStream> {
+        let mut tls = self.request(request).await;
         let mut answer = [0; 12];
         soon(tls.read_exact(&mut answer)).await.unwrap();
         assert_eq!(&answer, b"{\"ok\":true}\n");
@@ -479,6 +498,77 @@ impl Extension {
     async fn event(&mut self) -> Value {
         soon(self.messages.recv::<Value>()).await.unwrap()["event"].take()
     }
+}
+
+/// 先接通出口，扣住监管者的外层采样，尚未向扩展确认。
+async fn pending_ip() -> (Extension, TlsStream<TcpStream>, wataru_tunnel::Tunnel, Value) {
+    use wataru_base::config::Token;
+    use wataru_tls::ServerTls;
+    use wataru_tunnel::{handshake::admit, packet::Request};
+
+    let listener = listen(HOST, 0).await.unwrap();
+    let mut extension = Extension::start("tun", "proxy", listener.address).await;
+    let ip = extension.request(json!({"kind": "ip"})).await;
+    let read = |file| std::fs::read(format!("{FIXTURES}/{file}")).unwrap();
+    let server = ServerTls::new(&read("tls-server.pem"), &read("tls-server-key.pem")).unwrap();
+    let (tls, _) = server.accept(soon(listener.socket.accept()).await.unwrap().0).await.unwrap();
+    let tunnel = admit(tls, &Token::parse(TOKEN).unwrap(), LONG, LONG).await.unwrap();
+    assert_eq!(soon(Request::read(&tunnel)).await.unwrap(), Request::Ip { mtu: 1280 });
+    tunnel.push(&[0, 2, 5, 0][..]).unwrap();
+    let refresh = soon(extension.messages.recv::<Value>()).await.unwrap();
+    assert_eq!(refresh["type"], "refreshOutside");
+    (extension, ip, tunnel, refresh["id"].clone())
+}
+
+#[tokio::test]
+async fn ip_end_before_confirmation_refuses_the_bridge_without_waiting_for_outside() {
+    let (mut extension, mut ip, tunnel, _) = pending_ip().await;
+    tunnel.finish();
+    let event = extension.event().await;
+    assert_eq!((&event["kind"], &event["code"]), (&json!("tunnel.failed"), &json!("ERR_TUNNEL_CLOSED")));
+    assert_eq!(soon(tunnel.read()).await.unwrap(), None, "没有收到反向 END");
+    soon(tunnel.closed()).await.unwrap();
+    let mut routes = extension.request(json!({"kind": "routes"})).await;
+    for channel in [&mut ip, &mut routes] {
+        let mut response = Vec::new();
+        soon(channel.read_to_end(&mut response)).await.unwrap();
+        let refused = serde_json::from_slice::<Value>(&response).unwrap();
+        assert_eq!(refused, json!({"ok": false, "code": "ERR_TUNNEL_CLOSED"}));
+    }
+    let metrics = sample(&extension.metrics);
+    assert_eq!(metrics["activeCount"], 0);
+    assert_eq!(metrics["recentClosed"], json!([]));
+}
+
+#[tokio::test]
+async fn ip_end_after_confirmation_delivers_the_final_packet_before_closing() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (mut extension, mut ip, tunnel, id) = pending_ip().await;
+    extension.supervisor.send(&json!({"type": "outside", "id": id, "states": []}));
+    let mut response = String::new();
+    soon(BufReader::new(&mut ip).read_line(&mut response)).await.unwrap();
+    let plan = serde_json::from_str::<Value>(&response).unwrap();
+    assert_eq!((&plan["ok"], &plan["mtu"]), (&json!(true), &json!(1280)));
+    let mut routes = extension.open(json!({"kind": "routes"})).await;
+    let mut update = String::new();
+    soon(BufReader::new(&mut routes).read_line(&mut update)).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&update).unwrap(), plan);
+    assert_eq!(extension.event().await["kind"], "tunnel.opened");
+    let mut packet = vec![0; 22];
+    packet[..6].copy_from_slice(&[0, 20, 0x45, 0, 0, 20]);
+    tunnel.push(packet.clone()).unwrap();
+    tunnel.finish();
+    let mut received = Vec::new();
+    soon(ip.read_to_end(&mut received)).await.unwrap();
+    assert_eq!(received, packet);
+    assert_eq!(soon(tunnel.read()).await.unwrap(), None);
+    soon(tunnel.closed()).await.unwrap();
+    assert_eq!(sample(&extension.metrics)["activeCount"], 1);
+    ip.shutdown().await.unwrap();
+    assert_eq!(extension.event().await["kind"], "tunnel.closed");
+    let metrics = sample(&extension.metrics);
+    assert_eq!((&metrics["activeCount"], &metrics["downBytes"]), (&json!(0), &json!(20)));
 }
 
 /// 桥上看到的是扩展自己的连接，不是应用的，拿它的端口会查到错误的来源进程。数据报会话两样都不给出。
@@ -495,7 +585,7 @@ async fn flows_from_the_extension_carry_no_socket_of_their_own() {
         // 端口与出口相同，也不能把出口当作目标。
         ("proxy", json!({"kind": "tcp", "host": "192.0.2.1", "port": exit.port()}), "TCP", Value::Null),
     ] {
-        let mut extension = Extension::start(mode, exit).await;
+        let mut extension = Extension::start("transparent", mode, exit).await;
         let granting = async {
             if mode == "proxy" {
                 let session = gateway.next().await;

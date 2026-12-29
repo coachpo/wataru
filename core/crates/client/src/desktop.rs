@@ -22,6 +22,7 @@ use wataru_base::{
 };
 use wataru_routing::Network;
 use wataru_tls::{Trust, WebTls};
+use wataru_tunnel::{Tunnel, link::Observer};
 
 /// 监管者经父子通道发来的消息。
 #[derive(Deserialize)]
@@ -65,8 +66,25 @@ pub struct Desktop {
     pub metrics: Arc<Metrics>,
     pub checks: Checks,
     /// `refreshOutside` 的结果，成功时选路已经采用新的状态。
-    outside: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    outside: Mutex<HashMap<String, Sample>>,
     running: Mutex<HashMap<String, Abort>>,
+}
+
+struct Sample {
+    tunnel: Observer,
+    reply: oneshot::Sender<bool>,
+}
+
+/// 采样等不到应答时，撤销请求也必须释放会话引用。
+struct Registration<'a> {
+    desktop: &'a Desktop,
+    id: &'a str,
+}
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.desktop.outside.lock().expect("采样登记锁").remove(self.id);
+    }
 }
 
 impl Desktop {
@@ -93,11 +111,13 @@ impl Desktop {
     }
 
     /// 请监管者核对本次 IP 会话实际使用的拨号端点，等到选路已经采用本次采样。
-    pub async fn refresh_outside(&self, peer: SocketAddr) -> Result<()> {
+    pub(crate) async fn refresh_outside(&self, tunnel: &Tunnel) -> Result<()> {
         let id = Uuid::new_v4().to_string();
         let (reply, answer) = oneshot::channel();
-        self.outside.lock().expect("采样登记锁").insert(id.clone(), reply);
-        self.send(&json!({"type": "refreshOutside", "id": id, "peer": peer}));
+        let sample = Sample { tunnel: tunnel.observer(), reply };
+        self.outside.lock().expect("采样登记锁").insert(id.clone(), sample);
+        let _registration = Registration { desktop: self, id: &id };
+        self.send(&json!({"type": "refreshOutside", "id": id, "peer": tunnel.peer()}));
         if answer.await.unwrap_or_default() {
             return Ok(());
         }
@@ -136,9 +156,12 @@ impl Desktop {
                     }
                 }
                 (Message::Outside { id, states }, network) => {
-                    // 与 Routes 按到达次序采用；已撤销会话的迟到采样不能覆盖之后的状态。
-                    let reply = self.outside.lock().expect("采样登记锁").remove(&id);
-                    let Some(reply) = reply.filter(|reply| !reply.is_closed()) else { continue };
+                    // 驱动可能已公布 END，而激活任务还没恢复轮询，不能只看应答是否有人等待。
+                    let sample = self.outside.lock().expect("采样登记锁").remove(&id);
+                    let Some(Sample { tunnel, reply }) = sample else { continue };
+                    if reply.is_closed() || !tunnel.packet_active() {
+                        continue;
+                    }
                     let adopted = states.zip(network.as_ref()).map(|(states, network)| network.update(states));
                     let _ = reply.send(adopted.is_some());
                 }
@@ -252,21 +275,24 @@ fn probe_summary(plan: &Plan, results: &[Report], cancelled: bool) -> Map<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::support::{PATIENCE, against_raw};
     use wataru_base::ipc::{adopt, pair};
+    use wataru_tls::Protocol;
 
     #[tokio::test]
     async fn a_late_outside_reply_cannot_confirm_the_next_ip_session() {
         let ((sender, inbox), channel) = pair().unwrap();
         let (supervisor, mut requests) = adopt(channel).unwrap();
         let desktop = Desktop::new(sender);
-        let peer = "127.0.0.1:51001".parse().unwrap();
-        let listening = tokio::spawn(desktop.clone().listen(inbox, None, peer, false));
+        let (tunnel, _peer) = against_raw(Protocol::Packet, PATIENCE).await;
+        let listening = tokio::spawn(desktop.clone().listen(inbox, None, tunnel.peer(), false));
         let previous = tokio::select! {
-            _ = desktop.refresh_outside(peer) => panic!("尚未收到第一份应答"),
+            _ = desktop.refresh_outside(&tunnel) => panic!("尚未收到第一份应答"),
             request = requests.recv::<Value>() => request.unwrap(),
         };
-        assert_eq!(previous["peer"], "127.0.0.1:51001");
-        let next = desktop.refresh_outside(peer);
+        assert_eq!(previous["peer"], json!(tunnel.peer()));
+        assert!(desktop.outside.lock().unwrap().is_empty(), "放弃等待后仍保留采样登记");
+        let next = desktop.refresh_outside(&tunnel);
         tokio::pin!(next);
         let current = tokio::select! {
             _ = &mut next => panic!("尚未收到第二份应答"),

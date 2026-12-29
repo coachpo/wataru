@@ -134,6 +134,10 @@ impl State {
         self.failure.clone().map_or(Ok(()), Err)
     }
 
+    fn packet_active(&self) -> bool {
+        !self.local_end && !self.received_end && self.failure.is_none() && !self.closed
+    }
+
     /// 首个原因为准，之后的失败多半只是它的后果。
     fn fail(&mut self, fault: Fault) {
         self.cancel_opening();
@@ -481,9 +485,19 @@ impl Observer {
         self.0.settled(|state| state.closed.then_some(())).await;
     }
 
+    /// 数据报会话仍可交接。任一方 END 或会话失败后就不可交接，不必等到 TLS 释放。
+    pub fn packet_active(&self) -> bool {
+        self.0.state().packet_active()
+    }
+
+    /// 等到数据报会话开始排空或中断。已接收的在途报文仍由转发者处理。
+    pub async fn packet_stopped(&self) {
+        self.0.settled(|state| (!state.packet_active()).then_some(())).await;
+    }
+
     /// 数据报没有独立半关闭。任一方结束后只给在途报文一次排空机会。
     async fn packet_closed(&self, stall: Duration) {
-        self.0.settled(|s| (s.local_end || s.received_end || s.closed).then_some(())).await;
+        self.packet_stopped().await;
         if within(stall, self.closed()).await.is_none() {
             self.destroy(Fault::timed_out("等待数据报会话结束超时"));
         }

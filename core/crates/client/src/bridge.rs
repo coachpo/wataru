@@ -6,7 +6,7 @@
 
 use crate::{
     desktop::Desktop,
-    ip_routes::{IpRoutes, with_ok},
+    ip_routes::{IpRoutes, while_active, with_ok},
     metrics::{Addresses, Flow, Protocol, Trace},
     open::{Applicant, Egress, Entry, Opened, Origin, before_departure, open},
 };
@@ -257,29 +257,49 @@ impl Bridge {
         let trace = Trace::begin(self.entry.metrics.as_ref(), None, &destination.target, protocol);
         let observed = Observed { trace: &trace, destination: &destination };
         let signal = Abort::new();
+        // 等待首份路由时出口已经交接。即使投影被撤销，也要区分正常 END 和主动取消。
+        let mut pending = None;
         let opening = async {
             let opened = self.network.datagrams(&request, &destination, &signal, &observed).await?;
-            let plan = match &opened {
+            match pending.insert(opened) {
                 Datagrams::Session { tunnel, grant } if protocol == Protocol::Ip => {
-                    Some(self.routes.activate(tunnel, grant.mtu).await?)
+                    let plan = self.routes.prepare(tunnel, grant.mtu).await?;
+                    Ok(Some(format!("{}\n", with_ok(&plan))))
                 }
-                _ => None,
-            };
-            Ok((opened, plan))
-        };
-        let opened = while_connected(&mut tls, self.entry.common.connect, opening).await;
-        let (opened, plan) = match opened {
-            Ok(opened) => opened,
-            Err(fault) => {
-                trace.failed(&fault);
-                return refuse(tls, &fault).await;
+                _ => Ok(None),
             }
         };
+        let message = match while_connected(&mut tls, self.entry.common.connect, opening).await {
+            Ok(message) => message,
+            Err(fault) => {
+                trace.failed(&fault);
+                let release = async {
+                    if let Some(Datagrams::Session { tunnel, .. }) = pending {
+                        release_pending(&tunnel, &fault).await;
+                    }
+                };
+                tokio::join!(refuse(tls, &fault), release);
+                return;
+            }
+        };
+        let opened = pending.expect("建链成功时已有数据报通路");
         let meter = Arc::new(Meter::default());
-        let flow = trace.hand_over(&meter, Addresses::default());
-        let accepted = plan.map_or_else(|| ACCEPTED.to_owned(), |plan| format!("{}\n", with_ok(&plan)));
         // IP 和 UDP 只有完整数据报，不采用 TCP 的独立半关闭，直接使用 TLS 明文。
-        let extension = self.accept(tls, Framing::Raw, &accepted, slot).await;
+        let (flow, extension) = if let (Datagrams::Session { tunnel, grant }, Some(message)) = (&opened, message) {
+            let accepting = self.accept(tls, Framing::Raw, &message, slot);
+            let extension = match while_active(tunnel, accepting).await {
+                Ok(extension) => extension,
+                Err(fault) => {
+                    trace.failed(&fault);
+                    return release_pending(tunnel, &fault).await;
+                }
+            };
+            self.routes.activate(tunnel, grant.mtu);
+            (trace.hand_over(&meter, Addresses::default()), Ok(extension))
+        } else {
+            let flow = trace.hand_over(&meter, Addresses::default());
+            (flow, self.accept(tls, Framing::Raw, ACCEPTED, slot).await)
+        };
         Self::forward(opened, extension, &request, &meter, flow, self.entry.common.stall).await;
     }
 
@@ -350,6 +370,16 @@ impl Bridge {
         let heartbeat = self.entry.common.heartbeat;
         Lifetime { own: heartbeat, peer: heartbeat }
     }
+}
+
+/// 尚未确认的会话没有可交付的本机报文。收到合法 END 时仍按原排空期限回送 END。
+async fn release_pending(tunnel: &Tunnel, fault: &Fault) {
+    if tunnel.received_end() && tunnel.failure().is_none() {
+        tunnel.finish();
+    } else {
+        tunnel.destroy(fault.clone());
+    }
+    let _ = tunnel.closed().await;
 }
 
 /// IP 首次确认包含完整路由表，可能超过本机套接字的发送缓冲区。超时后不可追加第二份应答。
@@ -462,5 +492,8 @@ fn destination(hello: &Hello) -> Result<Destination> {
     Ok(Destination { target: Target::new(name, port), ip, app: hello.app.clone(), capture: Some("transparent") })
 }
 
+#[cfg(test)]
+#[path = "../../tunnel/tests/support/mod.rs"]
+pub(crate) mod support;
 #[cfg(test)]
 mod tests;

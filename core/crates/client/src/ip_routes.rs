@@ -41,9 +41,7 @@ pub struct IpRoutes {
     desktop: Arc<Desktop>,
     names: OuterNames,
     stall: Duration,
-    session: Mutex<Option<Session>>,
-    /// 替换发送端即通知上一个订阅结束，登记和订阅之间没有空窗。
-    subscriber: Mutex<Option<oneshot::Sender<()>>>,
+    active: Mutex<Option<Active>>,
 }
 
 /// 只共享系统查询名额，不缓存线路地址。上次投影放弃的系统查询可能还没有退出。
@@ -59,26 +57,56 @@ struct Session {
     tunnel: Observer,
 }
 
+struct Active {
+    session: Session,
+    /// 替换会话或发送端即通知上一个订阅结束。
+    subscriber: Option<oneshot::Sender<()>>,
+}
+
+impl Session {
+    fn new(tunnel: &Tunnel, mtu: u16) -> Self {
+        Self { peer: tunnel.peer().ip().to_canonical(), mtu, tunnel: tunnel.observer() }
+    }
+}
+
+/// 只在接管前使用。出口开始排空时即放弃采样、投影或尚未发完的确认，不能等 TLS 关闭。
+pub async fn while_active<T>(tunnel: &Tunnel, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let observer = tunnel.observer();
+    tokio::select! {
+        biased;
+        () = observer.packet_stopped() => Err(tunnel.failure().unwrap_or_else(closed)),
+        result = work => result,
+    }
+}
+
+fn closed() -> Fault {
+    Fault::new("ERR_TUNNEL_CLOSED", "没有活动 IP 会话")
+}
+
 impl IpRoutes {
     pub fn new(network: Arc<Network>, desktop: Arc<Desktop>, connect: Duration, stall: Duration) -> Arc<Self> {
         // 离线的备选线路可能一直解析不出来，只能占用建链预算的一部分。
         let names = OuterNames { resolver: Resolver::new(Duration::ZERO), budget: connect / 2 };
-        Arc::new(Self { network, desktop, names, stall, session: Mutex::default(), subscriber: Mutex::default() })
+        Arc::new(Self { network, desktop, names, stall, active: Mutex::default() })
     }
 
-    /// 登记刚建立的 IP 会话并返回初始投影。传输连接已经建立、路由尚未安装，此时核对一次真实外层地址。
-    pub async fn activate(&self, tunnel: &Tunnel, mtu: u16) -> Result<Plan> {
-        self.desktop.refresh_outside(tunnel.peer()).await?;
-        let session = Session { peer: tunnel.peer().ip().to_canonical(), mtu, tunnel: tunnel.observer() };
-        let plan = self.plan(&session, &mut self.network.changes()).await?;
-        if let Some(fault) = tunnel.failure() {
-            return Err(fault);
+    /// 传输连接已经建立、路由尚未安装，此时核对一次真实外层地址。
+    pub async fn prepare(&self, tunnel: &Tunnel, mtu: u16) -> Result<Plan> {
+        let session = Session::new(tunnel, mtu);
+        let prepare = async {
+            self.desktop.refresh_outside(tunnel).await?;
+            self.plan(&session, &mut self.network.changes()).await
+        };
+        while_active(tunnel, prepare).await
+    }
+
+    /// 仅在扩展的首份确认已完整写出后开放订阅。
+    pub fn activate(&self, tunnel: &Tunnel, mtu: u16) {
+        let session = Session::new(tunnel, mtu);
+        let mut active = self.active.lock().expect("IP 会话锁");
+        if session.tunnel.packet_active() {
+            *active = Some(Active { session, subscriber: None });
         }
-        if session.tunnel.is_closed() {
-            return Err(Fault::new("ERR_TUNNEL_CLOSED", "IP 隧道已关闭"));
-        }
-        *self.session.lock().expect("IP 会话锁") = Some(session);
-        Ok(plan)
     }
 
     /// 首份投影和订阅更新都不能交付解析期间失效的快照。换代立即重算，但不续期。
@@ -132,17 +160,23 @@ impl IpRoutes {
 
     /// 持续推送路由更新，直到会话、订阅或扩展的连接结束。来不及推送的中间结果合并为最新一份。
     pub async fn watch(&self, extension: &Tunnel) -> Result<()> {
-        let session = self.session.lock().expect("IP 会话锁").clone().filter(|session| !session.tunnel.is_closed());
-        let session = session.ok_or_else(|| Fault::new("ERR_TUNNEL_CLOSED", "没有活动 IP 会话"))?;
         let (sender, replaced) = oneshot::channel();
-        *self.subscriber.lock().expect("路由订阅锁") = Some(sender);
+        let session = {
+            let mut active = self.active.lock().expect("IP 会话锁");
+            let active = active.as_mut().filter(|active| active.session.tunnel.packet_active()).ok_or_else(closed)?;
+            active.subscriber = Some(sender);
+            active.session.clone()
+        };
         let mut changes = self.network.changes();
-        extension.write("{\"ok\":true}\n").await?;
         let updates = async {
+            extension.write("{\"ok\":true}\n").await?;
             loop {
                 let plan = self.plan(&session, &mut changes).await?;
                 let mut line = serde_json::to_vec(&with_ok(&plan)).expect("路由都可序列化");
                 line.push(b'\n');
+                if !session.tunnel.packet_active() {
+                    return Ok(());
+                }
                 // 两次投影之间可能长期没有变化，不能等下一次写入才能察觉停读。
                 let send = async {
                     extension.write(line).await?;
@@ -159,11 +193,12 @@ impl IpRoutes {
             }
         };
         tokio::select! {
-            result = updates => result,
-            () = session.tunnel.closed() => Ok(()),
+            biased;
+            () = session.tunnel.packet_stopped() => Ok(()),
             _ = replaced => Ok(()),
             // 扩展在订阅连接上不发送任何内容，结束或发送都表示不再需要。
             _ = extension.read() => Ok(()),
+            result = updates => result,
         }
     }
 }
@@ -206,8 +241,10 @@ pub fn with_ok(plan: &Plan) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::support::channel;
     use serde_json::Value;
     use std::{net::SocketAddr, sync::mpsc};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use wataru_base::{
         Target,
         config::{Common, Token},
@@ -216,8 +253,9 @@ mod tests {
         profile::RouteStatus,
     };
     use wataru_routing::Options;
-    use wataru_tls::{ClientTls, ServerTls, TlsDial, TlsStream, Trust};
+    use wataru_tls::{ClientTls, Protocol, ServerTls, TlsDial, TlsStream, Trust};
     use wataru_tunnel::{
+        frame::END_FRAME,
         link::{Framing, Lifetime},
         open::Identity,
     };
@@ -232,8 +270,8 @@ mod tests {
         .unwrap()
     }
 
-    /// 真实回环 TLS 与监管通道；由测试决定外层查询何时返回。
-    async fn session(resolver: Resolver) -> (Arc<IpRoutes>, Tunnel, TlsStream) {
+    /// 真实回环 TLS 与监管通道；由测试决定外层采样和查询何时返回。
+    async fn pending(resolver: Resolver) -> (Arc<IpRoutes>, Tunnel, TlsStream, ipc::Sender, ipc::Receiver) {
         let host = "127.0.0.1";
         let listener = tokio::net::TcpListener::bind((host, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -265,19 +303,114 @@ mod tests {
         let identity = Identity { name: "localhost".into(), tls, token: Token::new([1; 32]) };
         let options = Options { common, identity: Some(identity), rules_file: None, notify: None };
         let network = Network::new(serde_json::from_value(profile).unwrap(), Vec::new(), options).unwrap();
-        let ((reply, mut requests), fd) = ipc::pair().unwrap();
+        let ((reply, requests), fd) = ipc::pair().unwrap();
         let (sender, messages) = ipc::adopt(fd).unwrap();
         let desktop = Desktop::new(sender);
         tokio::spawn(desktop.clone().listen(messages, Some(network.clone()), address, false));
+        let mut routes = IpRoutes::new(network, desktop, LIMIT, LIMIT);
+        Arc::get_mut(&mut routes).unwrap().names.resolver = resolver;
+        (routes, tunnel, peer, reply, requests)
+    }
+
+    async fn session(resolver: Resolver) -> (Arc<IpRoutes>, Tunnel, TlsStream) {
+        let (routes, tunnel, peer, reply, mut requests) = pending(resolver).await;
+        let address = tunnel.peer();
         tokio::spawn(async move {
             let request = requests.recv::<Value>().await.unwrap();
             assert_eq!(request["peer"], json!(address));
             let states = [status(&["192.0.2.1", "outer.test"])];
             reply.send(&json!({"type": "outside", "id": request["id"], "states": states}));
         });
-        let mut routes = IpRoutes::new(network, desktop, LIMIT, LIMIT);
-        Arc::get_mut(&mut routes).unwrap().names.resolver = resolver;
         (routes, tunnel, peer)
+    }
+
+    #[tokio::test]
+    async fn ip_end_invalidates_outside_before_activation_is_polled_again() {
+        let (routes, tunnel, mut peer, reply, mut requests) = pending(Resolver::new(Duration::ZERO)).await;
+        let activation = routes.prepare(&tunnel, 1280);
+        tokio::pin!(activation);
+        let request = tokio::select! {
+            _ = &mut activation => panic!("尚未收到采样"),
+            request = requests.recv::<Value>() => request.unwrap(),
+        };
+        let before = routes.network.outside();
+        peer.write_all(&END_FRAME).await.unwrap();
+        peer.flush().await.unwrap();
+        within(LIMIT, tunnel.ended()).await.unwrap();
+        let states = [status(&["192.0.2.1"])];
+        reply.send(&json!({"type": "outside", "id": request["id"], "states": states}));
+        reply.send(&json!({"type": "sample", "id": "barrier"}));
+        assert_eq!(requests.recv::<Value>().await.unwrap()["id"], "barrier");
+        assert_eq!(routes.network.outside(), before, "已结束会话的采样仍被采用");
+        assert_eq!(activation.await.err().unwrap().code(), "ERR_TUNNEL_CLOSED");
+    }
+
+    #[tokio::test]
+    async fn ip_end_beats_a_ready_projection_during_lookup() {
+        let (started, mut queries) = tokio::sync::mpsc::unbounded_channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let resolver = Resolver::with_lookup(Duration::ZERO, move |_, _| {
+            let _ = started.send(());
+            let _ = gate.lock().unwrap().recv();
+            Ok(Vec::new())
+        });
+        let (routes, tunnel, mut peer) = session(resolver).await;
+        let activation = routes.prepare(&tunnel, 1280);
+        tokio::pin!(activation);
+        tokio::select! {
+            _ = &mut activation => panic!("外层地址尚未确认"),
+            signal = queries.recv() => signal.unwrap(),
+        }
+        peer.write_all(&END_FRAME).await.unwrap();
+        peer.flush().await.unwrap();
+        within(LIMIT, tunnel.ended()).await.unwrap();
+        // 下次轮询同时看到 END 和一份不需要解析的更新，旧查询仍未返回。
+        routes.network.update(vec![status(&["192.0.2.9"])]);
+        let result = within(Duration::ZERO, activation).await.expect("仍在等待外层地址");
+        assert_eq!(result.err().expect("向已结束的会话交付了路由").code(), "ERR_TUNNEL_CLOSED");
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn ip_end_stops_new_and_existing_subscriptions_before_tls_close() {
+        for remote in [true, false] {
+            let resolver = Resolver::with_lookup(Duration::ZERO, |_, _| Ok(Vec::new()));
+            let (routes, tunnel, mut peer) = session(resolver).await;
+            let plan = routes.prepare(&tunnel, 1280).await.unwrap();
+            routes.activate(&tunnel, plan.mtu);
+            let (provider, tls) = channel(Protocol::Bridge).await;
+            let extension = Tunnel::start(tls, &[], Framing::Raw, Lifetime { own: LIMIT, peer: LIMIT }).unwrap();
+            let mut reader = BufReader::new(provider);
+            let mut subscription = std::pin::pin!(routes.watch(&extension));
+            let initial = async {
+                for expected in [json!({"ok": true}), with_ok(&plan)] {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await.unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+                }
+            };
+            tokio::select! {
+                _ = &mut subscription => panic!("未收到首份路由"),
+                result = within(LIMIT, initial) => result.unwrap(),
+            }
+            if remote {
+                peer.write_all(&END_FRAME).await.unwrap();
+                peer.flush().await.unwrap();
+                within(LIMIT, tunnel.ended()).await.unwrap();
+            } else {
+                tunnel.finish();
+            }
+            assert!(!tunnel.observer().is_closed());
+            routes.network.update(vec![status(&["192.0.2.9"])]);
+            within(Duration::ZERO, subscription).await.expect("排空期间仍在订阅").unwrap();
+            let refused = within(Duration::ZERO, routes.watch(&extension)).await.expect("排空期间仍允许订阅");
+            assert_eq!(refused.unwrap_err().code(), "ERR_TUNNEL_CLOSED");
+            extension.finish();
+            let mut updates = Vec::new();
+            within(LIMIT, reader.read_to_end(&mut updates)).await.unwrap().unwrap();
+            assert!(updates.is_empty(), "排空期间仍交付了路由: {updates:?}");
+        }
     }
 
     #[tokio::test]
@@ -292,7 +425,7 @@ mod tests {
             Ok(vec![SocketAddr::from(([192, 0, 2, last], 0))])
         });
         let (routes, tunnel, _peer) = session(resolver).await;
-        let activation = routes.activate(&tunnel, 1280);
+        let activation = routes.prepare(&tunnel, 1280);
         tokio::pin!(activation);
         tokio::select! {
             _ = &mut activation => panic!("外层地址尚未确认"),
@@ -318,7 +451,7 @@ mod tests {
             Ok(Vec::new())
         });
         let (routes, tunnel, _peer) = session(resolver).await;
-        let activation = routes.activate(&tunnel, 1280);
+        let activation = routes.prepare(&tunnel, 1280);
         tokio::pin!(activation);
         tokio::select! {
             _ = &mut activation => panic!("外层地址尚未确认"),
