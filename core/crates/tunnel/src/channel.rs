@@ -34,14 +34,24 @@ thread_local! {
 /// TCP 连接。同一方向同时只能有一处等待。
 pub struct Tcp {
     stream: TcpStream,
+    /// 放在套接字之后，释放时才标记关闭。普通 HTTP 请求可能仍在等待上传或按序写出。
+    meter: TcpMeter,
     /// 协商阶段多读到的字节，先于后续数据交付。
     early: Mutex<BytesMut>,
-    meter: Arc<Meter>,
     half: Mutex<Half>,
     /// `half` 中的状态有变化。
     changed: Notify,
     /// 连接关闭时归还的接入名额。放在最后，套接字先于它释放。
     _slot: Option<Slot>,
+}
+
+#[derive(Default)]
+struct TcpMeter(Arc<Meter>);
+
+impl Drop for TcpMeter {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 struct Half {
@@ -63,8 +73,8 @@ impl Tcp {
     pub fn with_early(stream: TcpStream, early: BytesMut) -> Self {
         Self {
             stream,
+            meter: TcpMeter::default(),
             early: Mutex::new(early),
-            meter: Arc::default(),
             half: Mutex::new(Half {
                 heard: Tick::now(),
                 write_ended: false,
@@ -121,11 +131,11 @@ impl Tcp {
         let chunk = if early.is_empty() { self.receive().await? } else { early.freeze() };
         if chunk.is_empty() {
             self.update(|half| half.read_ended = true);
-            self.meter.end_read();
+            self.meter().end_read();
             return Ok(None);
         }
         self.half().heard = Tick::now();
-        self.meter.add_down(chunk.len());
+        self.meter().add_down(chunk.len());
         Ok(Some(chunk))
     }
 
@@ -189,7 +199,7 @@ impl Tcp {
             match self.stream.try_write(&data[..data.len().min(WRITE_SIZE)]) {
                 Ok(count) => {
                     data.advance(count);
-                    self.meter.add_up(count);
+                    self.meter().add_up(count);
                     if count > 0 {
                         progress();
                     }
@@ -217,7 +227,7 @@ impl Tcp {
     /// 已写出的数据之后发送 FIN，之后仍可读取。
     pub fn finish(&self) -> Result<()> {
         self.update(|half| (half.write_ended, half.heard) = (true, Tick::now()));
-        self.meter.end_write();
+        self.meter().end_write();
         match SockRef::from(&self.stream).shutdown(Shutdown::Write) {
             Err(error) if error.kind() != io::ErrorKind::NotConnected => Err(error.into()),
             _ => Ok(()),
@@ -273,7 +283,7 @@ impl Tcp {
     }
 
     pub fn meter(&self) -> &Arc<Meter> {
-        &self.meter
+        &self.meter.0
     }
 }
 

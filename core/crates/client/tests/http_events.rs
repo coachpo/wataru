@@ -251,6 +251,59 @@ async fn a_reset_after_a_complete_direct_response_keeps_its_cause() {
     app.leave().await;
 }
 
+/// 源站不给 FIN，宽限结束后已释放直连，但应用还没发完请求体。
+#[tokio::test]
+async fn a_released_direct_connection_drains_until_the_upload_finishes() {
+    let mut lab = direct();
+    let origin = Origin::start().await;
+    let mut app = App::open(&lab).await;
+    app.send(format!("POST {} HTTP/1.1\r\nHost: h\r\nContent-Length: 2\r\n\r\nA", origin.url("/"))).await;
+    let (mut site, head) = origin.request().await;
+    site.expect("A").await;
+    let response = "HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\n\r\n";
+    site.send(response).await;
+    site.ends(Ended::Fin).await;
+    app.expect("HTTP/1.1 413 Too Large\r\nDate: now\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n").await;
+    pause();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    resume();
+    let held = sample(&lab);
+    assert_eq!(held["activeCount"], 1);
+    assert_eq!(held["tunnels"][0]["phase"], "draining");
+    app.send("B").await;
+    assert_eq!(kinds(&lab.events_until("tunnel.closed").await), ["tunnel.opened", "tunnel.closed"]);
+    let total = sample(&lab);
+    assert_eq!(total["activeCount"], 0);
+    assert_eq!(total["directUpBytes"], head.len() + 1);
+    assert_eq!(total["directDownBytes"], response.len());
+    app.leave().await;
+}
+
+/// 直连已经因无效响应复位，仍在排队的 502 不表示上游还能转发。
+#[tokio::test]
+async fn a_released_direct_connection_drains_while_the_gateway_error_is_queued() {
+    let lab = direct();
+    let origin = Origin::start().await;
+    let mut app = App::open(&lab).await;
+    app.send(origin.get("/first")).await;
+    let (mut first, _) = origin.request().await;
+    app.send(origin.get("/second")).await;
+    let (mut second, _) = origin.request().await;
+    second.send("NOT HTTP\r\n\r\n").await;
+    second.ends(Ended::Reset).await;
+    let held = sample(&lab);
+    assert_eq!(held["activeCount"], 2);
+    assert_eq!(held["tunnels"][0]["phase"], "forwarding");
+    assert_eq!(held["tunnels"][1]["phase"], "draining");
+    first.send(answer("ok")).await;
+    first.finish().await;
+    app.expect(&answered("ok")).await;
+    app.expect(&refusal("502 Bad Gateway")).await;
+    app.ends(Ended::Fin).await;
+    app.released().await;
+    assert_eq!(sample(&lab)["activeCount"], 0);
+}
+
 /// 每种结束方式只留下一个结果，最初的原因不会被随后的关闭覆盖。
 #[tokio::test]
 async fn each_ending_keeps_its_first_reason() {
