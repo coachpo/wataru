@@ -86,6 +86,8 @@ struct State {
     local_end: bool,
     /// DATA 或 END 已入队但尚未交给底层套接字。
     draining: bool,
+    /// 扩展和数据报设备没有另一侧的 TCP 读写任务替它们判断消费是否停滞。
+    write_limit: Option<(Duration, &'static str)>,
     monitoring: bool,
     /// 上层主动取消。
     cancelled: bool,
@@ -172,7 +174,7 @@ impl Tunnel {
             state: Mutex::default(),
             changed: Notify::new(),
             meter: Arc::default(),
-            peer: tcp.peer_addr()?,
+            peer: tcp.tcp().peer_addr()?,
         });
         let mut driver = Driver {
             tls,
@@ -190,6 +192,7 @@ impl Tunnel {
             control_pending: false,
             end: End::Open,
             eof: false,
+            blocked: None,
             closing: None,
             shut: false,
         };
@@ -256,6 +259,13 @@ impl Tunnel {
     /// 取走至多 `limit` 字节，不计入应用流量。取消安全。
     pub async fn take(&self, limit: usize) -> Result<Option<Bytes>> {
         poll_fn(|cx| self.poll_take(cx, limit, false)).await
+    }
+
+    /// 仅在有应用数据或 END 积压时约束写入静默期，不影响空闲连接与心跳。
+    pub(crate) fn guard_writes(&self, limit: Duration, message: &'static str) {
+        let mut state = self.shared.state();
+        state.write_limit = Some((limit, message));
+        State::wake(&mut state.driver);
     }
 
     /// 等到发送队列有余量。取消安全。
@@ -468,6 +478,7 @@ struct Driver {
     control_pending: bool,
     end: End,
     eof: bool,
+    blocked: Option<Timer>,
     closing: Option<Timer>,
     shut: bool,
 }
@@ -667,6 +678,24 @@ impl Driver {
     }
 
     fn poll_limits(&mut self, cx: &mut Context<'_>) -> Result<()> {
+        if self.unflushed == 0 {
+            self.blocked = None;
+        } else {
+            let state = self.shared.state();
+            if state.draining
+                && let Some((limit, message)) = state.write_limit
+            {
+                let timer = self.blocked.get_or_insert_with(|| Timer::after(limit));
+                // TLS 的 flush 可能只排空部分记录。只有实际交付给套接字才续期，
+                // 不能用继续入队、反向流量或收到的心跳替代。
+                if self.tls.get_mut().0.take_progress() {
+                    timer.reset(limit);
+                }
+                if timer.poll_expired(cx).is_ready() {
+                    return Err(Fault::timed_out(message));
+                }
+            }
+        }
         let limit = self.own.as_millis();
         if let Some(timer) = &mut self.closing
             && timer.poll_expired(cx).is_ready()
@@ -719,7 +748,7 @@ impl Driver {
         };
         self.heartbeat = None;
         within(self.own.min(LINGER), poll_fn(|cx| self.poll_notice(cx, &mut notice))).await;
-        drain(self.tls.get_ref().0);
+        drain(self.tls.get_ref().0.tcp());
     }
 
     /// 送出排队的数据和通知。同时丢弃仍在到达的数据，避免双方都停读时通知卡在发送缓冲里。

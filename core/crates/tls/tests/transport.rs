@@ -70,7 +70,7 @@ async fn delivers_tls13_with_the_fixed_algorithms_and_independent_half_closes() 
         assert_eq!(protocol, expected);
         for stream in [&client, &server] {
             let (tcp, session) = stream.get_ref();
-            assert!(tcp.nodelay().unwrap());
+            assert!(tcp.tcp().nodelay().unwrap());
             assert_eq!(session.alpn_protocol(), Some(expected.alpn()));
             assert_eq!(session.protocol_version(), Some(ProtocolVersion::TLSv1_3));
             assert_eq!(
@@ -140,13 +140,14 @@ async fn no_session_is_resumed_from_either_end() {
                 }
                 let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 let name = ServerName::try_from("localhost").unwrap();
-                TlsStream::from(eager_client.connect(name, stream).await.unwrap())
+                TlsStream::from(eager_client.connect(name, wataru_tls::Transport::from(stream)).await.unwrap())
             };
             let server = async {
                 if theirs {
                     return accept(&listener, &strict_server).await.unwrap().0;
                 }
-                TlsStream::from(eager_server.accept(listener.accept().await.unwrap().0).await.unwrap())
+                let stream = wataru_tls::Transport::from(listener.accept().await.unwrap().0);
+                TlsStream::from(eager_server.accept(stream).await.unwrap())
             };
             let (mut client, mut server) = tokio::join!(client, server);
             // 票据紧跟在握手之后，读到数据时已经收下。
@@ -394,7 +395,7 @@ async fn reads_after_the_handshake_tell_endings_from_damage() {
         let attempt = Attempt::to(port);
         let (client, server) = tokio::join!(attempt.dial(), accept(&listener, &tls));
         let TlsStream::Server(server) = server.unwrap().0 else { unreachable!() };
-        let mut tcp = server.into_inner().0;
+        let mut tcp = server.into_inner().0.into_tcp();
         tcp.write_all(sent).await.unwrap();
         if reset {
             wataru_base::sock::reset(tcp, false);

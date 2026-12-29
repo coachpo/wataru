@@ -76,8 +76,8 @@ pub async fn channel_over(client: TcpStream, server: TcpStream, protocol: Protoc
     accept.send_tls13_tickets = 0;
     let name = ServerName::try_from("localhost").unwrap();
     let (client, server) = tokio::join!(
-        TlsConnector::from(Arc::new(dial)).connect(name, client),
-        TlsAcceptor::from(Arc::new(accept)).accept(server)
+        TlsConnector::from(Arc::new(dial)).connect(name, wataru_tls::Transport::from(client)),
+        TlsAcceptor::from(Arc::new(accept)).accept(wataru_tls::Transport::from(server))
     );
     let (mut client, mut server) = (client.unwrap(), server.unwrap());
     client.get_mut().1.set_buffer_limit(None);

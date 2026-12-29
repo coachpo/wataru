@@ -5,7 +5,7 @@ use bytes::Bytes;
 use std::{sync::OnceLock, time::Duration};
 use wataru_base::{
     Fault, Result,
-    clock::{Tick, sleep, within},
+    clock::{Tick, sleep},
 };
 
 /// 一端失效后，它送达的数据最多再用这么久交付。
@@ -26,6 +26,13 @@ pub struct Stall {
 ///
 /// TCP 端在数据交付完成后马上释放；返回时隧道的 TLS 也已收尾，调用方可以据此释放名额。
 pub async fn relay(far: Channel, near: Channel, stall: Stall) -> Result<()> {
+    if stall.tunnels {
+        for channel in [&far, &near] {
+            if let Channel::Tunnel(tunnel) = channel {
+                tunnel.guard_writes(stall.limit, "隧道排空超时");
+            }
+        }
+    }
     let tail = OnceLock::new();
     let outcome = {
         let both = async { tokio::try_join!(copy(&far, &near, stall), copy(&near, &far, stall)).map(drop) };
@@ -84,13 +91,10 @@ async fn copy(source: &Channel, sink: &Channel, stall: Stall) -> Result<()> {
     // 扩展停读时可能再也没有下一次写入来观察背压。最后一批也必须交给套接字。
     if stall.tunnels
         && let Channel::Tunnel(tunnel) = sink
+        && tunnel.flush().await.is_err()
     {
-        match within(stall.limit, tunnel.flush()).await {
-            Some(Ok(())) => {}
-            // 与普通写入同理，去处已经失效也不能丢掉它在断开前送来的数据。
-            Some(Err(_)) => std::future::pending().await,
-            None => return Err(Fault::timed_out("隧道尾部排空超时")),
-        }
+        // 与普通写入同理，去处已经失效也不能丢掉它在断开前送来的数据。
+        std::future::pending().await
     }
     Ok(())
 }
@@ -113,9 +117,6 @@ async fn departed(channel: &Channel, other: &Channel, tail: &OnceLock<Tick>) -> 
 async fn write(sink: &Channel, chunk: Bytes, stall: Stall) -> Result<()> {
     match sink {
         Channel::Tcp(tcp) => tcp.write(chunk, Some(stall.limit)).await,
-        Channel::Tunnel(tunnel) if stall.tunnels => {
-            within(stall.limit, tunnel.write(chunk)).await.unwrap_or_else(|| Err(Fault::timed_out("数据报排空超时")))
-        }
         Channel::Tunnel(tunnel) => tunnel.write(chunk).await,
     }
 }

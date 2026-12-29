@@ -391,6 +391,53 @@ async fn bridge_bounds_the_last_batch_even_if_no_more_writes_follow() {
     assert_eq!(error.code(), "ETIMEDOUT");
 }
 
+/// 应用还没有半关闭，发出一批数据后等回复。即使没有下一次写入，扩展停读也要超时。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bridge_bounds_a_finite_burst_without_a_fin() {
+    let (tls, mut peer) = narrow(Protocol::Bridge).await;
+    let lifetime = wataru_tunnel::link::Lifetime { own: PATIENCE, peer: PATIENCE };
+    let sink = Tunnel::start(tls, &[], wataru_tunnel::link::Framing::Frames, lifetime).unwrap();
+    let (mut upstream, local) = sockets().await;
+    let stall = Stall { limit: Duration::from_millis(250), tunnels: true };
+    let task = tokio::spawn(relay(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall));
+    upstream.write_all(&[5; 60_000]).await.unwrap();
+    soon(peer.read_exact(&mut [0])).await.unwrap();
+    let error = tokio::time::timeout(3 * SECOND, task).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(error.code(), "ETIMEDOUT");
+}
+
+/// 逐条消费 TLS 记录，单批数据的发送总耗时超过静默期限。每次实际写入都应延长等待。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_slow_bridge_renews_its_write_limit_on_partial_flushes() {
+    use wataru_tunnel::frame::{SEND_PAYLOAD, data_header};
+
+    let (tls, mut peer) = narrow(Protocol::Bridge).await;
+    let lifetime = wataru_tunnel::link::Lifetime { own: PATIENCE, peer: PATIENCE };
+    let sink = Tunnel::start(tls, &[], wataru_tunnel::link::Framing::Frames, lifetime).unwrap();
+    let body = pattern(14 * SEND_PAYLOAD, 42);
+    sink.write(body.clone()).await.unwrap();
+    let (mut upstream, local) = sockets().await;
+    upstream.shutdown().await.unwrap();
+    let stall = Stall { limit: Duration::from_millis(600), tunnels: true };
+    let task = tokio::spawn(relay(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall));
+    for data in body.chunks(SEND_PAYLOAD) {
+        let mut record = vec![0; data.len() + 3];
+        soon(peer.read_exact(&mut record)).await.unwrap();
+        assert_eq!(record[..3], data_header(data.len()));
+        assert_eq!(&record[3..], data);
+        tokio::time::sleep(stall.limit / 5).await;
+    }
+    let mut end = [0; 3];
+    soon(peer.read_exact(&mut end)).await.unwrap();
+    assert_eq!(end, END_FRAME);
+    peer.write_all(&END_FRAME).await.unwrap();
+    peer.shutdown().await.unwrap();
+    assert_eq!(soon(read_all(&mut peer)).await, (vec![], true));
+    assert_eq!(soon(task).await.unwrap(), Ok(()));
+}
+
 /// 转发一侧的 END 失败时，另一侧已经到达的 DATA 仍然有效。
 #[tokio::test]
 async fn a_failed_end_flush_keeps_the_reverse_prefix() {
@@ -442,6 +489,6 @@ async fn bridged_tunnels_are_bounded_in_both_directions() {
         let body = Bytes::from(pattern(1 << 20, 16));
         soon(async { while source.write(body.clone()).await.is_ok() {} }).await;
         let fault = soon(task).await.unwrap().unwrap_err();
-        assert_eq!((fault.code(), fault.to_string()), ("ETIMEDOUT", "数据报排空超时".into()));
+        assert_eq!((fault.code(), fault.to_string()), ("ETIMEDOUT", "隧道排空超时".into()));
     }
 }

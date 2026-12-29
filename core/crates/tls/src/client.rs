@@ -78,7 +78,8 @@ impl<L: Lookup> TlsDial<'_, L> {
         let stream = self.dial.open(deadline).await?.ok_or_else(|| self.timed_out())?;
         let (connector, wanted) =
             if self.packet { (&self.tls.packet, Protocol::Packet) } else { (&self.tls.tcp, Protocol::Tcp) };
-        let connecting = connector.connect_with(name, stream, |connection| connection.set_buffer_limit(None));
+        let connecting = connector
+            .connect_with(name, crate::Transport::from(stream), |connection| connection.set_buffer_limit(None));
         let stream = TlsStream::from(connecting.await.map_err(fault::handshake)?);
         match stream.get_ref().1.alpn_protocol().and_then(Protocol::from_alpn) {
             Some(protocol) if protocol == wanted => Ok(stream),

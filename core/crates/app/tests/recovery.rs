@@ -229,7 +229,7 @@ async fn resets_in_the_middle_of_the_protocol_end_only_that_connection() {
     peer.flush().await.unwrap();
     soon(peer.read_exact(&mut [0; 5])).await.unwrap();
     let TlsStream::Client(peer) = peer else { unreachable!("由客户端发起") };
-    sock::reset(peer.into_inner().0, false);
+    sock::reset(peer.into_inner().0.into_tcp(), false);
     usable(&route, target, PATIENCE).await;
     // 进程异常退出会在这里表现为非零退出码。
     soon(route.stop()).await;

@@ -91,7 +91,8 @@ impl ServerTls {
             sock::finish(stream, &[]).await;
             return Err(Fault::new(NOT_TLS, "对端没有使用 TLS"));
         }
-        let accepting = self.0.accept_with(stream, |connection| connection.set_buffer_limit(None));
+        let accepting =
+            self.0.accept_with(crate::Transport::from(stream), |connection| connection.set_buffer_limit(None));
         let stream = TlsStream::from(accepting.await.map_err(fault::handshake)?);
         // 完全不带 ALPN 的客户端也能完成握手，不能进入认证。
         let protocol = stream.get_ref().1.alpn_protocol().and_then(Protocol::from_alpn);

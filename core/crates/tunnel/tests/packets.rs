@@ -111,7 +111,7 @@ async fn invalid_or_partial_packets_never_reach_the_interface() {
 async fn a_lost_extension_cancels_the_exit_session() {
     let Session { extension, exit, task, .. } = session(udp(), 0, SECOND).await;
     let (tcp, _) = extension.get_ref();
-    socket2::SockRef::from(tcp).set_linger(Some(Duration::ZERO)).unwrap();
+    socket2::SockRef::from(tcp.tcp()).set_linger(Some(Duration::ZERO)).unwrap();
     drop(extension);
     assert!(soon(task).await.unwrap().is_err());
     assert_eq!(soon(exit.failed()).await.code(), "ERR_PACKET_CANCELLED");
@@ -132,6 +132,30 @@ async fn the_exit_ending_first_bounds_the_remaining_upload() {
     extension.shutdown().await.unwrap();
     let result = tokio::time::timeout(5 * SECOND, task).await.unwrap().unwrap();
     assert_eq!(result.unwrap_err().code(), "ETIMEDOUT");
+}
+
+/// IP 没有 UDP 的应用空闲期限。有限的回包突发后即使一直有心跳，也要发现扩展已经停读。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_finite_ip_burst_to_a_stopped_extension_releases_the_exit() {
+    let (far, exit) = tunnels(Protocol::Packet, SECOND, SECOND).await;
+    far.monitor();
+    exit.monitor();
+    let (tls, extension) = narrow(Protocol::Bridge).await;
+    let near = Tunnel::start(tls, &[], Framing::Raw, Lifetime { own: SECOND, peer: SECOND }).unwrap();
+    let meter = Meter::default();
+    meter.start();
+    let mut packet = vec![0; 1280];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&1280u16.to_be_bytes());
+    exit.write(framed(&packet).repeat(40)).await.unwrap();
+    let stall = Duration::from_millis(500);
+    let forward = relay(far, near, &Request::Ip { mtu: 1280 }, 1280, stall, &meter);
+    let error = tokio::time::timeout(4 * SECOND, forward).await.unwrap().unwrap_err();
+    assert_eq!(error.code(), "ETIMEDOUT");
+    assert_eq!(meter.down(), 40 * 1280);
+    assert_eq!(soon(exit.closed()).await.unwrap_err().code(), "ERR_PACKET_CANCELLED");
+    drop(extension);
 }
 
 /// 对端的心跳不能代替它的 END，也不能代替消费进度。

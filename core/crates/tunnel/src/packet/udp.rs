@@ -63,14 +63,14 @@ pub async fn relay(wire: Tunnel, socket: UdpSocket, stall: Duration, meter: &Met
         let result = tokio::select! {
             biased;
             result = send(&wire, &socket, stall, meter) => result,
-            fault = receive(&wire, &socket, stall, meter) => Err(fault),
+            fault = receive(&wire, &socket, meter) => Err(fault),
         };
         drop(socket);
         meter.end_read();
         meter.end_write();
         result
     };
-    let result = relay_device(&wire, stall, forwarding).await;
+    let result = relay_device(&wire, stall, "UDP 回包排空超时", forwarding).await;
     meter.close();
     result
 }
@@ -116,7 +116,7 @@ async fn persist<F: Future<Output = io::Result<usize>>>(
     }
 }
 
-async fn receive(wire: &Tunnel, socket: &UdpSocket, stall: Duration, meter: &Meter) -> Fault {
+async fn receive(wire: &Tunnel, socket: &UdpSocket, meter: &Meter) -> Fault {
     loop {
         let datagram = match next(socket).await {
             Ok(datagram) => datagram,
@@ -128,7 +128,7 @@ async fn receive(wire: &Tunnel, socket: &UdpSocket, stall: Duration, meter: &Met
         }
         meter.add_down(size);
         if wire.congested()
-            && let Err(fault) = relieved(wire, socket, stall).await
+            && let Err(fault) = relieved(wire, socket).await
         {
             return fault;
         }
@@ -139,7 +139,7 @@ async fn receive(wire: &Tunnel, socket: &UdpSocket, stall: Duration, meter: &Met
 ///
 /// UDP 无法反压远端：下行阻塞时只能整包丢弃，不能无限累积，也不能切开数据报。突发的回包也会占满队列，
 /// 但那只是发送任务还没轮到，此时停读即可，后面的回包留在系统的接收缓冲里。
-async fn relieved(wire: &Tunnel, socket: &UdpSocket, stall: Duration) -> Result<()> {
+async fn relieved(wire: &Tunnel, socket: &UdpSocket) -> Result<()> {
     if let Some(ready) = within(BRIEF, wire.writable()).await {
         return ready;
     }
@@ -154,11 +154,11 @@ async fn relieved(wire: &Tunnel, socket: &UdpSocket, stall: Duration) -> Result<
             dropped += 1;
         }
     };
-    let ready = within(stall, waiting).await;
+    let ready = waiting.await;
     if dropped > 0 {
         log(format_args!("UDP 下行阻塞，丢弃 {dropped} 个回包"));
     }
-    ready.unwrap_or_else(|| Err(Fault::timed_out("UDP 回包排空超时")))
+    ready
 }
 
 /// 下一个回包，附长度前缀。目标不可达等异步错误同样在这里返回。

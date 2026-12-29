@@ -8,6 +8,7 @@ mod fault;
 mod names;
 mod pem;
 mod server;
+mod transport;
 mod trust;
 
 pub use bridge::BridgeIdentity;
@@ -16,6 +17,7 @@ pub use fault::{HANDSHAKE_TIMED_OUT, received};
 pub use names::check_identity;
 pub use pem::check_pem;
 pub use server::{Leaf, ServerTls, describe};
+pub use transport::Transport;
 pub use trust::Trust;
 
 use rustls::crypto::{
@@ -23,14 +25,14 @@ use rustls::crypto::{
     aws_lc_rs::{self, cipher_suite::TLS13_CHACHA20_POLY1305_SHA256, kx_group},
 };
 use std::sync::Arc;
-use tokio::{io::AsyncWriteExt, net::TcpStream};
+use tokio::io::AsyncWriteExt;
 use wataru_base::{
     clock::within,
     sock::{self, LINGER},
 };
 
 /// 握手已完成且全部发出的连接。写入的数据整段接收，不受库内缓冲上限约束，由调用方控制积压。
-pub type TlsStream = tokio_rustls::TlsStream<TcpStream>;
+pub type TlsStream = tokio_rustls::TlsStream<Transport>;
 
 /// 隧道协议，由 ALPN 选择，决定后续的分帧语义。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +88,6 @@ pub async fn finish(mut stream: TlsStream, last: &[u8]) {
             TlsStream::Client(stream) => stream.into_inner().0,
             TlsStream::Server(stream) => stream.into_inner().0,
         };
-        sock::finish(tcp, &[]).await;
+        sock::finish(tcp.into_tcp(), &[]).await;
     }
 }

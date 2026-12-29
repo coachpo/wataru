@@ -46,7 +46,7 @@ impl Matrix {
     async fn present(&mut self, case: &str, trust: &[&Identity], leaf: &Identity, key: &KeyPair, expected: &str) {
         let tls = presenting(&[&TLS13], leaf.der.clone(), key);
         let serve = async |listener: TcpListener| {
-            tls.accept(listener.accept().await.unwrap().0).await.ok().map(TlsStream::from)
+            tls.accept(wataru_tls::Transport::from(listener.accept().await.unwrap().0)).await.ok().map(TlsStream::from)
         };
         self.connect(case, trust, "exit.test", serve, expected).await;
     }

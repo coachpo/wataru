@@ -65,14 +65,11 @@ impl Tun {
         let Self { mut child, input, output, mtu } = self;
         let ended = AtomicBool::new(false);
         let forwarding = async {
-            tokio::try_join!(
-                to_device(&tunnel, input, mtu, stall, &ended),
-                from_device(output, &tunnel, mtu, stall, &ended)
-            )?;
+            tokio::try_join!(to_device(&tunnel, input, mtu, stall, &ended), from_device(output, &tunnel, mtu, &ended))?;
             let status = child.wait().await?;
             if status.success() { Ok(()) } else { Err(failed("TUN 组件未正常完成转发")) }
         };
-        let outcome = relay_device(&tunnel, stall, forwarding).await;
+        let outcome = relay_device(&tunnel, stall, "数据报排空超时", forwarding).await;
         if outcome.is_err() {
             stop(child).await;
         }
@@ -105,13 +102,7 @@ async fn to_device(
     Ok(())
 }
 
-async fn from_device(
-    mut output: ChildStdout,
-    tunnel: &Tunnel,
-    mtu: u16,
-    stall: Duration,
-    ended: &AtomicBool,
-) -> Result<()> {
+async fn from_device(mut output: ChildStdout, tunnel: &Tunnel, mtu: u16, ended: &AtomicBool) -> Result<()> {
     let mut framer = Framer::ip(mtu);
     let mut buffer = BytesMut::new();
     loop {
@@ -122,8 +113,7 @@ async fn from_device(
             return if ended.load(Relaxed) { framer.finish() } else { Err(failed("TUN 组件意外退出")) };
         }
         let batch = framer.accept(buffer.split().freeze())?;
-        let written = within(stall, tunnel.write(batch)).await;
-        written.unwrap_or_else(|| Err(Fault::timed_out("数据报排空超时")))?;
+        tunnel.write(batch).await?;
     }
 }
 

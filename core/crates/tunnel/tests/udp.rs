@@ -5,6 +5,8 @@ mod support;
 use bytes::Bytes;
 use std::{sync::mpsc, time::Duration};
 use support::*;
+#[cfg(target_os = "linux")]
+use tokio::io::AsyncReadExt;
 use tokio::{io::AsyncWriteExt, net::UdpSocket};
 use wataru_base::{
     Abort, Fault, Result, Target,
@@ -136,6 +138,25 @@ async fn downstream_pressure_drops_whole_datagrams() {
     assert_eq!(next_packets(&client, &mut framer, 1).await, ["again"]);
     client.finish();
     assert_eq!(soon(task).await.unwrap(), Ok(()));
+}
+
+/// 最后一个下行包不一定填满应用队列，此时设备还没有发 END。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn one_blocked_reply_is_bounded_without_another_datagram() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    socket.connect(target.local_addr().unwrap()).await.unwrap();
+    let (tls, mut peer) = narrow(Protocol::Packet).await;
+    let lifetime = wataru_tunnel::link::Lifetime { own: PATIENCE, peer: PATIENCE };
+    let wire = Tunnel::start(tls, &[], wataru_tunnel::link::Framing::Frames, lifetime).unwrap();
+    let address = socket.local_addr().unwrap();
+    let task =
+        tokio::spawn(async move { udp::relay(wire, socket, Duration::from_millis(250), &Meter::default()).await });
+    target.send_to(&[1; 60_000], address).await.unwrap();
+    soon(peer.read_exact(&mut [0])).await.unwrap();
+    let fault = tokio::time::timeout(4 * SECOND, task).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(fault.to_string(), "UDP 回包排空超时");
 }
 
 #[tokio::test]
