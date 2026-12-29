@@ -7,13 +7,14 @@ use crate::{
     config::file_fault,
     fault::{Fault, Result},
 };
+use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     env,
     fs::{self, File, OpenOptions, Permissions},
     io::{self, ErrorKind, Read, Write},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        net::{SocketAddr, UnixListener as StdListener, UnixStream as StdStream},
+        net::{SocketAddr, UnixListener as StdListener},
     },
     path::{Path, PathBuf},
     sync::Mutex,
@@ -33,13 +34,13 @@ pub fn read_pid(pid_file: &Path) -> Result<Option<u32>> {
         }
     }
     match File::open(pid_file) {
-        Ok(file) => parse_pid(file, pid_file).map(Some),
+        Ok(file) => parse_pid(&file, pid_file).map(Some),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(file_fault(&error, &pid_file.to_string_lossy())),
     }
 }
 
-fn parse_pid(mut file: File, pid_file: &Path) -> Result<u32> {
+fn parse_pid(mut file: &File, pid_file: &Path) -> Result<u32> {
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(|error| file_fault(&error, &pid_file.to_string_lossy()))?;
     let pid = text.trim();
@@ -78,9 +79,11 @@ fn at_socket<T>(pid_file: &Path, pid: u32, work: impl FnOnce(&Path) -> io::Resul
 
 /// 连接监管者。`ENOENT` 与 `ECONNREFUSED` 说明没有监听者，其余错误不能当作实例已停止。
 pub fn connect(pid_file: &Path, pid: u32) -> io::Result<UnixStream> {
-    let stream = at_socket(pid_file, pid, |path| StdStream::connect(path))?;
-    stream.set_nonblocking(true)?;
-    UnixStream::from_std(stream)
+    // Linux 上监听队列满时 connect 本身就会阻塞。先设非阻塞，原样返回 EAGAIN。
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    at_socket(pid_file, pid, |path| socket.connect(&SockAddr::unix(path)?))?;
+    UnixStream::from_std(socket.into())
 }
 
 /// 连接失败是否说明监管者已不存在。
@@ -159,7 +162,8 @@ where
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => return Err(file_fault(&error, &pid_file.to_string_lossy())),
     };
-    if current != Some(record.identity) || parse_pid(record.file, pid_file)? != pid {
+    // 只借用描述符，macOS 的 flock 必须由 record 持有到 unlink 完成。
+    if current != Some(record.identity) || parse_pid(&record.file, pid_file)? != pid {
         return Err(changed());
     }
     let remove = |path: &Path| fs::remove_file(path).map_err(|error| Fault::syscall("unlink", &error, path.display()));
@@ -273,6 +277,24 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_full_queue_neither_blocks_nor_means_absent() {
+        let directory = Directory::new("instance-backlog");
+        let pid_file = directory.pid_file();
+        let pid = 4_000_002;
+        let listener = at_socket(&pid_file, pid, |path| StdListener::bind(path)).unwrap();
+        // Linux 的 backlog 为 0 时仍能排入一个连接。一直不 accept，直到第二次连接返回。
+        socket2::SockRef::from(&listener).listen(0).unwrap();
+        let _queued = connect(&pid_file, pid).unwrap();
+        let attempt = tokio::task::spawn_blocking(move || connect(&pid_file, pid));
+        let result = crate::clock::within(Duration::from_secs(3), attempt).await;
+        drop(listener);
+        let error = result.expect("监管连接在已满的队列上阻塞").unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        assert!(!is_absent(&error));
+    }
+
     #[tokio::test]
     async fn stale_records_are_cleared_with_their_socket() {
         let directory = Directory::new("instance-stale");
@@ -307,5 +329,23 @@ mod tests {
         });
         second.await.unwrap();
         assert!(!pid_file.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cleanup_keeps_the_record_open_until_unlink() {
+        use rustix::fs::inotify::{CreateFlags, ReadFlags, Reader, WatchFlags, add_watch, init};
+
+        let directory = Directory::new("instance-unlink");
+        let pid_file = directory.pid_file();
+        fs::write(&pid_file, "4000003\n").unwrap();
+        let watch = init(CreateFlags::NONBLOCK).unwrap();
+        add_watch(&watch, &directory.0, WatchFlags::DELETE | WatchFlags::CLOSE_NOWRITE).unwrap();
+        clear_stale(&pid_file, 4_000_003, || async { Ok(false) }).await.unwrap();
+
+        // 关闭文件会放弃对 inode 的引用，在 macOS 上也会同时释放 flock。
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
+        let mut reader = Reader::new(watch, &mut buffer);
+        assert_eq!(reader.next().unwrap().events(), ReadFlags::DELETE);
     }
 }
