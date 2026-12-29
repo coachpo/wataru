@@ -366,6 +366,26 @@ async fn a_failed_switch_changes_nothing() {
     assert_eq!((missing.code(), missing.field.as_deref()), ("ERR_CONFIG", Some("selection")));
 }
 
+/// 正在使用的出口断开后，业务明确失败：同一出口的备用线路都不通时，不改用另一个可用的出口，也不改为直连。
+#[tokio::test]
+async fn a_broken_exit_never_hands_its_business_to_another() {
+    let lab = Lab::start().await;
+    let automatic = json!({"endpointID": "near", "policy": "automatic"});
+    let engine = lab.engine(automatic, proxy()).await;
+    App::socks5(&engine, "before.test", lab.site.port).await.talk("/before").await;
+    lab.near.engine.stop().await;
+    for (index, host) in ["one.test", "two.test", "three.test"].into_iter().enumerate() {
+        let status = App::connect(&engine).await.get(host, lab.site.port, "/lost").await;
+        assert_eq!(status, "HTTP/1.1 502 Bad Gateway", "第 {index} 次");
+    }
+    assert_eq!((lab.site.seen(), lab.asked()), (vec!["GET /before HTTP/1.1".to_owned()], vec![]));
+    assert_eq!((lab.far.engine.snapshot().totals.connections, lab.far.asked()), (0, vec![]));
+    // 由用户换到另一个出口之后才经过它。
+    select(&engine, choose("far-lan")).await;
+    App::socks5(&engine, "after.test", lab.site.port).await.talk("/after").await;
+    assert_eq!(lab.far.asked(), ["after.test"]);
+}
+
 /// 连续快速切换以最后一次为准，被取代的得到明确的结论。
 #[tokio::test(flavor = "multi_thread")]
 async fn the_last_of_several_quick_switches_wins() {

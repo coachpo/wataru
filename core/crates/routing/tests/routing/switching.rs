@@ -1,6 +1,10 @@
 //! 换配置时新旧业务各走哪条路。每个用例都核对没有选中的出口确实没有收到业务。
 
-use crate::support::*;
+use crate::{
+    dns::{UDP, ask},
+    messages::{A, answer, query},
+    support::*,
+};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::net::UdpSocket;
@@ -212,6 +216,33 @@ async fn conclusions_do_not_outlive_their_snapshot() {
     assert_eq!(sample["learned"], json!([]));
     let routes: Vec<_> = sample["routes"].as_array().unwrap().iter().map(|route| &route["id"]).collect();
     assert_eq!(routes, ["far"]);
+}
+
+/// 一个出口解析得到的应答只能由它自己复用：切到另一个出口要重新查询，切回来也从头开始。
+#[tokio::test]
+async fn answers_are_never_reused_across_exits() {
+    let pair = Pair::start().await;
+    let options = json!({"dnsServers": ["127.0.0.53"], "capture": {"mode": "transparent", "dnsProxy": true}});
+    let router = pair.router(options.clone());
+    let question = query("shared.test", A, 7);
+    let counts = || [&pair.near, &pair.far].map(|exit| exit.opened().len());
+    for _ in 0..2 {
+        assert_eq!(ask(&router, &question, UDP).await.unwrap(), answer(&question, 2));
+    }
+    assert_eq!(counts(), [1, 0], "同一个出口复用应答");
+    switch(&router, &[pair.far()], options.clone()).await;
+    assert_eq!(ask(&router, &question, UDP).await.unwrap(), answer(&question, 2));
+    assert_eq!(counts(), [1, 1]);
+    switch(&router, &[pair.near()], options.clone()).await;
+    assert_eq!(ask(&router, &question, UDP).await.unwrap(), answer(&question, 2));
+    assert_eq!(counts(), [2, 1]);
+    // 本机直连时查询交还原来的解析器，两个出口都收不到。
+    let mut local = options;
+    local["direct"] = json!(true);
+    let lines = [pair.near()];
+    router.commit(prepare(&router, plan(&lines, local), &lines).await.unwrap());
+    assert_eq!(ask(&router, &question, UDP).await.unwrap_err().code(), "ERR_DNS_LOCAL");
+    assert_eq!((counts(), pair.names.asked()), ([2, 1], vec![]));
 }
 
 fn udp_request(destination: &Destination) -> Request {
