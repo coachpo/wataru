@@ -2,11 +2,17 @@
 
 mod support;
 
-use std::{pin::pin, sync::Mutex, time::Duration};
+use std::{
+    pin::pin,
+    sync::{Arc, Mutex},
+    task::{Context, Wake},
+    time::Duration,
+};
 use support::*;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::Notify,
     task::JoinHandle,
 };
 use wataru_base::{Abort, Fault, Target, clock::within, resolve::Resolver};
@@ -51,6 +57,15 @@ async fn zero_port_is_rejected_before_dialing() {
     assert_eq!(udp, tcp);
 }
 
+#[derive(Default)]
+struct Woken(Notify);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 /// AUTH 应答已经到达，但入口直到期限之后才恢复轮询。读到成功不等于还可以发出 OPEN。
 #[tokio::test]
 async fn a_late_auth_reply_cannot_submit_an_open() {
@@ -79,8 +94,12 @@ async fn a_late_auth_reply_cannot_submit_an_open() {
                 peer = auth => peer,
                 _ = &mut opening => panic!("尚未通过认证"),
             };
+            // 入口此时只等 AUTH 应答，被唤醒就说明应答已经送达。之后到推进时钟为止不再轮询它。
+            let arrived = Arc::new(Woken::default());
+            assert!(opening.as_mut().poll(&mut Context::from_waker(&arrived.clone().into())).is_pending());
             peer.write_all(&[0, 0, 0, 0x75, 0x30]).await.unwrap();
             peer.flush().await.unwrap();
+            soon(arrived.0.notified()).await;
             tokio::time::pause();
             tokio::time::advance(exit.connect).await;
             tokio::time::resume();
