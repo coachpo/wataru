@@ -19,7 +19,11 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
-use wataru_base::{Abort, Fault, Target, dial::Dial, resolve::Resolver};
+use wataru_base::{
+    Abort, Fault, Result, Target,
+    dial::Dial,
+    resolve::{Addresses, Lookup, Resolver},
+};
 use wataru_tls::{
     ClientTls, HANDSHAKE_TIMED_OUT, Protocol, ServerTls, TlsDial, TlsStream, Trust, WebTls, finish, received,
 };
@@ -303,6 +307,25 @@ async fn one_deadline_covers_resolution_connection_and_handshake() {
     // 解析中到期同样是建连超时，选路可以换线。
     assert_eq!((fault.code(), fault.stage.as_deref()), ("ETIMEDOUT", None));
     assert_eq!(fault.to_string(), "TLS 建连超时（50ms）");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_at_the_tls_deadline_cannot_start_tcp() {
+    struct Late;
+    impl Lookup for Late {
+        async fn resolve(&self, _: &str, _: &Abort) -> Result<Addresses> {
+            sleep(LIMIT).await;
+            Ok(vec!["127.0.0.1:0".parse().unwrap()])
+        }
+    }
+
+    let (listener, port) = listen().await;
+    let target = Target::new("late.test", port);
+    let dial = Dial { target: &target, timeout: LIMIT, resolver: &Late, avoid: None, signal: &Abort::new() };
+    let tls = ClientTls::new(&Trust::from_pem(CA));
+    let fault = TlsDial { dial, name: "localhost", tls: &tls, packet: false }.connect().await.unwrap_err();
+    no_more_connections(&listener).await;
+    assert_eq!(fault, Fault::timed_out("TLS 建连超时（5000ms）"));
 }
 
 #[tokio::test]

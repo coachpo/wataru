@@ -11,7 +11,7 @@ use std::{
     io::{self, Read, Write},
     net::IpAddr,
     process,
-    sync::{LazyLock, atomic::AtomicBool},
+    sync::LazyLock,
     time::Duration,
 };
 use time::{Date, Month, PrimitiveDateTime, Time, macros::format_description};
@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use url::{Host, Url};
 use wataru_base::{
     Abort, Fault, Result, Target,
-    clock::within,
+    clock::{Tick, with_deadline},
     dial::Dial,
     resolve::{Addresses, Lookup, Resolver, literal},
 };
@@ -46,6 +46,7 @@ const INVALID_URL: &str = "订阅地址无效。";
 const FILE_TOO_BIG: &str = "订阅超过 8 MiB。";
 const ANSWER_TOO_BIG: &str = "加密 DNS 应答过大。";
 const NOT_PUBLIC: &str = "订阅域名未解析到安全的公网地址。";
+const TIMED_OUT: &str = "下载超时。";
 
 /// 不是公网目标的地址：私有、保留、文档、组播与转换前缀。
 static BLOCKED: LazyLock<Vec<Range>> = LazyLock::new(|| {
@@ -200,7 +201,12 @@ fn host(url: &Url) -> &str {
 
 /// 接通已经核对过的地址。
 trait Connect {
-    fn connect(&self, target: &Target, addresses: Addresses) -> impl Future<Output = Result<TcpStream>>;
+    fn connect(
+        &self,
+        target: &Target,
+        addresses: Addresses,
+        deadline: Tick,
+    ) -> impl Future<Output = Result<Option<TcpStream>>>;
 }
 
 /// 产品使用的唯一实现，不经过任何代理。
@@ -216,10 +222,10 @@ impl Lookup for Resolved {
 }
 
 impl Connect for System {
-    async fn connect(&self, target: &Target, addresses: Addresses) -> Result<TcpStream> {
+    async fn connect(&self, target: &Target, addresses: Addresses, deadline: Tick) -> Result<Option<TcpStream>> {
         let (resolver, signal) = (Resolved(addresses), Abort::new());
         let dial = Dial { target, timeout: DEADLINE, resolver: &resolver, avoid: None, signal: &signal };
-        dial.open(&AtomicBool::new(false)).await
+        dial.open(deadline).await
     }
 }
 
@@ -252,16 +258,22 @@ impl<C: Connect> Network<C> {
         let cached = |field: &str| request.get("cache").and_then(|cache| cache.get(field)).and_then(Value::as_str);
         let stored = Validators::new(cached("etag"), cached("lastModified"));
         let url = request.get("url").and_then(Value::as_str).ok_or(INVALID_URL)?;
-        match within(DEADLINE, self.download(url, proxy, &stored)).await {
+        match with_deadline(DEADLINE, |deadline| self.download(url, proxy, &stored, deadline)).await {
             Some(Ok(outcome)) => Ok(outcome),
             Some(Err(Failure::Shown(message))) => Err(message),
             Some(Err(Failure::Other)) if proxy.is_none() => Err("下载失败，请检查网络和服务器证书。"),
             Some(Err(Failure::Other)) => Err("代理下载失败，请检查所选入口、加密 DNS 与证书。未改为直连。"),
-            None => Err("下载超时。"),
+            None => Err(TIMED_OUT),
         }
     }
 
-    async fn download(&self, url: &str, proxy: Option<u16>, stored: &Validators) -> Result<Outcome, Failure> {
+    async fn download(
+        &self,
+        url: &str,
+        proxy: Option<u16>,
+        stored: &Validators,
+        deadline: Tick,
+    ) -> Result<Outcome, Failure> {
         let mut url = target(url, None)?;
         let mut hop = 0;
         loop {
@@ -271,8 +283,8 @@ impl<C: Connect> Network<C> {
             let conditions = conditions.iter().filter_map(|(name, value)| Some((*name, value.as_deref()?)));
             let fields: Vec<_> = COMMON.into_iter().chain(conditions).collect();
             let stream = match proxy {
-                Some(port) => self.proxied(port, host(&url)).await?,
-                None => self.direct(host(&url)).await?,
+                Some(port) => self.proxied(port, host(&url), deadline).await?,
+                None => self.direct(host(&url), deadline).await?,
             };
             let connection = Connection::open(&self.web, stream, host(&url)).await?;
             let (head, mut connection) = connection.get(&url, &fields, HEAD_LIMIT).await?;
@@ -296,7 +308,7 @@ impl<C: Connect> Network<C> {
     }
 
     /// 直接连接。核对的与实际拨号的是同一次解析的结果。
-    async fn direct(&self, host: &str) -> Result<TcpStream, Failure> {
+    async fn direct(&self, host: &str, deadline: Tick) -> Result<TcpStream, Failure> {
         let addresses = match literal(host) {
             Some(address) => vec![address],
             None => {
@@ -308,26 +320,26 @@ impl<C: Connect> Network<C> {
                 found
             }
         };
-        Ok(self.connect.connect(&Target::new(host, 443), addresses).await?)
+        self.connect.connect(&Target::new(host, 443), addresses, deadline).await?.ok_or(Failure::Shown(TIMED_OUT))
     }
 
     /// 经 `port` 上的代理连接。CONNECT 里只有核对过的地址，代理没有机会再次解析域名。
-    async fn proxied(&self, port: u16, host: &str) -> Result<TcpStream, Failure> {
+    async fn proxied(&self, port: u16, host: &str, deadline: Tick) -> Result<TcpStream, Failure> {
         let address = match literal(host) {
             Some(_) => host.to_owned(),
-            None => self.resolve(port, host).await?,
+            None => self.resolve(port, host, deadline).await?,
         };
-        open_tunnel(port, &address).await
+        open_tunnel(port, &address, deadline).await
     }
 
     /// 经同一代理向加密 DNS 查询。问题只含主机名，重定向和其他非 200 的应答都当作失败。
-    async fn resolve(&self, port: u16, host: &str) -> Result<String, Failure> {
+    async fn resolve(&self, port: u16, host: &str, deadline: Tick) -> Result<String, Failure> {
         let mut found = None;
         for (name, code) in [("A", 1), ("AAAA", 28)] {
             let url = format!("https://{RESOLVER_NAME}/dns-query?name={host}&type={name}");
             let url = Url::parse(&url).expect("主机名已核对，只含字母、数字、连字符和点");
             let fields: Vec<_> = COMMON.into_iter().chain([("Accept", "application/dns-json")]).collect();
-            let stream = open_tunnel(port, RESOLVER_ADDRESS).await?;
+            let stream = open_tunnel(port, RESOLVER_ADDRESS, deadline).await?;
             let connection = Connection::open(&self.web, stream, RESOLVER_NAME).await?;
             let (head, mut connection) = connection.get(&url, &fields, HEAD_LIMIT).await?;
             let body = receive(&mut connection, &head, ANSWER_LIMIT, ANSWER_TOO_BIG).await?;
@@ -339,9 +351,12 @@ impl<C: Connect> Network<C> {
     }
 }
 
-async fn open_tunnel(port: u16, address: &str) -> Result<TcpStream, Failure> {
-    let stream = tunnel::connect(port, &Target::new(address, 443)).await?;
-    stream.ok_or(Failure::Shown("所选代理未能建立 HTTPS 隧道，未改为直连。"))
+async fn open_tunnel(port: u16, address: &str, deadline: Tick) -> Result<TcpStream, Failure> {
+    match tunnel::connect(port, &Target::new(address, 443), deadline).await? {
+        tunnel::Open::Connected(stream) => Ok(stream),
+        tunnel::Open::Refused => Err(Failure::Shown("所选代理未能建立 HTTPS 隧道，未改为直连。")),
+        tunnel::Open::TimedOut => Err(Failure::Shown(TIMED_OUT)),
+    }
 }
 
 /// 应答中 `code` 类型的地址。只要有一条不是公网地址，整个应答都不使用。

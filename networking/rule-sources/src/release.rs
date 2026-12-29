@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::TcpStream;
 use url::Url;
-use wataru_base::{Abort, Fault, Result, Target};
+use wataru_base::{Abort, Fault, Result, Target, clock::Tick};
 use wataru_fetch::{Https, Route};
 use wataru_policy::{
     Fetch, Reply,
@@ -46,8 +46,12 @@ impl Route for Proxy {
         }
     }
 
-    async fn open(&self, target: &Target, _: &Abort) -> Result<TcpStream> {
-        tunnel::connect(self.0, target).await?.ok_or_else(|| Fault::plain("更新代理建链失败"))
+    async fn open(&self, target: &Target, _: &Abort, deadline: Tick) -> Result<TcpStream> {
+        match tunnel::connect(self.0, target, deadline).await? {
+            tunnel::Open::Connected(stream) => Ok(stream),
+            tunnel::Open::Refused => Err(Fault::plain("更新代理建链失败")),
+            tunnel::Open::TimedOut => Err(self.timed_out()),
+        }
     }
 
     /// 没有错误码，因此不会重试：代理不应答时，再等几轮也没有结果。

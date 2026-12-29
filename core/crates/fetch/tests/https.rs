@@ -265,9 +265,12 @@ impl Route for Detour {
         if allowed { Ok(()) } else { Err(Fault::plain("不允许的地址")) }
     }
 
-    async fn open(&self, _: &Target, _: &Abort) -> Result<TcpStream> {
+    async fn open(&self, _: &Target, _: &Abort, deadline: Tick) -> Result<TcpStream> {
         self.opened.fetch_add(1, Ordering::SeqCst);
         self.permits.acquire().await.unwrap().forget();
+        if Tick::now() >= deadline {
+            return Err(self.timed_out());
+        }
         match self.port {
             Some(port) => Ok(TcpStream::connect(("127.0.0.1", port)).await?),
             None => pending().await,

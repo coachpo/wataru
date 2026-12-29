@@ -7,17 +7,15 @@ mod connection;
 
 pub use connection::Connection;
 
-use std::{
-    future::Future,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{future::Future, sync::Mutex, time::Duration};
 use tokio::{net::TcpStream, sync::Semaphore};
 use url::Url;
-use wataru_base::{Abort, Fault, Result, Target, clock::within, dial::Dial, resolve::Resolver};
+use wataru_base::{
+    Abort, Fault, Result, Target,
+    clock::{Tick, with_deadline, within},
+    dial::Dial,
+    resolve::Resolver,
+};
 use wataru_http1::ResponseHead;
 use wataru_policy::{Fetch, Reply};
 use wataru_tls::{Trust, WebTls};
@@ -34,8 +32,8 @@ pub trait Route: Send + Sync {
 
     /// 在发出每个请求之前核对地址，重定向得到的也不例外。
     fn check(&self, url: &Url) -> Result<()>;
-    /// 接通目标，不含 TLS。等待响应头的期限从这里算起。
-    fn open(&self, target: &Target, signal: &Abort) -> impl Future<Output = Result<TcpStream>> + Send;
+    /// 接通目标，不含 TLS。与等待响应头共用 `deadline`，到期不能再发起连接。
+    fn open(&self, target: &Target, signal: &Abort, deadline: Tick) -> impl Future<Output = Result<TcpStream>> + Send;
     /// 期限已到仍未接通时的错误。
     fn timed_out(&self) -> Fault;
 }
@@ -48,9 +46,9 @@ impl Route for Direct {
         Ok(())
     }
 
-    async fn open(&self, target: &Target, signal: &Abort) -> Result<TcpStream> {
+    async fn open(&self, target: &Target, signal: &Abort, deadline: Tick) -> Result<TcpStream> {
         let dial = Dial { target, timeout: HEAD_LIMIT, resolver: &self.0, avoid: None, signal };
-        dial.open(&AtomicBool::new(false)).await
+        dial.open(deadline).await?.ok_or_else(|| self.timed_out())
     }
 
     fn timed_out(&self) -> Fault {
@@ -153,14 +151,15 @@ impl<R: Route> Https<R> {
         {
             return Ok((head, connection, target));
         }
-        let connected = AtomicBool::new(false);
-        let fresh = async {
-            let stream = self.route.open(&target, signal).await?;
-            connected.store(true, Ordering::Relaxed);
+        let mut connected = false;
+        let fresh = async |deadline| {
+            let stream = self.route.open(&target, signal, deadline).await?;
+            connected = true;
             Connection::open(&self.web, stream, host).await?.get(url, &fields, MAX_HEAD).await
         };
-        let expired = || if connected.load(Ordering::Relaxed) { no_response() } else { self.route.timed_out() };
-        let (head, connection) = within(HEAD_LIMIT, fresh).await.unwrap_or_else(|| Err(expired()))?;
+        let response = with_deadline(HEAD_LIMIT, fresh).await;
+        let (head, connection) =
+            response.ok_or_else(|| if connected { no_response() } else { self.route.timed_out() })??;
         Ok((head, connection, target))
     }
 
@@ -179,4 +178,35 @@ impl<R: Route> Https<R> {
 
 fn no_response() -> Fault {
     Fault::timed_out("等待规则响应超时")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::mpsc,
+        task::{Context, Waker},
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_lookup_cannot_start_tcp_after_the_header_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://late.test:{}/", listener.local_addr().unwrap().port());
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let resolver = Resolver::with_lookup(HEAD_LIMIT, move |_, _| {
+            gate.lock().unwrap().recv().unwrap();
+            Ok(vec!["127.0.0.1:0".parse().unwrap()])
+        });
+        let client = Https::via(Direct(resolver.clone()), &Trust::bundled());
+        let signal = Abort::new();
+        let mut request = Box::pin(client.get(&url, &[], &signal));
+        assert!(request.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        // 等同一次查询完成，但直到期限过去才恢复下载任务。
+        release.send(()).unwrap();
+        resolver.lookup("late.test", true, &signal).await.unwrap();
+        tokio::time::advance(HEAD_LIMIT).await;
+        assert_eq!(request.await.err(), Some(no_response()));
+        assert!(within(HEAD_LIMIT, listener.accept()).await.is_none());
+    }
 }

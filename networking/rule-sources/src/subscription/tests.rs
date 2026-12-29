@@ -9,7 +9,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use wataru_base::clock::Tick;
 
 const SOURCE: &str = "https://feed.example/list?auth=hidden";
 const PUBLIC: &str = "1.1.1.1";
@@ -21,10 +20,13 @@ struct Local {
 }
 
 impl Connect for Local {
-    async fn connect(&self, target: &Target, addresses: Addresses) -> Result<TcpStream> {
+    async fn connect(&self, target: &Target, addresses: Addresses, deadline: Tick) -> Result<Option<TcpStream>> {
+        if Tick::now() >= deadline {
+            return Ok(None);
+        }
         let addresses = addresses.iter().map(|address| address.ip().to_string()).collect();
         self.dialed.lock().unwrap().push((target.clone(), addresses));
-        Ok(TcpStream::connect(("127.0.0.1", self.port)).await?)
+        Ok(Some(TcpStream::connect(("127.0.0.1", self.port)).await?))
     }
 }
 
@@ -267,8 +269,38 @@ async fn the_checked_addresses_are_dialed_without_another_lookup() {
     let port = listener.local_addr().unwrap().port();
     // 这个名称无法解析，能接通说明用的是给出的地址。
     let target = Target::new("unresolvable.invalid", port);
-    let stream = System.connect(&target, vec!["127.0.0.1:0".parse().unwrap()]).await.unwrap();
+    let addresses = vec!["127.0.0.1:0".parse().unwrap()];
+    let stream = System.connect(&target, addresses, Tick::now() + DEADLINE).await.unwrap().unwrap();
     assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_download_cannot_start_a_direct_or_proxied_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let target = Target::new("feed.example", port);
+    let addresses = vec!["127.0.0.1:0".parse().unwrap()];
+    let deadline = Tick::now();
+    assert!(System.connect(&target, addresses, deadline).await.unwrap().is_none());
+    let proxy = wataru_base::clock::within(DEADLINE, open_tunnel(port, PUBLIC, deadline)).await;
+    assert_eq!(proxy.unwrap().unwrap_err(), Failure::Shown("下载超时。"));
+    assert!(wataru_base::clock::within(DEADLINE, listener.accept()).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_proxy_socket_cannot_send_connect() {
+    use std::task::{Context, Waker};
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut connecting = Box::pin(with_deadline(DEADLINE, |deadline| open_tunnel(port, PUBLIC, deadline)));
+    assert!(connecting.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    let (mut peer, _) = listener.accept().await.unwrap();
+    tokio::time::advance(DEADLINE).await;
+    let result = connecting.await;
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(result.unwrap().unwrap_err(), Failure::Shown("下载超时。"));
 }
 
 /// 正文之后带有尾部字段的完整应答，字段值长 `length` 字节。
