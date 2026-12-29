@@ -8,7 +8,7 @@ mod sockets;
 
 pub use guard::guard;
 
-use crate::{Event, Exit, Program, SHUTDOWN, expired, log_refusal};
+use crate::{Event, Exit, Program, Step, Watch, log_refusal};
 use guard::{Notice, Request};
 use rustix::{
     io::Errno,
@@ -32,7 +32,7 @@ use tokio::{
 use wataru_base::{
     Abort, Fault, Result,
     addr::is_ip,
-    clock::{Timer, sleep, within},
+    clock::{sleep, within},
     ipc::{self, Receiver, Sender},
     profile::CloudflareRoute,
 };
@@ -44,7 +44,7 @@ pub(crate) const DENIED: &str = "ERR_CLOUDFLARE_DENIED";
 pub(crate) const CONNECT: &str = "ERR_CLOUDFLARE_CONNECT";
 const LOGIN_FAILED: &str = "ERR_CLOUDFLARE_LOGIN_FAILED";
 /// 不能确认守卫创建的进程已经全部回收。
-const CLEANUP: &str = "ERR_CLOUDFLARE_CLEANUP";
+pub(crate) const CLEANUP: &str = "ERR_CLOUDFLARE_CLEANUP";
 
 const VERSION_LIMIT: Duration = Duration::from_secs(5);
 const LOGIN_LIMIT: Duration = Duration::from_secs(305);
@@ -107,33 +107,31 @@ pub async fn login(guard: &Program, config: &CloudflareRoute, signal: &Abort) ->
     }
     prepare(config)?;
     let mut session = Session::start(guard, config, "login").map_err(|_| unavailable())?;
-    let mut deadline = Some(Timer::after(LOGIN_LIMIT));
-    let (mut stopping, mut overdue) = (false, false);
+    let mut watch = Watch::new(LOGIN_LIMIT);
+    let mut overdue = false;
+    let mut forced = false;
     let code = loop {
-        let stop = tokio::select! {
-            event = session.next() => {
-                if let Event::Exited(exit) = event {
-                    break exit.code;
-                }
-                false
+        match watch.step(signal.aborted(), session.next(), |_| false).await {
+            Step::Progress => {}
+            Step::Stop { timed_out } => {
+                // Done 是 cloudflared 已回收后的最终结论，不能因守卫自身尚未退出就改报登录超时。
+                overdue = timed_out && session.exit.is_none();
+                session.stop();
             }
-            _ = signal.aborted(), if !stopping => true,
-            () = expired(&mut deadline) => {
-                deadline = None;
-                if stopping {
-                    session.kill();
-                } else {
-                    overdue = true;
-                }
-                !stopping
+            Step::Kill => {
+                // 守卫已失联时，正在进行的是补救回收，不能把它当成本次主动中止。
+                forced = session.replies.is_some();
+                session.kill();
             }
-        };
-        if stop {
-            stopping = true;
-            session.stop();
-            deadline = Some(Timer::after(SHUTDOWN));
+            Step::Exited(exit) => break exit.code,
         }
     };
+    if code.as_deref() == Some(CLEANUP) {
+        return Err(cleanup_fault());
+    }
+    if !forced && session.lost_reply {
+        return Err(Fault::new(HELPER, "守卫意外退出，无法确认 Cloudflare Access 登录结果。").unknown());
+    }
     if signal.is_aborted() {
         return Err(cancelled());
     }
@@ -149,6 +147,10 @@ pub async fn login(guard: &Program, config: &CloudflareRoute, signal: &Abort) ->
 
 fn unavailable() -> Fault {
     Fault::new(HELPER, "无法启动内置 cloudflared。")
+}
+
+pub(crate) fn cleanup_fault() -> Fault {
+    Fault::new(CLEANUP, "无法确认内置 cloudflared 已全部退出。").unknown()
 }
 
 /// 核对配置并建立 Access 状态目录。在这里失败，重试也不会成功。
@@ -203,6 +205,8 @@ pub(crate) struct Session {
     replies: Option<Replies>,
     /// 守卫确认 cloudflared 已回收后报告的结果，或者由本进程回收的结果。
     exit: Option<Exit>,
+    /// 自行回收能确认进程退出，不能推断登录是否成功。
+    lost_reply: bool,
 }
 
 impl Session {
@@ -233,7 +237,7 @@ impl Session {
         let (samples, received) = mpsc::unbounded_channel();
         let link = Link { channel, syncs: AtomicU64::new(0), synced: seen, samples: Mutex::new(received) };
         let replies = Some(Replies { synced, samples });
-        Ok(Self { guard, group, inbox, link: Arc::new(link), replies, exit: None })
+        Ok(Self { guard, group, inbox, link: Arc::new(link), replies, exit: None, lost_reply: false })
     }
 
     pub fn link(&self) -> Arc<Link> {
@@ -255,6 +259,7 @@ impl Session {
             }
         }
         if self.exit.is_none() {
+            self.lost_reply = true;
             let reclaimed = self.reclaim().await;
             self.exit = Some(if reclaimed { Exit::new(HELPER) } else { Exit::fatal(CLEANUP) });
         }

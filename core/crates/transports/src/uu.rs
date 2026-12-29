@@ -3,7 +3,7 @@
 //! 标准输出每行一个 JSON 事件。向标准输入写一行即索取当前状态，关闭标准输入即要求退出；监管者被强制
 //! 结束时管道随之关闭，组件同样会退出。会话断开由组件自行恢复，这里不另建重连循环。
 
-use crate::{Event, Exit, Report, expired, log_refusal, terminate, text};
+use crate::{Event, Exit, Report, due, expired, log_refusal, terminate, text};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -166,21 +166,23 @@ async fn execute(
     let (mut cancelling, mut overdue) = (false, false);
     loop {
         tokio::select! {
-            event = component.next() => match event {
-                Some(event) if matches!(event["event"].as_str(), Some("result" | "error")) => last = Some(event),
-                Some(event) => on_event(event),
-                None => break,
-            },
+            biased;
             _ = signal.aborted(), if !cancelling => {
                 cancelling = true;
                 component.stdin = None;
                 deadline = Some(Timer::after(CANCEL_GRACE));
             }
-            () = expired(&mut deadline) => {
-                deadline = None;
-                overdue = true;
-                component.kill();
-            }
+            event = component.next() => match event {
+                Some(event) if matches!(event["event"].as_str(), Some("result" | "error")) => last = Some(event),
+                Some(event) => on_event(event),
+                None => break,
+            },
+            () = expired(&mut deadline) => {}
+        }
+        if due(&deadline) {
+            deadline = None;
+            overdue = true;
+            component.kill();
         }
     }
     if signal.is_aborted() {
@@ -212,6 +214,8 @@ impl Component {
     fn start(helper: &str, state_dir: &str, args: &[&str], stderr: Stdio) -> io::Result<Self> {
         let mut command = tokio::process::Command::new(helper);
         command.args(["--json", "--state-dir", state_dir]).args(args);
+        // 预检取消时会直接丢弃整个 future，不能只靠组件读到标准输入关闭后自行退出。
+        command.kill_on_drop(true);
         // 只保留查找程序和字符集所需的变量，组件得不到隧道凭据。
         command.env_clear();
         for name in ["PATH", "LANG"] {

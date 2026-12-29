@@ -2,6 +2,7 @@
 
 use crate::{
     Kernel,
+    channel::{LIMIT, STOP_LIMIT},
     instance::Identity,
     journal::{Cursor, Journal},
     launch::cancelled,
@@ -15,8 +16,7 @@ use tokio::{
 };
 use wataru_base::{Abort, Fault, Result, clock::within, instance};
 
-/// 等待下一条应答的期限。检查期间每条进度重新计时。
-const LIMIT: Duration = Duration::from_secs(8);
+/// 检查期间每条进度重新计时。
 const PROBE_LIMIT: Duration = Duration::from_secs(85);
 
 /// 一条控制请求。`action` 之外的字段按动作取用，没有给出的不发送。
@@ -64,7 +64,11 @@ pub async fn command(
         Err(error) if instance::is_absent(&error) && is_current(&identity, pid) => return missing(),
         Err(error) => return Err(lost(error)),
     };
-    let limit = if command.action == "probe" { PROBE_LIMIT } else { LIMIT };
+    let limit = match command.action.as_str() {
+        "probe" => PROBE_LIMIT,
+        "stop" => STOP_LIMIT,
+        _ => LIMIT,
+    };
     let request = request(&identity, command);
     signal.run(exchange(stream, request, limit, on_progress)).await.unwrap_or_else(|_| Err(cancelled()))
 }
@@ -125,7 +129,10 @@ async fn exchange(
 
 fn refusal(error: &Value) -> Fault {
     let text = |name: &str| error[name].as_str().unwrap_or_default().to_owned();
-    let fault = Fault::new(text("code"), text("message"));
+    let mut fault = Fault::new(text("code"), text("message"));
+    if let Some(id) = error["routeID"].as_str() {
+        fault = fault.with_route(id);
+    }
     if error["unknown"] == true { fault.unknown() } else { fault }
 }
 
@@ -150,6 +157,32 @@ mod tests {
             cursor: None,
             network_id: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_waits_for_the_actual_cleanup_result() {
+        let directory = Directory::new("desktop-stop");
+        let pid = std::process::id();
+        fs::write(directory.path().join("client.pid"), pid.to_string()).unwrap();
+        let listener = UnixListener::bind(directory.path().join(format!(".wataru-{pid}.sock"))).unwrap();
+        let supervisor = async {
+            let mut stream = listener.accept().await.unwrap().0;
+            let mut request = [0; 1024];
+            let length = stream.read(&mut request).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&request[..length]).unwrap()["action"], "stop");
+            sleep(Duration::from_secs(15)).await;
+            let error = json!({
+                "code": "ERR_CLOUDFLARE_CLEANUP", "message": "未确认回收", "routeID": "cf", "unknown": true,
+            });
+            let _ = stream.write_all(format!("{{\"error\":{error}}}\n").as_bytes()).await;
+        };
+        let (kernel, signal) = (kernel(), Abort::new());
+        let request = Command { action: "stop".into(), ..snapshot(&directory) };
+        let (reply, ()) = tokio::join!(command(&kernel, request, &signal, |_| {}), supervisor);
+        let fault = reply.unwrap_err();
+        assert_eq!(fault.code(), "ERR_CLOUDFLARE_CLEANUP");
+        assert_eq!(fault.route_id.as_deref(), Some("cf"));
+        assert!(fault.unknown);
     }
 
     #[tokio::test(start_paused = true)]

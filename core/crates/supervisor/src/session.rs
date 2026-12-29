@@ -862,7 +862,7 @@ mod tests {
         // 线路在两代入口之间变化，通知还在排队。
         pool.start();
         let mut inbox = stage.spawn();
-        pool.stop().await;
+        pool.stop().await.unwrap();
         stage.pass(Duration::from_millis(1)).await;
         for (kind, state) in [("network", "ready"), ("routes", "stopped")] {
             let message = inbox.next().await;
@@ -879,7 +879,7 @@ mod tests {
         assert_eq!(inbox.next().await["type"], "network");
         // 两份不同的排除项都还在排队。暂停监管循环，先让采集任务运行到完成。
         pool.start();
-        pool.stop().await;
+        pool.stop().await.unwrap();
         stage.session.receive(FromWorker::RefreshOutside);
         tokio::time::sleep(Duration::from_millis(1)).await;
         stage.pass(Duration::from_millis(1)).await;

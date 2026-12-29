@@ -97,7 +97,9 @@ private extension ControlRequest {
     var watchdogSeconds: Int {
         switch action {
         case .probe: 245
-        case .start: 30
+        // 停止请求的写入和应答各有 20 秒；启动预检后，15 秒的交接期限之外还要留出
+        // 直接撤销监管进程时的组件退出、进程组回收和控制通道收尾时间。
+        case .stop, .start: 45
         case .cloudflareLogin: 330
         case .updateRules: 180
         case .uu: uu?.command == .login ? 330 : 25

@@ -4,9 +4,9 @@
 //! 等待组件应答的操作（采样、同步）可能跨越换代，完成后都要核对代次再采用结果。
 
 use crate::{
-    Event, Exit, Program, Report, SHUTDOWN,
+    Event, Exit, Program, Report, Step, Watch,
     cloudflare::{self, BROWSER, CONNECT, DENIED, LOGIN_REQUIRED},
-    expired, text, uu,
+    text, uu,
 };
 use serde_json::{Value, json};
 use std::{
@@ -20,7 +20,8 @@ use tokio::{
     task::JoinSet,
 };
 use wataru_base::{
-    clock::{Tick, Timer, iso, sleep},
+    Result,
+    clock::{Tick, iso, sleep},
     profile::{Route, RouteKind, RouteState, RouteStatus},
 };
 
@@ -181,6 +182,10 @@ impl Entry {
         self.enter(RouteState::Failed).code = code;
     }
 
+    fn cleanup_failed(&self) -> bool {
+        self.status.state == RouteState::Failed && self.status.code.as_deref() == Some(cloudflare::CLEANUP)
+    }
+
     /// 只对退出的进程退避。UU 会话中断由组件自己恢复，不能再开一个重连循环。
     fn delay(&mut self, lived: Duration, (restart, max): (Duration, Duration)) -> Duration {
         if lived >= FAST_EXIT {
@@ -300,8 +305,9 @@ impl Pool {
         shared.changed();
     }
 
-    /// 停止全部线路，所有组件都已退出后返回。可以重复调用，中途放弃等待也不影响停止。
-    pub async fn stop(&self) {
+    /// 停止全部线路，只有确认所有组件都已回收才成功。无法确认的线路保留失败状态。
+    /// 中途放弃等待不影响停止，重复调用得到相同结果。
+    pub async fn stop(&self) -> Result<()> {
         let shared = &self.0;
         {
             let mut state = shared.lock();
@@ -314,6 +320,10 @@ impl Pool {
         }
         shared.settle();
         shared.reached(Phase::Stopped).await;
+        if let Some(entry) = shared.lock().entries.iter().find(|entry| entry.cleanup_failed()) {
+            return Err(cloudflare::cleanup_fault().with_route(entry.route.id.clone()));
+        }
+        Ok(())
     }
 
     /// 全部线路此刻的状态，次序与配置相同。
@@ -488,7 +498,9 @@ impl Shared {
                 return;
             }
             for entry in &mut state.entries {
-                entry.enter(RouteState::Stopped);
+                if !entry.cleanup_failed() {
+                    entry.enter(RouteState::Stopped);
+                }
             }
             self.snapshot(&state)
         };
@@ -527,38 +539,21 @@ impl Shared {
                 Err(exit) => return Some(exit),
             }
         };
-        let mut deadline = Some(Timer::after(STARTUP));
-        let mut stopping = false;
+        let mut watch = Watch::new(STARTUP);
         let mut unready = None;
         loop {
-            let stop = tokio::select! {
-                event = component.next() => {
-                    match event {
-                        Event::Exited(exit) if exit.fatal => return Some(exit),
-                        Event::Exited(exit) => return Some(unready.map_or(exit, Exit::new)),
-                        // 已要求退出的组件不再改变线路状态。
-                        event if !stopping => if self.adopt(index, event) {
-                            deadline = None;
-                        },
-                        _ => {}
-                    }
-                    false
-                }
-                () = expired(&mut deadline) => {
-                    deadline = None;
-                    if stopping {
-                        component.kill();
-                    } else {
+            let stop = self.reached(Phase::Stopping);
+            match watch.step(stop, component.next(), |event| self.adopt(index, event)).await {
+                Step::Progress => {}
+                Step::Stop { timed_out } => {
+                    if timed_out {
                         unready = Some(component.unready());
                     }
-                    !stopping
+                    component.stop();
                 }
-                () = self.reached(Phase::Stopping), if !stopping => true,
-            };
-            if stop {
-                stopping = true;
-                component.stop();
-                deadline = Some(Timer::after(SHUTDOWN));
+                Step::Kill => component.kill(),
+                Step::Exited(exit) if exit.fatal => return Some(exit),
+                Step::Exited(exit) => return Some(unready.map_or(exit, Exit::new)),
             }
         }
     }
@@ -608,7 +603,7 @@ impl Shared {
                     }
                     status.code = Some(code);
                 }
-                Event::Exited(_) => unreachable!("退出由 supervise 处理"),
+                Event::Exited(_) => unreachable!("退出由 Watch 处理"),
             }
         }
         self.changed();
@@ -622,6 +617,9 @@ impl Shared {
         entry.link = None;
         entry.outside.clear();
         if !self.is_running() {
+            if exit.fatal && exit.code.as_deref() == Some(cloudflare::CLEANUP) {
+                entry.fail(exit.code);
+            }
             drop(state);
             self.settle();
             return None;
@@ -735,6 +733,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_preserves_a_cleanup_failure_before_or_during_shutdown() {
+        for phase in [Phase::Running, Phase::Stopping] {
+            let other = Route { id: "other".into(), ..route() };
+            let (record, notified) = std::sync::mpsc::channel();
+            let guard = Program { path: PathBuf::new(), args: Vec::new() };
+            let pool = Pool::new(vec![route(), other], guard, move |states| record.send(states).unwrap());
+            pool.0.phase.send_replace(Phase::Running);
+            // 普通配置错误同样不允许重启，但不妨碍回收。
+            assert!(pool.0.retire(1, Duration::ZERO, Exit::fatal("ERR_CONFIG")).is_none());
+            pool.0.phase.send_replace(phase);
+            let failure = Exit::fatal("ERR_CLOUDFLARE_CLEANUP");
+            assert!(pool.0.retire(0, Duration::ZERO, failure).is_none());
+            let fault = pool.stop().await.unwrap_err();
+            assert_eq!(fault.code(), "ERR_CLOUDFLARE_CLEANUP");
+            assert_eq!(fault.route_id.as_deref(), Some("r"));
+            assert!(fault.unknown);
+            assert_eq!(pool.stop().await.unwrap_err(), fault);
+            let states = pool.snapshot();
+            assert_eq!(states[0].state, RouteState::Failed);
+            assert_eq!(states[0].code.as_deref(), Some("ERR_CLOUDFLARE_CLEANUP"));
+            assert_eq!(states[1].state, RouteState::Stopped);
+            assert_eq!(notified.try_iter().last(), Some(states));
+        }
+    }
+
+    #[tokio::test]
     async fn an_endpoint_that_arrives_together_with_the_stop_is_not_shown() {
         let pool = Pool::new(vec![route()], Program { path: PathBuf::new(), args: Vec::new() }, |_| {});
         pool.start();
@@ -742,6 +766,33 @@ mod tests {
         pool.0.phase.send_replace(Phase::Stopping);
         pool.0.adopt(0, Event::Port(4000));
         assert_eq!(pool.snapshot()[0].state, RouteState::Starting);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_ready_endpoint_beats_the_deadline_but_not_a_stop() {
+        use std::future::{pending, ready};
+
+        let pool = Pool::new(vec![route()], Program { path: PathBuf::new(), args: Vec::new() }, |_| {});
+        pool.0.phase.send_replace(Phase::Running);
+        let adopt = |event| pool.0.adopt(0, event);
+        let mut watch = Watch::new(Duration::ZERO);
+        let step = watch.step(pending::<()>(), ready(Event::Port(4000)), adopt).await;
+        assert!(matches!(step, Step::Progress));
+        assert_eq!(pool.snapshot()[0].dial_port, Some(4000));
+
+        let mut watch = Watch::new(Duration::ZERO);
+        let step = watch.step(ready(()), ready(Event::Port(4001)), adopt).await;
+        assert!(matches!(step, Step::Stop { timed_out: false }));
+        // 即使还有端点不断到达，既不发布，也不延迟强制结束。
+        tokio::time::advance(crate::SHUTDOWN).await;
+        let step = watch.step(pending::<()>(), ready(Event::Port(4002)), adopt).await;
+        assert!(matches!(step, Step::Kill));
+        assert_eq!(pool.snapshot()[0].dial_port, Some(4000));
+
+        let mut watch = Watch::new(Duration::ZERO);
+        let hint = Event::Code(LOGIN_REQUIRED.into());
+        let step = watch.step(pending::<()>(), ready(hint), |_| false).await;
+        assert!(matches!(step, Step::Stop { timed_out: true }));
     }
 
     #[test]

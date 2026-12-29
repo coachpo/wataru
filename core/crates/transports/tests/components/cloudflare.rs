@@ -178,6 +178,8 @@ async fn a_login_whose_guard_dies_reclaims_the_component() {
         processes
     };
     let (result, processes) = tokio::join!(login(&guard, &config, &signal), script);
-    assert_eq!(result.unwrap_err().code(), "ERR_CLOUDFLARE_HELPER");
+    let fault = result.unwrap_err();
+    assert_eq!(fault.code(), "ERR_CLOUDFLARE_HELPER");
+    assert!(fault.unknown, "已经回收组件，但守卫丢失了登录结果");
     assert_gone(processes);
 }

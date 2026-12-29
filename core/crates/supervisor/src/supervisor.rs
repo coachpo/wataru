@@ -85,7 +85,7 @@ pub enum Event {
     Worker(FromWorker),
     /// 入口的通道已读尽。
     Drained,
-    PoolStopped,
+    PoolStopped(Result<()>),
     /// 最终应答没有送到启动方。
     Undelivered,
 }
@@ -150,6 +150,7 @@ struct Supervisor {
     stopping: bool,
     force: Option<Timer>,
     stop_reply: Option<StopReply>,
+    cleanup_error: Option<Fault>,
     exit_code: i32,
     /// 控制连接，以及发给启动方的最终应答。退出之前要等它们写完。
     connections: JoinSet<()>,
@@ -199,6 +200,7 @@ fn prepare(
         stopping: false,
         force: None,
         stop_reply: None,
+        cleanup_error: None,
         exit_code: 0,
         connections: JoinSet::new(),
         leave: None,
@@ -299,8 +301,9 @@ impl Supervisor {
                 self.worker.as_mut().expect("通道读尽之前入口不会移除").drained();
                 self.settle();
             }
-            Event::PoolStopped => {
+            Event::PoolStopped(result) => {
                 self.pool = None;
+                self.cleanup_error = result.err();
                 self.ended();
             }
             Event::Undelivered => self.shutdown(Signal::TERM),
@@ -521,8 +524,8 @@ impl Supervisor {
         if let Some(pool) = self.pool.clone() {
             let events = self.events.clone();
             tokio::spawn(async move {
-                pool.stop().await;
-                let _ = events.send(Event::PoolStopped).await;
+                let result = pool.stop().await;
+                let _ = events.send(Event::PoolStopped(result)).await;
             });
         }
         self.force = Some(Timer::after(GRACE));
@@ -537,27 +540,39 @@ impl Supervisor {
         }
     }
 
-    /// 全部子进程已退出：释放实例，再应答停止请求和启动方。
+    /// 入口和组件的监管任务已结束。清理失败不能当作确认停止。
     fn clean_up(&mut self) {
         self.stopping = true;
         if let Some(session) = &mut self.session {
             session.stopped();
         }
         if let Some(Err(fault)) = self.channel.take().map(Channel::close) {
-            say(format_args!("无法清理 pid 文件: {fault}"));
+            self.cleanup_error.get_or_insert_with(|| fault.or_code("ERR_CONTROL").unknown());
         }
-        match (self.stop_reply.take(), &mut self.session) {
-            (Some(StopReply::Command(caller)), _) => caller.status(true, "已停止"),
-            (Some(StopReply::Desktop(stop)), Some(session)) => {
+        if let Some(fault) = &self.cleanup_error {
+            self.exit_code = 1;
+            say(format_args!("无法确认清理完成: {fault}"));
+        }
+        match (self.stop_reply.take(), &self.cleanup_error) {
+            (Some(StopReply::Command(caller)), Some(fault)) => caller.status(false, &fault.to_string()),
+            (Some(StopReply::Command(caller)), None) => caller.status(true, "已停止"),
+            (Some(StopReply::Desktop(stop)), Some(fault)) => stop.caller.fail(fault),
+            (Some(StopReply::Desktop(stop)), None) => {
+                let session = self.session.as_mut().expect("桌面停止请求来自现有会话");
                 stop.caller.succeed(session.snapshot(stop.cursor.as_ref(), None));
             }
-            _ => {}
+            (None, _) => {}
         }
         if let Some(Handoff { parent, .. }) = self.handoff.take() {
             if let Some(session) = &self.session {
-                let known = session.startup_error();
-                let code = known.unwrap_or("ERR_STARTUP").to_owned();
-                parent.sender.send(&LaunchReply::Error { code, unknown: known.is_none() });
+                let failure = match &self.cleanup_error {
+                    Some(fault) => LaunchReply::Error { code: fault.code().to_owned(), unknown: true },
+                    None => {
+                        let known = session.startup_error();
+                        LaunchReply::Error { code: known.unwrap_or("ERR_STARTUP").to_owned(), unknown: known.is_none() }
+                    }
+                };
+                parent.sender.send(&failure);
             }
             self.connections.spawn(async move { parent.sender.flushed().await });
         }
@@ -606,6 +621,35 @@ mod tests {
         let (caller, replies) = Caller::observed("sample");
         supervisor.request(&format!("{request}\n"), caller);
         replies
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_component_exit_is_not_a_successful_stop() {
+        for desktop in [true, false] {
+            let directory = Directory::new("cleanup");
+            let mut supervisor = restarting(&directory);
+            let (caller, mut replies) = Caller::observed("stop");
+            supervisor.stop(if desktop {
+                StopReply::Desktop(Stop { caller, cursor: None })
+            } else {
+                StopReply::Command(caller)
+            });
+            let fault = Fault::new("ERR_CLOUDFLARE_CLEANUP", "未确认回收").with_route("cf").unknown();
+            supervisor.handle(Event::PoolStopped(Err(fault)));
+            exited(&mut supervisor.worker).await;
+            supervisor.handle(Event::Drained);
+            assert_ne!(supervisor.exit_code, 0);
+            let answer = replies.try_recv().unwrap();
+            if desktop {
+                let reply: Value = serde_json::from_str(&answer).unwrap();
+                assert!(reply.get("data").is_none());
+                assert_eq!(reply["error"]["unknown"], true);
+                assert_eq!(reply["error"]["code"], "ERR_CLOUDFLARE_CLEANUP");
+                assert_eq!(reply["error"]["routeID"], "cf");
+            } else {
+                assert_eq!(answer, "1 未确认回收");
+            }
+        }
     }
 
     #[tokio::test]

@@ -210,13 +210,14 @@ async fn an_endpoint_that_arrives_after_the_stop_is_never_shown() {
     let guard = stage.fake("guard", "");
     let run = Run::new(vec![cloudflare_route("cf", "/bin/false", &stage.path("Access"))], guard.program());
     let mut tunnel = guard.started().await;
-    tokio::join!(run.pool.stop(), async {
+    let (result, ()) = tokio::join!(run.pool.stop(), async {
         assert_eq!(tunnel.heard().await.as_deref(), Some("\"stop\""));
         tunnel.print(json!({"port": 57_725})).await;
         tunnel.assert_running().await;
         assert_eq!(run.pool.snapshot()[0].state, RouteState::Starting);
         tunnel.exit(1).await;
     });
+    result.unwrap();
     let states: Vec<_> = run.history().iter().map(|states| states[0].state).collect();
     assert_eq!(states, [RouteState::Starting, RouteState::Stopped]);
 }
@@ -233,7 +234,8 @@ async fn stopping_releases_a_request_that_is_still_waiting() {
             first.exit(0).await;
             second.exit(0).await;
         };
-        tokio::join!(run.pool.stop(), stop);
+        let (result, ()) = tokio::join!(run.pool.stop(), stop);
+        result.unwrap();
     };
     let (states, ()) = tokio::join!(run.pool.refresh_outside(), stop);
     assert!(states.iter().all(|status| status.outside.is_empty()));

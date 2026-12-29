@@ -104,7 +104,7 @@ async fn components_forward_independently_and_a_new_session_keeps_the_process() 
     assert_eq!(exchange(&states[1], "reconnected").await.unwrap(), "reconnected");
 
     let processes = [tunnel.pid(), tunnel.parent(), client.pid()];
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert!(run.pool.snapshot().iter().all(|status| status.state == RouteState::Stopped && status.outside.is_empty()));
     assert!(!processes.into_iter().any(is_alive));
     assert!(cloudflared.is_idle() && uu.is_idle(), "会话更换、重复启动和停止都不能再启动组件");
@@ -135,7 +135,7 @@ async fn the_status_of_a_session_reaches_the_snapshot() {
         "problem": "ERR_UU_LOGIN_EXPIRED", "connections": 6, "version": "test", "outside": ["192.0.2.1"],
     }]);
     assert_eq!(serde_json::to_value(states).unwrap(), expected);
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 }
 
 /// 诊断只转交认识的分类、标志和计数，其余内容不能随控制快照流出。没有报告的一项没有证据，不能当作零。
@@ -256,7 +256,7 @@ async fn session_diagnostics_keep_only_what_is_known() {
         assert!(!json!([session, run.history()]).to_string().contains(private), "{expected}");
     }
     assert_eq!(run.pool.session("tcp"), None);
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert_eq!(run.pool.session("uu"), None);
 }
 
@@ -318,7 +318,7 @@ async fn failures_of_the_uu_session_are_explained_and_others_are_kept() {
             assert_eq!(run.pool.explain(route, other.clone()).await, other);
         }
     }
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert_eq!(run.pool.explain(Some("uu"), reset.clone()).await, reset, "停止后不再归因");
 }
 
@@ -361,7 +361,7 @@ async fn an_apparently_healthy_session_is_asked_again_before_it_is_ruled_out() {
     };
     let (explained, ()) = tokio::join!(run.pool.explain(Some("uu"), reset.clone()), script);
     assert_eq!(explained, changed(&reset, json!({"stage": "UU", "code": "ERR_UU_HELPER"})));
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -447,7 +447,7 @@ async fn access_hints_explain_only_the_link_they_belong_to() {
     let notified = run.history().len();
     run.pool.connected("cf", None);
     assert_eq!(run.history().len(), notified, "没有提示可清除时不通知");
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     let exposed = serde_json::to_string(&run.history()).unwrap();
     assert!(!exposed.contains("onetime") && !exposed.contains("access.example.test"));
 }
@@ -501,7 +501,9 @@ async fn a_crash_replaces_only_that_component_and_a_new_network_retries_at_once(
     kill(tunnel.pid());
     run.until(|states| states[0].state == RouteState::Backoff).await;
     // 退避期间停止不必等待，之后切网也不再重启。
-    tokio::join!(run.pool.stop(), run.pool.stop());
+    let (a, b) = tokio::join!(run.pool.stop(), run.pool.stop());
+    a.unwrap();
+    b.unwrap();
     let notified = run.history().len();
     run.pool.network_changed().await;
     run.pool.start();
@@ -525,7 +527,7 @@ async fn backoff_ends_by_itself_and_keeps_the_reason_the_component_gave() {
             |status: &RouteStatus| status.state == RouteState::Backoff || status.component_generation > generation;
         run.until(|states| failed(&states[0])).await;
     }
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     let codes: Vec<_> = run.history().into_iter().filter(|states| states[0].state == RouteState::Backoff).collect();
     assert!(codes.len() == 20 && codes.iter().all(|states| code_is(&states[0], "ERR_UU_ALREADY_RUNNING")));
 }
@@ -541,7 +543,7 @@ async fn a_missing_program_is_retried_until_it_is_stopped() {
     let mut run = Run::new(routes, guard());
     let states = run.until(|states| states.iter().all(|status| status.state == RouteState::Backoff)).await;
     assert!(code_is(&states[0], "ERR_UU_HELPER") && code_is(&states[1], "ERR_CLOUDFLARE_HELPER"));
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 
     // 守卫本身不能启动时同样重试；状态目录无法建立则重试也没有用。
     let blocked = stage.script("file", "") + "/Access";
@@ -554,7 +556,7 @@ async fn a_missing_program_is_retried_until_it_is_stopped() {
     let expected = [RouteState::Backoff, RouteState::Failed];
     assert!(states.iter().map(|status| status.state).eq(expected));
     assert!(states.iter().all(|status| code_is(status, "ERR_CLOUDFLARE_HELPER")));
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -578,7 +580,7 @@ async fn a_component_is_asked_to_finish_before_it_is_killed() {
     let cloudflared = stage.cloudflared("cloudflared", setup);
     let run = Run::new(vec![cloudflare_route("cf", &cloudflared.path, &stage.path("Access"))], guard());
     let _tunnel = cloudflared.started().await;
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert!(std::path::Path::new(&format!("{}.finished", cloudflared.path)).exists());
 }
 
@@ -593,7 +595,7 @@ async fn stopping_waits_for_a_component_that_ignores_the_request() {
     let tunnel = cloudflared.started().await;
     let processes = [tunnel.pid(), tunnel.parent()];
     assert_eq!(run.until(|_| true).await[0].state, RouteState::Starting);
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert!(!processes.into_iter().any(is_alive));
 }
 
@@ -612,7 +614,7 @@ async fn each_access_route_has_its_own_listener_and_an_early_stop_publishes_none
     let states = run.until(|states| states.iter().all(is_ready)).await;
     assert_ne!(first.0, second.0);
     assert!(states.iter().map(|status| status.dial_port).eq([Some(first.0), Some(second.0)]));
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
 
     // 一个还没有监听，另一个刚完成监听，守卫可能正在上报；UU 组件还没有给出状态。
     let uu = stage.fake("uu-client", "");
@@ -620,13 +622,13 @@ async fn each_access_route_has_its_own_listener_and_an_early_stop_publishes_none
     let (idle, mut late, client) = tokio::join!(fakes[0].started(), fakes[1].started(), uu.started());
     let processes = [idle.pid(), idle.parent(), late.pid(), late.parent(), client.pid()];
     late.listen().await;
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     let states = run.pool.snapshot();
     assert!(states.iter().all(|status| status.state == RouteState::Stopped && status.dial_port.is_none()));
     assert!(!processes.into_iter().any(is_alive));
     // 启动后立即停止，组件不再启动。
     let run = Run::new(vec![cloudflare_route("first", &stage.path("first"), &access)], guard());
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert!(fakes[0].is_idle());
 }
 
@@ -649,7 +651,7 @@ async fn endless_output_delays_neither_hints_nor_the_stop() {
         assert_eq!(explained["code"], format!("ERR_CLOUDFLARE_{code}"));
     }
     let processes = [tunnel.pid(), tunnel.parent()];
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert!(!processes.into_iter().any(is_alive));
 }
 
@@ -687,7 +689,7 @@ async fn a_pool_that_never_started_can_be_stopped() {
     let routes = vec![uu_route("uu", &uu.path, &stage.path("UU"))];
     let pool = Pool::new(routes, guard(), move |states| record.lock().unwrap().send(states).unwrap());
     assert_eq!(pool.snapshot()[0].state, RouteState::Stopped);
-    pool.stop().await;
+    pool.stop().await.unwrap();
     pool.start();
     assert_eq!(notified.try_iter().count(), 1);
     assert!(uu.is_idle());
@@ -762,6 +764,6 @@ async fn the_death_of_a_guard_is_reported_only_after_its_group_is_gone() {
     assert_eq!(states[1], before[1]);
     assert_eq!(exchange(&states[0], "new").await.unwrap(), "new");
     let processes = [tunnel.pid(), tunnel.parent(), other.pid(), other.parent()];
-    run.pool.stop().await;
+    run.pool.stop().await.unwrap();
     assert!(!processes.into_iter().any(is_alive));
 }

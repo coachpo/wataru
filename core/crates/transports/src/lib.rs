@@ -20,7 +20,11 @@ use std::{
     time::Duration,
 };
 use tokio::process::Child;
-use wataru_base::{clock::Timer, fault::errno_name, log::log};
+use wataru_base::{
+    clock::{Tick, Timer},
+    fault::errno_name,
+    log::log,
+};
 
 /// 要求组件退出后到强制结束的时间。UU 组件最多用 4 秒结束会话，守卫在 2 秒后强制结束 cloudflared，
 /// 只有组件或守卫自己卡住时才会等满。
@@ -45,7 +49,7 @@ enum Event {
     Port(u16),
     /// cloudflared 输出的固定分类。
     Code(String),
-    /// 进程已经回收，此前的变化都已交出。
+    /// 进程监管已结束，此前的变化都已交出。不能确认整组已回收时返回不可重启的错误。
     Exited(Exit),
 }
 
@@ -76,6 +80,64 @@ async fn expired(timer: &mut Option<Timer>) {
     match timer {
         Some(timer) => timer.expired().await,
         None => std::future::pending().await,
+    }
+}
+
+/// 终态优先于期限，但持续到达的非终态事件不能推迟启动、命令或强制结束的期限。
+fn due(timer: &Option<Timer>) -> bool {
+    timer.as_ref().is_some_and(|timer| timer.deadline() <= Tick::now())
+}
+
+/// 组件从启动或登录到停止：开始时等待结果，要求停止后只等退出。
+struct Watch {
+    deadline: Option<Timer>,
+    stopping: bool,
+}
+
+enum Step {
+    Progress,
+    Stop { timed_out: bool },
+    Kill,
+    Exited(Exit),
+}
+
+impl Watch {
+    fn new(limit: Duration) -> Self {
+        Self { deadline: Some(Timer::after(limit)), stopping: false }
+    }
+
+    /// 停止请求优先，其次是退出和启动成功。只有拿到可用端点时 adopt 才返回 true。
+    async fn step(
+        &mut self,
+        stop: impl Future,
+        next: impl Future<Output = Event>,
+        adopt: impl FnOnce(Event) -> bool,
+    ) -> Step {
+        let timed_out = tokio::select! {
+            biased;
+            _ = stop, if !self.stopping => false,
+            event = next => {
+                if let Event::Exited(exit) = event {
+                    return Step::Exited(exit);
+                }
+                if !self.stopping && adopt(event) {
+                    self.deadline = None;
+                }
+                if !due(&self.deadline) {
+                    return Step::Progress;
+                }
+                true
+            }
+            () = expired(&mut self.deadline) => true,
+        };
+        if self.stopping {
+            self.deadline = None;
+            Step::Kill
+        } else {
+            self.stopping = true;
+            self.deadline = Some(Timer::after(SHUTDOWN));
+            Step::Stop { timed_out }
+        }
     }
 }
 

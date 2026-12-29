@@ -1,8 +1,8 @@
 //! 各种期限。时钟暂停，由用例推动。
 
-use crate::stage::{Frozen, Run, Stage, cloudflare_route, freeze, guard, is_alive, settle, state, uu_route};
+use crate::stage::{Frozen, Run, Stage, cloudflare_route, freeze, guard, is_alive, settle, soon, state, uu_route};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 use tokio::time::{Instant, advance};
 use wataru_base::{
     Abort, Fault,
@@ -74,6 +74,29 @@ async fn a_version_query_that_hangs_is_ended() {
 }
 
 #[tokio::test]
+async fn dropping_a_cancelled_version_check_releases_a_hung_uu_component() {
+    let stage = Stage::new();
+    let (component, dir) = (stage.fake("uu-client", ""), stage.path("UU"));
+    let signal = Abort::new();
+    let cancel = async {
+        let puppet = component.started().await;
+        assert_eq!(puppet.args(), ["--json", "--state-dir", &dir, "version"]);
+        signal.abort(Fault::aborted("取消预检"));
+        puppet
+    };
+    let (result, puppet) = tokio::join!(signal.attempt(uu::check(&component.path, &dir)), cancel);
+    assert_eq!(result.unwrap_err().code(), "ABORT_ERR");
+    let pid = puppet.pid();
+    puppet.ended().await;
+    soon(async {
+        while is_alive(pid) {
+            tokio::time::sleep(ms(5)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_component_that_ignores_cancellation_is_killed_after_two_seconds() {
     let stage = Stage::new();
     let (component, dir) = (stage.fake("uu-client", ""), stage.path("state"));
@@ -113,6 +136,65 @@ async fn an_access_login_nobody_completes_is_ended() {
     let fault = result.unwrap_err();
     assert_eq!(fault.code(), "ERR_CLOUDFLARE_LOGIN_TIMEOUT");
     assert_eq!(fault.to_string(), "Cloudflare Access 登录超时，请重试。");
+}
+
+#[tokio::test]
+async fn unconfirmed_access_cleanup_is_never_a_cancellation_or_a_login_timeout() {
+    let stage = Stage::new();
+    let guard = stage.fake("guard", "");
+    let route = cloudflare_route("cf", "/bin/false", &stage.path("Access")).cloudflare.unwrap();
+    let _clock = Frozen::new();
+    for (reason, cleanup) in
+        [("cancel", true), ("timeout", true), ("exit", true), ("cancel", false), ("timeout", false)]
+    {
+        let (program, signal) = (guard.program(), Abort::new());
+        let script = async {
+            let mut puppet = guard.started().await;
+            match reason {
+                "cancel" => signal.abort(Fault::aborted("用户离开")),
+                "timeout" => advance(ms(305_001)).await,
+                _ => {}
+            }
+            if reason != "exit" {
+                assert_eq!(puppet.heard().await.as_deref(), Some("\"stop\""));
+            }
+            if cleanup {
+                puppet.print(json!({"done": "ERR_CLOUDFLARE_CLEANUP"})).await;
+            }
+            puppet.exit(1).await;
+        };
+        let (result, ()) = tokio::join!(cloudflare::login(&program, &route, &signal), script);
+        let fault = result.unwrap_err();
+        let expected = if cleanup { "ERR_CLOUDFLARE_CLEANUP" } else { "ERR_CLOUDFLARE_HELPER" };
+        assert_eq!((fault.code(), fault.unknown), (expected, true), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn the_final_access_reply_beats_the_deadline_even_while_the_guard_is_exiting() {
+    let stage = Stage::new();
+    let guard = stage.fake("guard", "");
+    let route = cloudflare_route("cf", "/bin/false", &stage.path("Access")).cloudflare.unwrap();
+    let (program, signal) = (guard.program(), Abort::new());
+    let _clock = Frozen::new();
+    let mut login = pin!(cloudflare::login(&program, &route, &signal));
+    let mut puppet = tokio::select! {
+        result = &mut login => panic!("守卫尚未启动: {result:?}"),
+        puppet = guard.started() => puppet,
+    };
+    // 暂停轮询登录，直到终态与期限同时就绪。守卫尚未退出，仍须等它回收。
+    puppet.print(json!({"done": null})).await;
+    settle().await;
+    advance(ms(305_001)).await;
+    tokio::select! {
+        biased;
+        result = &mut login => panic!("守卫尚未退出: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    let pid = puppet.pid();
+    puppet.exit(0).await;
+    login.await.unwrap();
+    assert!(!is_alive(pid));
 }
 
 #[tokio::test]
@@ -177,7 +259,7 @@ async fn a_uu_component_that_does_not_stop_is_killed() {
     let pid = client.pid();
     pass().await;
     client.ended().await;
-    stop.await.unwrap();
+    stop.await.unwrap().unwrap();
     assert!(!is_alive(pid));
 }
 
@@ -201,7 +283,7 @@ async fn a_frozen_guard_cannot_hold_up_the_stop() {
     tunnel.ended().await;
     // 等系统回收整组需要真实的时间。
     clock.thaw();
-    stop.await.unwrap();
+    stop.await.unwrap().unwrap();
     assert!(!processes.into_iter().any(is_alive));
 }
 

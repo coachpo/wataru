@@ -1,10 +1,14 @@
 //! 实例归属：入口标识加 PID 文件。查询、停止、清理失效记录和占有实例都凭这两项核对。
 
-use crate::{Kernel, Role, channel::LIMIT};
+use crate::{
+    Kernel, Role,
+    channel::{LIMIT, STOP_LIMIT},
+};
 use serde_json::json;
 use std::{
     env, io,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -64,7 +68,8 @@ impl Identity {
             Err(error) if instance::is_absent(&error) => return Ok(None),
             Err(error) => return Err(failed(Fault::syscall("connect", &error, ""))),
         };
-        let body = exchange(stream, &self.request(action)).await.map_err(failed)?;
+        let limit = if action == "--stop" { STOP_LIMIT } else { LIMIT };
+        let body = exchange(stream, &self.request(action), limit).await.map_err(failed)?;
         match body.split_once(' ') {
             Some((code @ ("0" | "1"), text)) => Ok(Some(Answer { code: i32::from(code == "1"), text: text.into() })),
             _ => Err(Fault::plain("守护进程应答无效")),
@@ -87,12 +92,12 @@ impl Identity {
     }
 }
 
-async fn exchange(mut stream: UnixStream, request: &str) -> Result<String> {
+async fn exchange(mut stream: UnixStream, request: &str, limit: Duration) -> Result<String> {
     let late = || Fault::plain("监管通信超时");
     within(LIMIT, stream.write_all(request.as_bytes())).await.ok_or_else(late)??;
     stream.shutdown().await?;
     let mut body = Vec::new();
-    while within(LIMIT, stream.read_buf(&mut body)).await.ok_or_else(late)?? > 0 {}
+    while within(limit, stream.read_buf(&mut body)).await.ok_or_else(late)?? > 0 {}
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
@@ -116,6 +121,29 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn cli_stop_waits_for_the_actual_cleanup_result() {
+        let directory = crate::testing::Directory::new("cli-stop");
+        let pid = std::process::id();
+        let listener = tokio::net::UnixListener::bind(directory.path().join(format!(".wataru-{pid}.sock"))).unwrap();
+        let identity = Identity {
+            role: Role::Client,
+            entry: "/core/client.js".into(),
+            pid_file: directory.path().join("client.pid"),
+        };
+        let supervisor = async {
+            let mut stream = listener.accept().await.unwrap().0;
+            let mut request = String::new();
+            stream.read_to_string(&mut request).await.unwrap();
+            assert_eq!(request, identity.request("--stop"));
+            wataru_base::clock::sleep(Duration::from_secs(15)).await;
+            let _ = stream.write_all("1 未确认回收".as_bytes()).await;
+        };
+        let (reply, ()) = tokio::join!(identity.ask(pid, "--stop"), supervisor);
+        let reply = reply.unwrap().unwrap();
+        assert_eq!((reply.code, reply.text.as_str()), (1, "未确认回收"));
+    }
 
     #[test]
     fn paths_are_compared_in_one_lexical_form() {

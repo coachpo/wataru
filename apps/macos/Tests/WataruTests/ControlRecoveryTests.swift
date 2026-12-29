@@ -151,6 +151,50 @@ struct ControlRecoveryTests {
     }
 
     @Test(arguments: [false, true])
+    func cancellingAccessCannotHideAnUnconfirmedCleanup(resumeFails: Bool) async throws {
+        try await isolated(.system) { model, control, _, _ in
+            let failure = DesktopError(code: "ERR_CLOUDFLARE_CLEANUP", message: "无法确认内置 cloudflared 已全部退出。")
+            control.onAccess = {
+                model.cancelAccessLogin()
+                if resumeFails { control.current.supervisorID = "another" }
+                throw failure
+            }
+            model.requestAccessLogin(try #require(model.config.selectedRoute))
+            try await LifecycleTests().confirm(model)
+            await model.capture.finishReconciliation()
+            #expect(model.issue?.contains(failure.message) == true)
+            #expect(model.toast?.contains("已取消") != true)
+            #expect((model.issue?.contains("尚未恢复接管") == true) == resumeFails)
+            let resumed = try model.capture.activeLease()
+            #expect((resumed == nil) == resumeFails)
+        }
+    }
+
+    @Test func stopWaitsForTheCleanupReplyAfterTheComponentGracePeriod() async throws {
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appending(path: UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: directory) }
+        let adapter = directory.appending(path: "adapter")
+        let script = #"""
+        #!/bin/sh
+        read -r request
+        sleep 15
+        echo '{"requestID":"stop","outcome":"unknown","error":{"code":"ERR_CLOUDFLARE_CLEANUP","message":"未确认回收"}}'
+        """#
+        try #require(files.createFile(atPath: adapter.path, contents: Data(script.utf8),
+                                      attributes: [.posixPermissions: 0o700]))
+        let control = CoreControl(store: ConfigStore(directory: directory))
+        let request = ControlRequest(requestID: "stop", action: .stop)
+        do {
+            let _: EmptyResponse = try await control.send(request, using: .init(corePath: adapter.path))
+            Issue.record("没有收到清理失败的应答")
+        } catch let error as DesktopError {
+            #expect(error.code == "ERR_CLOUDFLARE_CLEANUP")
+        }
+    }
+
+    @Test(arguments: [false, true])
     func loginDoesNotTakeOverAReplacementBackgroundOrChangedProxy(newOwner: Bool) async throws {
         try await isolated(.system) { model, control, system, _ in
             control.onAccess = {
