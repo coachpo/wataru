@@ -372,6 +372,64 @@ async fn direct_connections_use_the_same_rules() {
     assert_eq!(soon(task).await.unwrap().unwrap_err().code(), "ECONNRESET");
 }
 
+/// 两端不再提交数据，也不会有人再调用一次 write 来发现背压。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bridge_bounds_the_last_batch_even_if_no_more_writes_follow() {
+    let (tls, mut peer) = narrow(Protocol::Bridge).await;
+    let lifetime = wataru_tunnel::link::Lifetime { own: PATIENCE, peer: PATIENCE };
+    let sink = Tunnel::start(tls, &[], wataru_tunnel::link::Framing::Frames, lifetime).unwrap();
+    sink.write(vec![42; 192 * 1024]).await.unwrap();
+    peer.write_all(&wataru_tunnel::frame::END_FRAME).await.unwrap();
+    peer.flush().await.unwrap();
+    soon(sink.ended()).await;
+    let (mut upstream, local) = sockets().await;
+    upstream.shutdown().await.unwrap();
+    let stall = Stall { limit: Duration::from_millis(150), tunnels: true };
+    let result = relay(Channel::Tcp(Tcp::new(local)), Channel::Tunnel(sink), stall);
+    let error = tokio::time::timeout(5 * SECOND, result).await.unwrap().unwrap_err();
+    assert_eq!(error.code(), "ETIMEDOUT");
+}
+
+/// 转发一侧的 END 失败时，另一侧已经到达的 DATA 仍然有效。
+#[tokio::test]
+async fn a_failed_end_flush_keeps_the_reverse_prefix() {
+    let (far, mut reader) = against_raw(Protocol::Tcp, PATIENCE).await;
+    let (near, mut writer) = against_raw(Protocol::Bridge, PATIENCE).await;
+    reader.write_all(&END_FRAME).await.unwrap();
+    reader.flush().await.unwrap();
+    soon(far.ended()).await;
+    let frame = [0, 0, 2, 4, 5];
+    writer.write_all(&frame).await.unwrap();
+    writer.shutdown().await.unwrap();
+    soon(near.failed()).await;
+    let stall = Stall { limit: SECOND, tunnels: true };
+    assert!(soon(relay(Channel::Tunnel(far), Channel::Tunnel(near), stall)).await.is_err());
+    assert_eq!(soon(read_all(&mut reader)).await.0, frame);
+}
+
+/// 先把已收到的数据写给应用，再等待 TCP 确认。两个阶段共用一次尾部预算。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_reset_does_not_restart_the_tail_budget_while_draining() {
+    let (tunnel, mut peer) = against_raw(Protocol::Tcp, PATIENCE).await;
+    let frame = [&[0, 0x30, 0][..], &[5; 12_288]].concat();
+    peer.write_all(&frame.repeat(8)).await.unwrap();
+    peer.shutdown().await.unwrap();
+    soon(tunnel.failed()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let app = TcpSocket::new_v4().unwrap();
+    app.set_recv_buffer_size(4096).unwrap();
+    let (app, local) = tokio::join!(app.connect(listener.local_addr().unwrap()), listener.accept());
+    let (_app, local) = (app.unwrap(), local.unwrap().0);
+    SockRef::from(&local).set_send_buffer_size(4096).unwrap();
+    tokio::time::pause();
+    let started = Tick::now();
+    let outcome = relay(Channel::Tunnel(tunnel), Channel::Tcp(Tcp::new(local)), PATIENT).await;
+    assert!(outcome.is_err());
+    assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+}
+
 /// 本机桥两端都是隧道，任一侧写不动都要有期限。
 #[tokio::test]
 async fn bridged_tunnels_are_bounded_in_both_directions() {

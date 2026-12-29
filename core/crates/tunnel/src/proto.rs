@@ -8,7 +8,7 @@ use std::{
 use wataru_base::{
     Fault, Result, Target,
     addr::{ipv6_text, is_ipv6},
-    clock::within,
+    clock::{Tick, within},
 };
 
 /// 目标不可达时携带 RESULT 状态的错误码。
@@ -86,6 +86,11 @@ pub trait Exact: Sync {
     /// 读取下一段，至少一个、至多 `limit` 个字节。对端已经结束时为错误。
     fn read_some(&self, limit: usize) -> impl Future<Output = Result<Bytes>> + Send;
 
+    /// 分帧通道中尚不能交付的最后一段到达时间。未分帧的通道每次收到数据即可交付。
+    fn last_fragment(&self) -> Option<Tick> {
+        None
+    }
+
     fn read_exact(&self, count: usize) -> impl Future<Output = Result<Bytes>> + Send {
         async move {
             let first = self.read_some(count).await?;
@@ -109,7 +114,18 @@ pub struct Patient<'a, S> {
 
 impl<S: Exact> Exact for Patient<'_, S> {
     async fn read_some(&self, limit: usize) -> Result<Bytes> {
-        within(self.idle, self.source.read_some(limit)).await.unwrap_or_else(|| Err(idle_fault(self.idle)))
+        let mut reading = std::pin::pin!(self.source.read_some(limit));
+        let mut left = self.idle;
+        loop {
+            if let Some(result) = within(left, reading.as_mut()).await {
+                return result;
+            }
+            let Some(progress) = self.source.last_fragment() else { return Err(idle_fault(self.idle)) };
+            left = self.idle.saturating_sub(progress.elapsed());
+            if left.is_zero() {
+                return Err(idle_fault(self.idle));
+            }
+        }
     }
 }
 

@@ -75,6 +75,8 @@ struct Shared {
 #[derive(Default)]
 struct State {
     inbound: BytesMut,
+    /// 仅协商阶段要求组成 OPEN / RESULT 的帧完整；流转发可以逐段交付。
+    fragment: Option<(usize, Tick)>,
     paused: bool,
     received_end: bool,
     /// 上层已经读到对端的正常结束。
@@ -82,10 +84,12 @@ struct State {
     outbound: VecDeque<Bytes>,
     queued: usize,
     local_end: bool,
+    /// DATA 或 END 已入队但尚未交给底层套接字。
+    draining: bool,
     monitoring: bool,
     /// 上层主动取消。
     cancelled: bool,
-    /// 双向结束后上层已离开。
+    /// 上层已完成双向交接并离开，驱动不能再依赖上层的排空计时器。
     abandoned: bool,
     failure: Option<Fault>,
     /// 对端完整结束自己的方向之后关闭了 TLS。失败只影响我方未发完的数据，已收到的仍可读取。
@@ -184,7 +188,7 @@ impl Tunnel {
             batch: Vec::new(),
             unflushed: 0,
             control_pending: false,
-            end_sent: false,
+            end: End::Open,
             eof: false,
             closing: None,
             shut: false,
@@ -218,10 +222,12 @@ impl Tunnel {
         Ok(chunk)
     }
 
-    fn poll_take(&self, cx: &Context<'_>, limit: usize) -> Poll<Result<Option<Bytes>>> {
+    fn poll_take(&self, cx: &Context<'_>, limit: usize, negotiating: bool) -> Poll<Result<Option<Bytes>>> {
         let mut state = self.shared.state();
+        let suffix = if negotiating { state.fragment.map_or(0, |(len, _)| len) } else { 0 };
+        let available = state.inbound.len().saturating_sub(suffix);
         // 失败之前已经收到的数据仍然有效，先交付再报告失败。主动取消则不再交付。
-        if state.inbound.is_empty() || state.cancelled {
+        if available == 0 || state.cancelled {
             if !state.cut {
                 state.check()?;
             }
@@ -234,6 +240,7 @@ impl Tunnel {
             return Poll::Pending;
         }
         // 全部取走时连同缓冲一起交出，空闲隧道不占着突发时扩大的缓冲。
+        let limit = limit.min(available);
         let chunk = if state.inbound.len() <= limit {
             std::mem::take(&mut state.inbound)
         } else {
@@ -248,7 +255,7 @@ impl Tunnel {
 
     /// 取走至多 `limit` 字节，不计入应用流量。取消安全。
     pub async fn take(&self, limit: usize) -> Result<Option<Bytes>> {
-        poll_fn(|cx| self.poll_take(cx, limit)).await
+        poll_fn(|cx| self.poll_take(cx, limit, false)).await
     }
 
     /// 等到发送队列有余量。取消安全。
@@ -270,6 +277,20 @@ impl Tunnel {
         self.shared.state().queued >= OUTBOUND_LIMIT
     }
 
+    /// 等待本方向已提交的内容写入底层套接字（不代表对端已经读到）。与 write 共用等待者。
+    pub async fn flush(&self) -> Result<()> {
+        poll_fn(|cx| {
+            let mut state = self.shared.state();
+            state.check()?;
+            if !state.draining {
+                return Poll::Ready(Ok(()));
+            }
+            State::wait(&mut state.writer, cx);
+            Poll::Pending
+        })
+        .await
+    }
+
     /// 交出一段应用数据，返回后由驱动任务发送。等待余量期间取消不会发送这一段。
     pub async fn write(&self, data: impl Into<Bytes>) -> Result<()> {
         self.writable().await?;
@@ -283,6 +304,7 @@ impl Tunnel {
         state.check()?;
         debug_assert!(!state.local_end, "END 之后不能再写");
         if !data.is_empty() {
+            state.draining = true;
             state.queued += data.len();
             state.outbound.push_back(data);
             State::wake(&mut state.driver);
@@ -293,9 +315,15 @@ impl Tunnel {
     /// 已排队的数据之后发送 END，之后仍可读取。
     pub fn finish(&self) {
         let mut state = self.shared.state();
+        if state.local_end {
+            return;
+        }
         state.local_end = true;
+        state.draining = true;
         self.shared.meter.end_write();
         State::wake(&mut state.driver);
+        drop(state);
+        self.shared.changed.notify_waiters();
     }
 
     /// 主动取消。已关闭或已失败时不起作用。
@@ -334,14 +362,16 @@ impl Tunnel {
 
     /// 结束写侧并丢弃剩余数据，等待关闭；到期改为取消。
     pub async fn settle(self, limit: Duration) {
-        self.finish();
-        let ending = async {
-            while let Ok(Some(_)) = self.read().await {}
-            let _ = self.closed().await;
-        };
-        if within(limit, ending).await.is_none() {
+        if within(limit, self.drain()).await.is_none() {
             self.destroy(Fault::plain("已取消隧道关闭等待"));
         }
+    }
+
+    /// 排空到实际关闭。上层需要同时等待两端时，用同一个期限约束。
+    pub(crate) async fn drain(&self) -> Result<()> {
+        self.finish();
+        while let Ok(Some(_)) = self.read().await {}
+        self.closed().await
     }
 
     pub fn meter(&self) -> &Arc<Meter> {
@@ -380,8 +410,13 @@ impl Observer {
 }
 
 impl Exact for Tunnel {
+    fn last_fragment(&self) -> Option<Tick> {
+        self.shared.state().fragment.map(|(_, at)| at)
+    }
+
     async fn read_some(&self, limit: usize) -> Result<Bytes> {
-        self.take(limit).await?.ok_or_else(|| Fault::plain("隧道在读取完成前关闭"))
+        let bytes = poll_fn(|cx| self.poll_take(cx, limit, true)).await?;
+        bytes.ok_or_else(|| Fault::plain("隧道在读取完成前关闭"))
     }
 }
 
@@ -397,6 +432,14 @@ impl Drop for Tunnel {
             self.destroy(Fault::plain("隧道已关闭"));
         }
     }
+}
+
+/// END 编入最后一批便不能再发 CANCEL，但只有该批刷出后才能认可对端的 TLS EOF。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    Open,
+    Encoded,
+    Flushed,
 }
 
 struct Driver {
@@ -415,7 +458,7 @@ struct Driver {
     batch: Vec<u8>,
     unflushed: usize,
     control_pending: bool,
-    end_sent: bool,
+    end: End,
     eof: bool,
     closing: Option<Timer>,
     shut: bool,
@@ -432,6 +475,8 @@ impl Driver {
         let mut state = shared.state();
         state.closed = true;
         state.slot = None;
+        state.draining = false;
+        State::wake(&mut state.writer);
         State::wake(&mut state.reader);
         drop(state);
         shared.changed.notify_waiters();
@@ -442,10 +487,10 @@ impl Driver {
             self.follow(cx)?;
             // 静默检查排在读取之后：进程或系统停顿恢复时，已经到达的数据优先于过期的计时。
             let progress = self.poll_send(cx)? | self.poll_receive(cx)? | self.poll_close(cx)?;
-            self.poll_limits(cx)?;
             if self.shut && self.eof {
                 return Poll::Ready(Ok(()));
             }
+            self.poll_limits(cx)?;
             // 每轮推进都消耗 tokio 的协作预算，不会长期占住线程。
             if !progress {
                 return Poll::Pending;
@@ -460,6 +505,11 @@ impl Driver {
             return state.check();
         }
         State::wait(&mut state.driver, cx);
+        let flushed = self.unflushed == 0 && (!state.local_end || self.end == End::Flushed);
+        if state.draining && state.queued == 0 && flushed {
+            state.draining = false;
+            State::wake(&mut state.writer);
+        }
         if self.paused && !state.paused {
             // 停读期间收不到对端数据，恢复后重新计时。
             self.heard = Tick::now();
@@ -500,6 +550,10 @@ impl Driver {
             self.control_pending = false;
             progress = true;
         }
+        if self.end == End::Encoded && self.unflushed == 0 {
+            self.end = End::Flushed;
+            progress = true;
+        }
         Ok(progress)
     }
 
@@ -529,8 +583,8 @@ impl Driver {
             self.shared.meter.add_up(queued - state.queued);
             State::wake(&mut state.writer);
         }
-        if state.queued == 0 && state.local_end && !self.end_sent {
-            self.end_sent = true;
+        if state.queued == 0 && state.local_end && state.failure.is_none() && self.end == End::Open {
+            self.end = End::Encoded;
             if frames {
                 self.batch.extend(END_FRAME);
             }
@@ -582,8 +636,7 @@ impl Driver {
         let mut state = self.shared.state();
         if let Some(decoder) = &self.decoder {
             let whole = decoder.ended() && decoder.is_complete();
-            // finish() 只表示上层不再写入，背压下仍可能有多批 DATA 排在 END 前面。
-            if !(whole && self.end_sent) {
+            if !(whole && self.end == End::Flushed) {
                 state.cut = whole;
                 return Err(Fault::plain("隧道被截断：双向应用 END 完成前 TLS 已结束"));
             }
@@ -595,7 +648,7 @@ impl Driver {
 
     /// 双向 END 都完成后才结束 TLS，此前保持可写，取消仍能表达为提前的 TLS 结束。
     fn poll_close(&mut self, cx: &mut Context<'_>) -> Result<bool> {
-        let ready = self.end_sent && self.decoder.as_ref().is_none_or(Decoder::ended);
+        let ready = self.end == End::Flushed && self.decoder.as_ref().is_none_or(Decoder::ended);
         if !ready || self.shut {
             return Ok(false);
         }
@@ -633,23 +686,25 @@ impl Driver {
     /// 再看到中断。对端早已停读时不再等待，剩余的数据直接放弃。
     async fn leave(&mut self, fault: Fault) {
         let blocked = self.unflushed >= RECORD_LIMIT;
-        let (requested, ended) = {
+        let requested = {
             let mut state = self.shared.state();
             state.fail(fault.clone());
             if !state.cancelled || blocked {
                 state.outbound.clear();
                 state.queued = 0;
             }
-            (state.cancelled, state.local_end)
+            state.cancelled
         };
         self.shared.changed.notify_waiters();
-        if self.eof || self.closing.is_some() {
+        if self.eof || self.shut || self.end == End::Encoded {
             return;
         }
         // 外层端口映射不一定传播 TCP 的关闭，需要在 TLS 内告诉对端。TCP 隧道用提前的 close_notify，
         // 数据报隧道有专用的取消帧。两者都不代表对端已经清理，也都不会补发 END。
         let mut notice = match self.protocol {
-            Protocol::Packet if self.decoder.is_some() && !ended && !fault.is(CANCELLED) => Notice::Frame,
+            Protocol::Packet if self.decoder.is_some() && self.end == End::Open && !fault.is(CANCELLED) => {
+                Notice::Frame
+            }
             _ if !requested || blocked => return,
             Protocol::Tcp => Notice::Close,
             Protocol::Packet | Protocol::Bridge => Notice::Nothing,
@@ -705,7 +760,9 @@ fn deliver(shared: &Shared, decoder: &mut Option<Decoder>, input: &[u8]) -> Resu
     let received = state.inbound.len();
     let ended = match decoder {
         Some(decoder) => {
-            if let Err(fault) = decoder.feed(input, |payload| state.inbound.extend_from_slice(payload)) {
+            let result = decoder.feed(input, |payload| state.inbound.extend_from_slice(payload));
+            state.fragment = (!decoder.is_complete()).then(|| (decoder.unfinished_bytes(), Tick::now()));
+            if let Err(fault) = result {
                 // 与数据同一把锁：同批里的成功状态不能在失败公布之前被读走。
                 state.fail(fault.clone());
                 return Err(fault);

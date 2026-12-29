@@ -92,6 +92,15 @@ impl Decoder {
         self.ended
     }
 
+    /// 已交给读取方、但所在 DATA 帧尚未收全的尾部字节数。
+    pub(crate) fn unfinished_bytes(&self) -> usize {
+        if self.left == 0 {
+            return 0;
+        }
+        let [_, high, low] = self.header;
+        usize::from(u16::from_be_bytes([high, low])) - self.left
+    }
+
     /// 没有收到一半的帧。
     pub fn is_complete(&self) -> bool {
         self.filled == 0 && self.left == 0

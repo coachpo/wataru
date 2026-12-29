@@ -13,7 +13,7 @@ use wataru_tunnel::{
     handshake::{admit, login},
     link::{Framing, Lifetime},
     meter::Phase,
-    proto::Exact,
+    proto::{Exact, Patient},
 };
 
 fn data(payload: &[u8]) -> Vec<u8> {
@@ -171,6 +171,46 @@ async fn exact_reads_leave_the_rest_in_order() {
     assert!(soon(server.read_exact(1)).await.is_err());
 }
 
+/// 协商不能依赖未收齐的 DATA 帧，即使 RESULT 本身只占第一字节。
+#[tokio::test]
+async fn negotiation_only_consumes_complete_data_frames() {
+    let (tls, mut peer) = channel(Protocol::Tcp).await;
+    let early = [&data_header(2)[..], &[0]].concat();
+    let lifetime = Lifetime { own: SECOND, peer: SECOND };
+    let tunnel = Tunnel::start(tls, &early, Framing::Frames, lifetime).unwrap();
+    let mut result = std::pin::pin!(tunnel.read_exact(1));
+    tokio::select! {
+        biased;
+        value = &mut result => panic!("残帧提前交接: {value:?}"),
+        () = std::future::ready(()) => {}
+    }
+    // 完成第一帧，同时开始另一个最终未发完的帧。已完成的内容不受影响。
+    peer.write_all(&[1, 0, 0, 2, 7]).await.unwrap();
+    peer.shutdown().await.unwrap();
+    assert_eq!(soon(result).await.unwrap()[0], 0);
+    assert_eq!(soon(tunnel.read_exact(1)).await.unwrap()[0], 1);
+    assert!(soon(tunnel.read_exact(1)).await.is_err());
+}
+
+/// 一帧尚未收全时不能交接，但有效的分段仍是进展。
+#[tokio::test]
+async fn fragments_refresh_the_open_idle_limit_without_splitting_a_frame() {
+    let (tunnel, mut peer) = against_raw(Protocol::Tcp, PATIENCE).await;
+    let input = Patient { source: &tunnel, idle: SECOND };
+    let writing = async {
+        peer.write_all(&data_header(5)).await.unwrap();
+        for byte in 1..=5 {
+            peer.write_all(&[byte]).await.unwrap();
+            peer.flush().await.unwrap();
+            if byte != 5 {
+                tokio::time::sleep(SECOND / 3).await;
+            }
+        }
+    };
+    let (read, ()) = tokio::join!(input.read_some(5), writing);
+    assert_eq!(&read.unwrap()[..], &[1, 2, 3, 4, 5]);
+}
+
 /// 只有完整的双向 END 才是正常结束，其余都不能让应用以为数据完整。
 #[tokio::test]
 async fn truncation_is_never_a_clean_end() {
@@ -214,6 +254,57 @@ async fn a_queued_finish_is_not_a_sent_end() {
     tunnel.finish();
     let (closed, _) = soon(async { tokio::join!(tunnel.closed(), read_all(&mut peer)) }).await;
     assert_eq!(closed.unwrap_err().to_string(), "隧道被截断：双向应用 END 完成前 TLS 已结束");
+}
+
+/// 数据和 END 装得进同一批，但 TLS 无法把整批刷进小窗口。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_buffered_end_is_not_a_flushed_end() {
+    let (local, mut peer) = narrow(Protocol::Tcp).await;
+    let lifetime = Lifetime { own: PATIENCE, peer: PATIENCE };
+    let tunnel = Tunnel::start(local, &[], Framing::Frames, lifetime).unwrap();
+    tunnel.write(vec![1; 60_000]).await.unwrap();
+    tunnel.finish();
+    // 首帧已发出，余下的 DATA 和 END 仍在排空。对端此时提前结束。
+    let mut first = [0; 3];
+    soon(peer.read_exact(&mut first)).await.unwrap();
+    assert_eq!(first, data_header(16_381));
+    peer.write_all(&END_FRAME).await.unwrap();
+    peer.shutdown().await.unwrap();
+    soon(tunnel.ended()).await;
+    let (closed, _) = soon(async { tokio::join!(tunnel.closed(), read_all(&mut peer)) }).await;
+    assert_eq!(closed.unwrap_err().to_string(), "隧道被截断：双向应用 END 完成前 TLS 已结束");
+}
+
+/// 双向都请求结束不等于双方已经发出 END。只要仍有心跳，慢读的时间不应挤占 TLS 关闭预算。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sending_the_tcp_tail_does_not_consume_the_tls_close_deadline() {
+    let (local, mut peer) = narrow(Protocol::Tcp).await;
+    let lifetime = Lifetime { own: SECOND, peer: SECOND };
+    let tunnel = Tunnel::start(local, &[], Framing::Frames, lifetime).unwrap();
+    tunnel.monitor();
+    tunnel.write(vec![1; 60_000]).await.unwrap();
+    tunnel.finish();
+    peer.write_all(&END_FRAME).await.unwrap();
+    peer.flush().await.unwrap();
+    soon(tunnel.ended()).await;
+    let started = Tick::now();
+    while started.elapsed() < SECOND * 2 {
+        peer.write_all(&HEARTBEAT_FRAME).await.unwrap();
+        peer.flush().await.unwrap();
+        tokio::time::sleep(SECOND / 8).await;
+        assert!(tunnel.failure().is_none(), "{:?}", tunnel.failure());
+    }
+    let (tail, clean) = soon(read_all(&mut peer)).await;
+    assert!(clean);
+    let mut decoder = wataru_tunnel::frame::Decoder::new(false);
+    let mut bytes = vec![];
+    decoder.feed(&tail, |part| bytes.extend_from_slice(part)).unwrap();
+    assert!(decoder.ended() && decoder.is_complete());
+    assert_eq!(bytes.len(), 60_000);
+    peer.shutdown().await.unwrap();
+    soon(tunnel.closed()).await.unwrap();
 }
 
 /// 出口拒绝目标时写完状态和 END 就关闭 TLS，不等我方的 END。
@@ -340,6 +431,22 @@ async fn cancelling_an_idle_tunnel_tells_the_peer_inside_tls() {
         let (tunnel, mut peer) = against_raw(protocol, SECOND).await;
         drop(tunnel);
         assert_eq!(soon(read_all(&mut peer)).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_before_the_driver_runs_does_not_send_a_requested_end() {
+    for (protocol, notice, clean) in [(Protocol::Tcp, &[][..], true), (Protocol::Packet, &CANCEL_FRAME[..], false)] {
+        for explicit in [true, false] {
+            let (tunnel, mut peer) = against_raw(protocol, SECOND).await;
+            tunnel.push("tail").unwrap();
+            tunnel.finish();
+            if explicit {
+                tunnel.destroy(Fault::aborted("离开"));
+            }
+            drop(tunnel);
+            assert_eq!(soon(read_all(&mut peer)).await, ([&data(b"tail")[..], notice].concat(), clean));
+        }
     }
 }
 

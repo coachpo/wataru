@@ -2,10 +2,10 @@
 
 use crate::channel::Channel;
 use bytes::Bytes;
-use std::time::Duration;
+use std::{sync::OnceLock, time::Duration};
 use wataru_base::{
     Fault, Result,
-    clock::{sleep, within},
+    clock::{Tick, sleep, within},
 };
 
 /// 一端失效后，它送达的数据最多再用这么久交付。
@@ -26,6 +26,7 @@ pub struct Stall {
 ///
 /// TCP 端在数据交付完成后马上释放；返回时隧道的 TLS 也已收尾，调用方可以据此释放名额。
 pub async fn relay(far: Channel, near: Channel, stall: Stall) -> Result<()> {
+    let tail = OnceLock::new();
     let outcome = {
         let both = async { tokio::try_join!(copy(&far, &near, stall), copy(&near, &far, stall)).map(drop) };
         tokio::select! {
@@ -33,23 +34,24 @@ pub async fn relay(far: Channel, near: Channel, stall: Stall) -> Result<()> {
             result = both => result,
             fault = lagging(&far, stall) => Err(fault),
             fault = lagging(&near, stall) => Err(fault),
-            fault = departed(&far, &near) => Err(fault),
-            fault = departed(&near, &far) => Err(fault),
+            fault = departed(&far, &near, &tail) => Err(fault),
+            fault = departed(&near, &far, &tail) => Err(fault),
         }
     };
     match outcome {
         Ok(()) => tokio::try_join!(settled(far), settled(near)).map(drop),
         Err(fault) => {
-            tokio::join!(release(far, &fault), release(near, &fault));
+            let remaining = TAIL.saturating_sub(tail.get_or_init(Tick::now).elapsed());
+            tokio::join!(release(far, &fault, remaining), release(near, &fault, remaining));
             Err(fault)
         }
     }
 }
 
 /// 取消一端。TCP 要先等已经写出的数据送达，否则复位会把它们一起丢弃。
-async fn release(channel: Channel, fault: &Fault) {
+async fn release(channel: Channel, fault: &Fault, remaining: Duration) {
     if let Channel::Tcp(tcp) = &channel {
-        tcp.drained(TAIL).await;
+        tcp.drained(remaining).await;
     }
     channel.abort(fault.clone()).await;
 }
@@ -78,19 +80,32 @@ async fn copy(source: &Channel, sink: &Channel, stall: Stall) -> Result<()> {
             Err(fault) => return Err(fault),
         }
     }
-    sink.finish()
+    sink.finish()?;
+    // 扩展停读时可能再也没有下一次写入来观察背压。最后一批也必须交给套接字。
+    if stall.tunnels
+        && let Channel::Tunnel(tunnel) = sink
+    {
+        match within(stall.limit, tunnel.flush()).await {
+            Some(Ok(())) => {}
+            // 与普通写入同理，去处已经失效也不能丢掉它在断开前送来的数据。
+            Some(Err(_)) => std::future::pending().await,
+            None => return Err(Fault::timed_out("隧道尾部排空超时")),
+        }
+    }
+    Ok(())
 }
 
 /// `channel` 失效，而且不必再等它送达的数据交付时，返回失效的原因。
 /// 数据在此之前交付完的，由那个方向的读取报告。
-async fn departed(channel: &Channel, other: &Channel) -> Fault {
+async fn departed(channel: &Channel, other: &Channel, tail: &OnceLock<Tick>) -> Fault {
     channel.broken().await;
+    let start = tail.get_or_init(Tick::now);
     tokio::select! {
         // 它正常结束了自己的方向，数据完整。还有内容要写给它才算失败。
         () = channel.exhausted() => channel.refused().await,
         // 两端都已失效，剩余的数据没有去处。
         () = other.broken() => {}
-        () = sleep(TAIL) => {}
+        () = sleep(TAIL.saturating_sub(start.elapsed())) => {}
     }
     channel.failure()
 }
