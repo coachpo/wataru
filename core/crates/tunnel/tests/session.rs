@@ -420,6 +420,24 @@ async fn a_paused_reader_is_not_mistaken_for_a_dead_peer() {
 }
 
 #[tokio::test]
+async fn only_a_packet_end_cancels_the_pending_target() {
+    for protocol in [Protocol::Tcp, Protocol::Packet] {
+        for before in [true, false] {
+            let (tunnel, mut peer) = against_raw(protocol, PATIENCE).await;
+            let pending = before.then(|| tunnel.target_signal());
+            peer.write_all(&END_FRAME).await.unwrap();
+            peer.flush().await.unwrap();
+            soon(tunnel.ended()).await;
+            let pending = pending.unwrap_or_else(|| tunnel.target_signal());
+            assert_eq!(pending.is_aborted(), protocol == Protocol::Packet);
+            peer.shutdown().await.unwrap();
+            assert!(soon(tunnel.closed()).await.is_err());
+            assert!(pending.is_aborted());
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancelling_an_idle_tunnel_tells_the_peer_inside_tls() {
     // TCP 隧道用提前的 close_notify，数据报隧道用取消帧；都不补发 END。
     for (protocol, expected) in [(Protocol::Tcp, (vec![], true)), (Protocol::Packet, (CANCEL_FRAME.to_vec(), false))] {

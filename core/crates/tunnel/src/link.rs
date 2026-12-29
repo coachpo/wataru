@@ -66,6 +66,7 @@ pub struct Tunnel {
 
 struct Shared {
     state: Mutex<State>,
+    protocol: Protocol,
     /// 对端结束、失败或关闭。
     changed: Notify,
     meter: Arc<Meter>,
@@ -96,6 +97,8 @@ struct State {
     /// 扩展和数据报设备没有另一侧的 TCP 读写任务替它们判断消费是否停滞。
     write_limit: Option<(Duration, &'static str)>,
     monitoring: bool,
+    /// 出口正在解析、拨号或等待设备。建链任务可能晚于驱动和解析线程恢复轮询。
+    opening: Option<Abort>,
     /// 已交接数据报会话只随调用方撤销，不再受临时拨号信号约束。
     packet_lifetime: Option<Abort>,
     /// 上层主动取消。
@@ -133,9 +136,16 @@ impl State {
 
     /// 首个原因为准，之后的失败多半只是它的后果。
     fn fail(&mut self, fault: Fault) {
+        self.cancel_opening();
         self.failure.get_or_insert(fault);
         Self::wake(&mut self.reader);
         Self::wake(&mut self.writer);
+    }
+
+    fn cancel_opening(&mut self) {
+        if let Some(signal) = self.opening.take() {
+            signal.abort(Fault::aborted("客户端已离开，取消目标连接"));
+        }
     }
 }
 
@@ -177,6 +187,9 @@ impl Shared {
     }
 
     fn publish_end(&self, state: &mut State) {
+        if self.protocol == Protocol::Packet {
+            state.cancel_opening();
+        }
         self.meter.end_read();
         State::wake(&mut state.reader);
         self.changed.notify_waiters();
@@ -190,6 +203,7 @@ impl Tunnel {
         let protocol = session.alpn_protocol().and_then(Protocol::from_alpn).expect("交付前已核对应用协议");
         let shared = Arc::new(Shared {
             state: Mutex::default(),
+            protocol,
             changed: Notify::new(),
             meter: Arc::default(),
             peer: tcp.tcp().peer_addr()?,
@@ -197,7 +211,6 @@ impl Tunnel {
         let mut driver = Driver {
             tls,
             shared: shared.clone(),
-            protocol,
             decoder: (framing == Framing::Frames).then(|| Decoder::new(protocol == Protocol::Packet)),
             own: lifetime.own,
             interval: (lifetime.own.min(lifetime.peer) / 3).max(Duration::from_millis(1)),
@@ -219,9 +232,21 @@ impl Tunnel {
         Ok(Self { shared })
     }
 
+    /// 出口建链期间使用的撤销信号。隧道失败时同步取消，数据报收到 END 也取消；
+    /// TCP 的单向结束仍允许目标先发送数据。交接后不再使用此信号。
+    pub fn target_signal(&self) -> Abort {
+        let mut state = self.shared.state();
+        let signal = state.opening.get_or_insert_with(Abort::new).clone();
+        if state.failure.is_some() || (self.shared.protocol == Protocol::Packet && state.received_end) {
+            state.cancel_opening();
+        }
+        signal
+    }
+
     /// 目标接通后启动双向存活检测。TCP 保活只到达本地转发器，不能代替对端的 TLS 流量。
     pub fn monitor(&self) {
         let mut state = self.shared.state();
+        state.opening = None;
         state.monitoring = true;
         State::wake(&mut state.driver);
     }
@@ -505,7 +530,6 @@ enum End {
 struct Driver {
     tls: TlsStream,
     shared: Arc<Shared>,
-    protocol: Protocol,
     /// 明文直通时没有分帧。
     decoder: Option<Decoder>,
     own: Duration,
@@ -772,7 +796,7 @@ impl Driver {
             let mut state = self.shared.state();
             state.fail(fault.clone());
             let deliver = match state.cancellation {
-                Some(Cancellation::Tail(deadline)) if self.protocol != Protocol::Packet => {
+                Some(Cancellation::Tail(deadline)) if self.shared.protocol != Protocol::Packet => {
                     // 满一批并不说明对端已停读。只用原期限内的余量，不因部分刷出续期。
                     limit = limit.min(deadline.saturating_since(Tick::now()));
                     !limit.is_zero()
@@ -792,7 +816,7 @@ impl Driver {
         }
         // 外层端口映射不一定传播 TCP 的关闭，需要在 TLS 内告诉对端。TCP 隧道用提前的 close_notify，
         // 数据报隧道有专用的取消帧。两者都不代表对端已经清理，也都不会补发 END。
-        let mut notice = match self.protocol {
+        let mut notice = match self.shared.protocol {
             Protocol::Packet if self.decoder.is_some() && self.end == End::Open && !fault.is(CANCELLED) => {
                 Notice::Frame
             }

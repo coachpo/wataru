@@ -7,7 +7,7 @@ use bytes::Bytes;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use wataru_base::{
-    Abort, Fault, Result, Target,
+    Fault, Result, Target,
     clock::Timer,
     config::HANDSHAKE,
     dial::Dial,
@@ -76,7 +76,7 @@ impl Server {
             Some(allowed) => allowed,
             None => &requested,
         };
-        let signal = Abort::new();
+        let signal = tunnel.target_signal();
         let dial = Dial { target, timeout: common.connect, resolver: &self.resolver, avoid: None, signal: &signal };
         // 对端的 END 是合法的单向结束，只有隧道失败才取消尚未接通的目标。
         let connected = tokio::select! {
@@ -112,7 +112,7 @@ impl Server {
         if !enabled {
             return refuse(tunnel, status::COMMAND_NOT_SUPPORTED).await;
         }
-        let signal = Abort::new();
+        let signal = tunnel.target_signal();
         let mtu = if let Request::Ip { mtu } = request { mtu.min(grant.mtu) } else { grant.mtu };
         let mut timer = Timer::after(common.connect);
         let deadline = timer.deadline();
@@ -206,12 +206,82 @@ async fn abandoned(tunnel: &Tunnel) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{pin::pin, sync::Mutex};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+        sync::oneshot,
         time::timeout,
     };
-    use wataru_base::sock;
+    use wataru_base::{Abort, config::Env, sock};
+    use wataru_lab::{HOST, datagram, fixture, soon};
+    use wataru_tls::TlsDial;
+    use wataru_tunnel::link::{Framing, Lifetime};
+
+    /// 驱动已经观察到客户端取消，建链任务还没有恢复轮询。此时返回的地址既不能
+    /// 进入缓存，也不能让同名请求并入已经没有等待者的解析。
+    #[tokio::test]
+    async fn a_closed_tunnel_retires_its_lookup_before_the_opening_task_resumes() {
+        for packet in [false, true] {
+            let args = [
+                format!("--cert-file={}", fixture::path("tls-server.pem")),
+                format!("--key-file={}", fixture::path("tls-server-key.pem")),
+                "--udp=1".to_owned(),
+            ];
+            let env = Env::from_iter([("TUNNEL_TOKEN", fixture::TOKEN)]);
+            let mut server = Server::new(Config::load(args, &env).unwrap().unwrap());
+            let (started, waiting) = oneshot::channel();
+            let (release, gate) = oneshot::channel();
+            let first = Mutex::new(Some((started, gate)));
+            server.resolver = Resolver::with_lookup(server.config.dns_ttl, move |_, _| {
+                let held = first.lock().unwrap().take();
+                let address = if let Some((started, gate)) = held {
+                    started.send(()).unwrap();
+                    gate.blocking_recv().unwrap();
+                    "127.0.0.1:0"
+                } else {
+                    "127.0.0.2:0"
+                };
+                Ok(vec![address.parse().unwrap()])
+            });
+            let listener = TcpListener::bind((HOST, 0)).await.unwrap();
+            let exit = datagram::exit(HOST, listener.local_addr().unwrap().port());
+            let signal = Abort::new();
+            let dial = Dial {
+                target: &exit.server,
+                timeout: exit.connect,
+                resolver: &exit.resolver,
+                avoid: None,
+                signal: &signal,
+            };
+            let dial = TlsDial { dial, name: &exit.identity.name, tls: &exit.identity.tls, packet };
+            let accept = async { server.config.tls.accept(listener.accept().await.unwrap().0).await.unwrap().0 };
+            let (client, tls) = soon(async { tokio::join!(dial.connect(), accept) }).await;
+            let mut client = client.unwrap();
+            let lifetime = Lifetime { own: exit.heartbeat, peer: exit.heartbeat };
+            let tunnel = Tunnel::start(tls, &[], Framing::Frames, lifetime).unwrap();
+            let observer = tunnel.observer();
+            let target = Target::new("held.test", exit.server.port);
+            let mut opening = pin!(async {
+                if packet {
+                    server.serve_packets(tunnel, Request::Udp(target), "peer").await;
+                } else {
+                    server.serve_tcp(tunnel, target, "peer").await;
+                }
+            });
+            tokio::select! {
+                () = &mut opening => panic!("解析还没有返回"),
+                started = soon(waiting) => started.unwrap(),
+            }
+            client.shutdown().await.unwrap();
+            soon(observer.closed()).await;
+            release.send(()).unwrap();
+            let next = server.resolver.lookup("held.test", !packet, &signal, None);
+            let result = soon(next).await.unwrap();
+            assert_eq!(result[0].to_string(), "127.0.0.2:0", "packet={packet}");
+            soon(opening).await;
+        }
+    }
 
     async fn connected() -> (TcpStream, TcpStream, Target) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
