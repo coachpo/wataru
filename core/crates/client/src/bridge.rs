@@ -37,7 +37,7 @@ use wataru_tls::{BridgeIdentity, ServerTls, TlsStream, finish};
 use wataru_tunnel::{
     Channel, Tunnel,
     link::{Framing, Lifetime},
-    meter::Meter,
+    meter::{Meter, Phase},
     packet::{self, Request, udp},
     relay::{Stall, relay},
 };
@@ -219,7 +219,7 @@ impl Bridge {
             gone()
         };
         let opened = open(&self.entry, origin, &destination, leaving).await;
-        let Opened { channel, flow } = match opened {
+        let opened = match opened {
             Ok(opened) => opened,
             Err(refused) => {
                 let code = if refused.code.is_empty() { "ERR_CONNECT".into() } else { refused.code };
@@ -227,14 +227,23 @@ impl Bridge {
             }
         };
         // 系统的 TLS 连接不能用普通 FIN 单独关闭一侧，沿用 DATA / END 表达业务半关闭。
-        let extension = match self.accept(tls, Framing::Frames, ACCEPTED, slot).await {
+        let extension = self.accept(tls, Framing::Frames, ACCEPTED, slot).await;
+        Self::forward_tcp(opened, extension, &destination.target, self.entry.common.stall).await;
+    }
+
+    async fn forward_tcp(opened: Opened, extension: Result<Tunnel>, target: &Target, limit: Duration) {
+        let Opened { channel, flow } = opened;
+        let extension = match extension {
             Ok(extension) => extension,
-            Err(fault) => return flow.interrupted(&fault),
+            Err(fault) => {
+                flow.interrupted(&fault);
+                return channel.abort(fault).await;
+            }
         };
-        let stall = Stall { limit: self.entry.common.stall, tunnels: true };
+        let stall = Stall { limit, tunnels: true };
         if let Err(fault) = relay(channel, Channel::Tunnel(extension), stall).await {
             flow.interrupted(&fault);
-            log(format_args!("中断 [TCP] NE → {}: {fault}", destination.target));
+            log(format_args!("中断 [TCP] NE → {target}: {fault}"));
         }
     }
 
@@ -265,27 +274,52 @@ impl Bridge {
         let flow = trace.hand_over(&meter, Addresses::default());
         let accepted = plan.map_or_else(|| ACCEPTED.to_owned(), |plan| format!("{}\n", with_ok(&plan)));
         // IP 和 UDP 只有完整数据报，不采用 TCP 的独立半关闭，直接使用 TLS 明文。
-        let extension = match self.accept(tls, Framing::Raw, &accepted, slot).await {
-            Ok(extension) => extension,
-            Err(fault) => return flow.interrupted(&fault),
-        };
-        self.forward(opened, extension, &request, &meter, &flow).await;
+        let extension = self.accept(tls, Framing::Raw, &accepted, slot).await;
+        Self::forward(opened, extension, &request, &meter, flow, self.entry.common.stall).await;
     }
 
-    async fn forward(&self, opened: Datagrams, extension: Tunnel, request: &Request, meter: &Meter, flow: &Flow) {
-        let stall = self.entry.common.stall;
-        let relaying = async {
+    async fn forward(
+        opened: Datagrams,
+        extension: Result<Tunnel>,
+        request: &Request,
+        meter: &Meter,
+        flow: Flow,
+        stall: Duration,
+    ) {
+        let extension = match extension {
+            Ok(extension) => extension,
+            Err(fault) => {
+                flow.interrupted(&fault);
+                return match opened {
+                    Datagrams::Direct(socket) => drop(socket),
+                    Datagrams::Session { tunnel, .. } => Channel::Tunnel(tunnel).abort(fault).await,
+                };
+            }
+        };
+        let provider = extension.observer();
+        let mut relaying = pin!(async {
             match opened {
                 Datagrams::Direct(socket) => udp::relay(extension, socket, stall, meter).await,
                 Datagrams::Session { tunnel, grant } => {
                     packet::relay(tunnel, extension, request, grant.mtu, stall, meter).await
                 }
             }
-        };
+        });
         let outcome = tokio::select! {
-            outcome = relaying => outcome,
-            // UDP 没有连接结束的信号，长时间没有收发就释放。IP 会话由系统扩展控制寿命。
-            () = idle(meter, stall), if matches!(request, Request::Udp(_)) => Ok(()),
+            biased;
+            outcome = &mut relaying => outcome,
+            () = idle(meter, stall), if matches!(request, Request::Udp(_)) => {
+                // 任一方向结束后由转发自己的排空期限收尾。空闲只能发起撤销，不能代替转发
+                // 等待两端释放，也不能把已经发生的失败当成正常关闭。
+                let stopped = Fault::aborted("UDP 会话空闲");
+                if meter.phase() == Phase::Forwarding {
+                    provider.destroy(stopped.clone());
+                }
+                match relaying.await {
+                    Err(fault) if fault == stopped => Ok(()),
+                    outcome => outcome,
+                }
+            }
         };
         // 切网后按新的锁定条件主动结束会话，不是线路中断。
         if let Err(fault) = outcome
@@ -411,81 +445,4 @@ fn destination(hello: &Hello) -> Result<Destination> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::time::Instant;
-
-    #[tokio::test(start_paused = true)]
-    async fn an_abandoned_provider_prevents_a_ready_submission_and_success() {
-        let (mut bridge, mut provider) = tokio::io::duplex(1);
-        let (release, ready) = tokio::sync::oneshot::channel();
-        let mut submitted = false;
-        let work = async {
-            ready.await.unwrap();
-            submitted = true;
-            Ok(())
-        };
-        // 等到建链已挂起，在下次轮询前同时放行扩展断开和 DNS 查询或 OPEN 的提交。
-        let abandon = async {
-            provider.shutdown().await.unwrap();
-            release.send(()).unwrap();
-        };
-        let (result, ()) = tokio::join!(biased; while_connected(&mut bridge, Duration::from_secs(1), work), abandon);
-        assert!(!submitted, "扩展放弃后仍然提交了请求");
-        assert_eq!(result.unwrap_err().code(), "ABORT_ERR");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_provider_leaving_during_the_final_poll_prevents_handover() {
-        let (mut bridge, mut provider) = tokio::io::duplex(1);
-        let opening = async {
-            provider.shutdown().await.unwrap();
-            Ok(())
-        };
-        let fault = while_connected(&mut bridge, Duration::ZERO, opening).await.unwrap_err();
-        assert_eq!(fault.code(), "ABORT_ERR");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_ready_result_still_beats_the_deadline_unless_the_provider_sent_early_data() {
-        let (mut bridge, mut provider) = tokio::io::duplex(1);
-        let ready = || async { Ok(()) };
-        while_connected(&mut bridge, Duration::ZERO, ready()).await.unwrap();
-        provider.write_all(&[1]).await.unwrap();
-        let fault = while_connected(&mut bridge, Duration::ZERO, ready()).await.unwrap_err();
-        assert_eq!(fault.code(), "ABORT_ERR");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_provider_that_stops_reading_the_initial_routes_releases_the_session() {
-        let (mut bridge, mut provider) = tokio::io::duplex(8);
-        let stall = Duration::from_secs(2);
-        let sending = confirm(&mut bridge, "{\"ok\":true,\"excludedRoutes\":[]}\n", stall);
-        let fault = within(stall * 2, sending).await.expect("确认写入没有期限").unwrap_err();
-        assert_eq!(fault.code(), "ETIMEDOUT");
-        drop(bridge);
-        let mut bytes = vec![];
-        provider.read_to_end(&mut bytes).await.unwrap();
-        assert!(!bytes.is_empty() && !bytes.contains(&b'\n'));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn quiet_sessions_end_within_a_quarter_after_the_limit() {
-        let limit = Duration::from_secs(8);
-        for last in [0, 1, 1999, 5000] {
-            let (meter, started) = (Meter::default(), Instant::now());
-            let last = Duration::from_millis(last);
-            let traffic = async {
-                sleep(last).await;
-                meter.add_up(1);
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                () = idle(&meter, limit) => {}
-                () = traffic => unreachable!(),
-            }
-            let quiet = started.elapsed() - last;
-            assert!((limit..=limit * 5 / 4).contains(&quiet), "{last:?}: {quiet:?}");
-        }
-    }
-}
+mod tests;
