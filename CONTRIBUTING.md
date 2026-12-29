@@ -167,7 +167,7 @@ export CARGO_NET_OFFLINE=true WATARU_RUNTIME_CACHE=/cache WATARU_RUNTIME_OFFLINE
 bin/build-linux arm64
 ```
 
-将成品和同名的 `.sha256` 只读挂载到不含 Rust 工具链的临时验证容器，在仓库副本运行 `python3 -IB tests/packaging/linux.py /packages/wataru-v1.0.0-linux-arm64.tar.gz`。另在有 TUN 和 NET_ADMIN 的专用空间运行 `tests/packaging/linux-ip.py`。具体参数见 [linux.yml](.github/workflows/linux.yml)。不要以测试权限配置真实出口。
+将成品和同名的 `.sha256` 只读挂载到不含 Rust 工具链的临时验证容器。常规验包用 `docker run --user 65534:65534`，在仓库副本运行 `python3 -IB tests/packaging/linux.py /packages/wataru-v1.0.0-linux-arm64.tar.gz`。另在有 TUN 和 NET_ADMIN 的专用空间运行 `tests/packaging/linux-ip.py`。具体参数见 [linux.yml](.github/workflows/linux.yml)。不要以测试权限配置真实出口。
 
 ## 原生控制台
 

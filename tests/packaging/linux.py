@@ -183,6 +183,7 @@ def exercise(bundle, work):
         assert not (state / "wataru/manager.pid").exists()
 
     versions = run("version", program=cli)
+    assert versions["wataru"] == (PACKAGING.parent / "VERSION").read_text().strip()
     assert versions["uu"] == "uu-host " + versions["wataru"]
     assert versions["cloudflared"].split()[:3] == ["cloudflared", "version", LOCK["cloudflared"]["version"]]
     assert set(versions) == {"wataru", "arch", "uu", "cloudflared"}
@@ -191,7 +192,8 @@ def exercise(bundle, work):
     assert bundle.name == f'wataru-v{versions["wataru"]}-linux-{arch}.tar.gz'
     run("install", program=cli)
     assert command.resolve() == cli
-    assert "--allow-target" in run("--help", program=command.with_name("wataru-server"), plain=True)
+    help_text = run("--help", program=command.with_name("wataru-server"), plain=True)
+    assert help_text.startswith("用法: wataru-server ") and "--allow-target" in help_text, help_text
     assert run("check-config", program=first / "bin/uu-host")["valid"]
     assert run("status", program=first / "bin/uu-host")["session"] == "stopped"
     print("版本与独立组件", versions, flush=True)
@@ -366,5 +368,7 @@ def exercise(bundle, work):
 if __name__ == "__main__":
     if not __debug__ or set(os.listdir("/sys/class/net")) != {"lo"}:
         raise SystemExit("必须在 --network none 一次性容器中启用断言")
+    if os.geteuid() == 0:
+        raise SystemExit("常规验包须以普通用户运行，请给 docker run 添加 --user 65534:65534")
     with tempfile.TemporaryDirectory(prefix="wataru-") as directory:
         exercise(Path(sys.argv[1]).resolve(), Path(directory))

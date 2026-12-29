@@ -48,9 +48,9 @@ jobs:
               /tmp/standalone/uu-host status
               cp dist/wataru-v*-linux-${{ matrix.arch }}.tar.gz{,.sha256} /out/
             '
-      - name: Verify the package without a toolchain or UU credentials
+      - name: Verify the package as an unprivileged user without a toolchain or UU credentials
         run: |
-          docker run --rm --init --network none --env-file .github/scripts/isolated.env \
+          docker run --rm --init --network none --user 65534:65534 --env-file .github/scripts/isolated.env \
             -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/packages:/packages:ro" \
             wataru-verifier bash -ec '
               file="wataru-v$(cat VERSION)-linux-${{ matrix.arch }}.tar.gz"

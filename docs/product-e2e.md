@@ -35,7 +35,7 @@
 | 四进程与双线路 | [integration](../.github/workflows/integration.yml) 全部步骤 | 20 组场景通过；四类入口互通、UU 与官方 cloudflared 并行的双线路 2 组通过 |
 | 受控网络 | [networking](../.github/workflows/networking.yml) 常规步骤 | 受损链路上的 TCP、本机桥、真实 TUN 的双栈与分片、弱网 UDP 与 QUIC、断网释放、分流开销、规则索引、官方 cloudflared 经合成边缘的 TCP、UDP 和 IP 会话全部通过 |
 | 持续采样 | `soak 1800` 的 A、B 两种路径，`soak-udp 1800`，`packet 1800` | 四项各 30 分钟，使用软件包内的内核，全部通过。TCP 两种路径成功 6,336 与 6,333 次业务，539 与 538 轮断线注入只出现预期的失败，没有重放；入口 RSS 从 10.0 MiB 到 10.3 MiB，出口从 9.2 MiB 到 9.4 MiB，描述符回到初值。UDP 双栈回显 3,568 轮，IP 会话收发 281 MB |
-| Linux 软件包 | [linux](../.github/workflows/linux.yml) 的 arm64 作业 | 离线构建、依赖与身份工具、普通用户安装与监管、升级回退、真实 cloudflared 的令牌拒绝、授权后的真实 TUN 全部通过 |
+| Linux 软件包 | [linux](../.github/workflows/linux.yml) 的 arm64 作业 | 离线构建、依赖与身份工具通过。常规验包以容器 root 执行，安装、监管、升级回退与真实 cloudflared 的令牌拒绝通过；IP 专项验证了普通用户监管与授权后的真实 TUN，未验证普通用户安装 |
 | 升级与退回 | 携带 Node.js 的主线软件包与本包交替安装 | 两版互不接管对方正在运行的实例。切换、退回、新包损坏后的恢复和强制结束后的清理通过，配置、身份与客户端凭据不变 |
 | macOS | [macos](../.github/workflows/macos.yml) 的全部检查命令，以及 UU 组件的原生测试 | 内核 832 项、Swift 473 项、UU 105 项通过，1 项内核用例按设计忽略。普通版与 Loopback 版的构建、移包检查、签名归属链、匿名 XPC 和镜像核验通过 |
 | 两端成品互通 | [native-pair.py](../tests/packaging/native-pair.py) | 移出构建目录的 Loopback 应用连接软件包内的出口：固定 TCP、透明 TCP 与 UDP、分域 DNS，以及双栈 IP 会话内的 TCP 与 QUIC 通过 |
