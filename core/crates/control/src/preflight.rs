@@ -44,7 +44,7 @@ pub struct LaunchConfig {
     #[serde(default)]
     route_policies: HashMap<String, Value>,
     routes: Vec<RouteConfig>,
-    #[serde(default)]
+    #[serde(default = "wataru_base::profile::default_policy")]
     policy: Value,
     capture: Value,
     dns_servers: Option<Vec<String>>,

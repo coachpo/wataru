@@ -36,8 +36,7 @@ use wataru_base::{
 };
 use wataru_dns::{Context, Dns, Question};
 use wataru_policy::{
-    self as policy, Action, Decision, Policy, PolicyProfile, Projection, database::read_database,
-    domains::normalize_host,
+    self as policy, Action, Decision, Policy, Projection, database::read_database, domains::normalize_host,
 };
 use wataru_tunnel::{
     Channel, Tcp, Tunnel,
@@ -476,11 +475,7 @@ fn bootstrap(routes: &[Route]) -> BTreeSet<String> {
 }
 
 fn compile(profile: &profile::Network, rules_file: Option<&path::Path>) -> Result<Policy> {
-    let policy = match &profile.policy {
-        Value::Null => PolicyProfile::default(),
-        policy => policy.clone().into(),
-    };
-    Policy::new(&policy, &read_database(rules_file)?)
+    Policy::new(&profile.policy.clone().into(), &read_database(rules_file)?)
 }
 
 fn request(destination: &Destination) -> policy::Request<'_> {

@@ -93,6 +93,11 @@ pub struct Route {
     pub cloudflare: Option<CloudflareRoute>,
 }
 
+/// 只在调用方省略策略时采用默认值，显式 null 仍由策略编译器拒绝。
+pub fn default_policy() -> Value {
+    Value::Object(Default::default())
+}
+
 /// 预检通过的一份运行配置。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,7 +112,7 @@ pub struct Network {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub route_policies: HashMap<String, RoutePolicy>,
     /// 分流规则，由策略模块解释。
-    #[serde(default)]
+    #[serde(default = "default_policy")]
     pub policy: Value,
     pub capture: Capture,
     #[serde(default, skip_serializing_if = "Option::is_none")]

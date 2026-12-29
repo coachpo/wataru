@@ -22,6 +22,21 @@ fn failure(reply: &Value) -> (&str, Option<&str>) {
 }
 
 #[tokio::test]
+async fn policy_defaults_only_when_omitted() {
+    let scratch = Scratch::new();
+    let mut console = Console::open(CORE, &scratch.state());
+    let mut config = scratch.config(1, &json!({}));
+    config.as_object_mut().unwrap().remove("policy");
+    console.expect("policyPreview", json!({})).await;
+    console.expect("preflight", json!({"config": config})).await;
+    config["policy"] = Value::Null;
+    for (command, request) in [("policyPreview", json!({"policy": null})), ("preflight", json!({"config": config}))] {
+        assert_eq!(failure(&console.send(command, request).await).0, "ERR_POLICY");
+    }
+    console.close().await;
+}
+
+#[tokio::test]
 async fn preflight_names_the_field_and_leaves_nothing_behind() {
     let scratch = Scratch::new();
     let mut console = Console::open(CORE, &scratch.state());

@@ -29,6 +29,26 @@ async fn rejects_value(command: &mut Command, name: &str) {
 }
 
 #[tokio::test]
+async fn null_policy_is_refused_before_listening() {
+    let scratch = Scratch::new();
+    let file = scratch.path().join("policy.json");
+    fs::write(&file, "null").unwrap();
+    let mut child = command("client")
+        .env("TUNNEL_TOKEN", fixture::TOKEN)
+        .args(["--server=127.0.0.1:1", "--port=0", "--policy-file"])
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(soon(out.next_line()).await.unwrap().is_none(), "无效策略不得启用监听");
+    let output = soon(child.wait_with_output()).await.unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("分流模式"));
+}
+
+#[tokio::test]
 async fn invalid_server_settings_cannot_remove_limits_or_select_another_token() {
     for name in [
         "TUNNEL_ALLOW_TARGET",

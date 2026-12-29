@@ -257,7 +257,7 @@ impl Context {
     }
 
     fn preview(&self, request: &Request) -> Result<Value> {
-        let profile: PolicyProfile = request.value("policy").unwrap_or_else(|| json!({})).into();
+        let profile = request.body.get("policy").cloned().map(PolicyProfile::from).unwrap_or_default();
         let policy = Policy::new(&profile, &database::read_database(Some(&self.rules_file()))?)?;
         let host = request.text("host").filter(|host| !host.is_empty());
         let decision =
