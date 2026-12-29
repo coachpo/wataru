@@ -1,17 +1,20 @@
 """系统扩展的本机桥，经完整的监管者、入口与出口核对。扩展一侧是独立的 Python 实现。
 
-在断网的一次性 Linux 容器里以 root 运行：DNS 用例要占用回环地址的 53 端口。
+在仅有 lo 的一次性 Linux Docker 容器里以 root 运行：需要 NET_ADMIN 和回环地址的 53 端口。
 用法: python3 -IB tests/integration/bridge.py --core wataru-core
 """
 
 import argparse
 import asyncio
 import base64
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection, parse_headers
 import json
 import os
 from pathlib import Path
 import secrets
+import select
 import signal
 import socket
 import ssl
@@ -32,6 +35,8 @@ from tunnel import CANCEL, END, TCP_ALPN, Exit, data, frame, secret
 FIXTURES = ROOT / "core/test/fixtures"
 CERTIFICATE, KEY, CA = (str(FIXTURES / name) for name in ("tls-server.pem", "tls-server-key.pem", "tls-ca.pem"))
 LO = "127.0.0.1"
+ORIGINAL_DNS = ("127.0.0.2", 53)
+SITE = "198.51.100.7"
 APP = "org.test.proxy"
 
 
@@ -41,6 +46,17 @@ def wait_until(what, ready, limit=15):
         assert time.monotonic() < deadline, f"等待超时：{what}"
         time.sleep(0.02)
     return value
+
+
+@contextmanager
+def site_address():
+    # 回环目标一定直连，临时添加普通地址。已有的地址不能覆盖或在退出时删除。
+    address = [f"{SITE}/32", "dev", "lo"]
+    subprocess.run(["ip", "address", "add", *address], check=True)
+    try:
+        yield
+    finally:
+        subprocess.run(["ip", "address", "del", *address], check=True)
 
 
 class Lab:
@@ -62,7 +78,7 @@ class Lab:
                 yield process
             finally:
                 process.terminate()
-                process.communicate(timeout=10)
+                process.log, _ = process.communicate(timeout=10)
 
     def route(self, name, port):
         return {"id": name, "endpointID": "exit", "kind": "tcp", "dialHost": LO, "dialPort": port,
@@ -88,20 +104,60 @@ class Lab:
     def snapshot(self):
         return self.console.call("snapshot")
 
+    def wait_for_both_routes(self):
+        def healthy():
+            return {row["id"] for row in self.snapshot()["metrics"]["routes"] if row.get("healthy")} == {"a", "b"}
 
-def owners(port, table):
-    """连向本机某端口的套接字属于哪些进程。"""
+        wait_until("两条线路都通过认证探测", healthy)
+
+    def reload_rules(self, running, database):
+        """只用合成规则库，直接向监管者提交在线更新落盘后的重载动作。"""
+        state = self.work / "state"
+        staged = state / "rules.next"
+        staged.write_text(json.dumps(database))
+        staged.replace(state / "rules.json")
+        expected = {key: running[key] for key in ("supervisorID", "runID", "state", "routeID", "configRevision")}
+        request = {"entry": str(self.core.with_name("client.js")), "pidFile": str(state / "client.pid"),
+                   "action": "reloadRules", "expected": expected}
+        with socket.socket(socket.AF_UNIX) as control:
+            control.settimeout(10)
+            control.connect(str(state / f".wataru-{running['pid']}.sock"))
+            control.sendall(json.dumps(request).encode() + b"\n")
+            with control.makefile("rb") as reader:
+                reply = json.loads(reader.readline())
+                assert reply == {"data": {}}, reply
+        current = self.snapshot()
+        assert current["runID"] == running["runID"] and current["metrics"]["databaseVersion"] == database["version"]
+
+
+def owners(target, table):
+    """连向指定 IPv4 目标的套接字属于哪些进程。"""
+    host, port = target.getsockname()
+    address, = struct.unpack("=I", socket.inet_aton(host))
     rows = [line.split() for line in Path(f"/proc/net/{table}").read_text().splitlines()[1:]]
-    inodes = {f"socket:[{row[9]}]" for row in rows if int(row[2].rpartition(":")[2], 16) == port}
+    inodes = {f"socket:[{row[9]}]" for row in rows if row[2] == f"{address:08X}:{port:04X}"}
+
+    def matches(entry):
+        # 枚举本进程时，读取 fd 目录本身的描述符已在枚举完成时关闭。
+        try:
+            return os.readlink(entry) in inodes
+        except FileNotFoundError:
+            return False
+
     found = set()
     for process in Path("/proc").iterdir():
         if process.name.isdigit():
             try:
-                if any(os.readlink(entry) in inodes for entry in (process / "fd").iterdir()):
+                if any(matches(entry) for entry in (process / "fd").iterdir()):
                     found.add(int(process.name))
             except (FileNotFoundError, PermissionError):
                 pass
     return found
+
+
+def no_arrivals(*targets):
+    ready, _, _ = select.select(targets, [], [], 0)
+    assert not ready, f"目标收到额外连接或报文：{ready}"
 
 
 def admission(lab):
@@ -140,20 +196,20 @@ def admission(lab):
 
 
 def applications(lab):
-    """应用标识决定同一目标走哪条路，实际套接字与记录一致；指定线路失败时不换线、不直连。"""
+    """同一目标按应用分流，指定线路失效后 TCP、UDP 各失败一次，不换线、不直连。"""
     rule = {"id": "named", "type": "app", "value": APP, "action": "proxy", "routeID": "b"}
-    # 回环地址一律直连，因此给本机加一个普通地址作为目标。
-    site = "198.51.100.7"
-    subprocess.run(["ip", "address", "replace", f"{site}/32", "dev", "lo"], check=True)
-    with lab.exit() as a, lab.exit() as b, lab.instance(
-            lab.route("a", a.port), lab.route("b", b.port), routePolicy="automatic",
-            policy={"mode": "direct", "rules": [rule]}) as running:
-        settings, client = running["bridge"], running["childPID"]
-        with socket.create_server((site, 0)) as stream, socket.socket(type=socket.SOCK_DGRAM) as datagram:
-            datagram.bind((site, 0))
-            datagram.settimeout(10)
+    with socket.create_server((SITE, 0)) as stream, socket.socket(type=socket.SOCK_DGRAM) as datagram:
+        datagram.bind(stream.getsockname())
+        targets = [("tcp", stream), ("udp", datagram)]
+        for _, target in targets:
+            target.settimeout(10)
+        with lab.exit() as a, lab.exit() as b, lab.instance(
+                lab.route("a", a.port), lab.route("b", b.port), routePolicy="automatic",
+                policy={"mode": "direct", "rules": [rule]}) as running:
+            lab.wait_for_both_routes()
+            settings, client = running["bridge"], running["childPID"]
             for app, owner in (("org.test.other", client), (APP, b.pid)):
-                for kind, target in (("tcp", stream), ("udp", datagram)):
+                for kind, target in targets:
                     host, port = target.getsockname()
                     session = Channel(settings, kind, host=host, port=port, app=app)
                     row, = lab.snapshot()["metrics"]["tunnels"]
@@ -161,15 +217,14 @@ def applications(lab):
                     assert row["action"] == ("proxy" if proxied else "direct") and row["app"] == app, row
                     assert (row.get("ruleID"), row.get("routeID")) == (("named", "b") if proxied else (None, None)), row
                     assert row["capture"] == "transparent", row
+                    assert owners(target, kind) == {owner}
                     if kind == "tcp":
                         with target.accept()[0] as peer:
-                            assert owner in owners(port, "tcp")
                             session.tls.sendall(data(b"1234") + frame(END))
                             assert exactly(peer, 4) == b"1234"
                             peer.sendall(b"56")
                         assert exactly(session.tls, 8) == data(b"56") + frame(END)
                     else:
-                        assert owner in owners(port, "udp")
                         session.send(b"1234")
                         message, peer = target.recvfrom(100)
                         assert message == b"1234"
@@ -179,18 +234,69 @@ def applications(lab):
                     wait_until("业务结束", lambda: not lab.snapshot()["metrics"]["tunnels"])
             b.terminate()
             b.wait(10)
-            for kind in ("tcp", "udp"):
-                refused = Channel(settings, kind, accept=False, host=site, port=9, app=APP)
+            cursor = lab.snapshot()["cursor"]
+            for kind, target in targets:
+                host, port = target.getsockname()
+                refused = Channel(settings, kind, accept=False, host=host, port=port, app=APP)
                 assert refused.reply == {"ok": False, "code": "ECONNREFUSED"}, refused.reply
-                refused.close()
-        snapshot = lab.snapshot()
-        metrics = snapshot["metrics"]
-        assert [metrics[key] for key in ("directUpBytes", "directDownBytes", "proxyUpBytes", "proxyDownBytes")] == [
-            8, 4, 8, 4], metrics
-        failures = [event for event in snapshot["events"] if event["kind"] == "tunnel.failed"][-2:]
-        for event in failures:
-            assert (event["app"], event["routeID"], event["action"], event["ruleID"]) == (APP, "b", "proxy", "named")
-    subprocess.run(["ip", "address", "del", f"{site}/32", "dev", "lo"], check=True)
+                assert not owners(target, kind)
+                refused.ended()
+            snapshot = lab.console.call("snapshot", cursor=cursor)
+            metrics = snapshot["metrics"]
+            assert not metrics["tunnels"] and not snapshot["gap"]
+            assert [metrics[key] for key in ("directUpBytes", "directDownBytes", "proxyUpBytes", "proxyDownBytes")] == [
+                8, 4, 8, 4], metrics
+            events = [event for event in snapshot["events"] if event["kind"] in ("tunnel.failed", "tunnel.opened")]
+            assert [event["kind"] for event in events] == ["tunnel.failed", "tunnel.failed"], events
+            for event, (kind, target) in zip(events, targets):
+                assert (event["protocol"], event["target"]) == (kind.upper(), f"{SITE}:{target.getsockname()[1]}"), event
+                assert (event["runID"], event["code"]) == (running["runID"], "ECONNREFUSED"), event
+                assert (event["app"], event["routeID"], event["action"], event["ruleID"]) == (APP, "b", "proxy", "named")
+        no_arrivals(stream, datagram)
+        assert f" → {SITE}:" not in a.log, a.log
+
+
+def http_posts(lab):
+    """双线路 HTTP：目标返回 503 或收到 POST 后中断，正文都只交付一次。"""
+    with socket.create_server((SITE, 0)) as busy, socket.create_server((SITE, 0)) as broken:
+        with lab.exit() as a, lab.exit() as b, lab.instance(
+                lab.route("a", a.port), lab.route("b", b.port), routePolicy="automatic",
+                policy={"mode": "proxy"}, capture={"mode": "manual"}) as running:
+            lab.wait_for_both_routes()
+            exits = {"a": a, "b": b}
+            visits = {}
+            for target, path, status, response in ((busy, "error", 503, b"busy"), (broken, "cancel", 502, b"")):
+                target.settimeout(10)
+                address = f"{SITE}:{target.getsockname()[1]}"
+                body = f"{path}-{secrets.token_hex(16)}".encode()
+                with closing(HTTPConnection(LO, running["boundPort"], timeout=10)) as client:
+                    client.request("POST", f"http://{address}/{path}", body, {"Connection": "close"})
+                    with target.accept()[0] as peer, peer.makefile("rb") as request:
+                        peer.settimeout(10)
+                        method, url, _ = request.readline().split()
+                        assert method == b"POST" and url.endswith(f"/{path}".encode())
+                        headers = parse_headers(request)
+                        assert headers["Host"] == address and request.read(int(headers["Content-Length"])) == body
+                        row, = lab.snapshot()["metrics"]["tunnels"]
+                        assert (row["protocol"], row["action"]) == ("HTTP", "proxy"), row
+                        selected = exits[row["routeID"]]
+                        assert owners(target, "tcp") == {selected.pid}
+                        visits[address] = selected
+                        if target is busy:
+                            peer.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy")
+                    with client.getresponse() as reply:
+                        assert (reply.status, reply.read()) == (status, response)
+                wait_until("HTTP 请求结束", lambda: not lab.snapshot()["metrics"]["tunnels"])
+        # 健康探测也连接出口，但不得提交目标。两条线路各自核对实际建立的目标隧道。
+        no_arrivals(busy, broken)
+        for address, selected in visits.items():
+            for process in exits.values():
+                if process is selected:
+                    opened = [line for line in process.log.splitlines()
+                              if " 隧道 " in line and line.endswith(f" → {address}")]
+                    assert len(opened) == 1, (address, process.log)
+                else:
+                    assert f" → {address}" not in process.log, process.log
 
 
 def abandoned(lab):
@@ -253,87 +359,134 @@ def identity(lab):
         assert snapshot["bridge"]["token"] not in json.dumps(snapshot["events"])
 
 
-class Resolver(threading.Thread):
-    """出口一侧的 DNS over TCP 服务。`hold` 时收到查询后一直不应答。"""
+def dns_request(settings, packet, **fields):
+    fields = {"host": ORIGINAL_DNS[0], "port": ORIGINAL_DNS[1], "protocol": "udp", **fields}
+    with closing(Channel(settings, "dns", accept=False, query=base64.b64encode(packet).decode(), **fields)) as channel:
+        return channel.reply
 
-    def __init__(self):
-        super().__init__(daemon=True)
-        self.queries, self.hold = [], False
-        self.held = threading.Event()
-        self.dropped = threading.Event()
-        self.server = socket.create_server((LO, 53))
-        self.start()
 
-    def run(self):
-        while True:
-            peer, _ = self.server.accept()
-            with peer:
-                size, = struct.unpack("!H", exactly(peer, 2))
-                query = exactly(peer, size)
-                self.queries.append(query)
-                if self.hold:
-                    self.held.set()
-                    peer.settimeout(10)
-                    try:
-                        assert not peer.recv(1)
-                    except ConnectionResetError:
-                        pass
-                    self.dropped.set()
-                    continue
-                answer = dns.response(query, [dns.address(4 if query[-3] == 1 else 6)])
-                peer.sendall(struct.pack("!H", len(answer)) + answer)
+def provider_lookup(settings, packet, **fields):
+    """模拟扩展：只在桥明确放行时才把原始报文发往原解析器。"""
+    reply = dns_request(settings, packet, **fields)
+    assert reply["ok"], reply
+    if not reply.get("direct"):
+        return base64.b64decode(reply["answer"])
+    assert reply == {"ok": True, "direct": True} and fields.get("protocol", "udp") == "udp", reply
+    with socket.socket(type=socket.SOCK_DGRAM) as client:
+        client.settimeout(10)
+        client.connect(ORIGINAL_DNS)
+        client.send(packet)
+        return client.recv(65535)
+
+
+def tcp_query(peer):
+    size, = struct.unpack("!H", exactly(peer, 2))
+    return exactly(peer, size)
 
 
 def names(lab):
-    """DNS 按域名和应用分流：代理的由出口查询并缓存，切网后重查，出口失败时绝不许可直连。"""
-    resolver = Resolver()
+    """同一域名按应用与规则重载改变 DNS 落点，切网重查，出口失败不直连。"""
     rules = [{"id": "site", "type": "suffix", "value": "overseas.test", "action": "proxy"},
              {"id": "viewer", "type": "app", "value": APP, "action": "proxy"}]
-    with lab.exit() as exit, lab.instance(lab.route("a", exit.port), policy={"mode": "direct", "rules": rules}) as running:
-        def ask(packet, **fields):
-            fields = {"host": LO, "port": 53, "protocol": "udp", **fields}
-            channel = Channel(running["bridge"], "dns", accept=False,
-                              query=base64.b64encode(packet).decode(), **fields)
-            channel.close()
-            return channel.reply
+    with (socket.socket(type=socket.SOCK_DGRAM) as local, socket.create_server((LO, 53)) as remote,
+          lab.exit() as exit, lab.instance(lab.route("a", exit.port), policy={"mode": "smart", "rules": rules}) as running,
+          ThreadPoolExecutor(max_workers=1) as provider):
+        local.bind(ORIGINAL_DNS)
+        remote.settimeout(10)
+        settings = running["bridge"]
+        udp_queries, tcp_queries = [], []
 
-        for host in ("domestic.test", "printer.local"):
-            assert ask(dns.query(host)) == {"ok": True, "direct": True}
-        assert not resolver.queries
-        a, aaaa, viewed = dns.query("www.overseas.test"), dns.query("www.overseas.test", 28), dns.query("domestic.test")
-        for packet, version, fields in ((a, 4, {}), (aaaa, 6, {}), (viewed, 4, {"app": APP, "protocol": "tcp"})):
-            answer = base64.b64decode(ask(packet, **fields)["answer"])
-            assert answer == dns.response(packet, [dns.address(version)]), answer
+        def classify(version, group):
+            sites = {"cn": ["domestic.test"], "foreign": ["overseas.test"]}
+            sites[group].append("moving.test")
+            lab.reload_rules(running, {"version": version, "geosite": sites,
+                                       "geoip": {"cn": ["203.0.113.0/24"], "foreign": ["192.0.2.0/24"]}})
+
+        def lookup(packet, upstream, version=4, **fields):
+            # 两侧解析器都在监听，先核对查询去向与内容，再放行带有不同地址的应答。
+            result = provider.submit(provider_lookup, settings, packet, **fields)
+            ready, _, _ = select.select([local, remote], [], [], 10)
+            assert ready == [upstream], (packet, ready)
+            answer = dns.response(packet, [dns.address(version, 1 if upstream is local else 2)])
+            if upstream is local:
+                query, sender = local.recvfrom(65535)
+                udp_queries.append(query)
+                assert query == packet, query
+                assert owners(local, "udp") == {os.getpid()}
+                local.sendto(answer, sender)
+            else:
+                with remote.accept()[0] as peer:
+                    peer.settimeout(10)
+                    query = tcp_query(peer)
+                    tcp_queries.append(query)
+                    assert query == packet, query
+                    assert owners(remote, "tcp") == {exit.pid}
+                    peer.sendall(struct.pack("!H", len(answer)) + answer)
+            assert result.result(timeout=10) == answer
+            no_arrivals(local, remote)
+
+        classify("1", "foreign")
+        viewed = dns.query("domestic.test")
+        nearby = [viewed, dns.query("domestic.test", 28), dns.query("printer.local"), dns.query("unlisted.test")]
+        for packet, version in zip(nearby, (4, 6, 4, 4)):
+            lookup(packet, local, version)
+        assert udp_queries == nearby and not tcp_queries
+        a, aaaa = dns.query("www.overseas.test"), dns.query("www.overseas.test", 28)
+        lookup(a, remote)
+        lookup(aaaa, remote, 6)
+        lookup(viewed, remote, app=APP)
+        lookup(viewed, remote, app=APP, protocol="tcp")
         # 同一问题命中缓存，只换事务标识。
-        again = base64.b64decode(ask(dns.query("www.overseas.test", identifier=567))["answer"])
-        assert again[:2] == struct.pack("!H", 567) and resolver.queries == [a, aaaa, viewed]
+        again = provider_lookup(settings, dns.query("www.overseas.test", identifier=567))
+        assert again[:2] == struct.pack("!H", 567)
+        no_arrivals(local, remote)
         lab.console.call("networkChanged", networkID="ethernet/b", expected=lab.snapshot())
-        assert "answer" in ask(a) and resolver.queries == [a, aaaa, viewed, a]
+        lookup(a, remote)
+        assert tcp_queries == [a, aaaa, viewed, viewed, a] and udp_queries == nearby
 
-        resolver.hold = True
-        channel = authenticate(running["bridge"])
-        pending = base64.b64encode(dns.query("pending.overseas.test")).decode()
-        channel.sendall(json.dumps({"kind": "dns", "host": LO, "port": 53, "protocol": "udp",
-                                    "query": pending}).encode() + b"\n")
-        assert resolver.held.wait(8)
-        channel.close()
-        assert resolver.dropped.wait(2), "扩展离开后远端查询没有撤销"
-        resolver.hold = False
+        moving = dns.query("moving.test", 28)
+        lookup(moving, remote, 6)
+        cached = provider_lookup(settings, moving)
+        assert cached[:2] == moving[:2] and cached[-16:] == dns.address(6, 2)[-16:]
+        no_arrivals(local, remote)
+        classify("2", "cn")
+        lookup(moving, local, 6)
+        classify("3", "foreign")
+        lookup(moving, remote, 6)
+        assert udp_queries == [*nearby, moving] and tcp_queries == [a, aaaa, viewed, viewed, a, moving, moving]
+
+        pending = dns.query("pending.overseas.test")
+        with authenticate(settings) as channel:
+            channel.sendall(json.dumps({"kind": "dns", "host": ORIGINAL_DNS[0], "port": 53, "protocol": "udp",
+                                        "query": base64.b64encode(pending).decode()}).encode() + b"\n")
+            with remote.accept()[0] as peer:
+                peer.settimeout(10)
+                assert tcp_query(peer) == pending
+                channel.close()
+                peer.settimeout(2)
+                try:
+                    assert not peer.recv(1), "扩展离开后远端查询没有撤销"
+                except ConnectionResetError:
+                    pass
 
         exit.terminate()
         exit.wait(10)
-        refused = ask(dns.query("new.overseas.test"))
+        refused = dns_request(settings, dns.query("new.overseas.test"))
         assert not refused["ok"] and refused["code"] and not {"direct", "answer"} & set(refused), refused
+        no_arrivals(local, remote)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", type=lambda text: Path(text).resolve(strict=True), required=True)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="wataru-bridge-") as work:
+    if (not __debug__ or sys.platform != "linux" or not Path("/.dockerenv").is_file()
+            or socket.if_nameindex() != [(1, "lo")]):
+        parser.error("需要仅有 lo 的一次性 Docker --network none 容器，且不能关闭断言")
+    with site_address(), tempfile.TemporaryDirectory(prefix="wataru-bridge-") as work:
         lab = Lab(args.core, Path(work))
         with lab.console:
-            for check in (admission, applications, abandoned, identity, names):
+            for check in (admission, applications, http_posts, abandoned, identity, names):
                 check(lab)
                 print("通过", check.__doc__.split("；")[0].split("。")[0], flush=True)
 
