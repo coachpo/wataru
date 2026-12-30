@@ -606,8 +606,11 @@ pub async fn a_frozen_supervisor_cannot_block_cancellation() {
     tokio::select! {
         biased;
         reply = &mut pending => panic!("没有等待监管者退出：{reply:?}"),
-        () = tokio::time::advance(Duration::from_secs(24)) => {}
+        () = tokio::time::advance(Duration::from_secs(23)) => {}
     }
+    // 在宽限期内检查等待；跨过期限后，进程可能在 advance 返回前就被回收。
+    assert!(test_kill_process(pid).is_ok(), "期限前监管者必须仍在运行");
+    tokio::time::advance(Duration::from_secs(1)).await;
     tokio::time::resume();
     let fault = within(Duration::from_secs(3), pending).await.expect("撤销启动没有期限").unwrap_err();
     assert_eq!((fault.code(), fault.unknown), ("ERR_STARTUP", true));
