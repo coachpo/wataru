@@ -43,12 +43,10 @@ Linux 同一份 amd64 包在 Bookworm 和 Debian 13 两个无 Rust 环境中以�
 
 ## 正式发布
 
-[Wataru Release](../.github/workflows/publish.yml) 仅由新推送的 `v<版本>` 标签触发。创建标签、签名、公证、实机验收和发布分别需要明确授权。先完成默认分支 CI，再为**同一提交**创建与 [VERSION](../VERSION) 完全一致的标签。只接受本仓库默认分支上成功的推送或手动 Run，不接受 PR、其他提交或缺件。归档过期时，在同一提交重新完成主分支 CI 后重跑发布检查，不移动标签。
+[Wataru Release](../.github/workflows/publish.yml) 仅由新推送的 `v<版本>` 标签触发。创建标签并触发发布前须取得明确授权。先完成默认分支 CI，再为**同一提交**创建与 [VERSION](../VERSION) 完全一致的标签。只接受本仓库默认分支上成功的推送或手动 Run，不接受 PR、其他提交或缺件。归档过期时，在同一提交重新完成主分支 CI 后重跑发布检查，不移动标签。
 
-先[配置三个受保护的环境](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)，各自设置审批人，限制为版本标签，保护标签创建、修改和删除权限。缺少任一审批规则会中止。签名材料只保存在对应环境的 Secrets，不放在仓库级 Secrets 或普通 CI 中。仓库变量 `WATARU_TEAM_ID` 指定受验团队。
+推送标签即触发自动发布，无需配置 GitHub Environment、审批或 Apple 凭据。仅发布作业有 `contents: write`。工作流重新下载并核对同一 Run 的四份成品及原始清单，选取两个 Linux 包和含正式 UU 描述的 `Wataru-local` 原始镜像，排除 Loopback。镜像仅有 ad hoc 临时签名，未经 Developer ID 签名或 Apple 公证，不能部署系统扩展。
 
-1. **macos-signing**：核对提交和 CI Run 后审批。环境变量 `WATARU_SIGN_IDENTITY` 指定 Developer ID Application；Secrets 为 `P12_BASE64`、`P12_PASSWORD`、`APP_PROFILE_BASE64`、`NETWORK_PROFILE_BASE64`（文件均用 Base64）。在一次性钥匙串导入身份，核对四个包和原清单后，`bin/build-macos --distribution --from-service --dmg` 从普通版提取并复验二进制，重新生成应用与扩展配置、嵌入描述文件、逐层正式签名。此时的 `signed` 镜像尚未公证。
-2. **macos-notary**：核对待提交镜像 SHA256，获准上传后审批。Secrets 为 App Store Connect 团队 API 密钥的 `NOTARY_KEY_BASE64`、`NOTARY_KEY_ID`、`NOTARY_ISSUER`。按[分发与公证](../apps/macos/docs/operations.md#developer-id-分发)提交，验证附票、Gatekeeper、指定团队及实际应用包。以 `notarized` 镜像和附票后的摘要验收。
-3. **github-release**：使用该镜像和原 CI 两个 Linux 包完成[正式分发前验收](operations.md#正式分发前)，核对摘要和授权后再审批。仅此作业有 `contents: write`。重新下载、验证原始清单和附票件，生成只含三个安装包的正式 `SHA256SUMS`。上传这三个包、三个同名 `.sha256` 和清单到新草稿，远端七项资产的名称和摘要全部一致且标签未变才公开。
+CI 对三个安装包重建 `SHA256SUMS`，连同三个同名 `.sha256` 上传到新草稿。远端七项资产的名称和摘要全部一致且标签未变才公开。
 
 已有同标签发布或草稿时不覆盖。上传或核验失败可能留下未公开草稿，先核实该草稿和标签的状态，再另行决定处理方式；不要通过重打标签或覆盖资产恢复。

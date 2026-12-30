@@ -7,10 +7,6 @@ inputs:
   directory:
     required: true
     description: Directory containing the verified build
-outputs:
-  digest:
-    description: SHA256 of the file inside the artifact
-    value: ${{ steps.files.outputs.digest }}
 runs:
   using: composite
   steps:

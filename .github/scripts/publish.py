@@ -34,12 +34,6 @@ def check_new():
 
 def candidate():
     check_new()
-    environments = api("environments?per_page=100")["environments"]
-    protected = {env["name"] for env in environments for rule in env["protection_rules"]
-                 if rule["type"] == "required_reviewers" and rule["reviewers"]}
-    missing = {"macos-signing", "macos-notary", "github-release"} - protected
-    if missing:
-        raise SystemExit(f"请先为 {sorted(missing)} 配置审批人")
     branch = os.environ["DEFAULT_BRANCH"]
     runs = api(f"actions/workflows/release.yml/runs?head_sha={SHA}&branch={branch}&status=success")
     for run in runs["workflow_runs"]:
@@ -64,7 +58,7 @@ def upload(release_id, path):
 
 def publish(directory, run):
     check_new()
-    names = [packages.filename(kind) for kind in (*packages.LINUX, packages.NOTARIZED)]
+    names = [packages.filename(kind) for kind in packages.RELEASE]
     files = [directory / name for name in names]
     lines = [packages.checksum(path) for path in files]
     for path, line in zip(files, lines):
@@ -75,6 +69,13 @@ def publish(directory, run):
     expected = {path.name: "sha256:" + packages.checksum(path).split()[0] for path in assets}
     url = f"https://github.com/{REPO}/actions/runs"
     body = f"Commit: {SHA}\n\n[CI]({url}/{run}) · [Release]({url}/{os.environ['GITHUB_RUN_ID']})"
+    body += (
+        "\n\nLinux：按 CPU 选择 amd64 或 arm64。macOS：仅支持 Apple 芯片。"
+        "\n\n**Wataru-local** 含正式 UU 服务描述，仅有 ad hoc 临时签名，"
+        "未经 Developer ID 签名或 Apple 公证，可能被 macOS 阻止，不能用于系统扩展部署。"
+        "\n\n下载对应安装包和同名 .sha256，在下载目录执行 "
+        "`sha256sum -c <文件名>.sha256`（Linux）或 `shasum -a 256 -c <文件名>.sha256`（Mac）。"
+    )
     draft = api("releases", "-f", f"tag_name={TAG}", "-f", f"target_commitish={SHA}",
                 "-f", f"name=Wataru {TAG}", "-f", f"body={body}", "-F", "draft=true")
     release_id = draft["id"]
@@ -93,7 +94,7 @@ def publish(directory, run):
 if __name__ == "__main__":
     if sys.argv[1:] == ["candidate"]:
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            print(f"run={candidate()}\nversion={packages.VERSION}", file=out)
+            print(f"run={candidate()}", file=out)
     elif sys.argv[1:] == ["publish"]:
         publish(Path("dist"), os.environ["CI_RUN"])
     else:

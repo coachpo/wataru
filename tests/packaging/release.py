@@ -33,10 +33,8 @@ class ReleaseTests(unittest.TestCase):
         import publish
         self.release = publish
         self.linux = [f"wataru-{self.tag}-linux-{arch}.tar.gz" for arch in ("amd64", "arm64")]
-        self.dmg = f"Wataru-{self.tag}-macos-arm64.dmg"
-        self.mac = self.root / "notarized"
-        self.mac.mkdir()
-        self.write_pair(self.mac, self.dmg)
+        self.dmg = f"Wataru-local-{self.tag}-macos-arm64.dmg"
+        self.mac = self.artifacts / packages.artifact("macos-arm64-local", "42")
         output = redirect_stdout(io.StringIO())
         output.__enter__()
         self.addCleanup(output.__exit__, None, None, None)
@@ -53,7 +51,7 @@ class ReleaseTests(unittest.TestCase):
         (folder / (name + ".sha256")).write_bytes(line)
 
     def collect(self):
-        packages.collect(self.artifacts, "42", self.dist, self.mac)
+        packages.collect(self.artifacts, "42", self.dist, release=True)
 
     def test_only_accepted_files_and_fresh_manifest(self):
         self.collect()
@@ -74,7 +72,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.collect()
 
-    def test_tampering_or_substituting_a_development_image_fails(self):
+    def test_tampering_or_substituting_loopback_fails(self):
         for path in (self.mac / self.dmg, self.mac / (self.dmg + ".sha256"),
                      self.artifacts / packages.artifact("checksums", "42") / "SHA256SUMS",
                      self.artifacts / packages.artifact("linux-arm64", "42") / self.linux[1]):
@@ -84,16 +82,16 @@ class ReleaseTests(unittest.TestCase):
                 self.collect()
             path.write_bytes(original)
         with self.assertRaises(SystemExit):
-            packages.collect(self.artifacts, "42", self.dist, self.artifacts / packages.artifact("macos-arm64-local", "42"))
+            (self.mac / self.dmg).unlink()
+            self.write_pair(self.mac, self.dmg.replace("local", "Loopback"))
+            self.collect()
 
-    def test_candidate_requires_approved_environments_and_trusted_ci(self):
+    def test_candidate_requires_trusted_ci(self):
         run = dict(head_repository=dict(full_name="example/project"), head_branch="main", event="push",
                    head_sha="tested", conclusion="success", id=42)
-        rules = [dict(type="required_reviewers", reviewers=["reviewer"])]
-        envs = [dict(name=name, protection_rules=rules) for name in ("macos-signing", "macos-notary", "github-release")]
 
         def candidate(**changes):
-            results = [dict(sha="tested"), [[]], dict(environments=envs), dict(workflow_runs=[{**run, **changes}])]
+            results = [dict(sha="tested"), [[]], dict(workflow_runs=[{**run, **changes}])]
             with patch.object(self.release, "api", side_effect=results):
                 return self.release.candidate()
 
@@ -102,9 +100,6 @@ class ReleaseTests(unittest.TestCase):
                        dict(conclusion="failure"), dict(head_repository=dict(full_name="example/fork"))):
             with self.subTest(change=change), self.assertRaises(SystemExit):
                 candidate(**change)
-        envs.pop()
-        with self.assertRaises(SystemExit):
-            candidate()
 
     def test_tag_mismatch_and_existing_release_or_draft_stop_before_writes(self):
         with patch.dict(os.environ, GITHUB_REF="refs/tags/v-other"), self.assertRaises(SystemExit):
@@ -131,6 +126,7 @@ class ReleaseTests(unittest.TestCase):
                     return [[]]
                 if path == "releases":
                     self.assertIn("draft=true", args)
+                    self.assertIn("未经 Developer ID 签名或 Apple 公证", " ".join(args))
                     return dict(id=17)
                 self.assertEqual(path, "releases/17")
                 if "PATCH" in args:

@@ -19,4 +19,4 @@ bash tests/packaging/macos.sh "dist/Wataru-Loopback-v$(cat VERSION)-macos-arm64.
 - [移包检查](../tests/packaging/macos.sh)：在独立目录运行包内内核，确认不含脚本和测试凭据，桌面重连后接回同一监管实例，HTTP 和固定 TCP 流量到达预期目标，错误凭据不能绕过出口。独立 Swift 进程必须与包内本机桥完成探测。
 - [图标与界面](../apps/macos/Tests/WataruTests/AssetTests.swift)：核对 1024 像素的应用图标、菜单栏模板的两种分辨率与状态标记。另验[多入口与备份](entries-e2e.md)、[本地 TUN](local-tun-e2e.md)和[扩展通道](extensions-e2e.md)。
 
-以上验包从只读镜像复制应用，核对安装链接，并在卸载镜像后运行。临时签名仅用于开发检查。[正式发布](ci.md#正式发布)对附票后的 DMG 改用 `--distribution "$WATARU_TEAM_ID"` 验包，检查指定团队的签名和描述文件。独立 Linux 出口另按[成品互通](native-pair-e2e.md)复验；干净系统安装、正式签名、系统授权和跨网业务另见[现场清单](live-e2e.md)。
+以上验包从只读镜像复制应用，核对安装链接，并在卸载镜像后运行。[标签发布](ci.md#正式发布)复用普通版临时签名镜像。单独验证 Developer ID 分发件时，对附票后的 DMG 改用 `--distribution "$WATARU_TEAM_ID"` 验包，检查指定团队的签名和描述文件。独立 Linux 出口另按[成品互通](native-pair-e2e.md)复验；干净系统安装、正式签名、系统授权和跨网业务另见[现场清单](live-e2e.md)。

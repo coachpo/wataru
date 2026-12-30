@@ -12,11 +12,11 @@ Wataru 是一套自托管代理。应用只连接一个固定的本地地址，�
 
 | 设备 | 选择 | 校验与安装 |
 |---|---|---|
-| Apple 芯片 Mac，macOS 14 起 | `Wataru-v<版本>-macos-arm64.dmg` | [核对 SHA256，拖入应用程序](apps/macos/docs/operations.md#安装和首次配置) |
+| Apple 芯片 Mac，macOS 14 起 | `Wataru-local-v<版本>-macos-arm64.dmg` | [核对 SHA256，拖入应用程序](apps/macos/docs/operations.md#安装和首次配置) |
 | GNU Linux，`uname -m` 为 `x86_64` | `wataru-v<版本>-linux-amd64.tar.gz` | [普通用户安装](docs/linux.md#解压与安装) |
 | GNU Linux，`uname -m` 为 `aarch64` | `wataru-v<版本>-linux-arm64.tar.gz` | [普通用户安装](docs/linux.md#解压与安装) |
 
-CI 构建不等于正式发布。Mac 的 `Wataru-local` 和 `Wataru-Loopback` 都只供测试，后者仅含回环 UU 描述。正式安装请等签名、公证后的 Release。见[下载与手动构建](docs/ci.md#下载和手动构建)。
+Release 中的 `Wataru-local` 仅有临时签名，未经 Developer ID 签名或 Apple 公证，可能被 macOS 阻止，不能部署系统扩展。`Wataru-Loopback` 仅供 CI 回环测试。见[下载与手动构建](docs/ci.md#下载和手动构建)。
 
 ## 快速开始
 
