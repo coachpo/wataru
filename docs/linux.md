@@ -11,17 +11,24 @@ Linux GNU 软件包内含出口与管理命令、`uu-host`、`cloudflared` 和 I
 
 ## 解压与安装
 
-以运行服务的普通用户操作。只使用对应原生架构的软件包，不使用架构翻译。用 `uname -m` 判断架构：`aarch64` 用 arm64，`x86_64` 用原生 Intel CI 构建的 amd64 包。在 Linux 6.1 及更高版本上，管理命令和出口程序启动前会核对系统内核记录的机型，经转译层运行时拒绝启动。使用同一版本的校验清单，在全新目录解压。例如：
+在出口主机执行 `uname -m`：`aarch64` 选 arm64，`x86_64` 选 amd64。到 [最新正式版](https://github.com/coachpo/wataru/releases/latest) 的 **Assets** 下载对应的 `wataru-v<版本>-linux-<架构>.tar.gz` 和同名 `.sha256`，无需 Rust 或源码。测试构建可登录 GitHub，从 [主分支 CI](https://github.com/coachpo/wataru/actions/workflows/release.yml?query=branch%3Amain+is%3Asuccess) 最新成功运行的 **Artifacts** 下载对应的 Linux ZIP，先解压外层 ZIP。
+
+只使用原生架构的软件包。在 Linux 6.1 及更高版本上，管理命令和出口程序启动前会核对系统内核记录的机型，经转译层运行时拒绝启动。将这一对文件单独放入新目录。以运行服务的普通用户在该目录执行，校验失败时不要安装：
 
 ```bash
-archive=wataru-v1.0.0-linux-arm64.tar.gz
-sha256sum --strict --check "$archive.sha256"
-release="$HOME/.local/opt/${archive%.tar.gz}"
-mkdir -p "$HOME/.local/opt"
-mkdir "$release" && tar -xzf "$archive" -C "$release"
-cd "$release/wataru"
-bin/wataru version
-bin/wataru install
+(
+  set -e
+  set -- wataru-v*-linux-*.tar.gz
+  test "$#" -eq 1 && test -f "$1" || exit 1
+  sha256sum --strict --check "$1.sha256"
+  release="$HOME/.local/opt/${1%.tar.gz}"
+  mkdir -p "$HOME/.local/opt"
+  mkdir "$release"
+  tar -xzf "$1" -C "$release"
+  cd "$release/wataru"
+  bin/wataru version
+  bin/wataru install
+)
 export PATH="$HOME/.local/bin:$PATH"
 ```
 

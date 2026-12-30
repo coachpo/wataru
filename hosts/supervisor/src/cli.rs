@@ -250,14 +250,17 @@ mod tests {
                 result = &mut start => panic!("没有等监管者退出：{result:?}"),
                 pid = started => pid,
             };
-            // 推进本进程中的启动与回收期限，替身仍按真实时间运行。
+            // advance 推进时钟后会让出执行权，此时替身可能已经被强制回收。
+            // 只在推进前检查仍在等待，不能把到期后的正常回收当成提前退出。
             tokio::time::pause();
             for secs in [15, 24] {
                 select! {
                     biased;
                     result = &mut start => panic!("提前报告退出：{result:?}"),
-                    () = tokio::time::advance(Duration::from_secs(secs)) => {}
+                    () = std::future::ready(()) => {}
                 }
+                assert!(test_kill_process(pid).is_ok(), "期限前监管者必须仍在运行");
+                tokio::time::advance(Duration::from_secs(secs)).await;
             }
             tokio::time::resume();
             let result = wataru_base::clock::within(Duration::from_secs(3), start).await.expect("没有强制结束");

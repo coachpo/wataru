@@ -89,13 +89,24 @@ def verify(bundle, directory):
         assert metadata.read_text().split() == [hashlib.file_digest(stream, "sha256").hexdigest(), bundle.name]
     # 逐项核对全部内容：不得夹带身份、运行状态、测试材料，或锁定清单以外的运行时。
     with tarfile.open(bundle) as archive:
-        entries = [entry for entry in archive if not entry.isdir()]
-    assert sorted(entry.name for entry in entries if entry.isfile()) == sorted(f"wataru/{name}" for name in FILES)
-    links = {entry.name: entry.linkname for entry in entries if not entry.isfile()}
-    assert links == {"wataru/bin/wataru-server": "wataru"}, links
+        members = archive.getmembers()
+    entries = {entry.name: entry for entry in members}
+    directories = {"wataru", "wataru/bin", "wataru/examples", "wataru/systemd"}
+    link = "wataru/bin/wataru-server"
+    assert len(entries) == len(members)
+    assert entries.keys() == directories | {link} | {f"wataru/{name}" for name in FILES}
+    for name in directories:
+        assert entries[name].isdir() and entries[name].mode == 0o755, name
+    for name in FILES:
+        entry = entries[f"wataru/{name}"]
+        assert entry.isfile() and entry.mode == (0o755 if name.startswith("bin/") else 0o644), name
+    assert entries[link].issym() and entries[link].linkname == "wataru"
     directory.mkdir()
     subprocess.run(["tar", "-xzf", bundle, "-C", directory], check=True)
     root = directory / "wataru"
+    assert (root / "VERSION").read_bytes() == (PACKAGING.parent / "VERSION").read_bytes()
+    with (root / "bin/cloudflared").open("rb") as binary:
+        assert hashlib.file_digest(binary, "sha256").hexdigest() == LOCK["cloudflared"]["sha256"][f"cloudflared-linux-{arch}"]
     for name in EXECUTABLES | {"bin/wataru-server", "bin/wataru-tun-network"}:
         assert os.access(root / name, os.X_OK), name
     for name in EXECUTABLES:
@@ -321,7 +332,8 @@ def exercise(bundle, work):
 
         card = work / "connector"
         card.write_text("invalid-synthetic-connector-token")
-        run("setup", "--cloudflare-token", str(card))
+        dual = run("setup", "--cloudflare-token", str(card))
+        assert dual["uu"] and dual["cloudflare"]
         partial = run("start", expected=(1,))
         assert partial["components"]["cloudflare"]["state"] == "failed"
         assert partial["components"]["uu"]["account"]["session"] == "waiting_login"
@@ -382,5 +394,6 @@ if __name__ == "__main__":
         raise SystemExit("必须在 --network none 一次性容器中启用断言")
     if os.geteuid() == 0:
         raise SystemExit("常规验包须以普通用户运行，请给 docker run 添加 --user 65534:65534")
+    assert not shutil.which("rustc") and not shutil.which("cargo"), "请在不含 Rust 工具链的容器验包"
     with tempfile.TemporaryDirectory(prefix="wataru-") as directory:
         exercise(Path(sys.argv[1]).resolve(), Path(directory))

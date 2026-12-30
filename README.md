@@ -6,19 +6,31 @@ Wataru 是一套自托管代理。应用只连接一个固定的本地地址，�
 
 [macOS 控制台](apps/macos/docs/operations.md) · [Linux 出口](docs/linux.md) · [线路配置](docs/transports.md) · [Rust 内核](core/README.md) · [开发指南](CONTRIBUTING.md)
 
+## 下载安装包
+
+从 [最新正式版](https://github.com/coachpo/wataru/releases/latest) 的 **Assets** 下载下表中的文件和同名 `.sha256`。不需要下载源码或安装 Rust。尚无正式版时，可登录 GitHub，在 [Wataru CI](https://github.com/coachpo/wataru/actions/workflows/release.yml?query=branch%3Amain+is%3Asuccess) 选择最新成功的主分支构建，下载 **Artifacts** 并解压外层 ZIP。
+
+| 设备 | 选择 | 校验与安装 |
+|---|---|---|
+| Apple 芯片 Mac，macOS 14 起 | `Wataru-v<版本>-macos-arm64.dmg` | [核对 SHA256，拖入应用程序](apps/macos/docs/operations.md#安装和首次配置) |
+| GNU Linux，`uname -m` 为 `x86_64` | `wataru-v<版本>-linux-amd64.tar.gz` | [普通用户安装](docs/linux.md#解压与安装) |
+| GNU Linux，`uname -m` 为 `aarch64` | `wataru-v<版本>-linux-arm64.tar.gz` | [普通用户安装](docs/linux.md#解压与安装) |
+
+CI 构建不等于正式发布。Mac 的 `Wataru-local` 和 `Wataru-Loopback` 都只供测试，后者仅含回环 UU 描述。正式安装请等签名、公证后的 Release。见[下载与手动构建](docs/ci.md#下载和手动构建)。
+
 ## 快速开始
 
 还没有出口时，可以打开 **Wataru.app** 点「先使用本机直连」，代理地址从此固定，之后再添加出口。
 
 ### 1. 设置出口
 
-按[安装说明](docs/linux.md#解压与安装)校验并解压对应架构的软件包。以 UU 远程为例，在解压后的 `wataru/` 目录用同一普通用户执行：
+按[安装说明](docs/linux.md#解压与安装)校验并安装对应架构的软件包。以 UU 远程为例，用同一普通用户执行：
 
 ```bash
-bin/wataru setup --uu
-bin/wataru uu login
-bin/wataru start
-bin/wataru doctor
+wataru setup --uu
+wataru uu login
+wataru start
+wataru doctor
 ```
 
 记录服务器证书名称，将 `ca.pem` 和 `client.token` 安全交给 Mac。服务器私钥只留在出口；不要把出口的私有 CA 设为系统根证书。已有 Wataru 出口时可以直接配置 Mac。另一台 Mac 也能作为出口，见[提供网络出口](apps/macos/docs/exit.md)。
@@ -55,4 +67,4 @@ bin/wataru doctor
 
 - [配置备份和换机](apps/macos/docs/backup.md) · [升级与回退](apps/macos/docs/migration.md) · [运维](docs/operations.md)
 - [架构](ARCHITECTURE.md) · [贡献指南](CONTRIBUTING.md) · [更新记录](CHANGELOG.md) · [项目规则](AGENTS.md)
-- [v1 验收范围](docs/product-e2e.md) · [实机检查](docs/live-e2e.md)。当前为未发布的[本地候选](VERSION)，临时签名不能用于部署系统扩展。
+- [验收范围](docs/product-e2e.md) · [实机检查](docs/live-e2e.md) · [源码版本](VERSION)

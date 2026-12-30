@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
+umask 022
 usage() { echo '用法: bin/build-linux [amd64|arm64]' >&2; exit 2; }
 [[ $# -le 1 && "$(uname -s)" == Linux ]] || usage
 native=$(python3 -IB packaging/runtime/fetch.py --native-arch)

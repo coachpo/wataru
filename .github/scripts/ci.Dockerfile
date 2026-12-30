@@ -30,6 +30,10 @@ FROM python:3.11-bookworm AS linux-verify
 RUN apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends libcap2-bin
 
+FROM debian:13-slim AS linux-debian13
+RUN apt-get update -qq && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends python3 ca-certificates libcap2-bin
+
 FROM core AS network
 RUN apt-get update -qq && \
     DEBIAN_FRONTEND=noninteractive apt-get install -qy --no-install-recommends \

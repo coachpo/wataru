@@ -3,13 +3,20 @@
 set -euo pipefail
 application=loopback
 name="Wataru Loopback"
-if [ "${1:-}" = --service ]; then
+team=LOCALBUILD
+if [ "${1:-}" = --distribution ]; then
+  team=${2:?需要 Team ID}
+  [[ "$team" =~ ^[A-Z0-9]{10}$ && "$team" != LOCALBUILD ]] || exit 2
+  application=service
+  name=Wataru
+  shift 2
+elif [ "${1:-}" = --service ]; then
   application=service
   name=Wataru
   shift
 fi
 if [ "$#" -ne 1 ]; then
-  echo "用法：bash tests/packaging/macos.sh [--service] <应用路径>" >&2
+  echo "用法：bash tests/packaging/macos.sh [--service | --distribution TEAM] <应用或 DMG 路径>" >&2
   exit 2
 fi
 bundle=$1
@@ -27,9 +34,13 @@ lab="$build/$target/debug/wataru-lab"
 work=$(mktemp -d /private/tmp/wataru-package.XXXXXXXX)
 trap '"$python" -IB "$root/tests/packaging/detach-metal.py" "$work/user"; rm -rx -- "$work"' EXIT
 app="$work/$name.app"
-ditto "$bundle" "$app"
+if [[ "$bundle" == *.dmg ]]; then
+  bash "$root/packaging/macos/extract.sh" "$bundle" "$app"
+else
+  ditto "$bundle" "$app"
+fi
 cd "$root"
-"$python" -IB packaging/macos/verify.py "$app" "$application" LOCALBUILD
+"$python" -IB packaging/macos/verify.py "$app" "$application" "$team"
 contents="$app/Contents"
 if find "$contents/Resources" \( -name '*.pem' -o -name '*.token' -o -name tunnel.env -o -name test -o -name fixtures \
     -o -name '*.js' \) | grep .; then

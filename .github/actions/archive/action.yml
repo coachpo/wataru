@@ -1,0 +1,44 @@
+name: Archive a verified Wataru package
+description: Upload only the expected files and link the immutable artifact in the job summary.
+inputs:
+  kind:
+    required: true
+    description: Package variant or checksums
+  directory:
+    required: true
+    description: Directory containing the verified build
+outputs:
+  digest:
+    description: SHA256 of the file inside the artifact
+    value: ${{ steps.files.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    - id: files
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        DIRECTORY: ${{ inputs.directory }}
+      run: python3 -IB .github/scripts/packages.py prepare "$KIND" "$DIRECTORY"
+    - id: upload
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ steps.files.outputs.name }}
+        path: ${{ steps.files.outputs.path }}
+        compression-level: 0
+        if-no-files-found: error
+        retention-days: 30
+    - shell: bash
+      env:
+        URL: ${{ steps.upload.outputs.artifact-url }}
+        FILE: ${{ steps.files.outputs.file }}
+        NAME: ${{ steps.files.outputs.name }}
+        STAGE: ${{ steps.files.outputs.path }}
+      run: |
+        {
+          echo "### [下载 $FILE]($URL)"
+          echo "v$(cat VERSION) · \`$NAME\` · [Run $GITHUB_RUN_ID]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          echo '~~~'
+          if [[ $FILE == SHA256SUMS ]]; then cat "$STAGE/$FILE"; else cat "$STAGE/$FILE.sha256"; fi
+          echo '~~~'
+        } >> "$GITHUB_STEP_SUMMARY"

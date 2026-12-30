@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仅供获准向 Apple 提交指定分发镜像时手工运行；不参与本地构建或常规 CI。
+# 仅在获准向 Apple 提交指定分发镜像时调用；不参与本地构建或常规 CI。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 if [ "$#" -ne 2 ] || [ "$1" != --submit ]; then
@@ -22,5 +22,6 @@ fi
 xcrun stapler staple "$image"
 xcrun stapler validate "$image"
 hdiutil verify -quiet "$image"
+codesign --verify --strict "$image"
 spctl --assess --type open --context context:primary-signature --verbose=4 "$image"
 shasum -a 256 "$image"

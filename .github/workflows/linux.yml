@@ -25,6 +25,9 @@ jobs:
           test "$(dpkg --print-architecture)" = "${{ matrix.arch }}"
           docker build --target linux -t wataru-linux -f .github/scripts/ci.Dockerfile .
           docker build --target linux-verify -t wataru-verifier -f .github/scripts/ci.Dockerfile .
+          if [[ "${{ matrix.arch }}" == amd64 ]]; then
+            docker build --target linux-debian13 -t wataru-debian13 -f .github/scripts/ci.Dockerfile .
+          fi
       - name: Build the complete GNU package offline
         shell: bash
         run: |
@@ -34,7 +37,7 @@ jobs:
               tar -xf -
               python3 -IB tests/packaging/runtime.py linux ${{ matrix.arch }}
               python3 -IB tests/packaging/licenses.py
-              bin/build-linux
+              bin/build-linux ${{ matrix.arch }}
               mkdir /tmp/standalone
               package=(transports/uu/dist/uu-host-v*-linux-${{ matrix.arch }}.tar.gz)
               tar -xzf "${package[0]}" -C /tmp/standalone
@@ -64,10 +67,17 @@ jobs:
               file="wataru-v$(cat VERSION)-linux-${{ matrix.arch }}.tar.gz"
               python3 -IB tests/packaging/linux-ip.py "/packages/$file"
             '
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify the same amd64 archive on Debian 13 without Rust
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm --init --network none --user 65534:65534 --env-file .github/scripts/isolated.env \
+            -v "$PWD:/src:ro" -w /src -v "$RUNNER_TEMP/packages:/packages:ro" \
+            wataru-debian13 bash -ec '
+              . /etc/os-release
+              test "$ID:$VERSION_ID:$(dpkg --print-architecture)" = debian:13:amd64
+              python3 -IB tests/packaging/linux.py "/packages/wataru-v$(cat VERSION)-linux-amd64.tar.gz"
+            '
+      - uses: ./.github/actions/archive
         with:
-          name: candidate-linux-${{ matrix.arch }}
-          path: ${{ runner.temp }}/packages/
-          if-no-files-found: error
-          retention-days: 1
+          kind: linux-${{ matrix.arch }}
+          directory: ${{ runner.temp }}/packages

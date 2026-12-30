@@ -64,6 +64,9 @@ class DistributionTests(unittest.TestCase):
 
         inspect("0x10002(adhoc,runtime)")
         inspect("0x10000(runtime)", TEAM)
+        for flags, team in (("0x10000(runtime)", "LOCALBUILD"), ("0x10002(adhoc,runtime)", TEAM)):
+            with self.subTest(team=team), self.assertRaisesRegex(SystemExit, "临时签名"):
+                inspect(flags, team)
         for flags, team in (("0x2(adhoc)", "LOCALBUILD"), ("0x0(none)", TEAM), (None, TEAM)):
             with self.subTest(flags=flags), self.assertRaisesRegex(SystemExit, "强化运行时"):
                 inspect(flags, team)
